@@ -25,6 +25,7 @@ import {
   DSH_BRIDGE_DELIVERY_WITNESS_PATH,
   DSH_BRIDGE_SUBAGENT_BINDING_PATH,
   DSH_BRIDGE_WEB_SEARCH_PATH,
+  DSH_HOST_BUNDLE_NAME,
   DSH_HOST_PID_FILENAME,
   DSH_PROFILE_DIR_NAME,
   DSH_PROFILE_NAME,
@@ -40,6 +41,7 @@ import {
 } from '../../../shared/dshEngine/hostConstants';
 import { DshProfileRecoveryState, isAutomaticBaseMode } from '../../../shared/dshEngine/pluginRecovery';
 import type { McpToolFilter } from '../../../shared/mcp/toolFilter';
+import { OpenClawEngineErrorCode } from '../../../shared/openclawEngine/constants';
 import type {
   DiscoveredModel,
   ProviderConnectionTestRequest,
@@ -56,10 +58,12 @@ import { clearDshHostPidRecord, writeDshHostPidRecord } from '../dshOrphanReaper
 import { DSH_NODE_EXEC_ARGV, DSH_RUNTIME_ENTRY_RELPATH } from '../dshRuntime';
 import { LobsterHostIpcServer } from '../hostIpcServer';
 import { isUsableLoopbackPort, probeSafeLoopbackPort } from '../loopbackListen';
+import { isSocketBufferError, SOCKET_BUFFER_ERROR } from '../loopbackSelfTest';
 import { withReadOnlyGitKeychain } from '../macGitKeychain';
 import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
 import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
+import { logSocketPressure } from '../windowsSocketDiagnostics';
 import { createConfigRetry, isConfigConnectionReset } from './dshConfigRetry';
 import {
   type DshPluginModelCatalogSnapshot,
@@ -78,6 +82,7 @@ import {
   writeDshCliShim,
 } from './dshProfileManager';
 import { DshExtensionBootError, DshProfileRecovery, ExtensionBootDiagnostics } from './dshProfileRecovery';
+import { checkHostBundle, checkHostHealth, DshProfileLinkLostError, DshStartupError, selectHostBundle } from './dshStartupChecks';
 import { DshTypertClient } from './dshTypertClient';
 import { PluginRecovery } from './pluginRecovery';
 
@@ -420,6 +425,7 @@ export interface DshHostStatus {
   dshHomeDir: string;
   cliShimPath: string | null;
   lastError: string | null;
+  startupErrorCode?: OpenClawEngineErrorCode;
   startedAt: number | null;
   restartCount: number;
 }
@@ -445,6 +451,7 @@ export interface DshHostManagerOptions {
   runtimeDir: string;
   /** Bundled `@lobsterai/dsh-bundle` directory. */
   hostBundleDir: string;
+  recoveryBundleDir?: string;
   /** Optional bundled `@lobsterai/dsh-channels` directory. */
   channelsBundleDir?: string | null;
   /** Path to LobsterAI's `SKILLs` directory. */
@@ -577,6 +584,7 @@ export function resolveBundledDshPaths(options: {
 }): {
   runtimeDir: string;
   hostBundleDir: string;
+  recoveryBundleDir?: string;
   channelsBundleDir: string | null;
 } {
   const baseDir = options.isPackaged && options.resourcesDir
@@ -590,7 +598,9 @@ export function resolveBundledDshPaths(options: {
   const channelsBundleDir = fs.existsSync(path.join(candidateChannels, 'package.json'))
     ? candidateChannels
     : null;
-  return { runtimeDir, hostBundleDir, channelsBundleDir };
+  const recoveryBundleDir = options.isPackaged && options.resourcesDir
+    ? path.join(options.resourcesDir, 'dsh-recovery', 'lobsterai-host') : undefined;
+  return { runtimeDir, hostBundleDir, recoveryBundleDir, channelsBundleDir };
 }
 
 /**
@@ -739,6 +749,8 @@ export class DshHostManager extends EventEmitter {
   private cliShimPath: string | null = null;
   private runtimeVersion: string | null = null;
   private lastError: string | null = null;
+  private startupErrorCode?: OpenClawEngineErrorCode;
+  private activeHostBundleDir: string;
   private startedAt: number | null = null;
   private restartCount = 0;
   private stopping = false;
@@ -791,6 +803,7 @@ export class DshHostManager extends EventEmitter {
   constructor(options: DshHostManagerOptions) {
     super();
     this.options = options;
+    this.activeHostBundleDir = options.hostBundleDir;
     this.dshHomeDir = path.join(options.userDataDir, DSH_PROFILE_DIR_NAME);
     this.hostPidFilePath = path.join(this.dshHomeDir, DSH_HOST_PID_FILENAME);
     this.profileDir = resolveLobsterDshProfileDir(this.dshHomeDir);
@@ -808,6 +821,7 @@ export class DshHostManager extends EventEmitter {
     const { runtimeDir, executablePath, hostBundleDir, channelsBundleDir, skipElectronRunAsNode } = this.options;
     return new DshHostManager({
       userDataDir, runtimeDir, executablePath, hostBundleDir, channelsBundleDir, skipElectronRunAsNode,
+      recoveryBundleDir: this.options.recoveryBundleDir,
       skillsDir: path.join(userDataDir, 'skills'), maxAutoRestarts: 0,
       baseEnv: {
         HOME: userDataDir, USERPROFILE: userDataDir, TMPDIR: userDataDir, TEMP: userDataDir, TMP: userDataDir,
@@ -829,6 +843,7 @@ export class DshHostManager extends EventEmitter {
       dshHomeDir: this.dshHomeDir,
       cliShimPath: this.cliShimPath,
       lastError: this.lastError,
+      startupErrorCode: this.startupErrorCode,
       startedAt: this.startedAt,
       restartCount: this.restartCount,
     };
@@ -882,7 +897,7 @@ export class DshHostManager extends EventEmitter {
   ensureProfileIntegrity(): EnsureAppOwnedProfileResult {
     return ensureAppOwnedProfile({
       profileDir: path.join(this.dshHomeDir, 'profiles', this.launchProfile),
-      hostBundleDir: this.options.hostBundleDir,
+      hostBundleDir: this.activeHostBundleDir,
       channelsBundleDir: this.options.channelsBundleDir,
     });
   }
@@ -1362,9 +1377,11 @@ export class DshHostManager extends EventEmitter {
 
   // ── Internal Boot & Supervision ────────────────────────────────────────────
 
-  private async doStart(options: DshRestartOptions = {}, fallback?: DshProfileRecoveryState): Promise<void> {
+  private async doStart(options: DshRestartOptions = {}, fallback?: DshProfileRecoveryState, retriedLink = false): Promise<void> {
     const startRequestedAt = performance.now();
+    const retryBundle = options.repairProfile && this.startupErrorCode === OpenClawEngineErrorCode.RuntimeFilesMissing;
     this.lastError = null;
+    this.startupErrorCode = undefined;
     this.profileRecovery = undefined;
     this.setPhase(DshHostPhase.Starting);
     let preparingProfile = false;
@@ -1376,6 +1393,10 @@ export class DshHostManager extends EventEmitter {
         throw new Error(`DSH runtime binary not found at ${runtimeBinPath}`);
       }
       this.runtimeVersion = this.readRuntimeVersion();
+      this.activeHostBundleDir = selectHostBundle(
+        this.options.hostBundleDir, this.options.recoveryBundleDir,
+        retryBundle ? this.activeHostBundleDir === this.options.hostBundleDir : this.activeHostBundleDir === this.options.recoveryBundleDir,
+      );
 
       assertProfileDirectory(this.dshHomeDir);
       assertProfileDirectory(path.dirname(this.profileDir));
@@ -1401,6 +1422,10 @@ export class DshHostManager extends EventEmitter {
         this.temporaryProfile = { dir, identity: fs.lstatSync(dir, { bigint: true }) };
       }
       const profile = this.ensureProfileIntegrity();
+      // DSH resolves the package through the profile junction. If only that
+      // lookup fails, the existing profile fallback creates a fresh junction.
+      const profileBundle = path.join(path.dirname(profile.manifestPath), 'node_modules', DSH_HOST_BUNDLE_NAME);
+      checkHostBundle(profileBundle, this.activeHostBundleDir);
       if (!base) {
         recovery.capture();
         canRetryBase = profile.preservedUserBundles.length > 0 || recovery.hasOverrides();
@@ -1427,7 +1452,10 @@ export class DshHostManager extends EventEmitter {
 
       const client = this.options.clientFactory
         ? this.options.clientFactory()
-        : new DshTypertClient({ runtimePid: this.child?.pid });
+        : new DshTypertClient({
+          runtimePid: owner?.pid,
+          onSocketPressure: () => { void logSocketPressure(owner?.pid); },
+        });
       this.client = client;
       client.on?.('disconnected', () => {
         if (this.client === client && this.disconnectedAt === null) this.setDisconnectedAt(Date.now());
@@ -1474,11 +1502,7 @@ export class DshHostManager extends EventEmitter {
         this.emit('pluginsChanged', change && typeof change === 'object' ? change : {});
       });
       await client.connect(launchUrl);
-      const health = await client.callOps<{ ok?: boolean; pluginsReady?: Record<string, boolean> }>(DshOpsAction.Health);
-      if (health?.ok !== true) throw new Error('DSH host health check failed');
-      if (health.pluginsReady?.approvalGuard !== true) {
-        throw new DshExtensionBootError('DSH host health check failed: approval guard unavailable');
-      }
+      await checkHostHealth(client, this.activeHostBundleDir, profileBundle);
       await this.pluginRecovery.verify(client);
       const healthyAt = performance.now();
       const startupTag = `[DshStartup] pid=${owner?.pid ?? 'unknown'}`;
@@ -1503,6 +1527,13 @@ export class DshHostManager extends EventEmitter {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.lastError = message;
+      if (isSocketBufferError(error)) {
+        void logSocketPressure(this.child?.pid);
+        this.startupErrorCode = OpenClawEngineErrorCode.NetworkResourcesUnavailable;
+        this.lastError = SOCKET_BUFFER_ERROR;
+      } else if (error instanceof DshStartupError) {
+        this.startupErrorCode = error.errorCode;
+      }
       await this.stopProcessOnly();
       const recovered = await this.pluginRecovery.recoverFailure().catch(() => {
         console.error('[DSH Host] Failed to verify the plugin restore point. Keeping recovery data');
@@ -1513,6 +1544,10 @@ export class DshHostManager extends EventEmitter {
         return this.doStart();
       }
       if (!fallback && !this.stopping && !this.pluginRecovery.switching) {
+        if (error instanceof DshProfileLinkLostError && !retriedLink) {
+          console.warn('[DSH Host] Host bundle link disappeared during startup, rebuilding it once');
+          return this.doStart({}, undefined, true);
+        }
         if (preparingProfile) {
           console.warn('[DSH Host] Could not prepare the normal profile, using built-in bundles');
           return this.doStart({}, DshProfileRecoveryState.BaseBlocked);
@@ -1834,6 +1869,10 @@ export class DshHostManager extends EventEmitter {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          if (diagnostics.socketBufferFailure) {
+            reject(new DshStartupError(OpenClawEngineErrorCode.NetworkResourcesUnavailable, SOCKET_BUFFER_ERROR));
+            return;
+          }
           const Failure = code === 1 && !signal && diagnostics.canFallback ? DshExtensionBootError : Error;
           reject(new Failure(`DSH host exited before ready (code=${String(code)}, signal=${String(signal)}).\nSTDERR:\n${stderrBuf.slice(-2000)}`));
           return;

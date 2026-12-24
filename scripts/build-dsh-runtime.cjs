@@ -83,6 +83,12 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  {
+    patch: '27-session-list-identity.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js',
+    expect: 'SessionPathMismatchError',
+    occurrences: 3,
+  },
   ...[
     ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, 8);', 1],
     ['dsh-otel/lib/index.js', 'requireReporter("./lobsterai-reporters.mjs")', 2],

@@ -63,6 +63,34 @@ class FakeWebSocket implements DshWebSocketLike {
 }
 
 describe('DshTypertClient', () => {
+  test('closing during authorization cancels the outstanding HTTP request', async () => {
+    let pending: AbortSignal | undefined;
+    const client = new DshTypertClient({
+      requester: (_url, options) => new Promise((_resolve, reject) => {
+        pending = options.signal;
+        pending?.addEventListener('abort', () => reject(pending?.reason), { once: true });
+      }),
+    });
+    const boot = client.connect('http://127.0.0.1:41234/?token=test');
+    await client.close();
+    expect(pending?.aborted).toBe(true);
+    await expect(boot).rejects.toThrow(/closed/);
+  });
+
+  test('closing during WebSocket upgrade releases the pending socket immediately', async () => {
+    const socket = new FakeWebSocket();
+    const webSocketFactory = vi.fn(() => socket);
+    const client = new DshTypertClient({
+      requester: async () => ({ status: 200, headers: { 'set-cookie': 'peer=test' }, body: '' }),
+      webSocketFactory,
+    });
+    const boot = client.connect('http://127.0.0.1:41234/?token=test');
+    await vi.waitFor(() => expect(webSocketFactory).toHaveBeenCalledOnce());
+    await client.close();
+    expect(socket.readyState).toBe(3);
+    await expect(boot).rejects.toThrow(/closed/);
+  });
+
   test.each(['cancel', 'prompt'])('rechecks the %s guard after peer renewal before posting again', async operation => {
     let permitted = true;
     let requests = 0;

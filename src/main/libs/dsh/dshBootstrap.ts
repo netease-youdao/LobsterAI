@@ -52,6 +52,7 @@ import {
   OpenClawEnginePhase,
   OpenClawGatewayRepairErrorCode,
 } from '../../../shared/openclawEngine/constants';
+import { OpenClawRepairStage } from '../../../shared/openclawEngine/repair';
 import { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkForkSessionOptions, CoworkSession, CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
@@ -125,10 +126,13 @@ import { resolveDshBundledGitBinDir } from '../dshRuntime';
 import type { LobsterHostIpcServer } from '../hostIpcServer';
 import {
   detectLoopbackBlock,
+  isSocketBufferError,
   type LoopbackBlockCheck,
   LoopbackSelfTestOutcome,
+  SOCKET_BUFFER_ERROR,
 } from '../loopbackSelfTest';
 import { appendPythonRuntimeToEnv } from '../pythonRuntime';
+import { logSocketPressure } from '../windowsSocketDiagnostics';
 import { createConfigBatch } from './dshConfigRetry';
 import { DshDelegatedMemoryRecorder } from './dshDelegatedMemoryRecorder';
 import { DshDelegatedRunPromoter } from './dshDelegatedRunPromoter';
@@ -293,6 +297,7 @@ export interface DshBootstrapOptions {
   runtimePaths?: {
     runtimeDir: string;
     hostBundleDir: string;
+    recoveryBundleDir?: string;
     channelsBundleDir: string | null;
   };
   /** Optional Node/Electron executable override (useful in tests). */
@@ -427,6 +432,7 @@ export function mapDshHostStatusToEngineStatus(hostStatus: DshHostStatus): DshCo
         phase: OpenClawEnginePhase.Error,
         version,
         ...recovery,
+        ...(hostStatus.startupErrorCode ? { errorCode: hostStatus.startupErrorCode } : {}),
         message: hostStatus.lastError ?? 'DeepSeek Harness host failed to start',
       };
     case DshHostPhase.Stopped:
@@ -727,6 +733,7 @@ export class DshBootstrap {
       userDataDir: options.userDataDir,
       runtimeDir: this.runtimeDir,
       hostBundleDir: this.hostBundleDir,
+      recoveryBundleDir: bundled.recoveryBundleDir,
       channelsBundleDir: this.channelsBundleDir,
       skillsDir: options.skillsDir,
       emailConfigDir: options.emailConfigDir,
@@ -1104,6 +1111,7 @@ export class DshBootstrap {
       const trimmed = entry.text.trim();
       if (!trimmed) return;
       if (entry.stream === 'stderr') {
+        if (isSocketBufferError(trimmed)) void logSocketPressure(this.hostManager.getStatus().pid);
         const level = /^\[dsh-logger\]\[(info|warn|error)\]\[/.exec(trimmed)?.[1] as 'info' | 'warn' | 'error' | undefined;
         if (level) console[level](trimmed);
         else console.warn(`[DSH:stderr] ${trimmed}`);
@@ -1140,30 +1148,51 @@ export class DshBootstrap {
   }
 
   private async checkWindowsLoopbackBeforeStart(): Promise<DshCompatEngineStatus | null> {
+    const generation = this.lifecycleGeneration;
     const platform = this.options.platform ?? process.platform;
     if (platform !== 'win32') {
       return null;
     }
     const detector = this.options.detectLoopbackBlock ?? detectLoopbackBlock;
-    const loopback = await detector();
-    if (loopback.last.outcome === LoopbackSelfTestOutcome.Inconclusive) {
+    let loopback = await detector();
+    if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
+    // On a cold launch the usual orphan cleanup runs after this check, and
+    // Quick Repair bypasses that startup path entirely.
+    if (loopback.last.code === SOCKET_BUFFER_ERROR) {
+      const { phase, pid } = this.hostManager.getStatus();
+      if (pid === null && (phase === DshHostPhase.Stopped || phase === DshHostPhase.Failed)) {
+        const reaped = await reapOrphanedDshRuntimes({
+          platform, executablePath: this.executablePath, runtimeDir: this.runtimeDir,
+          pidFilePath: this.hostPidFilePath,
+        }).catch((): number => 0);
+        if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
+        loopback = await detector();
+        if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
+        console.warn('[DshBootstrap] Retested socket availability after cleanup', {
+          reaped, outcome: loopback.last.outcome, code: loopback.last.code,
+        });
+      }
+    }
+    const exhausted = loopback.last.code === SOCKET_BUFFER_ERROR;
+    if (exhausted) void logSocketPressure();
+    if (!exhausted && loopback.last.outcome === LoopbackSelfTestOutcome.Inconclusive) {
       console.warn(
         `[DshBootstrap] loopback self-test inconclusive (${loopback.last.code ?? 'UNKNOWN'}) in ${loopback.last.elapsedMs}ms; continuing DSH start`,
       );
       return null;
     }
-    if (!loopback.blocked) {
+    if (!exhausted && !loopback.blocked) {
       return null;
     }
     const code = loopback.last.code ?? 'ETIMEDOUT';
     console.error(
-      `[DshBootstrap] loopback self-test blocked across ${loopback.attempts} attempts (${code}, ${loopback.last.elapsedMs}ms); pausing DSH start`,
+      `[DshBootstrap] loopback self-test failed after ${loopback.attempts} attempts (${code}, ${loopback.last.elapsedMs}ms); pausing DSH start`,
     );
     const version = this.hostManager.getStatus().runtimeVersion ?? '';
     const status: DshCompatEngineStatus = {
       phase: OpenClawEnginePhase.Error,
       version,
-      errorCode: OpenClawEngineErrorCode.LoopbackBlocked,
+      errorCode: exhausted ? OpenClawEngineErrorCode.NetworkResourcesUnavailable : OpenClawEngineErrorCode.LoopbackBlocked,
       message: t('openClawLoopbackBlocked', { code }),
       canRetry: true,
     };
@@ -1662,6 +1691,7 @@ export class DshBootstrap {
         this.initialShellPathProbe?.catch((): string | null => null) ?? Promise.resolve(null),
       ]);
       this.initialShellPathProbe = null;
+      if (isSuperseded()) return this.getEngineStatus();
       if (typeof clearDshCleanShutdownMarker === 'function') {
         clearDshCleanShutdownMarker(this.cleanShutdownMarkerPath);
       }
@@ -1806,10 +1836,17 @@ export class DshBootstrap {
       if (desktopBusy() || generation !== this.lifecycleGeneration || this.isBootstrapInProgress() || manager.isStopping()) return busy();
       // A plain retry from a plugin failure or a busy reader must not reset
       // files that may have changed while the notice was on screen.
-      const repairProfile = !isAutomaticBaseMode(profileRecovery) || profileRecovery === DshProfileRecoveryState.BaseConfig;
+      const networkFailure = this.getEngineStatus().errorCode === OpenClawEngineErrorCode.NetworkResourcesUnavailable;
+      const repairProfile = !networkFailure &&
+        (!isAutomaticBaseMode(profileRecovery) || profileRecovery === DshProfileRecoveryState.BaseConfig);
+      console.log('[DshBootstrap] Quick Repair starting', { phase, profileRecovery, repairProfile });
       const status = await this.restart({ repairProfile });
+      if (generation !== this.lifecycleGeneration) return busy();
+      const configFailed = manager.isReady() && Boolean(this.lastInitialConfigSyncFn) && !this.initialConfigSynced;
+      if (configFailed) console.warn('[DshBootstrap] Quick Repair restarted the Host but configuration sync failed');
       return {
-        success: status.phase === OpenClawEnginePhase.Running && !isAutomaticBaseMode(status.profileRecovery),
+        success: status.phase === OpenClawEnginePhase.Running && !configFailed && !isAutomaticBaseMode(status.profileRecovery),
+        ...(configFailed ? { failedStage: OpenClawRepairStage.Configuration } : {}),
         status,
         ...(status.profileRecovery === DshProfileRecoveryState.Restored || status.profileRecovery === DshProfileRecoveryState.Defaults
           ? { backupPath: profileRecoveryDirectory(manager.getStatus().profileDir) } : {}),
@@ -1818,6 +1855,7 @@ export class DshBootstrap {
   }
 
   async restart(options?: DshBootstrapStartOptions & { repairProfile?: boolean }): Promise<DshCompatEngineStatus> {
+    const generation = this.lifecycleGeneration;
     if (options?.syncInitialConfig) {
       this.lastInitialConfigSyncFn = options.syncInitialConfig;
     }
@@ -1829,23 +1867,28 @@ export class DshBootstrap {
         return loopbackBlockedStatus;
       }
       await this.shutdownChannelsGracefully();
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
       await this.hostManager.restart({ repairProfile: options?.repairProfile });
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
       await this.bridgeWiring.syncDynamicHostTools().catch((error) => {
         console.warn('[DshBootstrap] Failed to sync dynamic host tools after restart:', error);
       });
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
       const syncFn = options?.syncInitialConfig
         ?? (!this.initialConfigSynced ? this.lastInitialConfigSyncFn : null);
       if (syncFn) {
         await this.runInitialConfigSync(syncFn, { force: Boolean(options?.syncInitialConfig) });
       }
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
       if (!syncFn || this.initialConfigSynced) this.scheduler.start();
       this.started = true;
       this.startingInProgress = false;
       this.emitStatusChange();
-      this.scheduleOneShotLegacySessionBackfill(this.lifecycleGeneration);
+      this.scheduleOneShotLegacySessionBackfill(generation);
       this.startScheduledTaskRetentionSweep();
       return this.getEngineStatus();
     } catch (error) {
+      if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
       this.startingInProgress = false;
       this.emitStatusChange();
       throw error;

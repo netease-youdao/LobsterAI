@@ -7,6 +7,7 @@ import {
   LoopbackSelfTestOutcome,
   type LoopbackSelfTestResult,
   runLoopbackSelfTest,
+  SOCKET_BUFFER_ERROR,
 } from './loopbackSelfTest';
 
 /** A client socket that fails the way Windows reports a dropped loopback SYN. */
@@ -50,6 +51,15 @@ describe('runLoopbackSelfTest', () => {
 describe('detectLoopbackBlock', () => {
   const blocked: LoopbackSelfTestResult = { outcome: LoopbackSelfTestOutcome.Blocked, code: 'ETIMEDOUT', elapsedMs: 300 };
   const ok: LoopbackSelfTestResult = { outcome: LoopbackSelfTestOutcome.Ok, elapsedMs: 1 };
+
+  test('rechecks ENOBUFS once and never infers a firewall block from mixed failures', async () => {
+    const busy = await runLoopbackSelfTest({ connect: () => failingSocket(SOCKET_BUFFER_ERROR) });
+    expect(busy.code).toBe(SOCKET_BUFFER_ERROR);
+    for (const last of [busy, ok, blocked]) {
+      const selfTest = vi.fn().mockResolvedValueOnce(busy).mockResolvedValueOnce(last);
+      expect(await detectLoopbackBlock({ selfTest, retryDelayMs: 0 })).toEqual({ blocked: false, attempts: 2, last });
+    }
+  });
 
   test('reports a block only when every attempt was dropped', async () => {
     const selfTest = vi.fn(async () => blocked);

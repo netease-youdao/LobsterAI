@@ -142,9 +142,6 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
     return null;
   }
 
-  // Incomplete installation (runtime files missing): rebuilding the OpenClaw
-  // config cannot help. Quick repair still retries recovery from leftover
-  // installer resources, but the honest fix is allowlist + reinstall.
   const isRuntimeMissing = status.errorCode === OpenClawEngineErrorCode.RuntimeEntryMissing;
   const isRuntimeDamaged = status.errorCode === OpenClawEngineErrorCode.RuntimeFilesMissing;
   const needsMediaMigration = status.errorCode === OpenClawEngineErrorCode.AgentMediaMigrationRequired;
@@ -152,11 +149,12 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
   // Config repair cannot help a firewall block; the primary action adds the
   // loopback rule instead, and restarting re-runs the self-test.
   const isLoopbackBlocked = status.errorCode === OpenClawEngineErrorCode.LoopbackBlocked;
+  const networkBusy = status.errorCode === OpenClawEngineErrorCode.NetworkResourcesUnavailable;
+  const sessionUnavailable = status.errorCode === OpenClawEngineErrorCode.SessionServiceUnavailable;
   const titleKey = isRepairingGateway ? 'openClawRepairRunning' : isLoopbackBlocked ? 'coworkOpenClawLoopbackBlockedTitle'
-    : isRuntimeDamaged ? 'coworkOpenClawRuntimeDamagedError'
-      : isRuntimeMissing ? 'coworkOpenClawRuntimeMissingError' : needsMediaMigration ? 'openClawAgentMediaMigrationTitle'
+    : isRuntimeMissing ? 'coworkOpenClawRuntimeMissingError' : needsMediaMigration ? 'openClawAgentMediaMigrationTitle'
         : isConfigStalled ? 'coworkOpenClawConfigStalledTitle' : 'coworkOpenClawError';
-  const hintKey = isLoopbackBlocked ? 'coworkOpenClawLoopbackBlockedHint' : isRuntimeDamaged ? 'coworkOpenClawRuntimeDamagedRepairHint'
+  const hintKey = isLoopbackBlocked ? 'coworkOpenClawLoopbackBlockedHint'
     : isRuntimeMissing ? 'coworkOpenClawRuntimeMissingRepairHint' : needsMediaMigration ? 'openClawAgentMediaMigrationHint'
       : migrationRefused ? 'openClawStartupMigrationRefusedHint'
         : isConfigStalled ? 'coworkOpenClawConfigStalledHint' : 'coworkOpenClawErrorRepairHint';
@@ -180,7 +178,9 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
     : isLoopbackBlocked ? 'coworkOpenClawLoopbackBlockedShort' : 'coworkOpenClawErrorShort';
   const credentialHint = status.phase === OpenClawEnginePhase.Error && !status.errorCode
     ? credentialStartupHintKey(status.message) : undefined;
-  const startupHint = credentialHint ?? (status.profileRecovery && status.phase === OpenClawEnginePhase.Error
+  const startupHint = networkBusy ? 'dshNetworkBusyHint' : isRuntimeDamaged ? 'dshBundleRepairHint'
+    : sessionUnavailable ? 'dshSessionUnavailableHint'
+    : credentialHint ?? (status.profileRecovery && status.phase === OpenClawEnginePhase.Error
     && !status.errorCode ? 'dshProfileBootFailed' : undefined);
   const hint = i18nService.t(startupHint ?? hintKey);
   const detail = gatewayRepairError || (startupHint ? undefined
@@ -201,7 +201,7 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
             </span>
             <ChevronDownIcon className="h-3 w-3 shrink-0 text-secondary" />
           </button>
-          {!isRuntimeDamaged && <button
+          <button
             type="button"
             onClick={primaryAction.onClick}
             disabled={isActionRunning}
@@ -211,7 +211,7 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
               ? <ArrowPathIcon className="h-3 w-3 animate-spin" />
               : <primaryAction.Icon className="h-3 w-3" />}
             {i18nService.t(primaryAction.labelKey)}
-          </button>}
+          </button>
         </div>
       </div>
     );
@@ -220,7 +220,7 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
   return (
     <div className="fixed inset-0 z-[90] flex items-center justify-center bg-black/40 px-4 backdrop-blur-sm animate-fade-in">
       <div
-        className="w-full max-w-md rounded-2xl border border-border bg-surface p-6 shadow-xl animate-fade-in-up"
+        className="max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-2xl border border-border bg-surface p-6 shadow-xl animate-fade-in-up"
         role="dialog"
         aria-modal="true"
         aria-labelledby="openclaw-gateway-failure-title"
@@ -241,30 +241,30 @@ const EngineFailureOverlay: React.FC<EngineFailureOverlayProps> = ({
             </p>
           )}
         </div>
-        {!isRuntimeDamaged && <div className="mt-5 flex flex-col gap-2 sm:flex-row">
-          <button
+        <div className="mt-5 flex flex-col gap-2 sm:flex-row">
+          {!isRuntimeDamaged && <button
             type="button"
             onClick={handleRestartGateway}
             disabled={isActionRunning}
-            className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-60 active:scale-[0.98]"
+            className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-xl border border-border bg-surface px-3 text-sm font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-60 active:scale-[0.98]"
           >
             {isRestartingGateway && (
               <ArrowPathIcon className="h-4 w-4 animate-spin" />
             )}
             {i18nService.t(isLoopbackBlocked ? 'coworkOpenClawLoopbackRecheck' : 'coworkOpenClawRestartGateway')}
-          </button>
+          </button>}
           <button
             type="button"
             onClick={primaryAction.onClick}
             disabled={isActionRunning}
-            className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-action px-3 text-sm font-medium text-action-foreground transition-colors hover:bg-action-hover disabled:cursor-not-allowed disabled:opacity-60 active:scale-[0.98]"
+            className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-xl bg-action px-3 text-sm font-medium text-action-foreground transition-colors hover:bg-action-hover disabled:cursor-not-allowed disabled:opacity-60 active:scale-[0.98]"
           >
             {primaryAction.running
               ? <ArrowPathIcon className="h-4 w-4 animate-spin" />
               : <primaryAction.Icon className="h-4 w-4" />}
             {i18nService.t(primaryAction.labelKey)}
           </button>
-        </div>}
+        </div>
         <div className="mt-4 flex items-center justify-between gap-4">
           {onRequestAppSettings ? (
             <button

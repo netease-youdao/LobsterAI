@@ -125,6 +125,8 @@ export const OpenClawEngineErrorCode = {
    * loopback firewall rule is added or the user retries.
    */
   LoopbackBlocked: 'loopback_blocked',
+  NetworkResourcesUnavailable: 'network_resources_unavailable',
+  SessionServiceUnavailable: 'session_service_unavailable',
 } as const;
 
 export type OpenClawEngineErrorCode =
