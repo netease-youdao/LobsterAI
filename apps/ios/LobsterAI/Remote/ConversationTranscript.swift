@@ -1339,67 +1339,6 @@ struct ConversationDeliverablesSection: View {
 
 // MARK: - Unified In-App Artifact Preview Router (Phase 2)
 
-struct ConversationArtifactPreviewItem: Identifiable, Equatable {
-    let id = UUID()
-    let url: URL
-    let name: String
-    let mimeType: String?
-    let sizeBytes: Int64?
-
-    var videoHistoryKey: String?
-    var previewKind: String?
-    var isPreviewOnly = false
-    var representationName: String?
-    var loadOriginal: ((@escaping (Result<URL, Error>) -> Void) -> Void)?
-
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
-
-    init(file: RemoteDownloadedArtifact) {
-        let copy = file.loadOriginal == nil ? nil : file.version.compatibleVersion
-        self.init(url: file.url, name: file.name, mimeType: copy?.mimeType ?? file.version.mimeType,
-                  sizeBytes: copy?.validatedSize ?? file.version.validatedSize)
-        representationName = copy?.fileName
-        previewKind = file.version.previewKind
-        isPreviewOnly = file.version.isPreviewOnly
-        loadOriginal = file.loadOriginal
-    }
-
-    func prepareExport(_ completion: @escaping (Result<ConversationPreparedArtifactExport, Error>) -> Void) {
-        let fileName = isPreviewOnly ? ConversationArtifactFileExporter.previewCopyName(name) : name
-        let prepare: (URL) -> Void = { ConversationArtifactFileExporter.prepare(url: $0, name: fileName, completion: completion) }
-        if let loadOriginal {
-            loadOriginal { result in
-                switch result {
-                case .success(let original): prepare(original)
-                case .failure(let error): completion(.failure(error))
-                }
-            }
-        } else {
-            prepare(url)
-        }
-    }
-
-    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil, videoHistoryKey: String? = nil) {
-        self.videoHistoryKey = videoHistoryKey
-        self.url = url
-        self.name = name
-        self.mimeType = mimeType
-        self.sizeBytes = sizeBytes
-    }
-
-    var descriptor: ConversationArtifactDescriptor {
-        ConversationArtifactDescriptor.describe(fileName: representationName ?? name, mimeType: mimeType, previewKind: previewKind)
-    }
-
-    var resolvedFileSize: Int64? {
-        if let sizeBytes, sizeBytes > 0 { return sizeBytes }
-        if let value = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, value > 0 {
-            return Int64(value)
-        }
-        return nil
-    }
-}
-
 struct ConversationArtifactDocumentPicker: UIViewControllerRepresentable {
     let url: URL
     let onDone: (Bool) -> Void
@@ -1451,7 +1390,7 @@ struct ConversationArtifactPreviewPush: View {
 }
 
 /// Unified full-screen artifact preview page shared by Cloud and Desktop-Remote modes.
-/// Routes Markdown, Code/Text, HTML, Images, Office/PDF (QuickLook), and unsupported
+/// Routes Markdown, Code/Text, HTML, Images, Office/PDF, and unsupported
 /// binary archives to the best mobile reader or direct export sheet.
 struct ConversationArtifactPreviewPage: View {
     let item: ConversationArtifactPreviewItem
@@ -1498,7 +1437,7 @@ private struct ConversationArtifactReader: View {
 
     @State private var showsSource = false
     @State private var spreadsheetFailed = false
-    @State private var presentationFailed = false
+    @State private var officeFailed = false
     @State private var textPage: TextPreviewPage?
     @State private var pageIndex = 0
     @State private var textLoadFailed = false
@@ -1689,10 +1628,12 @@ private struct ConversationArtifactReader: View {
                 ArtifactVideoReader(url: item.url) { unsupportedExportView }
             } else if spreadsheet == .csv && showsSource {
                 textPreview
+            } else if !officeFailed, descriptor.iconStyle == .pdf, item.url.isFileURL {
+                ArtifactPDFPreview(url: item.url) { officeFailed = true }
+            } else if !officeFailed, let format = OfficePreview.Format(url: item.url, fileExtension: descriptor.fileExtension) {
+                OfficePreview(url: item.url, format: format) { officeFailed = true }
             } else if let spreadsheet, !spreadsheetFailed {
                 SpreadsheetPreview(url: item.url, format: spreadsheet) { spreadsheetFailed = true }
-            } else if !presentationFailed, PPTXPreview.supports(item.url, fileExtension: descriptor.fileExtension) {
-                PPTXPreview(url: item.url) { presentationFailed = true }
             } else if QLPreviewController.canPreview(item.url as NSURL) {
                 RemoteQuickLookPreview(url: item.url, title: item.name)
             } else {

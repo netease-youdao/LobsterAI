@@ -48,7 +48,16 @@ function readonlyWorkbook(bytes: Buffer, legacy = false): Buffer {
   return XLSX.write(book, { bookType: 'xlsx', type: 'buffer', compression: true });
 }
 
+function needsDesktopLayout(document: string, properties: string): boolean {
+  const layout = /<w:(?:headerReference|footerReference|footnoteReference|endnoteReference|lastRenderedPageBreak)\b|\bTOC\b/u;
+  return layout.test(document)
+    || /<w:cols\b[^>]*w:num="(?:[2-9]|\d{2,})"/u.test(document)
+    || document.indexOf('<w:sectPr') !== document.lastIndexOf('<w:sectPr')
+    || /<Pages>\s*(?:[2-9]|\d{2,})\s*<\/Pages>/u.test(properties);
+}
+
 try {
+  let accepted = true;
   const { source, target, sha256 } = workerData;
   const fd = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   let bytes: Buffer;
@@ -67,9 +76,12 @@ try {
   if (workerData.preflightDocument) {
     const pkg = readOfficeZip(bytes, { maxFileBytes: 32 * 1024 * 1024, maxExpandedBytes: 64 * 1024 * 1024, maxPartBytes: 16 * 1024 * 1024, maxParts: 2048 });
     const entry = workerData.preflightDocument === '.docx' ? 'word/document.xml' : 'ppt/presentation.xml';
-    if (!pkg.xml.has(entry)) throw new Error('FILE_CONTENT_INVALID');
+    const document = pkg.xml.get(entry);
+    if (!document) throw new Error('FILE_CONTENT_INVALID');
+    // Automatic paper pagination and section layout benefit from desktop rendering.
+    if (workerData.complexOnly) accepted = needsDesktopLayout(document, pkg.xml.get('docProps/app.xml') ?? '');
   } else {
     fs.writeFileSync(target, readonlyWorkbook(bytes, workerData.legacy === true), { flag: 'wx', mode: 0o600 });
   }
-  parentPort!.postMessage(true);
+  parentPort!.postMessage(accepted);
 } catch { parentPort!.postMessage(false); }

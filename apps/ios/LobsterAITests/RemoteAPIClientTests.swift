@@ -1,3 +1,5 @@
+import PDFKit
+import SwiftUI
 import XCTest
 import WebKit
 import ZIPFoundation
@@ -1486,6 +1488,163 @@ final class RemoteAPIClientTests: XCTestCase {
             let zip = try makePreviewZip(in: root, files: [("report.html", html), (resource, Data("css".utf8))])
             XCTAssertThrowsError(try RemoteHTMLPreview.unpack(zip, entryName: "report.html", size: Int64(html.count), sha256: digest))
             XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: root.path).allSatisfy { $0.hasSuffix(".zip") })
+        }
+    }
+
+    @MainActor
+    func testOfficePDFDownloadPreviewAndExportOriginal() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = Data("original document".utf8)
+        let pdf = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 420)).pdfData { context in
+            context.beginPage()
+            ("Report" as NSString).draw(at: CGPoint(x: 30, y: 50), withAttributes: nil)
+            context.beginPage()
+        }
+        let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        let version = RemoteArtifactVersion(artifactVersion: "2", assetId: "asset", assetVersion: "1",
+            fileName: "年度报告.docx", mimeType: mime, sizeBytes: String(original.count),
+            sha256: RemoteCommandCodec.hash(original), publishedAt: "", previewKind: "document",
+            compatiblePreview: .init(mimeType: "application/pdf", sizeBytes: String(pdf.count), sha256: RemoteCommandCodec.hash(pdf)))
+        let manifest = Self.artifactFixture(content: original).artifact
+        var paths = [String]()
+        RemoteURLProtocolStub.install { request in
+            let path = try XCTUnwrap(request.url?.path)
+            paths.append(path)
+            let isCopy = path.hasSuffix("/compatible-preview")
+            let bytes = isCopy ? pdf : original
+            var response = Self.artifactContentStub(bytes, total: bytes.count, hash: RemoteCommandCodec.hash(bytes))
+            response.headers["Content-Type"] = isCopy ? "application/pdf" : mime
+            return response
+        }
+        let service = RemoteSessionService(api: makeClient(), auth: RemoteAuthStub(), artifactFiles: RemoteArtifactFileStore(rootURL: root))
+        let scope = RemoteOwnerScope(userId: "owner", scopeKey: "personal", mobileDeviceId: "phone")
+        func download(_ purpose: RemoteArtifactPurpose, _ completion: @escaping (Result<URL, Error>) -> Void) {
+            service.downloadArtifact(sessionId: "session", artifact: manifest, version: version, purpose: purpose,
+                scope: scope, user: RemoteTestFixture.user, localDevice: RemoteTestFixture.localDevice,
+                progress: { _, _ in }, completion: completion)
+        }
+        let ready = expectation(description: "PDF downloaded")
+        var downloaded: Result<URL, Error>?
+        download(.preview) { downloaded = $0; ready.fulfill() }
+        wait(for: [ready], timeout: 10)
+        let url = try XCTUnwrap(downloaded).get()
+        var file = RemoteDownloadedArtifact(url: url, version: version, artifactName: "report.docx")
+        file.loadOriginal = { download(.content, $0) }
+        let item = ConversationArtifactPreviewItem(file: file)
+        XCTAssertEqual(item.descriptor.iconStyle, .pdf)
+        XCTAssertEqual(item.name, "年度报告.docx")
+        let window = Self.showReader(ArtifactPDFPreview(url: item.url) { XCTFail("Invalid PDF") })
+        defer { window.isHidden = true }
+        let view = try XCTUnwrap(Self.findReader(PDFView.self, in: window))
+        XCTAssertEqual(view.document?.pageCount, 2)
+        XCTAssertTrue(view.autoScales)
+        let exported = expectation(description: "Original exported")
+        item.prepareExport { result in
+            defer { exported.fulfill() }
+            guard case .success(let output) = result else { return XCTFail("Export failed") }
+            defer { try? FileManager.default.removeItem(at: output.directory) }
+            XCTAssertEqual(output.url.lastPathComponent, "年度报告.docx")
+            XCTAssertEqual(try? Data(contentsOf: output.url), original)
+        }
+        wait(for: [exported], timeout: 10)
+        XCTAssertEqual(paths, ["compatible-preview", "content"].map { "/api/remote/v1/sessions/session/artifacts/artifact/versions/2/" + $0 })
+    }
+
+    @MainActor
+    private static func showReader<Content: View>(_ content: Content) -> UIWindow {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 800))
+        window.rootViewController = UIHostingController(rootView: content)
+        window.isHidden = false
+        window.layoutIfNeeded()
+        window.rootViewController?.view.layoutIfNeeded()
+        return window
+    }
+
+    @MainActor
+    private static func findReader<T: UIView>(_ type: T.Type, in view: UIView) -> T? {
+        if let match = view as? T { return match }
+        for child in view.subviews {
+            if let match = findReader(type, in: child) { return match }
+        }
+        return nil
+    }
+
+    @MainActor
+    func testOfficeWebReadersRenderLocalFilesAndRejectBrokenContent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sheets = """
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <sheets><sheet name="销售" sheetId="1" r:id="rId1"/><sheet name="明细" sheetId="2" r:id="rId2"/></sheets></workbook>
+        """
+        let links = """
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+        <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+        </Relationships>
+        """
+        let sheet = """
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="2" width="42" customWidth="1"/></cols>
+        <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>季度汇总</t></is></c></row>
+        <row r="2"><c r="A2"><f>1-1</f><v>0</v></c><c r="B2"><v>12345</v></c></row></sheetData>
+        <mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>
+        """
+        let document = """
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+        <w:p><w:r><w:t>年度总结</w:t></w:r></w:p><w:p><w:r><w:br w:type="page"/></w:r></w:p>
+        <w:p><w:r><w:t>第二页</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>
+        """
+        let documentLinks = """
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+        </Relationships>
+        """
+        let workbook = [("xl/workbook.xml", Data(sheets.utf8)), ("xl/_rels/workbook.xml.rels", Data(links.utf8)),
+                        ("xl/worksheets/sheet1.xml", Data(sheet.utf8)),
+                        ("xl/worksheets/sheet2.xml", Data(sheet.replacingOccurrences(of: "季度汇总", with: "成本").utf8))]
+        let cases: [(OfficePreview.Format, [(String, Data)], String?)] = [
+            (.xlsx, workbook, """
+                const buttons = document.querySelectorAll('button');
+                const table = document.querySelector('table');
+                if (!table || buttons.length !== 2) return false;
+                const valid = table.rows[0].cells[0].colSpan === 2 && table.rows[1].cells[0].textContent === '0'
+                    && table.offsetWidth > document.querySelector('main').clientWidth;
+                buttons[1].click();
+                return valid && document.querySelector('table').textContent.includes('成本');
+                """),
+            (.docx, [("_rels/.rels", Data(documentLinks.utf8)), ("word/document.xml", Data(document.utf8))], """
+                const pages = document.querySelectorAll('.page');
+                return pages.length === 2 && pages[1].textContent.includes('第二页')
+                    && pages[0].getBoundingClientRect().width <= document.documentElement.clientWidth;
+                """),
+            (.xlsx, workbook + [("xl/charts/chart1.xml", Data())], nil),
+            (.xlsx, [("xl/worksheets/sheet1.xml", Data("<worksheet><mergeCell ref=\"A1:XFD1048576\"/></worksheet>".utf8))], nil),
+            (.docx, [], nil)
+        ]
+        for (format, files, check) in cases {
+            let url = root.appendingPathComponent(UUID().uuidString + "." + format.rawValue)
+            if files.isEmpty { try Data("broken".utf8).write(to: url) }
+            else { try FileManager.default.moveItem(at: makePreviewZip(in: root, files: files), to: url) }
+            var failed = false
+            let window = Self.showReader(OfficePreview(url: url, format: format) { failed = true })
+            defer { window.isHidden = true }
+            let view = try XCTUnwrap(Self.findReader(WKWebView.self, in: window))
+            var rendered = false
+            let probe = check ?? "return !!document.querySelector('main table, main .page');"
+            // Cold simulators may need to launch a new WebContent process for each isolated reader.
+            let deadline = Date().addingTimeInterval(60)
+            while Date() < deadline {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                if failed { break }
+                if let value = try? await view.evaluateJavaScript("(() => { \(probe) })()") as? Bool, value {
+                    rendered = true
+                    break
+                }
+            }
+            XCTAssertEqual(failed, check == nil, "\(format) fallback")
+            XCTAssertEqual(rendered, check != nil, "\(format) render")
         }
     }
 

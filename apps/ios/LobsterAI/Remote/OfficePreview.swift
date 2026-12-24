@@ -1,18 +1,54 @@
+import PDFKit
 import QuickLook
 import SwiftUI
 import WebKit
 
-/// Quick Look can reuse a rounded shape from another slide. Render the original
-/// PPTX locally, keeping the system preview as the fallback for unsupported decks.
-struct PPTXPreview: UIViewRepresentable {
+struct ArtifactPDFPreview: UIViewRepresentable {
     let url: URL
     let onFailure: () -> Void
 
-    static func supports(_ url: URL, fileExtension: String) -> Bool {
-        url.isFileURL && fileExtension.lowercased() == "pptx" && url.pathExtension.lowercased() == "pptx"
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.autoScales = true
+        guard url.isFileURL, let document = PDFDocument(url: url),
+              !document.isLocked, document.pageCount > 0, document.page(at: 0) != nil else {
+            DispatchQueue.main.async(execute: onFailure)
+            return view
+        }
+        view.document = document
+        return view
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(url: url, onFailure: onFailure) }
+    func updateUIView(_ view: PDFView, context: Context) {}
+}
+
+/// Render the original file offline. Unsupported content falls back to the system reader.
+struct OfficePreview: UIViewRepresentable {
+    enum Format: String, CaseIterable {
+        case docx, xlsx, pptx
+
+        init?(url: URL, fileExtension: String) {
+            guard url.isFileURL, url.pathExtension.lowercased() == fileExtension.lowercased() else { return nil }
+            self.init(rawValue: fileExtension.lowercased())
+        }
+
+        var directory: String { self == .pptx ? "PPTXPreview" : "OfficePreview" }
+        var sourcePath: String { self == .pptx ? "/deck.pptx" : "/source" }
+        var scripts: Set<String> {
+            switch self {
+            case .pptx: return ["/pptx-renderer.min.js", "/viewer.js"]
+            case .docx, .xlsx: return ["/jszip.min.js", "/renderer.js", "/viewer.js"]
+            }
+        }
+    }
+
+    let url: URL
+    let format: Format
+    let onFailure: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(url: url, format: format, onFailure: onFailure) }
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
@@ -34,14 +70,16 @@ struct PPTXPreview: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, WKURLSchemeHandler, WKNavigationDelegate, WKScriptMessageHandler {
-        static let scheme = "lobster-pptx"
+        static let scheme = "lobster-office"
         static let entry = URL(string: "\(scheme)://preview/index.html")!
-        static let failureHandler = "pptxFailed"
+        static let failureHandler = "officeFailed"
         private let url: URL
+        private let format: Format
         private let onFailure: () -> Void
 
-        init(url: URL, onFailure: @escaping () -> Void) {
+        init(url: URL, format: Format, onFailure: @escaping () -> Void) {
             self.url = url
+            self.format = format
             self.onFailure = onFailure
         }
 
@@ -50,24 +88,26 @@ struct PPTXPreview: UIViewRepresentable {
             guard request.scheme == Self.scheme, request.host == Self.entry.host else { return nil }
             let type: String
             switch request.path {
-            case "/deck.pptx":
+            case format.sourcePath:
                 return (url, "application/octet-stream")
             case Self.entry.path:
                 type = "text/html"
-            case "/pptx-renderer.min.js", "/viewer.js":
+            case let path where format.scripts.contains(path):
                 type = "text/javascript"
             default:
                 return nil
             }
+            let name = request.path == "/renderer.js" ? "\(format.rawValue).min.js" : request.lastPathComponent
             guard let file = Bundle(for: Coordinator.self).url(
-                forResource: request.lastPathComponent, withExtension: nil, subdirectory: "PPTXPreview"
+                forResource: name, withExtension: nil, subdirectory: format.directory
             ) else { return nil }
             return (file, type)
         }
 
         func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
             guard let request = task.request.url, let resource = resource(for: request),
-                  let data = try? Data(contentsOf: resource.file, options: .mappedIfSafe) else {
+                  let data = try? Data(contentsOf: resource.file, options: .mappedIfSafe),
+                  format == .pptx || data.count <= 24 * 1024 * 1024 else {
                 task.didFailWithError(URLError(.fileDoesNotExist))
                 return
             }
