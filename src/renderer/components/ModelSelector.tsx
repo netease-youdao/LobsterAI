@@ -495,22 +495,31 @@ export function canConfigureModelThinking(
     | 'requestCapabilities'
     | 'runtimeProfile'
     | 'thinkingConfig'
+    | 'thinkingLevelMap'
   > | null | undefined,
 ): boolean {
-  return !!model?.thinkingConfig
-    && !model.presetId
-    && (model.isDshPluginModel === true || supportsLobsterAIRequestOptionsV1(model.requestCapabilities))
-    && model.accessible !== false
-    && model.busy !== true
+  return supportsConfigurableModelThinkingProtocol(model)
+    && model?.accessible !== false
+    && model?.busy !== true
     && !isModelAgenticBlocked(model);
 }
 
 export function supportsConfigurableModelThinkingProtocol(
-  model: Pick<Model, 'isDshPluginModel' | 'presetId' | 'requestCapabilities' | 'thinkingConfig'> | null | undefined,
+  model: Pick<
+    Model,
+    'isDshPluginModel' | 'isServerModel' | 'presetId' | 'requestCapabilities' | 'thinkingConfig' | 'thinkingLevelMap'
+  > | null | undefined,
 ): boolean {
   return !!model?.thinkingConfig
     && !model.presetId
-    && (model.isDshPluginModel === true || supportsLobsterAIRequestOptionsV1(model.requestCapabilities));
+    && (
+      model.isDshPluginModel === true
+      || supportsLobsterAIRequestOptionsV1(model.requestCapabilities)
+      || (
+        model.isServerModel !== true
+        && Boolean(model.thinkingLevelMap && Object.keys(model.thinkingLevelMap).length > 0)
+      )
+    );
 }
 
 /**

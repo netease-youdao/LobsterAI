@@ -23,6 +23,7 @@ import {
   type DshPluginInstallPhase,
   type DshPluginUpdateStep,
 } from '../../../shared/dshEngine/hostConstants';
+import { isSocketBufferError } from '../loopbackSelfTest';
 
 export const DSH_REMOTE_MUX_PATH = '/api/remote.mux';
 export const DSH_REMOTE_EVENT_STREAM_ENDPOINT = '$events';
@@ -99,6 +100,7 @@ export type DshWaterfallHandler = (
 ) => Promise<DshWaterfallOutcome> | DshWaterfallOutcome;
 
 export interface DshTypertClientOptions {
+  onSocketPressure?: () => void;
   runtimePid?: number;
   /** Override HTTP transport for unit tests. */
   requester?: DshHttpRequester;
@@ -224,6 +226,7 @@ function executeSingleHttpRequest(
     signal?: AbortSignal;
   },
   requestFn: typeof http.request,
+  agent?: http.Agent,
 ): Promise<DshHttpResponse> {
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
@@ -237,6 +240,7 @@ function executeSingleHttpRequest(
         path: `${url.pathname}${url.search}`,
         method: options.method,
         headers: options.headers ?? {},
+        agent,
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -285,6 +289,7 @@ export async function defaultHttpRequester(
   },
   internals?: {
     request?: typeof http.request;
+    agent?: http.Agent;
     retryDelaysMs?: readonly number[];
   },
 ): Promise<DshHttpResponse> {
@@ -293,7 +298,7 @@ export async function defaultHttpRequester(
   const retryDelaysMs = internals?.retryDelaysMs ?? LOOPBACK_CONNECT_RETRY_DELAYS_MS;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await executeSingleHttpRequest(url, options, requestFn);
+      return await executeSingleHttpRequest(url, options, requestFn, internals?.agent);
     } catch (error) {
       // On Windows, outbound loopback TCP connects can transiently fail with
       // `connect EACCES` before any bytes leave the host (e.g. ephemeral port
@@ -698,6 +703,9 @@ export class DshTypertClient extends EventEmitter {
   private clientId = '';
   private hostHome = '';
   private disposed = false;
+  private lifetime = new AbortController();
+  // Keep idle loopback connections scoped to the Host that owns them.
+  private readonly httpAgent = new http.Agent({ keepAlive: true, maxFreeSockets: 8, timeout: 5_000 });
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private muxReady = false;
@@ -712,7 +720,18 @@ export class DshTypertClient extends EventEmitter {
   constructor(options: DshTypertClientOptions = {}) {
     super();
     this.runtimePid = options.runtimePid;
-    this.requester = options.requester ?? defaultHttpRequester;
+    this.requester = async (url, init) => {
+      const lifetime = this.lifetime.signal;
+      const signal = init.signal ? AbortSignal.any([lifetime, init.signal]) : lifetime;
+      try {
+        if (options.requester) return await options.requester(url, { ...init, signal });
+        const agent = url.startsWith('http:') ? this.httpAgent : undefined;
+        return await defaultHttpRequester(url, { ...init, signal }, { agent });
+      } catch (error) {
+        if (isSocketBufferError(error)) options.onSocketPressure?.();
+        throw error;
+      }
+    };
     this.wsFactory = options.webSocketFactory ?? defaultWebSocketFactory;
     this.reconnectBaseMs = options.reconnectBaseMs ?? 500;
     this.reconnectMaxMs = options.reconnectMaxMs ?? 8_000;
@@ -783,6 +802,7 @@ export class DshTypertClient extends EventEmitter {
    * then establish the multiplexed WebSocket and `$events` stream.
    */
   async connect(authenticatedLaunchUrl: string): Promise<{ origin: string; hostHome: string }> {
+    if (this.lifetime.signal.aborted) this.lifetime = new AbortController();
     this.disposed = false;
     const parsed = new URL(authenticatedLaunchUrl);
     const token = parsed.searchParams.get('token');
@@ -799,11 +819,16 @@ export class DshTypertClient extends EventEmitter {
   private getPeerCookie(): Promise<string> {
     if (this.disposed || !this.connectUrl) return Promise.reject(new DshRemoteError('gateway/closed', 'DSH client is closed'));
     if (this.cookieHeader) return Promise.resolve(this.cookieHeader);
-    this.peerGrant ??= this.authorizePeer().finally(() => { this.peerGrant = null; });
+    if (!this.peerGrant) {
+      const lifetime = this.lifetime.signal;
+      this.peerGrant = this.authorizePeer(lifetime).finally(() => {
+        if (!lifetime.aborted) this.peerGrant = null;
+      });
+    }
     return this.peerGrant;
   }
 
-  private async authorizePeer(): Promise<string> {
+  private async authorizePeer(lifetime: AbortSignal): Promise<string> {
     const timeout = this.hasConnected ? RECONNECT_HANDSHAKE_TIMEOUT_MS : INITIAL_HANDSHAKE_TIMEOUT_MS;
     const res = await this.requester(this.connectUrl, { method: 'GET', signal: AbortSignal.timeout(timeout) });
     const rawSetCookie = res.headers['set-cookie'];
@@ -815,7 +840,7 @@ export class DshTypertClient extends EventEmitter {
     if (res.status < 200 || res.status >= 400 || cookies.length === 0) {
       throw new Error(`DSH /connect failed with HTTP ${res.status}: ${res.body}`);
     }
-    if (this.disposed) throw new DshRemoteError('gateway/closed', 'DSH client closed during authorization');
+    lifetime.throwIfAborted();
     this.cookieHeader = cookies.map((entry) => entry.split(';')[0]).join('; ');
     return this.cookieHeader;
   }
@@ -1213,8 +1238,8 @@ export class DshTypertClient extends EventEmitter {
     return this.call('agentPresets/list', {});
   }
 
-  listSessions(): Promise<{ items: Array<Record<string, unknown>> }> {
-    return this.call('session/list', { _request: {} });
+  listSessions(...options: [signal?: AbortSignal]): Promise<{ items: Array<Record<string, unknown>> }> {
+    return this.call('session/list', { _request: {} }, ...options);
   }
 
   readSessionAttachment(
@@ -1354,6 +1379,9 @@ export class DshTypertClient extends EventEmitter {
 
   async close(): Promise<void> {
     this.disposed = true;
+    this.lifetime.abort(new DshRemoteError('gateway/closed', 'DshTypertClient closed'));
+    this.httpAgent.destroy();
+    this.peerGrant = null;
     this.muxReady = false;
     this.cookieHeader = '';
     this.connectUrl = '';
@@ -1393,6 +1421,7 @@ export class DshTypertClient extends EventEmitter {
   }
 
   private async openMuxAndEvents(): Promise<void> {
+    const lifetime = this.lifetime.signal;
     const timeout = this.hasConnected ? RECONNECT_HANDSHAKE_TIMEOUT_MS : INITIAL_HANDSHAKE_TIMEOUT_MS;
     if (this.verifyPeerBeforeUpgrade && this.cookieHeader) {
       // A failed upgrade may already have consumed the grant. Probe it before
@@ -1402,7 +1431,7 @@ export class DshTypertClient extends EventEmitter {
     this.verifyPeerBeforeUpgrade = false;
     const wsUrl = this.buildMuxWsUrl();
     const cookie = await this.getPeerCookie();
-    if (this.disposed) throw new DshRemoteError('gateway/closed', 'DSH client closed before mux setup');
+    lifetime.throwIfAborted();
     const socket = this.wsFactory(wsUrl, { cookie });
 
     await new Promise<void>((resolve, reject) => {
@@ -1434,8 +1463,14 @@ export class DshTypertClient extends EventEmitter {
           reject(new Error('DSH mux WebSocket closed before opening'));
         }
       };
+      // A socket still waiting for an upgrade hasn't been assigned to this.socket.
+      const onAbort = () => {
+        onError(lifetime.reason);
+        if (socket.readyState < 2) socket.close();
+      };
       const cleanupInit = () => {
         clearTimeout(handshakeTimeout);
+        lifetime.removeEventListener('abort', onAbort);
         socket.removeEventListener('open', onOpen);
         socket.removeEventListener('error', onError);
         socket.removeEventListener('close', onClose);
@@ -1447,8 +1482,10 @@ export class DshTypertClient extends EventEmitter {
       socket.addEventListener('open', onOpen, { once: true });
       socket.addEventListener('error', onError, { once: true });
       socket.addEventListener('close', onClose, { once: true });
+      lifetime.addEventListener('abort', onAbort, { once: true });
     });
 
+    lifetime.throwIfAborted();
     socket.addEventListener('message', (event: unknown) => {
       const data = typeof event === 'object' && event !== null && 'data' in event
         ? (event as { data: unknown }).data

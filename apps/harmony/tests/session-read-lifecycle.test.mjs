@@ -167,7 +167,7 @@ function background(){
     clearTimeout:noop
   });
   Object.assign(view,{historyScope:JSON.stringify(['local','a']),sessions:[],remoteIds:new Set(['s']),host:()=>({}),inForeground:true,
-    flushDraft:noop,stopRealtime:noop,cancelLive:noop,stopPickerMonitor:noop,startRealtime:noop,syncPickerMonitor:noop,refreshUnread:noop,
+    flushDraft:noop,pauseInputSync:noop,stopRealtime:noop,cancelLive:noop,stopPickerMonitor:noop,startRealtime:noop,syncPickerMonitor:noop,refreshUnread:noop,
     recordFacts:f=>observed.push(...f)});
   return {conn,view,calls,observed,timers,pages,state,tick,runtime};
 }

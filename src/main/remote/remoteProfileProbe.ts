@@ -139,7 +139,24 @@ async function probeCandidateKey(
       const child = spawn(process.execPath, [...args, '--lobster-remote-profile-check', `--user-data-dir=${profile}`],
         { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true });
       let result: Array<string | null> | null | undefined;
-      const timer = setTimeout(() => child.kill(), 20000);
+      // On Windows the IPC pipe may remain open after the helper has exited.
+      // Require both a complete reply and a clean exit, in either order.
+      let exited = false;
+      const fail = () => {
+        clearTimeout(timer);
+        reject(new Error('Remote profile check unavailable'));
+        if (child.connected) child.disconnect();
+      };
+      const finish = () => {
+        if (!exited || result === undefined) return;
+        clearTimeout(timer);
+        resolve(result);
+        if (child.connected) child.disconnect();
+      };
+      const timer = setTimeout(() => {
+        fail();
+        if (!exited) child.kill();
+      }, 20000);
       child.once('error', err => { clearTimeout(timer); reject(err); });
       child.once('message', (message: { match?: boolean; values?: Array<string | null> }) => {
         if (message.match === false) {
@@ -148,11 +165,18 @@ async function probeCandidateKey(
           && message.values.every(value => value === null || typeof value === 'string')) {
           result = message.values;
         }
+        finish();
+      });
+      child.once('exit', code => {
+        if (code !== 0) return fail();
+        exited = true;
+        finish();
       });
       child.once('close', code => {
-        clearTimeout(timer);
-        if (code === 0 && result !== undefined) resolve(result);
-        else reject(new Error('Remote profile check unavailable'));
+        if (exited && result !== undefined) return;
+        if (code !== 0 || result === undefined) return fail();
+        exited = true;
+        finish();
       });
       child.send(payload, error => { if (error) child.kill(); });
     });

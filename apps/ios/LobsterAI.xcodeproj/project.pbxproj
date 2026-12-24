@@ -137,9 +137,11 @@
 		AF2610260000000000000200 /* RLogEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000100 /* RLogEvent.swift */; };
 		AF2610260000000000000201 /* RLogReporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000101 /* RLogReporter.swift */; };
 		AF2610260000000000000202 /* AppAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000102 /* AppAnalytics.swift */; };
+		AF2612160000000000000202 /* AppleAdsAttribution.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2612160000000000000102 /* AppleAdsAttribution.swift */; };
 		AF2610260000000000000300 /* RLogEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000100 /* RLogEvent.swift */; };
 		AF2610260000000000000301 /* RLogReporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000101 /* RLogReporter.swift */; };
 		AF2610260000000000000302 /* AppAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000102 /* AppAnalytics.swift */; };
+		AF2612160000000000000302 /* AppleAdsAttribution.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2612160000000000000102 /* AppleAdsAttribution.swift */; };
 		AF2610260000000000000303 /* RLogReporterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000103 /* RLogReporterTests.swift */; };
 		AF2710000000000000000001 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
 		AF2710000000000000000002 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
@@ -367,6 +369,7 @@
 		AF2610260000000000000100 /* RLogEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Analytics/RLogEvent.swift; sourceTree = "<group>"; };
 		AF2610260000000000000101 /* RLogReporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Analytics/RLogReporter.swift; sourceTree = "<group>"; };
 		AF2610260000000000000102 /* AppAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Analytics/AppAnalytics.swift; sourceTree = "<group>"; };
+		AF2612160000000000000102 /* AppleAdsAttribution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Analytics/AppleAdsAttribution.swift; sourceTree = "<group>"; };
 		AF2610260000000000000103 /* RLogReporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RLogReporterTests.swift; sourceTree = "<group>"; };
 		AF2710000000000000000011 /* RemoteSessionReadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadState.swift; sourceTree = "<group>"; };
 		AF2710000000000000000012 /* RemoteSessionReadStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadStateTests.swift; sourceTree = "<group>"; };
@@ -509,6 +512,7 @@
 				AF2610260000000000000100 /* RLogEvent.swift */,
 				AF2610260000000000000101 /* RLogReporter.swift */,
 				AF2610260000000000000102 /* AppAnalytics.swift */,
+				AF2612160000000000000102 /* AppleAdsAttribution.swift */,
 				A10000000000000000000011 /* AppDelegate.swift */,
 				L10000000000000000000030 /* Localization */,
 				A20000000000000000000020 /* App */,
@@ -979,6 +983,7 @@
 				AF2610260000000000000200 /* RLogEvent.swift in Sources */,
 				AF2610260000000000000201 /* RLogReporter.swift in Sources */,
 				AF2610260000000000000202 /* AppAnalytics.swift in Sources */,
+				AF2612160000000000000202 /* AppleAdsAttribution.swift in Sources */,
 				AD2710000000000000000001 /* AppNavigationState.swift in Sources */,
 				AD2710000000000000000002 /* AppDrawerShell.swift in Sources */,
 				A10000000000000000000021 /* AppDelegate.swift in Sources */,
@@ -1111,6 +1116,7 @@
 				AF2610260000000000000300 /* RLogEvent.swift in Sources */,
 				AF2610260000000000000301 /* RLogReporter.swift in Sources */,
 				AF2610260000000000000302 /* AppAnalytics.swift in Sources */,
+				AF2612160000000000000302 /* AppleAdsAttribution.swift in Sources */,
 				AD2710000000000000000003 /* AppNavigationState.swift in Sources */,
 				AD2710000000000000000004 /* AppNavigationStateTests.swift in Sources */,
 				BADC0FFEE000000000000063 /* CloudScheduleTests.swift in Sources */,

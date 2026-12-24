@@ -126,11 +126,11 @@ class RemoteQuestionOverlayAppearanceTest {
                     set(activity, "decisionReadySessionId", null)
                     set(activity, "remoteQuestions", listOf(question.copy(items = listOf(item))))
                 }
-                await { node("问题状态正在同步，可在电脑上回答") != null }
+                await { node("正在同步问题…") != null }
                 assertNull(node("提交"))
                 captureState("decisions-syncing")
                 inst.runOnMainSync { set(activity, "decisionReadySessionId", session.id) }
-                await { node("问题状态正在同步，可在电脑上回答") == null && node("提交") != null }
+                await { node("正在同步问题…") == null && node("提交") != null }
                 tap("product-launch.pptx")
                 captureState("display-partial-selected")
                 tap("提交")

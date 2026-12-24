@@ -1266,6 +1266,7 @@ private struct RemoteConversationDetail: View {
     @State private var isPreparingAttachments = false
     @State private var previewImage: UIImage?
     @State private var optimisticContinuation: RemoteOptimisticContinuation?
+    @State private var resendRefresh: AnyCancellable?
     @State private var continuationRefreshKey: String?
     @State private var artifactPresentation: ConversationArtifactPreviewItem?
     @State private var previewExport: RemoteArtifactExport?
@@ -1448,6 +1449,7 @@ private struct RemoteConversationDetail: View {
         }
         .onChange(of: isActive) { active in
             if !active {
+                cancelPendingResend()
                 headerCompletionHighlighted = false
                 isQuestionInputFocused = false
                 detailVoiceInput.cancel()
@@ -1542,7 +1544,13 @@ private struct RemoteConversationDetail: View {
                 cache.approvals.count
             )
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+            cancelPendingResend()
+        }
+        .onChange(of: viewModel.detailDraftText) { _ in cancelPendingResend() }
+        .onChange(of: attachments.map(\.id)) { _ in cancelPendingResend() }
         .onDisappear {
+            cancelPendingResend()
             viewModel.setReadVisibility(sessionID: session.sessionId, visible: false)
             localModelChanges = RemoteLocalModelChanges()
             modelChangeTipID = nil
@@ -1744,14 +1752,28 @@ private struct RemoteConversationDetail: View {
     }
 
     @ViewBuilder private func makeRemoteQuestionCard(for question: RemoteQuestion, availableHeight: CGFloat? = nil) -> some View {
+        // Re-evaluate once at the server deadline even if no new snapshot arrives.
+        let deadline = viewModel.localDeadline(for: question) ?? .distantPast
+        RemoteQuestionDeadline(deadline: deadline) { now in
+            let state = viewModel.responseState(for: question, at: now)
+            questionCardContent(for: question, availableHeight: availableHeight, state: state)
+        }
+    }
+
+    @ViewBuilder private func questionCardContent(
+        for question: RemoteQuestion, availableHeight: CGFloat?, state: RemoteQuestionResponseState
+    ) -> some View {
+        let stop: (() -> Void)? = state == .expired && viewModel.canStopRun(for: question)
+            ? { viewModel.stopRun(for: question) } : nil
+        let displayState: RemoteQuestionResponseState = viewModel.isStoppingCurrentRun ? .stopping : state
         if let media = RemoteMediaConfirmationPresentation(question: question) {
             RemoteMediaConfirmationCard(
                 isModal: true,
                 availableHeight: availableHeight,
                 question: question,
                 presentation: media,
-                canRespond: viewModel.canRespond(to: question),
-                statusText: viewModel.responseStatus(for: question),
+                responseState: displayState,
+                stopRun: stop,
                 onCollapse: {
                     isQuestionInputFocused = false
                     dismissConversationKeyboard()
@@ -1775,8 +1797,8 @@ private struct RemoteConversationDetail: View {
                 availableHeight: availableHeight,
                 title: questionCardTitle(for: question),
                 question: question,
-                canRespond: viewModel.canRespond(to: question),
-                statusText: viewModel.responseStatus(for: question),
+                responseState: displayState,
+                stopRun: stop,
                 flowState: $questionFlowState,
                 isInputFocused: $isQuestionInputFocused,
                 onCollapse: {
@@ -3540,6 +3562,7 @@ private struct RemoteConversationDetail: View {
                 voiceInput: detailVoiceInput,
                 attachments: $attachments,
                 canSend: viewModel.canContinueCurrentSession
+                    && resendRefresh == nil
                     && activeAttachmentPicker != .file
                     && !viewModel.isSubmittingCommand
                     && !isPreparingAttachments,
@@ -3684,6 +3707,28 @@ private struct RemoteConversationDetail: View {
                 }
                 .padding(.horizontal, 20)
                 .accessibilityIdentifier("conversation.currentDevice")
+            )
+        }
+        if let conflict = viewModel.inputVersionConflict, conflict.sessionId == currentSession.sessionId {
+            return AnyView(
+                HStack(spacing: 8) {
+                    if conflict.needsManualRetry {
+                        Text(L10n.text("conversation.inputConflict.waiting"))
+                        Spacer()
+                        Button(L10n.text("conversation.inputConflict.retry")) {
+                            viewModel.retryInputVersionSync()
+                        }
+                        .accessibilityIdentifier("conversation.inputConflict.retry")
+                    } else {
+                        LobsterActivityIndicator()
+                        Text(L10n.text(resendRefresh == nil
+                            ? "conversation.inputConflict.syncing" : "conversation.inputConflict.sending"))
+                            .accessibilityIdentifier("conversation.inputConflict.syncing")
+                    }
+                }
+                .lobsterFont(.caption)
+                .foregroundColor(LobsterTheme.Colors.secondaryText)
+                .padding(.horizontal, 20)
             )
         }
         if let device = viewModel.devices.first(where: { $0.deviceId == currentSession.deviceId }) {
@@ -3883,7 +3928,8 @@ private struct RemoteConversationDetail: View {
     }
 
     private var showsUnavailableControlNotice: Bool {
-        guard currentSession.run?.status != "reconciling" || viewModel.isStoppingCurrentRun,
+        guard viewModel.inputVersionConflict == nil,
+              currentSession.run?.status != "reconciling" || viewModel.isStoppingCurrentRun,
               !viewModel.isStoppingCurrentRun,
               conversationStatusNotice == nil else { return false }
         return !isOptimisticCreate
@@ -4077,11 +4123,35 @@ private struct RemoteConversationDetail: View {
                log: AppLog.renderer, type: .error, title)
     }
 
+    private func cancelPendingResend() {
+        guard let resendRefresh else { return }
+        resendRefresh.cancel()
+        self.resendRefresh = nil
+    }
+
     private func submitConversationTask(_ text: String, hasAttachments: Bool, analytics: AnalyticsOperation) -> Bool {
-        guard let device = currentDevice, viewModel.canContinueCurrentSession else { return false }
+        guard viewModel.canContinueCurrentSession, resendRefresh == nil, !isPreparingAttachments else { return false }
         let submittedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !submittedText.isEmpty || hasAttachments else { return false }
-        guard !isPreparingAttachments else { return false }
+        if let conflict = viewModel.inputVersionConflict, conflict.sessionId == currentSession.sessionId {
+            let attachmentIds = attachments.map(\.id)
+            resendRefresh = viewModel.refreshBeforeResend { isCurrent in
+                self.resendRefresh = nil
+                guard isCurrent, self.isMounted, UIApplication.shared.applicationState == .active,
+                      self.viewModel.navigationSessionId == conflict.sessionId,
+                      self.viewModel.inputVersionConflict == nil,
+                      conflict.resolved(by: self.currentSession),
+                      self.viewModel.detailDraftText.trimmingCharacters(in: .whitespacesAndNewlines) == submittedText,
+                      self.attachments.map(\.id) == attachmentIds else { return }
+                _ = self.prepareConversationTask(submittedText, analytics: analytics)
+            }
+            return true
+        }
+        return prepareConversationTask(submittedText, analytics: analytics)
+    }
+
+    private func prepareConversationTask(_ submittedText: String, analytics: AnalyticsOperation) -> Bool {
+        guard let device = currentDevice, viewModel.canContinueCurrentSession else { return false }
         let selectedAttachments = attachments
         let submittedAttachmentIds = Set(selectedAttachments.map(\.id))
         if let limits = viewModel.inputCapabilitiesByDevice[device.deviceId]?.limits {
@@ -4205,6 +4275,7 @@ private struct RemoteConversationDetail: View {
             },
             onError: { message in
                 rollbackSubmission()
+                guard self.viewModel.inputVersionConflict == nil else { return }
                 self.reportAttachmentError(title: L10n.source("消息未发送"), message: message)
             }
         )
@@ -5316,7 +5387,7 @@ private enum RemoteConversationEntry: Identifiable {
     }
 }
 
-private struct RemoteReadableText: View {
+struct RemoteReadableText: View {
     let source: String
     let markdown: Bool
     var foregroundColor = LobsterTheme.Colors.conversationText
@@ -5328,6 +5399,7 @@ private struct RemoteReadableText: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @ScaledMetric(relativeTo: .body) private var bodySize = LobsterTypography.body.pointSize
     @ScaledMetric(relativeTo: .body) private var secondarySize = LobsterTypography.secondaryBody.pointSize
+    @ScaledMetric(relativeTo: .body) private var captionSize = LobsterTypography.caption.pointSize
     @State private var baseCount = 0
     @State private var targetCount = 0
     @State private var anchorDate = Date()
@@ -5338,11 +5410,25 @@ private struct RemoteReadableText: View {
     @State private var applicationActive = UIApplication.shared.applicationState == .active
 
     private var activeSize: CGFloat {
-        typography == .secondaryBody ? secondarySize : bodySize
+        switch typography {
+        case .secondaryBody:
+            return secondarySize
+        case .caption:
+            return captionSize
+        default:
+            return bodySize
+        }
     }
 
     private var lineSpacing: CGFloat {
-        typography == .secondaryBody ? 4.5 : 5.5
+        switch typography {
+        case .secondaryBody:
+            return 4.5
+        case .caption:
+            return 2.5
+        default:
+            return 5.5
+        }
     }
 
     private var shouldSmoothReveal: Bool {
@@ -6832,13 +6918,88 @@ struct RemoteToolTextSection: View {
     }
 }
 
+private struct RemoteQuestionDeadline<Content: View>: View {
+    let deadline: Date
+    @ViewBuilder let content: (Date) -> Content
+    @State private var lastCheck = Date.distantPast
+
+    var body: some View {
+        content(max(lastCheck, Date()))
+            .task(id: deadline) {
+                let delay = deadline.timeIntervalSinceNow
+                guard delay > 0, delay < Double(UInt64.max) / 1_000_000_000 else { return }
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    lastCheck = deadline
+                } catch {
+                    // The card disappeared or its deadline changed.
+                }
+            }
+    }
+}
+
+private struct RemoteQuestionNotice: View {
+    let state: RemoteQuestionResponseState
+    let canStop: Bool
+
+    private var message: String? {
+        switch state {
+        case .ready: return nil
+        case .expired:
+            return canStop ? L10n.text("conversation.question.status.expiredCanStop")
+                : L10n.text("conversation.question.status.expired")
+        case .stopping: return L10n.text("conversation.question.status.stopping")
+        case .desktopOnly: return L10n.text("conversation.question.status.desktopOnly")
+        case .phoneOffline: return L10n.text("conversation.question.status.phoneOffline")
+        case .desktopOffline: return L10n.text("conversation.question.status.desktopOffline")
+        case .syncing: return L10n.text("conversation.question.status.syncing")
+        case .unsupported: return L10n.text("conversation.question.status.unsupported")
+        case .verifying: return L10n.text("conversation.question.status.verifying")
+        }
+    }
+
+    var body: some View {
+        if let message {
+            let busy = state == .syncing || state == .verifying || state == .stopping
+            let color = busy ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.catalogWarning
+            HStack(alignment: .center, spacing: 8) {
+                if busy {
+                    LobsterActivityIndicator(size: 13)
+                } else {
+                    Image(systemName: state == .expired ? "clock" : "info.circle")
+                        .lobsterFont(size: 14, weight: .medium)
+                        .accessibilityHidden(true)
+                }
+                Text(message)
+                    .lobsterFont(size: 13, weight: .regular)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundColor(color)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(color.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("conversation.question.status")
+        }
+    }
+}
+
+private func expiredQuestionStopButton(_ stopRun: @escaping () -> Void) -> some View {
+    conversationQuestionAction(
+        title: L10n.text("conversation.question.stopRun"), primary: false, enabled: true,
+        fullWidth: true, action: stopRun
+    )
+    .accessibilityIdentifier("conversation.question.stopRun")
+}
+
 private struct RemoteQuestionCard: View {
     var isModal = false
     var availableHeight: CGFloat? = nil
     let title: String
     let question: RemoteQuestion
-    let canRespond: Bool
-    let statusText: String
+    let responseState: RemoteQuestionResponseState
+    let stopRun: (() -> Void)?
     @Binding var flowState: RemoteQuestionFlowState
     @Binding var isInputFocused: Bool
     let onCollapse: () -> Void
@@ -6904,6 +7065,7 @@ private struct RemoteQuestionCard: View {
                 isModal: isModal,
                 showsStackedDeck: hasMultipleQuestions && !isLastStep
             ) {
+                RemoteQuestionNotice(state: responseState, canStop: stopRun != nil)
                 if let item = currentItem {
                     VStack(alignment: .leading, spacing: 0) {
                         if hasMultipleQuestions {
@@ -6921,24 +7083,30 @@ private struct RemoteQuestionCard: View {
                             .transition(stepTransition)
                             .clipped()
 
-                        if item.isOther {
+                        if item.isOther && responseState == .ready {
                             replyTextField(for: item)
                                 .padding(.top, item.options.isEmpty ? 12 : 10)
                         }
 
-                        footerView(for: item)
-                            .padding(.top, 14)
+                        if responseState == .ready {
+                            footerView(for: item)
+                                .padding(.top, 14)
+                        } else if let stopRun {
+                            expiredQuestionStopButton(stopRun).padding(.top, 14)
+                        }
                     }
-                } else {
-                    Text(statusText)
-                        .lobsterFont(.caption)
-                        .foregroundColor(LobsterTheme.Colors.secondaryText)
                 }
             }
         }
         .accessibilityAction(.escape) {
             isOtherFieldFocused = false
             onCollapse()
+        }
+        .onChange(of: responseState) { state in
+            if state != .ready {
+                isOtherFieldFocused = false
+                isInputFocused = false
+            }
         }
         .onChange(of: isOtherFieldFocused) { focused in
             if isInputFocused != focused {
@@ -7059,7 +7227,7 @@ private struct RemoteQuestionCard: View {
                             description: option.description,
                             selected: flowState.isSelected(option.label, for: item),
                             multiSelect: item.multiSelect,
-                            canRespond: canRespond
+                            canRespond: responseState == .ready
                         ) {
                             LobsterHaptics.play(.selectionChanged)
                             if !item.multiSelect {
@@ -7107,60 +7275,46 @@ private struct RemoteQuestionCard: View {
                     lineWidth: isOtherFieldFocused ? 1.25 : 1
                 )
         )
-        .disabled(!canRespond)
-        .opacity(canRespond ? 1 : 0.6)
     }
 
     @ViewBuilder private func footerView(for item: RemoteQuestionItem) -> some View {
-        if canRespond {
-            let secondary = flowState.secondaryAction(for: question)
-            let primary = flowState.primaryAction(for: question)
-            let primaryEnabled = flowState.isPrimaryActionEnabled(for: question)
+        let secondary = flowState.secondaryAction(for: question)
+        let primary = flowState.primaryAction(for: question)
+        let primaryEnabled = flowState.isPrimaryActionEnabled(for: question)
 
-            if sizeCategory.isAccessibilityCategory {
-                VStack(spacing: 8) {
+        if sizeCategory.isAccessibilityCategory {
+            VStack(spacing: 8) {
+                conversationQuestionAction(
+                    title: primaryActionTitle(for: primary),
+                    primary: true,
+                    enabled: primaryEnabled,
+                    fullWidth: true
+                ) { handlePrimaryAction(primary) }
+
+                if let secondary {
                     conversationQuestionAction(
-                        title: primaryActionTitle(for: primary),
-                        primary: true,
-                        enabled: primaryEnabled,
+                        title: secondaryActionTitle(for: secondary),
+                        primary: false,
+                        enabled: true,
                         fullWidth: true
-                    ) { handlePrimaryAction(primary) }
-
-                    if let secondary {
-                        conversationQuestionAction(
-                            title: secondaryActionTitle(for: secondary),
-                            primary: false,
-                            enabled: true,
-                            fullWidth: true
-                        ) { handleSecondaryAction(secondary, item: item) }
-                    }
-                }
-            } else {
-                HStack(spacing: 10) {
-                    Spacer(minLength: 0)
-                    if let secondary {
-                        conversationQuestionAction(
-                            title: secondaryActionTitle(for: secondary),
-                            primary: false,
-                            enabled: true
-                        ) { handleSecondaryAction(secondary, item: item) }
-                    }
-                    conversationQuestionAction(
-                        title: primaryActionTitle(for: primary),
-                        primary: true,
-                        enabled: primaryEnabled
-                    ) { handlePrimaryAction(primary) }
+                    ) { handleSecondaryAction(secondary, item: item) }
                 }
             }
         } else {
-            HStack(spacing: 8) {
-                if statusText == L10n.source("正在核对处理结果") {
-                    LobsterActivityIndicator(size: 14)
-                }
-                Text(statusText)
-                    .lobsterFont(.caption)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
+            HStack(spacing: 10) {
                 Spacer(minLength: 0)
+                if let secondary {
+                    conversationQuestionAction(
+                        title: secondaryActionTitle(for: secondary),
+                        primary: false,
+                        enabled: true
+                    ) { handleSecondaryAction(secondary, item: item) }
+                }
+                conversationQuestionAction(
+                    title: primaryActionTitle(for: primary),
+                    primary: true,
+                    enabled: primaryEnabled
+                ) { handlePrimaryAction(primary) }
             }
         }
     }
@@ -7242,8 +7396,8 @@ private struct RemoteMediaConfirmationCard: View {
     var availableHeight: CGFloat? = nil
     let question: RemoteQuestion
     let presentation: RemoteMediaConfirmationPresentation
-    let canRespond: Bool
-    let statusText: String
+    let responseState: RemoteQuestionResponseState
+    let stopRun: (() -> Void)?
     let onCollapse: () -> Void
     let submit: (RemoteQuestionAction, [String: [String]]) -> Void
 
@@ -7285,6 +7439,11 @@ private struct RemoteMediaConfirmationCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 headerRow
                     .padding(.bottom, 12)
+
+                if responseState != .ready {
+                    RemoteQuestionNotice(state: responseState, canStop: stopRun != nil)
+                        .padding(.bottom, 12)
+                }
 
                 ConversationAdaptiveQuestionBody(maxHeight: maxBodyHeight) {
                     detailsBody
@@ -7489,18 +7648,10 @@ private struct RemoteMediaConfirmationCard: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            if canRespond {
+            if responseState == .ready {
                 actionButtons
-            } else {
-                HStack(spacing: 8) {
-                    if statusText == L10n.source("正在核对处理结果") {
-                        LobsterActivityIndicator(size: 14)
-                    }
-                    Text(statusText)
-                        .lobsterFont(.caption)
-                        .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    Spacer(minLength: 0)
-                }
+            } else if let stopRun {
+                expiredQuestionStopButton(stopRun)
             }
 
             if let hint = presentation.turnGrantHint, presentation.turnGrantLabel != nil {
@@ -8416,14 +8567,10 @@ struct ConversationAdaptiveQuestionBody<Content: View>: View {
     var body: some View {
         if #available(iOS 16.0, *) {
             QuestionBodyHeightLimit(maxHeight: maxHeight) {
-                ViewThatFits(in: .vertical) {
+                ScrollView(.vertical, showsIndicators: true) {
                     content
                         .fixedSize(horizontal: false, vertical: true)
-                    ScrollView(.vertical, showsIndicators: true) {
-                        content
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.trailing, 2)
-                    }
+                        .padding(.trailing, 2)
                 }
             }
         } else {
@@ -8458,7 +8605,7 @@ private struct QuestionBodyHeightLimit: Layout {
     }
 }
 
-func conversationQuestionOption(
+@ViewBuilder func conversationQuestionOption(
     label: String,
     description: String?,
     selected: Bool,
@@ -8467,34 +8614,41 @@ func conversationQuestionOption(
     action: @escaping () -> Void
 ) -> some View {
     let hasDescription = description?.isEmpty == false
-    return Button(action: action) {
-        HStack(alignment: hasDescription ? .top : .center, spacing: 14) {
+    let content = HStack(alignment: hasDescription ? .top : .center, spacing: 14) {
+        if canRespond || selected {
             selectionIndicator(selected: selected, multiSelect: multiSelect)
                 .padding(.top, hasDescription ? 2 : 0)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(label)
-                    .lobsterFont(size: 16, weight: selected ? .medium : .regular)
-                    .foregroundColor(LobsterTheme.Colors.primaryText)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let description, !description.isEmpty {
-                    Text(description)
-                        .lobsterFont(.caption)
-                        .foregroundColor(LobsterTheme.Colors.secondaryText)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            Spacer(minLength: 0)
         }
-        .padding(.vertical, 11)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 3) {
+            RemoteReadableText(
+                source: label,
+                markdown: true,
+                foregroundColor: LobsterTheme.Colors.primaryText,
+                typography: .body
+            )
+            if let description, !description.isEmpty {
+                RemoteReadableText(
+                    source: description,
+                    markdown: true,
+                    foregroundColor: LobsterTheme.Colors.secondaryText,
+                    typography: .caption
+                )
+            }
+        }
+        Spacer(minLength: 0)
     }
-    .buttonStyle(PlainButtonStyle())
-    .disabled(!canRespond)
-    .opacity(canRespond ? 1 : 0.55)
-    .accessibility(addTraits: selected ? .isSelected : [])
+    .padding(.vertical, 11)
+    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+    .contentShape(Rectangle())
+    if canRespond {
+        Button(action: action) { content }
+            .buttonStyle(PlainButtonStyle())
+            .accessibility(addTraits: selected ? .isSelected : [])
+    } else {
+        content
+            .accessibilityElement(children: .combine)
+            .accessibility(addTraits: selected ? .isSelected : [])
+    }
 }
 
 @ViewBuilder private func selectionIndicator(selected: Bool, multiSelect: Bool) -> some View {

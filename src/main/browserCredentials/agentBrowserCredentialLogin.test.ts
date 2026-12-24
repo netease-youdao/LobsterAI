@@ -2,7 +2,7 @@ import { ipcMain } from 'electron';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 
 import { BrowserCredentialTimeout, BrowserCredentialUseMode } from '../../shared/browserCredentials/constants';
-import { McpBridgeServer } from '../libs/mcpBridgeServer';
+import { AskUserBridge } from '../libs/askUserBridge';
 import { AgentBrowserCredentialLogin, type AgentBrowserCredentialLoginDeps } from './agentBrowserCredentialLogin';
 import { BrowserCredentialApprovalService } from './browserCredentialApprovalService';
 import { BrowserCredentialGuestCommandType, BrowserCredentialGuestResultKind } from './credentialLoginProtocol';
@@ -34,7 +34,7 @@ beforeEach(() => {
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
 function fixture() {
-  const bridge = new McpBridgeServer('test-secret');
+  const bridge = new AskUserBridge();
   let requestId = '';
   bridge.onAskUser(request => { requestId = request.requestId; });
   const credential = { id: 'one', origin: 'https://example.com', username: 'alice', createdAt: 1, updatedAt: 1 };

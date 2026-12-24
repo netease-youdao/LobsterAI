@@ -2247,6 +2247,49 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(RemoteSessionMerge.approvals([finished], incoming: [pending], replacingPending: true), [finished])
     }
 
+    func testQuestionResponseRestrictionsAndRecovery() {
+        let deadline = Date(timeIntervalSince1970: 1_800_000_000)
+        func state(
+            secondsLeft: TimeInterval = 60, localOnly: Bool = false,
+            network: Bool = true, online: Bool = true, synced: Bool = true,
+            supported: Bool = true, pending: Bool = false, phase: RemoteApprovalResolutionPhase = .idle
+        ) -> RemoteQuestionResponseState {
+            let device = RemoteDesktopDevice(
+                deviceId: "desktop", name: "Desktop", hostName: nil, instanceLabel: "",
+                platform: "macos", appVersion: "1", metadataVersion: "1", protocolVersion: 1,
+                connectionStatus: online ? "online" : "offline", connectionBlockReason: nil,
+                lastSeenAt: nil, remoteEnabled: true, syncStatus: "synced",
+                capabilities: ["question_response_v1"],
+                grant: .init(grantId: "grant", status: "active", permissions: ["sessions:control"])
+            )
+            let question = RemoteQuestion(
+                questionId: "form", runId: "run", questionVersion: "2",
+                operationDigest: String(repeating: "a", count: 64), title: "", status: "pending",
+                expiresAt: RemoteCommandDate.string(deadline), remoteAllowed: !localOnly,
+                requiresLocalAction: localOnly, allowCancel: true,
+                questions: [.init(questionId: "q", header: "", question: "Notes?", options: [],
+                                  multiSelect: false, isOther: true, allowSkip: false)],
+                resolution: .init(phase: phase, source: nil, answeredAt: nil, answers: nil)
+            )
+            return .resolve(
+                question: question, now: deadline.addingTimeInterval(-secondsLeft), networkAvailable: network,
+                controlReady: synced, currentRunId: "run", device: device, serverSupportsAnswers: supported,
+                hasPendingAnswer: pending, isSubmittingCommand: false
+            )
+        }
+        XCTAssertEqual(state(secondsLeft: 0, localOnly: true), .expired)
+        XCTAssertEqual(state(secondsLeft: -1), .expired)
+        XCTAssertEqual(state(localOnly: true), .desktopOnly)
+        XCTAssertEqual(state(network: false, synced: false), .phoneOffline)
+        XCTAssertEqual(state(online: false), .desktopOffline)
+        XCTAssertEqual(state(synced: false), .syncing)
+        XCTAssertEqual(state(secondsLeft: 1), .ready)
+        XCTAssertEqual(state(supported: false), .unsupported)
+        XCTAssertEqual(state(pending: true), .verifying)
+        XCTAssertEqual(state(localOnly: true, phase: .unknown), .verifying)
+        XCTAssertEqual(state(phase: .submitting), .verifying)
+    }
+
     func testQuestionMergeNeverResurrectsTerminalState() throws {
         let terminal = try JSONDecoder().decode(RemoteQuestion.self, from: Data("""
         {"questionId":"form","runId":"run","questionVersion":"2","operationDigest":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","title":"Choose","status":"answered","expiresAt":"2099-01-01T00:00:00Z","remoteAllowed":true,"requiresLocalAction":false,"allowCancel":true,"questions":[],"resolution":{"phase":"finished","source":"mobile","answeredAt":"2026-01-01T00:00:00Z","answers":{}}}
@@ -3655,6 +3698,14 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(run?.status, "queued")
     }
 
+    func testExpiredQuestionCanStopOnlyItsActiveTurn() {
+        XCTAssertTrue(RemoteRunControlResolver.canRequestStop(status: "waiting_local", hasExpiredQuestion: true))
+        XCTAssertFalse(RemoteRunControlResolver.canRequestStop(status: "waiting_local"))
+        for status in ["cancelling", "cancelled", "succeeded", "failed", "interrupted"] {
+            XCTAssertFalse(RemoteRunControlResolver.canRequestStop(status: status, hasExpiredQuestion: true))
+        }
+    }
+
     func testUnconfirmedStopCanBeRetriedOnlyAfterPriorSubmissionSettles() {
         XCTAssertTrue(RemoteRunControlResolver.canRequestStop(status: "reconciling"))
         XCTAssertFalse(RemoteRunControlResolver.stopBlocksRetry(commandStatus: .applied, runStatus: "reconciling"))
@@ -3856,6 +3907,49 @@ final class RemoteSessionModelsTests: XCTestCase {
                 run: terminal, messages: [.message(old), .message(user), .message(reply)]
             ), 6)
         }
+    }
+
+    func testInputVersionRefreshWithoutMessageOrControlChanges() throws {
+        let initial = try Self.snapshot().session
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(initial)) as? [String: Any])
+        func summary(_ input: String, control: String = "1", device: String = "d1") throws -> RemoteSessionSummary {
+            fields["inputVersion"] = input
+            fields["controlVersion"] = control
+            fields["deviceId"] = device
+            return try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONSerialization.data(withJSONObject: fields))
+        }
+        var cache = RemoteSessionCache(
+            session: initial, messages: [], tools: [], approvals: [], messageTombstones: [:],
+            messagesBeforeCursor: nil, toolsNextCursor: nil, approvalsNextCursor: nil,
+            lastAppliedSeq: initial.latestSeq, cacheGeneration: 1
+        )
+        XCTAssertTrue(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("1"), of: cache))
+        cache.session = try summary("9")
+        XCTAssertTrue(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("10"), of: cache))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("09"), of: cache))
+        XCTAssertFalse(RemoteDetailRefreshPolicy.catalogIsAhead(try summary("10", device: "d2"), of: cache))
+
+        let conflict = RemoteInputVersionConflict(sessionId: "s1", deviceId: "d1", inputVersion: "9", controlVersion: "1")
+        XCTAssertFalse(conflict.resolved(by: cache.session))
+        XCTAssertFalse(conflict.resolved(by: try summary("10", device: "d2")))
+        XCTAssertFalse(conflict.resolved(by: try summary("10", control: "0")))
+        XCTAssertFalse(conflict.resolved(by: try summary("8", control: "2")))
+        XCTAssertFalse(conflict.resolved(by: try summary("invalid", control: "2")))
+        XCTAssertTrue(conflict.resolved(by: try summary("10")))
+        XCTAssertTrue(conflict.resolved(by: try summary("9", control: "2")))
+    }
+
+    func testInputVersionRecoveryLimitsStaleReadsAndAllowsManualRetry() {
+        var conflict = RemoteInputVersionConflict(sessionId: "s1", deviceId: "d1", inputVersion: "1", controlVersion: "1")
+        for delay: TimeInterval in [1, 3, 6, 10] {
+            XCTAssertEqual(conflict.nextRetryDelay(), delay)
+            XCTAssertFalse(conflict.needsManualRetry)
+        }
+        XCTAssertNil(conflict.nextRetryDelay())
+        XCTAssertTrue(conflict.needsManualRetry)
+        conflict.restart()
+        XCTAssertFalse(conflict.needsManualRetry)
+        XCTAssertEqual(conflict.nextRetryDelay(), 1)
     }
 
     func testDetailRecoveryDetectsControlCompletionWithoutMessageSequenceChange() throws {

@@ -145,4 +145,32 @@ describe('resolveEffectiveDshReasoningEffort', () => {
       sessionThinkingLevel: ModelThinkingLevel.High,
     })).toBeUndefined();
   });
+
+  test('validates explicit levels against thinkingConfig for custom/BYOK models', () => {
+    const metadata = {
+      supportsThinking: true,
+      thinkingConfig: GLM_THINKING_CONFIG,
+    };
+
+    expect(resolveEffectiveDshReasoningEffort({
+      providerId: 'custom_0',
+      modelMetadata: metadata,
+      sessionThinkingLevel: ModelThinkingLevel.Max,
+    })).toBe(ModelThinkingLevel.Max);
+
+    // Unsupported stale level carried over from another model falls back to defaultLevel.
+    expect(resolveEffectiveDshReasoningEffort({
+      providerId: 'custom_0',
+      modelMetadata: metadata,
+      sessionThinkingLevel: ModelThinkingLevel.Minimal,
+    })).toBe(ModelThinkingLevel.High);
+
+    // Empty session & agent thinking level stays undefined so upstream default applies.
+    expect(resolveEffectiveDshReasoningEffort({
+      providerId: 'custom_0',
+      modelMetadata: metadata,
+      sessionThinkingLevel: '',
+      agentThinkingLevel: '',
+    })).toBeUndefined();
+  });
 });

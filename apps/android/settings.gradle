@@ -38,6 +38,14 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        exclusiveContent {
+            forRepository { maven { url = uri("https://developer.huawei.com/repo/") } }
+            filter { includeModule("com.huawei.hms", "ads-identifier") }
+        }
+        exclusiveContent {
+            forRepository { maven { url = uri("https://developer.hihonor.com/repo/") } }
+            filter { includeModule("com.hihonor.mcs", "ads-identifier") }
+        }
     }
 }
 if (internalBuild) apply from: extensionRepositories

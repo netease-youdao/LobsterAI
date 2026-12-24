@@ -43,6 +43,9 @@ private fun usableIdentifier(raw: String?): String? = raw?.trim()?.takeIf {
         !(it.startsWith("__") && it.endsWith("__")) && it.any { ch -> ch != '0' && ch != '-' } && it.none(Char::isISOControl)
 }
 
+internal fun allowedOaid(raw: String?, limited: Boolean): String? =
+    if (limited) null else usableIdentifier(raw)?.takeIf { it.length <= 128 }
+
 internal data class BusinessIdentifiers(val umid: String? = null, val oaid: String? = null)
 
 internal object BusinessUmengIds {
@@ -54,14 +57,16 @@ internal object BusinessUmengIds {
         initializedApp = context.applicationContext
     }
 
-    fun current(): BusinessIdentifiers = initializedApp?.let(::forAttribution) ?: BusinessIdentifiers()
+    fun current(): BusinessIdentifiers = initializedApp?.let(::cached) ?: BusinessIdentifiers()
 
-    // The bundled OAID accessor reads the device provider independently of analytics configuration.
+    // Dedicated vendor IDs belong only to the current observation, never the business URL cache.
     // Only a fully initialized Umeng installation has a UMID.
-    fun forAttribution(app: Context): BusinessIdentifiers = cache.lookup(
+    fun cached(app: Context): BusinessIdentifiers = cache.lookup(
         permitted = { attributionPermitted(app) },
         readUmid = if (initializedApp != null) ({ UMConfigure.getUMIDString(app) }) else null,
-        readOaid = { receive -> UMConfigure.getOaid(app, receive) },
+        readOaid = if (OaidSource.device == OaidSource.UMENG) {
+            { receive -> UMConfigure.getOaid(app, receive) }
+        } else null,
     )
 
     val generation: Long get() = cache.generation
@@ -81,20 +86,20 @@ internal class BusinessIdentifierCache(private val elapsedRealtime: () -> Long, 
     }
 
     @Synchronized fun lookup(permitted: () -> Boolean, readUmid: (() -> String?)?,
-                             readOaid: ((String?) -> Unit) -> Unit): BusinessIdentifiers {
+                             readOaid: (((String?) -> Unit) -> Unit)?): BusinessIdentifiers {
         val stamp = generation
         if (!active(stamp, permitted)) return BusinessIdentifiers()
         val now = elapsedRealtime()
-        if (((readUmid != null && ids.umid == null) || ids.oaid == null) && now >= nextLookup) {
+        if (((readUmid != null && ids.umid == null) || (readOaid != null && ids.oaid == null)) && now >= nextLookup) {
             nextLookup = now + 60_000
             execute {
                 if (readUmid != null && active(stamp, permitted)) {
                     val umid = usableIdentifier(runCatching(readUmid).getOrNull())?.takeIf { it.length <= 256 }
                     update(stamp, permitted) { it.copy(umid = umid) }
                 }
-                if (active(stamp, permitted)) runCatching {
+                if (readOaid != null && active(stamp, permitted)) runCatching {
                     readOaid { value ->
-                        update(stamp, permitted) { it.copy(oaid = usableIdentifier(value)?.takeIf { id -> id.length <= 128 }) }
+                        update(stamp, permitted) { it.copy(oaid = allowedOaid(value, limited = false)) }
                     }
                 }
             }

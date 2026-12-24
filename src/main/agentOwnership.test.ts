@@ -249,6 +249,15 @@ test('deletion rejects foreign or quarantined sessions before any database mutat
   expect(db.prepare('SELECT 1 FROM cowork_sessions').get()).toBeTruthy();
 });
 
+test('deletion permits same-owner restored_readonly history sessions while still rejecting foreign restored_readonly sessions', () => {
+  const { db, store, ownership } = fixture();
+  db.prepare("INSERT INTO cowork_sessions(id,agent_id,status,title,created_at,updated_at) VALUES('mine-ro','legacy','idle','task',1,1)").run();
+  store.remote.transaction(() => store.remote.assignNew('mine-ro', ownerA, 'local_create'));
+  db.prepare("UPDATE cowork_session_ownership SET ownership_status='restored_readonly' WHERE session_id='mine-ro'").run();
+  expect(() => ownership.assertDeletable('legacy', ownerA)).not.toThrow();
+  expect(() => ownership.assertDeletable('legacy', ownerB)).toThrowError(expect.objectContaining({ code: AgentAccessErrorCode.ForeignSessions }));
+});
+
 test.each(['local', 'run', 'inbox', 'approval'])('deletion rejects %s in-flight evidence', kind => {
   const { db, store, ownership } = fixture();
   db.prepare("INSERT INTO cowork_sessions(id,agent_id,status,title,created_at,updated_at) VALUES('task','legacy','idle','task',1,1)").run();

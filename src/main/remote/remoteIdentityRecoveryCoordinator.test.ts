@@ -68,6 +68,7 @@ async function setup(options: { platform?: NodeJS.Platform; hasActiveWorkloads?:
   const probe = vi.fn(async (_ud: string, _bytes: Buffer[]) => null as string[] | null);
   const retryRecovered = vi.fn(() => { failure = undefined; return bridge; });
   const notifyChanged = vi.fn();
+  const onHistoryReset = vi.fn();
   const log = vi.fn();
   const coordinator = new RemoteIdentityRecoveryCoordinator({
     appData: () => appData,
@@ -84,12 +85,13 @@ async function setup(options: { platform?: NodeJS.Platform; hasActiveWorkloads?:
     currentFailure: () => failure,
     retryRecovered,
     notifyChanged,
+    onHistoryReset,
     log,
   });
 
   return {
     appData, userData, db, store, oldCipher, newCipher, original, dir, bridge,
-    probe, retryRecovered, notifyChanged, log, coordinator,
+    probe, retryRecovered, notifyChanged, onHistoryReset, log, coordinator,
     setFailure: (next: typeof failure) => { failure = next; },
     setActiveWorkloads: (next: boolean) => { activeWorkloads = next; },
     setEpoch: (next: string) => { epoch = next; },
@@ -140,6 +142,7 @@ describe('RemoteIdentityRecoveryCoordinator', () => {
     f.probe.mockImplementation(async (_ud, bytes) => bytes.map(f.oldCipher.decryptString));
     const retry = await f.coordinator.resetIdentity();
     expect(retry.outcome).toBe(RemoteIdentityRecoveryOutcome.RecoveredLossless);
+    expect(f.onHistoryReset).not.toHaveBeenCalled();
     expect(loadRemoteIdentity(f.appData, f.userData, profileCipher(f.dir, f.newCipher), false)).toEqual(f.original);
   });
 
@@ -155,6 +158,7 @@ describe('RemoteIdentityRecoveryCoordinator', () => {
     f.setFailure(RemoteInitializationFailure.IdentityUnreadable);
     const result = await f.coordinator.resetIdentity();
     expect(result.outcome).toBe(RemoteIdentityRecoveryOutcome.ResetCompleted);
+    expect(f.onHistoryReset).toHaveBeenCalledOnce();
     expect(result.bridge).toBe(f.bridge);
     expect(f.retryRecovered).toHaveBeenCalledOnce();
     const namespace = f.store.get<string>(RemoteHistoryRestore.NamespaceKey)!;

@@ -37,6 +37,16 @@ class CloudProjectionTest {
         assertEquals(RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.resolve("notes.txt", "text/plain", file.cloudPreviewKind()))
     }
 
+    @Test fun failureNoticeUsesOnlyTheFailedRunsOwnId() {
+        val run = cloudObject("id" to "run-1", "attemptId" to "attempt", "status" to "failed")
+        assertEquals("run-1", run.runFailureNotice()?.runId)
+        run.put("error", cloudObject("message" to "failed"))
+        assertEquals("run-1", run.runFailureNotice()?.runId)
+        assertNull(run.put("id", "invalid id").runFailureNotice()?.runId)
+        assertNull(cloudObject("status" to "running", "id" to "run-2").runFailureNotice())
+        assertNull(cloudObject("diagnosticId" to "rejection", "error" to run.get("error")).runFailure()?.runId)
+    }
+
     @Test fun inputThumbnailsRequireAnInlineImageWithinTheSizeLimit() {
         fun file(name: String, bytes: Long = 1024L) = cloudObject(
             "fileName" to name, "sizeBytes" to bytes.toString(), "assetId" to "asset",
@@ -91,16 +101,6 @@ class CloudProjectionTest {
             json.remove(flag)
         }
         assertTrue(CloudImageOperation(json.put("billingStatus", "refunded")).visible)
-    }
-
-    @Test fun failureNoticeUsesOnlyTheFailedRunsOwnId() {
-        val run = cloudObject("id" to "run-1", "attemptId" to "attempt", "status" to "failed")
-        assertEquals("run-1", run.runFailureNotice()?.runId)
-        run.put("error", cloudObject("message" to "failed"))
-        assertEquals("run-1", run.runFailureNotice()?.runId)
-        assertNull(run.put("id", "invalid id").runFailureNotice()?.runId)
-        assertNull(cloudObject("status" to "running", "id" to "run-2").runFailureNotice())
-        assertNull(cloudObject("diagnosticId" to "rejection", "error" to run.get("error")).runFailure()?.runId)
     }
 
     @Test fun executionBudgetFailureUsesLocalizedCopyForReasonOrCode() {

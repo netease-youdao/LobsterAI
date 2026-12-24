@@ -66,6 +66,20 @@ test('releases the global loading state after repair failure and permits retry',
   expect(repairGatewayState).toHaveBeenCalledTimes(2);
 });
 
+test('logs one repair lifecycle for concurrent requests and omits raw errors and backup paths', async () => {
+  mockRepair(async () => ({
+    success: false, errorCode: OpenClawGatewayRepairErrorCode.Busy,
+    backupPath: '/private/profile', error: 'private diagnostic',
+  }));
+  const fromRenderer = vi.fn();
+  Object.assign(window.electron, { log: { fromRenderer } });
+  await Promise.all([coworkService.repairOpenClawGatewayState(), coworkService.repairOpenClawGatewayState()]);
+  expect(fromRenderer).toHaveBeenCalledTimes(2);
+  expect(fromRenderer).toHaveBeenCalledWith('info', 'CoworkService', expect.stringContaining('Quick Repair requested'));
+  expect(fromRenderer).toHaveBeenCalledWith('warn', 'CoworkService', expect.stringContaining('elapsedMs='));
+  expect(JSON.stringify(fromRenderer.mock.calls)).not.toContain('private');
+});
+
 test.each([false, true])('reports isolated history and exposes its backup when repair success=%s', async success => {
   const result = { success, backupPath: '/repair-backup', quarantinedSessionStoreCount: 1 };
   mockRepair(vi.fn(async () => result));

@@ -27,6 +27,16 @@ export type LanguageType = 'zh' | 'en';
 
 const translations: Record<LanguageType, Record<string, string>> = {
   zh: {
+    darklineSelectDiffPdf: '选择用于对比的 PDF',
+    darklineOutsideWorkspace: '请在当前工作区中选择 PDF。',
+    darklineNotInstalled: 'Darkline 组件缺失，请重新安装应用。',
+    darklineTimeout: '处理超时，请拆分 PDF 后重试。',
+    darklineOutputLimit: '结果过大，请拆分 PDF 后重试。',
+    darklineWriteFailed: '无法保存文件，请检查目录权限和剩余空间。',
+    darklineFailed: '处理失败，请检查 PDF 是否损坏或加密。',
+    darklineSelectMergePdf: '选择要合并的 PDF',
+    darklineInvalidSelection: '请选择有效的 PDF 文件。',
+    darklineDuplicatePdf: '请选择另一份 PDF 进行合并。',
     coworkEditRepeatedFailure: '相同的编辑已连续失败，本轮已暂停。请核对文件中的目标文字，然后在对话中继续。',
     coworkEditNoProgress: '文件反复回到了相同状态，本轮编辑已暂停。请查看当前文件，在对话中说明还需修改的部分后继续。',
     coworkOutputNoProgress: '模型续写时再次达到输出上限，仍未生成答复，本轮已停止。',
@@ -83,7 +93,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ownershipOperationBusy: '任务正在处理其他操作，请稍后重试。',
     defaultAgentDisplayName: '主 Agent',
     agentAccessUnavailable: '当前账号无法访问此 Agent。',
-    remoteRestoredHistoryReadOnly: '此会话是从备份恢复的只读历史。请新建会话继续工作。',
+    remoteRestoredHistoryReadOnly: '此会话已保留为只读历史，无法继续对话或修改；请新建任务继续工作。',
     libraryFileUnavailable: '文件不可用或当前账号无权访问。',
     agentIdentityReused: '此 Agent 标识已使用，请重新创建。',
     agentDefaultProtected: '默认 Agent 无法删除。',
@@ -328,7 +338,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorOutputLimitReachedWithSettings:
       '模型单次回复达到了输出长度上限，任务没有完成。可以继续发消息让它从中断处接着做；如果反复出现，可以在模型设置中调大「最大输出 Token」，或让它分段完成，比如分批写入文件、用脚本生成大段数据。',
     coworkErrorServerError: '服务端出现错误，请稍后重试。',
+    coworkErrorIncompleteResponse: '模型未能生成完整回复，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
+    dshInitialConfigFailed: 'AI 引擎配置同步未完成，请重试。',
     serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
     dshPluginLocalApprovalRequired: '此插件操作需要在桌面端使用工作区写入权限并单独确认。',
     dshPluginConfirmOperation: '该插件可能发送项目数据或调用外部模型并产生费用。请核对本次操作和参数。',
@@ -675,6 +687,16 @@ const translations: Record<LanguageType, Record<string, string>> = {
     'enterprise.updateBlocked': '版本更新由企业统一管理',
   },
   en: {
+    darklineSelectDiffPdf: 'Select a PDF to compare',
+    darklineOutsideWorkspace: 'Select a PDF in the current workspace.',
+    darklineNotInstalled: 'Darkline is missing. Reinstall the app.',
+    darklineTimeout: 'Processing timed out. Split the PDF and try again.',
+    darklineOutputLimit: 'The result is too large. Split the PDF and try again.',
+    darklineWriteFailed: 'Could not save the file. Check folder permissions and free space.',
+    darklineFailed: 'Processing failed. Check whether the PDF is corrupt or encrypted.',
+    darklineSelectMergePdf: 'Select PDFs to merge',
+    darklineInvalidSelection: 'Select a valid PDF file.',
+    darklineDuplicatePdf: 'Select another PDF to merge.',
     coworkEditRepeatedFailure: 'The same edit failed repeatedly, so this turn was paused. Check the target text and send a message to continue.',
     coworkEditNoProgress: 'Edits repeatedly returned the file to the same state, so this turn was paused. Review the file and describe the remaining changes to continue.',
     coworkOutputNoProgress: 'The model reached the output limit again while continuing. This turn stopped without an answer.',
@@ -731,7 +753,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     ownershipOperationBusy: 'Another task operation is in progress. Please try again shortly.',
     defaultAgentDisplayName: 'Main Agent',
     agentAccessUnavailable: 'This Agent is unavailable for the current account.',
-    remoteRestoredHistoryReadOnly: 'This conversation was restored as read-only history. Start a new conversation to continue.',
+    remoteRestoredHistoryReadOnly: 'This conversation is preserved as read-only history and cannot be modified. Start a new task to continue.',
     libraryFileUnavailable: 'The file is unavailable or inaccessible to the current account.',
     agentIdentityReused: 'This Agent ID has already been used. Create a new Agent.',
     agentDefaultProtected: 'The default Agent cannot be deleted.',
@@ -989,7 +1011,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorOutputLimitReachedWithSettings:
       'The model hit its output length limit before finishing this task. Send another message to let it continue where it stopped. If this keeps happening, raise Max Output Tokens in the model settings, or ask it to work in smaller steps, such as writing files in batches or generating large data with a script.',
     coworkErrorServerError: 'Server error occurred. Please try again later.',
+    coworkErrorIncompleteResponse: 'The model failed to generate a complete response. Please try again.',
     coworkErrorEngineNotReady: 'AI engine is starting up. Please wait a few seconds and try again.',
+    dshInitialConfigFailed: 'The AI engine could not finish syncing its configuration. Please try again.',
     serverModelMetadataUnavailable:
       'Package model information is temporarily unavailable. Refresh and try again.',
     serverModelRuntimeProfileUnsupported:

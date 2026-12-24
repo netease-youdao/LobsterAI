@@ -1,4 +1,12 @@
-import { ProviderAuthType, ProviderName, ProviderRegistry } from '../../shared/providers';
+import {
+  buildThinkingConfigFromLevelMap,
+  type ModelThinkingConfig,
+  type ModelThinkingLevelMap,
+  ProviderAuthType,
+  ProviderName,
+  ProviderRegistry,
+  sanitizeModelThinkingLevelMap,
+} from '../../shared/providers';
 import {
   extractProviderHost,
   getProviderDisplayName,
@@ -21,6 +29,8 @@ export interface ProviderModelOption {
   openClawProviderId?: string;
   supportsImage?: boolean;
   supportsThinking?: boolean;
+  thinkingLevelMap?: ModelThinkingLevelMap;
+  thinkingConfig?: ModelThinkingConfig;
   contextWindow?: number;
   maxTokens?: number;
 }
@@ -50,6 +60,12 @@ export function applyAppConfigToStore(log?: (label: string) => void): ProviderMo
           log?.('MiniMax OAuth provider resolved to OpenClaw minimax-portal');
         }
         providerConfig.models.forEach((model) => {
+          const thinkingLevelMap = model.supportsThinking
+            ? sanitizeModelThinkingLevelMap(model.thinkingLevelMap)
+            : undefined;
+          const thinkingConfig = thinkingLevelMap
+            ? buildThinkingConfigFromLevelMap(thinkingLevelMap)
+            : undefined;
           providerModels.push({
             id: model.id,
             name: model.name,
@@ -60,6 +76,8 @@ export function applyAppConfigToStore(log?: (label: string) => void): ProviderMo
             openClawProviderId,
             supportsImage: model.supportsImage ?? false,
             ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+            ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+            ...(thinkingConfig ? { thinkingConfig } : {}),
             ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
             ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
           });

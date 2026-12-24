@@ -410,6 +410,27 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         XCTAssertEqual(list.contentOffset.y, 400, accuracy: 0.5)
     }
 
+    func testInitialLoadingTransitionAnchorsLongConversationToBottom() {
+        let list = ControlledList(frame: CGRect(x: 0, y: 0, width: 375, height: 600))
+        list.contentInsetAdjustmentBehavior = .never
+        list.contentSize = CGSize(width: 375, height: 1800)
+        let host = UIView(frame: list.bounds)
+        list.addSubview(host)
+        let coordinator = RemoteConversationListBridge.Coordinator(reduceMotionEnabled: { true })
+        defer { coordinator.cancel(); _ = host }
+
+        coordinator.configure(configuration(loading: true))
+        coordinator.attach(host, token: "test", messageCount: 2, entryCount: 2, initial: true)
+        settle(0.1)
+        XCTAssertEqual(list.contentOffset.y, 0, accuracy: 0.5)
+
+        // The rows were laid out while the detail was loading. Finishing the
+        // initial sync must perform the first bottom correction.
+        coordinator.configure(configuration(loading: false))
+        settle(0.1)
+        XCTAssertEqual(list.contentOffset.y, 1200, accuracy: 0.5)
+    }
+
     func testLateListDiscoveryStillHonorsInitialPosition() {
         let list = ControlledList(frame: CGRect(x: 0, y: 0, width: 375, height: 600))
         list.contentInsetAdjustmentBehavior = .never

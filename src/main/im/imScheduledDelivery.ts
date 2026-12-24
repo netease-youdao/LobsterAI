@@ -187,7 +187,7 @@ export function imScheduleInstruction(event: DshImInboundEvent): string {
   const base = [
     'When the user asks for a scheduled reminder or recurring task in this chat, call lobster_schedule.',
     'By default, scheduled results are automatically delivered back to this chat — no webhook, recipient lookup, or send tool is needed.',
-    'Keep the task prompt focused on the task content itself.',
+    'Keep delivery out of the task prompt. Do not write or run a script to post the result to this chat.',
     'Only pass deliveryTarget="desktop" if the user explicitly asks to keep results on the desktop client without sending them to this chat.',
   ].join(' ');
   if (event.platform.trim().toLowerCase() === RetainedImPlatform.Popo) {
@@ -212,7 +212,7 @@ export function scheduledImDeliveryInstruction(
   const channelLabel = platform === RetainedImPlatform.Weixin ? 'WeChat (微信 ClawBot)' : platform;
   const parts = [
     `LobsterAI will automatically deliver your final reply to the configured ${channelLabel} chat.`,
-    'Write the result directly; no send tool, webhook, or connector setup is needed.',
+    'Write the result directly. Do not use a script, send tool, or webhook to post it to this chat.',
   ];
   if (canDeliverImFiles(platform)) {
     parts.push('To attach a workspace file or image, include its Markdown file link or a MEDIA:./relative/path line.');

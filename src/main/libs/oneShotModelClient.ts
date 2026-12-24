@@ -1,3 +1,4 @@
+import { LOBSTER_HOST_IPC_HOSTNAME } from '../../shared/dshEngine/hostConstants';
 import { type ModelPresetId, parseModelPresetModelId } from '../../shared/modelPresets/constants';
 import { ApiFormat, OpenClawApi, ProviderName } from '../../shared/providers';
 import { resolveRawApiConfig } from './claudeSettings';
@@ -29,12 +30,12 @@ import {
  * openclaw.json, so they always match what the agent runtime uses.
  */
 
-const LOOPBACK_PROXY_PATH_PATTERN = /^\/v1(?:\/(?:lobsterai-server|lobster|lobsterai|youdao|github-copilot|copilot|openai-codex|xai-oauth))?$/;
-const CODEX_PROXY_PATH_PATTERN = new RegExp(`^/v1/${ProxyRouteSegment.OpenAICodex}$`, 'i');
+const LOOPBACK_PROXY_PATH_PATTERN = /^(?:\/llm)?\/v1(?:\/(?:lobsterai-server|lobster|lobsterai|youdao|github-copilot|copilot|openai-codex|xai-oauth))?$/;
+const CODEX_PROXY_PATH_PATTERN = new RegExp(`^(?:/llm)?/v1/${ProxyRouteSegment.OpenAICodex}$`, 'i');
 
 function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === LOBSTER_HOST_IPC_HOSTNAME;
 }
 
 function isLoopbackProxyBaseUrl(rawUrl: string): boolean {

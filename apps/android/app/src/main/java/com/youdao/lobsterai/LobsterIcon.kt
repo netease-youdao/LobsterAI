@@ -115,6 +115,8 @@ internal enum class LobsterIconName(@DrawableRes val drawable: Int, val mirrorsI
     ChevronsUpDown(R.drawable.profile_chevrons),
     Sparkles(R.drawable.profile_sparkles),
     UsageChart(R.drawable.profile_usage_chart),
+    TeamConsole(R.drawable.profile_team_console),
+    TeamUsage(R.drawable.profile_team_usage),
     ModelLock(R.drawable.desktop_model_lock),
     Menu(R.drawable.tabler_menu),
     Microphone(R.drawable.tabler_microphone),

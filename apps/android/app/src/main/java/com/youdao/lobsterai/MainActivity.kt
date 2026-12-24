@@ -306,6 +306,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     }
                     if (state.value == Screen.CLOUD_DETAIL) { cancelVoiceInput(); showAttachmentMenu = false }
                     if (state.value == Screen.SESSION_DETAIL) {
+                        pauseInputSync()
                         persistCurrentRemoteDraft("leave_detail")
                         cancelVoiceInput()
                         snapshotRetry.cancel()
@@ -595,6 +596,10 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var selectedDetailThinking by mutableStateOf<String?>(null)
     private val detailModelDraftSubmission = RemoteSessionModelDraftSubmission()
     private var showDetailModelPicker by mutableStateOf(false)
+    private var inputConflict by mutableStateOf<RemoteInputConflict?>(null)
+    private var inputSyncJob: Job? = null
+    private var inputSyncPaused by mutableStateOf(false)
+    private var resendJob by mutableStateOf<Job?>(null)
     private var remoteDetailSubmissionStatus by mutableStateOf<String?>(null)
     private var remoteOptimisticContinuation by mutableStateOf<RemoteOptimisticContinuation?>(null)
     // Survives detail navigation; only the matching request may remove its entry.
@@ -674,6 +679,11 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var remoteProjectionWaitReason by mutableStateOf(RemoteDetailReadWait.VERIFYING_STATE)
     private var remoteControlStateStale by mutableStateOf(false)
     private var remoteDetailEpoch = 0
+        set(value) {
+            pauseInputSync()
+            inputConflict = null
+            field = value
+        }
     private var remoteClient by mutableStateOf<RemoteDevicesClient?>(null)
     private var failedUnreadSessionIDs by mutableStateOf<Set<String>>(emptySet())
     private var completedUnreadSessionIDs by mutableStateOf<Set<String>>(emptySet())
@@ -1152,6 +1162,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     override fun onStop() {
+        pauseInputSync()
         remoteHistoryContinuation?.cancel()
         remoteHistoryContinuation = null
         snapshotRetry.cancel()
@@ -1579,6 +1590,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 .distinctUntilChanged()
                 .collect { isOpen ->
                     if (isOpen) {
+                        cancelResend()
                         focusManager.clearFocus()
                         keyboardController?.hide()
                         if (user != null && remoteSyncEnabled && !remoteRecentLoading &&
@@ -2060,8 +2072,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                     onAccount = { navigateFromDrawer {
                         profileReturnScreen = screen
                         usageReturnScreen = screen
-                        if (user != null) recordNavigation("usage", "drawer_account")
-                        screen = if (user == null) Screen.LOGIN_METHOD else Screen.PROFILE_USAGE
+                        val team = user?.enterpriseId != null
+                        if (user != null) recordNavigation(if (team) "profile" else "usage", "drawer_account")
+                        screen = when {
+                            user == null -> Screen.LOGIN_METHOD
+                            team -> Screen.PROFILE
+                            else -> Screen.PROFILE_USAGE
+                        }
                     } },
                     onSettings = { navigateFromDrawer {
                         profileReturnScreen = screen
@@ -5022,7 +5039,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         if (answer != null) cloudCommand("answer", pendingQuestion, answer)
                     }
                 }) {
-                    Text(pendingQuestion.field("prompt") ?: t("待回答"), style = LobsterTypography.CardTitle)
+                    RemoteMarkdownNativeLeaf(pendingQuestion.field("prompt") ?: t("待回答"), tone = RemoteMarkdownTone.Primary)
                     Column {
                         choices.forEachIndexed { index, option ->
                             if (index > 0) HorizontalDivider()
@@ -5135,7 +5152,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                         "activity" -> CloudActivitySteps(ws, entry, live = entry.liveActivity)
                         "questions" -> Column {
-                            Text(row.field("prompt") ?: t("待回答"), style = LobsterTypography.SecondaryBody)
+                            RemoteMarkdownNativeLeaf(row.field("prompt") ?: t("待回答"), tone = RemoteMarkdownTone.Primary)
                             if (row.field("questionId") != null && row.field("questionId") == pendingQuestion?.field("questionId")) {
                                 TextButton(onClick = {
                                     if (deferred) AppAnalytics.record(RLogAction.CONVERSATION,
@@ -7814,10 +7831,11 @@ class MainActivity : AdaptiveOrientationActivity() {
         val hasStopRequest = currentRun?.let {
             remoteStopRequests[session.id to it.id]?.blocksRetry(it.status)
         } == true
-        val canStopRun = !hasStopRequest && networkAvailable && RemoteCancellationPolicy.canRequestStop(currentRun?.status) &&
+        val stopReady = !hasStopRequest && networkAvailable &&
             detailDevice?.hasControlAccess == true && "run.cancel" in detailDevice.capabilities &&
             remoteDetailStaleSessionId != session.id && hasCurrentRemoteReadBaseline() && !remoteControlStateStale &&
             !remoteCommandBusy
+        val canStopRun = stopReady && RemoteCancellationPolicy.canRequestStop(currentRun?.status)
         val sendUnavailable = if (!networkAvailable) "网络不可用，草稿已保留" else if (detailDevice?.isOnline == false) "电脑离线，草稿会保留" else
             if (projectionWaitingMessage != null) projectionWaitingMessage else
             if ((remoteDetailStaleSessionId == session.id || !hasCurrentRemoteReadBaseline()) || remoteControlStateStale)
@@ -8054,6 +8072,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                             if (visibleQuestion != null) {
                                 RemoteQuestionCard(session, visibleQuestion, selectedAnswers, otherAnswers,
                                     now, questionIndex, { questionIndex = it }, { questionReplyFocused = it },
+                                    stopReady = stopReady && currentRun?.id == visibleQuestion.runId &&
+                                        RemoteCancellationPolicy.canRequestStop(currentRun.status, hasExpiredQuestion = true),
+                                    stopping = isStoppingRun,
                                     later = { focusManager.clearFocus(); questionDeferred = true })
                             } else if (visibleApproval != null) {
                                 RemoteApprovalPrompt(session, visibleApproval, now, pendingApprovals,
@@ -8085,6 +8106,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 retryDesktopStatus(detailDevice)
                             }
                         }
+                    } else if (inputConflict?.matches(session) == true) {
+                        InputSyncNotice()
                     } else if (supportsInputV2) {
                         remoteDetailSubmissionStatus?.let { status ->
                             Text(status,
@@ -8140,7 +8163,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             }
                         }},
                         hasAttachments = draftAttachments.isNotEmpty(),
-                        canSend = !importingDocument && detailLock == null && detailDevice?.isSyncOnly != true && sendUnavailable == null && !remoteCommandBusy && !remoteCommandStoreBlocked,
+                        canSend = resendJob == null && !importingDocument && detailLock == null && detailDevice?.isSyncOnly != true && sendUnavailable == null && !remoteCommandBusy && !remoteCommandStoreBlocked,
                         canStartVoiceInput = !lockedEmpty && !remoteCommandBusy,
                         onAttachment = {
                             focusManager.clearFocus(); keyboardController?.hide()
@@ -9806,10 +9829,13 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
+    private fun questionControlReady(session: RemoteSessionSummary): Boolean =
+        decisionReadySessionId == session.id && hasCurrentRemoteReadBaseline() && !remoteControlStateStale
+
     private fun canRespondToQuestion(session: RemoteSessionSummary, question: RemoteQuestion, now: java.time.Instant): Boolean {
         val desktop = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId }
         val capabilities = remoteClient?.controlCapabilities
-        return networkAvailable && decisionReadySessionId == session.id && hasCurrentRemoteReadBaseline() && !remoteControlStateStale &&
+        return networkAvailable && questionControlReady(session) &&
             desktop != null && capabilities?.sessionControl == true && RemoteQuestionPolicy.canRespond(question, capabilities.capabilities,
                 capabilities.projectionVersion, desktop, session.runId, session.runStatus, remoteQuestionBusyId != null, now)
     }
@@ -9817,15 +9843,21 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun RemoteQuestionCard(session: RemoteSessionSummary, question: RemoteQuestion,
         selected: MutableMap<String, Set<String>>, other: MutableMap<String, String>, now: java.time.Instant,
-        page: Int, stepTo: (Int) -> Unit, onReplyFocus: (Boolean) -> Unit, later: () -> Unit) {
-        val canRespond = canRespondToQuestion(session, question, now)
-        val status = if (canRespond) null else RemoteQuestionPolicy.statusLabel(
+        page: Int, stepTo: (Int) -> Unit, onReplyFocus: (Boolean) -> Unit,
+        stopReady: Boolean, stopping: Boolean, later: () -> Unit) {
+        val canRespond = !stopping && canRespondToQuestion(session, question, now)
+        val stop: (() -> Unit)? = if (stopReady && !stopping && remoteQuestionBusyId == null &&
+            questionControlReady(session) && RemoteQuestionPolicy.expiredForStop(question, session.runId, now)) {
+            { cancelRemoteCurrentRun(question) }
+        } else null
+        val status = if (stopping) "正在停止，草稿会保留" else if (canRespond) null else RemoteQuestionPolicy.statusLabel(
             question, remoteQuestionBusyId == question.id, now, remoteClient?.controlCapabilities,
-            remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId }, decisionReadySessionId == session.id,
+            remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId },
+            questionControlReady(session) && remoteQuestionBusyId == null && session.runId == question.runId, networkAvailable, canStop = stop != null,
         )
         val media = remember(question) { MediaConfirmation.from(question.items) }
         if (media != null) {
-            MediaConfirmationCard(media, question, status?.let(::t), later,
+            MediaConfirmationCard(media, question, status?.let(::t), later, stop,
                 answer = { label -> submitRemoteQuestion(session, question, "answer", mapOf(question.items.single().id to listOf(label))) },
                 cancel = { submitRemoteQuestion(session, question, "cancel", emptyMap()) })
             return
@@ -9843,11 +9875,12 @@ class MainActivity : AdaptiveOrientationActivity() {
         val missing = question.items.indexOfFirst { !it.accepts(answers.getValue(it.id)) }
         val currentValid = item != null && item.accepts(answers.getValue(item.id))
         val jump = next == null && currentValid && missing >= 0
-        DisposableEffect(question.id, item?.id) { onDispose { onReplyFocus(false) } }
+        DisposableEffect(question.id, item?.id, canRespond) { onDispose { onReplyFocus(false) } }
         val header = item?.header.orEmpty().trim()
         val showMetadata = item != null && (question.items.size > 1 || item.multiSelect ||
             header.isNotEmpty() && header != question.title && header != item.question)
         ConversationPrompt(questionTitle(question), LobsterIconName.QuestionBubble, later = later, collapseLabel = t("收起问题"), stacked = next != null,
+            notice = status?.let(::t),
             stepper = if (showMetadata && item != null) ({
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (question.items.size > 1) DecisionStepper(index, question.items.size, t("上一题"), t("下一题"), ::step)
@@ -9857,7 +9890,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (item.multiSelect) Text(t("可多选"), style = LobsterTypography.Badge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }) else null,
-            reply = if (item?.isOther == true) ({
+            reply = if (canRespond && item?.isOther == true) ({
                 BasicTextField(value = other[item.id].orEmpty(), onValueChange = { value ->
                     other[item.id] = value
                     if (!item.multiSelect && value.isNotBlank()) selected.remove(item.id)
@@ -9876,6 +9909,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                     })
             }) else null, actions = {
+            if (stop != null) PromptAction(t("停止本轮"), false, onClick = stop)
             if (canRespond && item != null) {
                 if (item.allowSkip) PromptAction(t("跳过"), false) {
                     selected.remove(item.id)
@@ -9908,12 +9942,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                     }
                 }
             }
-            if (status != null) {
-                Text(t(status), style = LobsterTypography.Caption, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
         }) {
             if (item != null) {
-                Text(item.question, style = LobsterTypography.NavigationTitle)
+                RemoteMarkdownNativeLeaf(item.question, tone = RemoteMarkdownTone.Primary)
                 Column {
                     item.options.forEachIndexed { index, option ->
                         if (index > 0) HorizontalDivider(thickness = .5.dp, color = modalBorderColor())
@@ -11272,6 +11303,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private fun updateRemoteDetailDraft(value: String) {
+        if (remoteDetailDraft != value) cancelResend()
         remoteDetailDraft = value
         val ownerId = user?.userId ?: return
         val sessionId = selectedSession?.id ?: return
@@ -11286,7 +11318,87 @@ class MainActivity : AdaptiveOrientationActivity() {
             L10n.source(title, languageStore.language), L10n.source(message, languageStore.language))
     }
 
+    @Composable
+    private fun InputSyncNotice() {
+        val color = MaterialTheme.colorScheme.onSurfaceVariant
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (inputSyncPaused) {
+                Text(t("会话暂未同步，可尝试发送"), Modifier.weight(1f), color = color, style = LobsterTypography.Caption)
+                Text(t("重新同步"), Modifier.clickable { inputConflict?.let(::syncRejectedInput) },
+                    color = color, style = LobsterTypography.Caption)
+            } else {
+                LobsterActivityIndicator()
+                Text(t(if (resendJob == null) "会话正在同步，可继续发送" else "正在同步，完成后发送…"),
+                    color = color, style = LobsterTypography.Caption)
+            }
+        }
+    }
+
+    private fun cancelResend() {
+        resendJob?.cancel()
+        resendJob = null
+    }
+
+    private fun pauseInputSync() {
+        cancelResend()
+        inputSyncJob?.cancel()
+        inputSyncJob = null
+        inputSyncPaused = inputConflict != null
+    }
+
+    private fun syncRejectedInput(conflict: RemoteInputConflict) {
+        if (!conflict.matches(selectedSession)) return
+        pauseInputSync()
+        if (conflict.resolvedBy(selectedSession)) {
+            inputConflict = null
+            return
+        }
+        inputConflict = conflict
+        inputSyncPaused = true
+        if (screen != Screen.SESSION_DETAIL || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        inputSyncPaused = false
+        inputSyncJob = lifecycleScope.launch {
+            fetchRemoteMessages(silent = true)
+            for (wait in RemoteInputConflict.retryDelays) {
+                delay(wait)
+                if (inputConflict != conflict || !conflict.matches(selectedSession)) return@launch
+                if (networkAvailable) fetchRemoteMessages(silent = true)
+            }
+            inputSyncPaused = true
+        }
+    }
+
+    private fun refreshBeforeResend(conflict: RemoteInputConflict) {
+        val client = remoteClient ?: return
+        val connection = client.connectionEpoch
+        val draft = remoteDetailDraft
+        val files = remoteDetailAttachments.map { it.id }
+        val epoch = remoteDetailEpoch
+        val owner = user?.userId
+        syncRejectedInput(conflict)
+        val job = lifecycleScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val ready = kotlinx.coroutines.withTimeoutOrNull(RemoteInputConflict.SEND_TIMEOUT_MS) {
+                snapshotFlow { inputConflict == null || remoteDetailAttachments.map { it.id } != files }.first { it }
+            }
+            resendJob = null
+            if (client !== remoteClient || client.connectionEpoch != connection ||
+                epoch != remoteDetailEpoch || owner != user?.userId || screen != Screen.SESSION_DETAIL ||
+                !conflict.matches(selectedSession) || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                draft != remoteDetailDraft || files != remoteDetailAttachments.map { it.id }) return@launch
+            if (ready == null) toast(t("消息未发送，草稿已保留，请稍后重试。"))
+            else if (inputConflict == null && conflict.resolvedBy(selectedSession)) sendRemoteCurrentMessage()
+        }
+        resendJob = job
+        job.start()
+    }
+
     private fun sendRemoteCurrentMessage() {
+        if (resendJob != null) return
+        inputConflict?.takeIf { it.matches(selectedSession) }?.let {
+            refreshBeforeResend(it)
+            return
+        }
         val analytics = beginSubmit("conversation", "continue", remoteDetailDraft, remoteDetailAttachments.size)
         val commandStore = remoteCommandStore
         val session = selectedSession ?: return analytics.blocked("target_changed")
@@ -11422,6 +11534,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         } else null
         lifecycleScope.launch {
             var pending: RemotePendingSend? = null
+            var rejectedVersion = false
             val result = runCatching { withContext(Dispatchers.IO) {
                 val body = if (usesV2) {
                     val draftId = UUID.randomUUID().toString().lowercase()
@@ -11471,6 +11584,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                     }
                     check(preparationFinished.compareAndSet(false, true)) { preparationTimeoutMessage }
+                    rejectedVersion = receipt.status != "ready" && receipt.reason == RemoteInputConflict.REASON
                     check(receipt.status == "ready" && !receipt.inputDigest.isNullOrBlank()) {
                         RemoteInputPreparationFailure.message(receipt.reason)
                     }
@@ -11521,11 +11635,15 @@ class MainActivity : AdaptiveOrientationActivity() {
                     remoteOptimisticContinuation = null
                     if (remoteDetailDraft.isEmpty()) updateRemoteDetailDraft(submittedDraft)
                     val savedPending = pending
-                    if (savedPending == null) {
+                    val conflict = rejectedVersion || failure is RemoteApiException &&
+                        (failure.code == RemoteInputConflict.CODE || failure.reason == RemoteInputConflict.REASON)
+                    if (savedPending == null && conflict) {
+                        syncRejectedInput(RemoteInputConflict.from(session))
+                    } else if (savedPending == null) {
                         showRemoteConversationAlert("消息未发送", failure.message ?: "消息未发送，请检查附件和输入设置后重试。")
                     } else if (failure is RemoteApiException && failure.httpStatus in 400..499 &&
                         failure.code != 47011) {
-                        rejectRemotePending(ownerId, savedPending, RemoteCommandMessages.forError(failure))
+                        rejectRemotePending(ownerId, savedPending, RemoteCommandMessages.forError(failure), conflict)
                         if (epoch == remoteDetailEpoch && selectedSession?.id == session.id &&
                             failure.code in setOf(47004, 47005, 47007, 47014)) refreshRemoteMessages()
                     } else {
@@ -11540,15 +11658,19 @@ class MainActivity : AdaptiveOrientationActivity() {
         RemoteRunControlResolver.currentRun(session, remotePendingSend,
             remoteOptimisticCreate?.takeIf { it.sessionId == session.id }?.runId)
 
-    private fun cancelRemoteCurrentRun() {
+    private fun cancelRemoteCurrentRun() = cancelRemoteCurrentRun(null)
+
+    private fun cancelRemoteCurrentRun(question: RemoteQuestion?) {
         val session = selectedSession ?: return
         if ((remoteDetailStaleSessionId == session.id || !hasCurrentRemoteReadBaseline()) || remoteControlStateStale) return
         val client = remoteClient ?: return
         val ownerId = user?.userId ?: return
         val device = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId } ?: return
         val run = currentRemoteRun(session) ?: return
+        if (question != null && (question !in remoteQuestions || remoteQuestionBusyId != null ||
+            !questionControlReady(session) || !RemoteQuestionPolicy.expiredForStop(question, run.id, decisionNow()))) return
         if (remoteStopRequests[session.id to run.id]?.blocksRetry(run.status) == true ||
-            !networkAvailable || remoteCommandBusy || !RemoteCancellationPolicy.canRequestStop(run.status) ||
+            !networkAvailable || remoteCommandBusy || !RemoteCancellationPolicy.canRequestStop(run.status, question != null) ||
             !device.hasControlAccess || "run.cancel" !in device.capabilities) return
         val commandId = UUID.randomUUID().toString().lowercase()
         val request = runCatching { JSONObject().apply {
@@ -11680,7 +11802,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 .onFailure { error ->
                                     if (error is RemoteApiException && error.httpStatus in 400..499 &&
                                         error.code != 47011) rejectRemotePending(ownerId, retried,
-                                        RemoteCommandMessages.forError(error))
+                                        RemoteCommandMessages.forError(error),
+                                        error.code == RemoteInputConflict.CODE || error.reason == RemoteInputConflict.REASON)
                                     else remoteCommandError = "重试结果尚未确认，继续核对原命令"
                                 }
                         } else if (request == null || !client.canRetrySend(request)) {
@@ -11693,7 +11816,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
-    private fun rejectRemotePending(ownerId: String, pending: RemotePendingSend, reason: String) {
+    private fun rejectRemotePending(ownerId: String, pending: RemotePendingSend, reason: String, versionConflict: Boolean = false) {
         if (remoteCommandStore.loadPending(ownerId, pending.sessionId)?.id != pending.id) return
         if (runCatching { remoteCommandStore.removePending(ownerId, pending.sessionId) }.isFailure) {
             remoteCommandStoreBlocked = true
@@ -11707,7 +11830,9 @@ class MainActivity : AdaptiveOrientationActivity() {
             detailModelDraftSubmission.observe(pending.id, "rejected")
             remotePendingSend = null
             if (remoteDetailDraft.isBlank()) updateRemoteDetailDraft(pending.text)
-            showRemoteConversationAlert("消息未发送", reason)
+            val conflict = if (versionConflict) RemoteInputConflict.from(pending) else null
+            if (conflict != null) syncRejectedInput(conflict)
+            else showRemoteConversationAlert("消息未发送", reason)
         }
     }
 
@@ -11763,7 +11888,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                 if (remoteDetailDraft.isBlank()) updateRemoteDetailDraft(updated.text)
                 remoteCommandError = null
                 if (RemoteConversationNoticePolicy.isNewFailure(latest, updated)) {
-                    showRemoteConversationAlert("消息未发送", remotePendingLabel(updated))
+                    val conflict = if (result.inputVersionConflict) RemoteInputConflict.from(pending) else null
+                    if (conflict != null) syncRejectedInput(conflict)
+                    else showRemoteConversationAlert("消息未发送", remotePendingLabel(updated))
                 }
             }
             updated.status in setOf("accepted", "received", "applied") -> {
@@ -11984,6 +12111,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                         agentIcon = if (it.agentId != null) it.agentIcon else session.agentIcon,
                         agentVersion = if (it.agentId != null) it.agentVersion else session.agentVersion,
                     )
+                }
+                if (inputConflict?.resolvedBy(selectedSession) == true) {
+                    inputSyncJob?.cancel()
+                    inputConflict = null
                 }
                 reconcileDetailModelDraft()
                 selectedSession?.let(::reconcileRemoteContinuation)
@@ -12378,6 +12509,13 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
+    private fun refreshIfInputAhead(rows: List<RemoteSessionSummary>) {
+        val current = selectedSession ?: return
+        if (screen != Screen.SESSION_DETAIL || !hasCurrentRemoteReadBaseline()) return
+        val baseline = RemoteInputConflict.from(current)
+        if (rows.any { baseline.resolvedBy(it) }) fetchRemoteMessages(silent = true)
+    }
+
     private fun refreshRemoteRecentSessions(refreshAgentGroups: Boolean = true) {
         if (refreshAgentGroups) remoteDrawerFullRevision++
         val owner = user ?: return
@@ -12436,6 +12574,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     }
                 }
                 remoteRecentSessions = RemoteRecentSessionPolicy.visibleSessions(page.items, deviceId, readable)
+                refreshIfInputAhead(page.items)
                 remoteRecentHasMore = RemoteRecentSessionPolicy.hasMore(page.items, deviceId, page.nextCursor, readable)
                 Log.i("LobsterRenderer", "Recent sessions published generation=$generation count=${remoteRecentSessions.size}")
             }.onFailure { error ->
@@ -12549,6 +12688,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 remoteSessionAgentCatalog = catalog
                 // Empty results are loaded too; background refreshes keep the empty state visible.
                 remoteSessionsLoaded = true
+                if (onlyCatalog) refreshIfInputAhead(page.items)
                 val previousSessions = remoteSessions
                 remoteHistoryAgentFilters = remoteHistoryAgentFilters.observe(page.items).retainDevices(
                     devices.items.filter { it.hasReadAccess }.map { it.id }.toSet(),

@@ -30,9 +30,9 @@ import {
   setServerBaseUrlGetter,
   setStoreGetter,
 } from '../libs/claudeSettings';
-import { __copilotLoopbackProxyTestUtils } from '../libs/copilotLoopbackProxy';
 import {
   getModelAuthProxyUrl,
+  resolveCopilotOAuthUpstream,
   startModelAuthProxy,
   stopModelAuthProxy,
 } from '../libs/modelAuthProxy';
@@ -310,16 +310,6 @@ describe('CompanionQuickAnswerService real local loopback proxy E2E', () => {
       return { copilotToken: currentCopilotToken, baseUrl: copilotUpstream.baseUrl };
     });
 
-    const copilotLoopback = await startLocalServer(
-      __copilotLoopbackProxyTestUtils.createRequestHandler({
-        getAuthToken: () => loopbackSecret,
-        getCurrentToken: async () => ({ copilotToken: currentCopilotToken, baseUrl: copilotUpstream.baseUrl }),
-        refreshToken: refreshCopilotToken,
-        fetch: (url, init) => globalThis.fetch(url, init),
-      }),
-    );
-    serversToClose.push(copilotLoopback.server);
-
     await startModelAuthProxy({
       getAuthTokens: () => ({ accessToken: 'unused-lobster-jwt', refreshToken: 'unused-refresh' }),
       refreshToken: vi.fn(),
@@ -328,10 +318,10 @@ describe('CompanionQuickAnswerService real local loopback proxy E2E', () => {
       getInboundAuthToken: () => loopbackSecret,
       resolveOAuthProviderUpstream: (providerId) => {
         if (providerId === ProviderName.Copilot) {
-          return {
-            baseUrl: `${copilotLoopback.baseUrl}/v1/copilot`,
-            headers: { authorization: `Bearer ${loopbackSecret}` },
-          };
+          return resolveCopilotOAuthUpstream({
+            getCurrentToken: async () => ({ copilotToken: currentCopilotToken, baseUrl: copilotUpstream.baseUrl }),
+            refreshToken: refreshCopilotToken,
+          });
         }
         return null;
       },

@@ -47,12 +47,15 @@ import { RemoteBackgroundSync } from '../model/RemoteBackgroundSync';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
 import { workspaceTeamId } from '../model/Workspace';
 import { readGift, claimGift, Gift, GiftError, showsHomeGift } from '../model/DailyCheckIn';
+import { HomePromotions } from '../components/HomePromotions';
 import { HomeGiftBanner } from '../components/HomeGiftBanner';
 import { currentGiftLogin, giftRequest } from '../model/DailyCheckInRequest';
 import { ConversationDecisions } from '../components/ConversationDecisions';
 import { artifactDetailPath, resolveRemoteArtifact, remoteArtifactFile } from '../model/Artifacts';
 import { uploadInputs } from '../model/RemoteInputUpload';
 import { cachedModelRequiringConfirmation, effectiveSessionModel, recordModelChange, ModelChanges, ModelIdentity, SubmittedModel, modelSynced } from '../model/SessionModelSelection';
+import { InputBaseline,InputVersionConflict,inputAdvanced,inputRetryDelays,inputSendTimeout,inputVersionCode,
+  inputVersionReason,submittedInput } from '../model/RemoteContinue';
 import { InputCaps,InputServerCaps,detailModelNotice,supportsInputAttachments,ModelSelectionUnavailable,PendingText,HomeSelection,ModelChoice,restoreHomeModel,AttachmentSubmission,confirmedDraftIds,canCreate,canContinue,commandErrorMessage,parseSend,prepareText } from '../model/RemoteContinue';
 import { recoverDesktopSend, UnsentCommand } from '../model/DesktopSendRecovery';
 import { DesktopOutgoingTurn } from '../model/DesktopOutgoingTurn';
@@ -131,6 +134,7 @@ struct Index {
     return this.devicesOpen ? $r('app.color.profile_canvas') : $r('app.color.home_canvas');
   }
   private syncShellBars():void {
+    if (this.drawerOpen || this.devicesOpen || this.historyOpen && !this.historyDetail || this.searchOpen && !this.searchDetail) this.cancelResend();
     if (!this.pageVisible) return;
     const surface = this.drawerOpen ? $r('app.color.drawer_canvas') : this.pageCanvas();
     this.shellBars.rootPage(this.host(),surface,this.drawingDrawer);
@@ -157,6 +161,7 @@ struct Index {
     this.syncCameraDrafts();
   }
   private syncCameraDrafts():void {
+    if (this.resendPending && this.resendFiles !== this.attachmentKey()) this.cancelResend();
     const items = this.attachments.concat(this.cloudAttachments);
     // Saved copies of the active editor become stale until the next switch.
     if (this.currentId) items.push(...this.homeAttachments);
@@ -445,10 +450,13 @@ struct Index {
     return row.runId;
   }
   private stopAllowed():boolean {
+    return this.canStopTarget();
+  }
+  private canStopTarget(expiredQuestionRun?:string):boolean {
     const target = this.liveControl;
     return this.pickerOnline && !!target && target.session === this.currentId && !this.liveStale && !this.readingMessages && !this.messageReadFailed &&
       !this.catalogError && !this.catalogBusy && !this.stopRecords.has(this.stopKey(target)) &&
-      canStop(target,this.findDesktop(target.device));
+      canStop(target,this.findDesktop(target.device),expiredQuestionRun);
   }
   private pollStoppedRun(target:StopTarget):void {
     clearTimeout(this.stopPoll);
@@ -492,10 +500,11 @@ struct Index {
     } catch (_) { /* Keep the original command while its outcome is unknown. */ }
     if (current() && id && this.stopIds.get(key) === id) { this.pollStoppedRun(target); }
   }
-  private async stopRemote():Promise<void> {
+  private async stopRemote(expiredQuestionRun?:string):Promise<void> {
     const target = this.liveControl;
     const conn = AppStorage.get<InputConnection>('remoteInputConnection');
-    if (!conn || !target || !this.stopAllowed()) { return; }
+    if (!conn || !target || !this.canStopTarget(expiredQuestionRun)) { return; }
+    if (expiredQuestionRun && target.run !== expiredQuestionRun) { return; }
     const key = this.stopKey(target);
     const id = util.generateRandomUUID();
     const stop = analytics.begin('remote_command',{'operation':'stop','command_id':id,'command_type':'cancel_run'});
@@ -1019,6 +1028,7 @@ struct Index {
     }
   };
   private appBackground = ():void => {
+    this.pauseInputSync();
     this.flushDraft();
     if (this.inForeground === false) return;
     settingsConversation.setForeground(false);
@@ -1217,6 +1227,11 @@ struct Index {
           this.removeCachedRows(absent);
         }
       }
+      const active = this.liveControl;
+      if (active && read.facts.some(f => inputAdvanced(active,{session:f.sessionId,device:f.deviceId,
+        version:f.controlVersion,inputVersion:f.inputVersion}))) {
+        this.readLive(active,this.historyEpoch,1000);
+      }
       this.recordFacts(read.facts.filter(f => !this.deletedRemote.has(f.sessionId)),read.serverTime,catalogVersion);
       try {
         if (completeCatalog) this.snapshotStore?.saveCatalog(scope,summaries);
@@ -1412,6 +1427,7 @@ struct Index {
         }
         if (page.fact) this.recordFacts([page.fact],page.serverTime);
         this.liveSequence = page.sequence; this.liveViewVersion = page.viewVersion; this.realtime.watchSession(target.session,page.sequence,baseline); this.liveControl = page.control; this.liveStale = false; this.reconcileModel();
+        this.resolveInputSync(page.control);
       }
       if (systemDateTime.getUptime(systemDateTime.TimeType.STARTUP)-this.lastManifestRead >= 30000) this.refreshManifests();
       this.scheduleLive();
@@ -1509,6 +1525,7 @@ struct Index {
       if (!before && page.control) {
         const control = page.control;
         this.liveControl = control; this.liveSequence = page.sequence || ''; this.liveViewVersion = page.viewVersion; this.realtime.watchSession(id,this.liveSequence,baseline); this.liveStale = false;
+        this.resolveInputSync(control);
         const key = this.stopKey(control);
         const recorded = this.stopRecords.get(key);
         if (recorded && (!['queued','running','reconciling','cancelling'].includes(control.status) ||
@@ -1638,6 +1655,7 @@ struct Index {
 
   private leaveTextSend():void {
     this.checkBackoff = 0;
+    this.clearInputSync();
     this.sendEpoch++; clearTimeout(this.sendPoll); this.cancelLive(); this.liveStale = false;
     this.clearSnapshotRetry();
     if (!this.outgoingTurn?.commandId) {
@@ -1650,9 +1668,92 @@ struct Index {
     this.pendingText = undefined; this.sendingText = false; this.textStatus = '';
   }
 
+  private inputConflict?:InputBaseline;
+  @State private inputSyncing:boolean = false;
+  @State private inputSyncPaused:boolean = false;
+  @State private resendPending:boolean = false;
+  private syncTimer:number = -1;
+  private resendTimer:number = -1;
+  private resendFiles:string = '';
+  private resendAction?:()=>void;
+
+  private attachmentKey():string {
+    return JSON.stringify(this.attachments.map(item => item.id));
+  }
+
+  private cancelResend():void {
+    clearTimeout(this.resendTimer);
+    this.resendPending = false;
+    this.resendAction = undefined;
+  }
+
+  private pauseInputSync():void {
+    this.cancelResend();
+    clearTimeout(this.syncTimer);
+    this.inputSyncPaused = this.inputSyncing;
+  }
+
+  private clearInputSync():void {
+    this.pauseInputSync();
+    this.inputSyncing = false;
+    this.inputSyncPaused = false;
+    this.inputConflict = undefined;
+  }
+
+  private resolveInputSync(control:StopTarget):void {
+    if (!this.inputConflict || !inputAdvanced(this.inputConflict,control)) return;
+    const send = this.resendAction;
+    this.clearInputSync();
+    // Finish applying the new control and release the read lock before submission.
+    if (send) Promise.resolve().then(send);
+  }
+
+  private syncRejectedInput(base:InputBaseline):void {
+    if (base.session !== this.currentId || base.device !== this.current()?.deviceId) return;
+    this.clearInputSync();
+    if (inputAdvanced(base,this.liveControl)) return;
+    this.inputConflict = base;
+    this.inputSyncing = true;
+    this.retryInputSync(0);
+  }
+
+  private retryInputSync(attempt:number):void {
+    clearTimeout(this.syncTimer);
+    const base = this.inputConflict;
+    if (!base) return;
+    if (!this.pageVisible || !this.inForeground) { this.pauseInputSync(); return; }
+    this.inputSyncPaused = false;
+    const target = this.liveControl;
+    if (target && target.session === base.session && target.device === base.device && this.pickerOnline) {
+      this.readLive(target,this.historyEpoch,1000);
+    }
+    if (attempt < inputRetryDelays.length) {
+      this.syncTimer = setTimeout(() => this.retryInputSync(attempt+1),inputRetryDelays[attempt]);
+    } else this.inputSyncPaused = true;
+  }
+
+  private refreshBeforeResend(base:InputBaseline,dictated:boolean):void {
+    const epoch = this.sendEpoch, scope = this.historyScope, draft = this.draft;
+    const conn = AppStorage.get<InputConnection>('remoteInputConnection');
+    const files = this.attachmentKey();
+    this.resendFiles = files;
+    this.resendPending = true;
+    this.resendAction = ():void => {
+      if (epoch !== this.sendEpoch || scope !== this.historyScope || !this.pageVisible || !this.inForeground ||
+          conn !== AppStorage.get<InputConnection>('remoteInputConnection') || this.currentId !== base.session ||
+          this.draft !== draft || files !== this.attachmentKey() || !inputAdvanced(base,this.liveControl)) return;
+      this.submitText(false,false,dictated);
+    };
+    this.resendTimer = setTimeout(() => {
+      this.cancelResend();
+      this.getUIContext().getPromptAction().showToast({message:this.tr('消息未发送，草稿已保留，请稍后重试。')});
+    },inputSendTimeout);
+    this.retryInputSync(0);
+  }
+
   private remoteTextEnabled():boolean {
     const target = this.liveControl;
-    return this.pickerOnline && !this.desktopLock() && !!target && target.session === this.currentId && !this.pendingText && !this.sendingText &&
+    return this.pickerOnline && !this.desktopLock() && !this.resendPending && !!target && target.session === this.currentId && !this.pendingText && !this.sendingText &&
       !this.liveStale && !this.messageReadFailed && !this.readingMessages && !this.catalogError && !this.catalogBusy &&
       canContinue(target,this.findDesktop(target.device));
   }
@@ -1736,6 +1837,10 @@ struct Index {
     if (checkOnly && home && (this.cloudLocation || this.homeCloud.length || this.selectedDesktop!==target?.device)) return;
     if (!conn || !target || (!checkOnly && !device) || this.sendingText ||
       (checkOnly ? !this.pendingText : !(home ? this.homeRemoteEnabled() : this.remoteTextEnabled()))) { return; }
+    if (!home && !checkOnly && this.inputConflict) {
+      this.refreshBeforeResend(this.inputConflict,dictated);
+      return;
+    }
     const selection:HomeSelection | undefined = home ? {selected:this.chosenAgent,catalog:this.agentCatalog,model:this.homeModel,initialPermissionPreset:this.initialPermission} : undefined;
     const detail = home ? undefined : this.detailChoice;
     const selectedFiles = this.attachments.slice();
@@ -1848,6 +1953,9 @@ struct Index {
       if (receipt.runId && this.outgoingTurn) this.outgoingTurn.runId = receipt.runId;
       if (receipt.status === 'rejected' || receipt.status === 'expired') {
         this.draftDatabase().finishPending(scope,pending); this.pendingText = undefined;
+        if (!home && (receipt.error?.code === inputVersionCode || receipt.error?.reason === inputVersionReason)) {
+          throw new InputVersionConflict();
+        }
         throw new Error(commandErrorMessage(receipt.error?.code,receipt.error?.message || '消息未发送，草稿已保留。'));
       }
       this.textStatus = receipt.status === 'received' ? '电脑已接收' : receipt.status === 'accepted' ? '等待电脑接收' :
@@ -1883,6 +1991,12 @@ struct Index {
       if (pending && this.pendingText?.id===pending.id && (posting && e instanceof SettingsRejected && e.code!==47011 ||
           checkOnly && e instanceof UnsentCommand)) {
         this.draftDatabase().finishPending(scope,pending); this.pendingText = undefined;
+      }
+      if (!home && !this.pendingText && (e instanceof InputVersionConflict ||
+          e instanceof SettingsRejected && (e.code === inputVersionCode || e.message === inputVersionReason))) {
+        this.textStatus = '';
+        this.syncRejectedInput(pending ? submittedInput(pending) : target);
+        return;
       }
       if (this.pendingText) {
         if (!checkOnly) this.queueTextCheck();
@@ -2026,11 +2140,13 @@ struct Index {
     this.savedDraft = this.draft;
   }
   private scheduleDraftSave(): void {
+    this.cancelResend();
     this.cancelDraftSave();
     if (this.draft === this.savedDraft) { return; }
     this.draftTimer = setTimeout(() => this.flushDraft(),250);
   }
   onPageHide(): void {
+    this.pauseInputSync();
     this.stores.hide();
     this.host().getApplicationContext().eventHub.emit('lobsterIndexHidden');
     this.pageVisible = false; this.shellBars.hide();
@@ -3987,7 +4103,10 @@ struct Index {
   @Builder
   home() {
     Column() {
-      if (!this.currentId) { this.homeNavigation() }
+      if (!this.currentId) {
+        this.homeNavigation()
+        HomePromotions({active:this.canPromptForUpdate() && !this.keyboardVisible && !this.outgoingTurn})
+      }
       if (!this.currentId && this.desktopLock() && this.desktopState()) {
         HomeDesktopStatusBanner({status:this.desktopState()!,cloud:!!this.locationAccess,
           other:this.catalog.items.some(d => d.deviceId !== this.selectedDesktop && canCreate(d)),highlighted:this.statusHighlighted,
@@ -4077,14 +4196,29 @@ struct Index {
       }
       if (this.liveControl && this.remoteIds.has(this.currentId) && this.pageVisible) {
         ForEach([this.historyScope+'|'+this.currentId],(key:string) => {
-          ConversationDecisions({session:this.currentId,contextVersion:this.liveSequence,conversation:() => this.current(),deviceId:this.liveControl!.device,device:this.findDesktop(this.liveControl!.device),
+          ConversationDecisions({session:this.currentId,networkAvailable:this.pickerOnline,contextVersion:this.liveSequence,conversation:() => this.current(),deviceId:this.liveControl!.device,device:this.findDesktop(this.liveControl!.device),
+            canStopExpired:this.canStopTarget(this.liveControl!.run),
+            stopping:this.liveControl!.status === 'cancelling' || this.stopRecords.has(this.stopKey(this.liveControl!)),
+            stopExpired:(run:string) => { if (key === this.historyScope+'|'+this.currentId) this.stopRemote(run); },
             run:this.liveControl!.run,status:this.liveControl!.status,baseline:!this.snapshotUnverified && !this.liveStale && !this.messageReadFailed && !this.catalogBusy && !this.catalogError,
             maxPanelHeight:Math.max(96,Math.min(360,this.visibleHeight*0.4)),
             approvalHeight:Math.max(96,this.visibleHeight-(this.questionReplyFocused ? 0 : this.composerHeight)-112),
             onReplyFocus:(focused:boolean) => { this.questionReplyFocused = focused; }})
         },(key:string) => key)
       }
-      if (this.sendingText || this.pendingText) {
+      if (this.inputSyncing && this.currentId && !this.desktopLock()) {
+        Row({space:8}) {
+          if (this.inputSyncPaused) {
+            Text(this.tr('会话暂未同步，可尝试发送')).fontSize(13).fontColor($r('app.color.secondary')).layoutWeight(1)
+            Text(this.tr('重新同步')).fontSize(13).fontColor($r('app.color.secondary'))
+              .id('conversation.inputConflict.retry').onClick(() => this.retryInputSync(0))
+          } else {
+            ActivityIndicator()
+            Text(this.tr(this.resendPending ? '正在同步，完成后发送…' : '会话正在同步，可继续发送'))
+              .fontSize(13).fontColor($r('app.color.secondary')).id('conversation.inputConflict.syncing')
+          }
+        }.width('100%').padding({left:20,right:20,bottom:4})
+      } else if (this.sendingText || this.pendingText) {
         Row({space:8}) {
           Text(this.tr(this.textStatus || (this.sendingText && !this.pendingText ? '正在准备输入' : '正在确认发送结果'))).fontSize(13)
           if (this.pendingText && !this.sendingText) { Button(this.tr('查询状态'),{type:ButtonType.Normal,stateEffect:false}).id('desktop-command-check').fontSize(14).fontWeight(500)
@@ -4185,8 +4319,9 @@ struct Index {
           onAccount: () => {
             if (!this.accountLabel) { this.openLogin(); return; }
             this.settle(false);
-            analytics.page('usage','drawer_account');
-            router.pushUrl({url:'pages/Profile',params:{account:this.accountLabel,showUsage:true}});
+            const showUsage = !workspaceTeamId(this.businessAccount?.owner);
+            analytics.page(showUsage ? 'usage' : 'profile','drawer_account');
+            router.pushUrl({url:'pages/Profile',params:{account:this.accountLabel,showUsage}});
           }, onSettings:() => {
             analytics.page('profile','drawer');
             this.settle(false);

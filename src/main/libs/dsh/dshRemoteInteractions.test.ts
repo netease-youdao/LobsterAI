@@ -8,7 +8,7 @@ import { type RemoteStore } from '../../remote/remoteStore';
 import { type PermissionRequest } from '../agentEngine/types';
 import { DshRemoteInteractions } from './dshRemoteInteractions';
 import { type DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
-import { DshWaterfallReceipt } from './dshTypertClient';
+import { DshRemoteError, DshWaterfallReceipt } from './dshTypertClient';
 
 function setup(cwd = process.cwd()) {
   const kv = new Map<string, unknown>();
@@ -195,6 +195,57 @@ test('a native free-text question with omitted options can be answered on mobile
   expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
   expect(decisions.questions.getState('req')).toMatchObject({ remoteAllowed: true,
     questions: [{ questionId: 'note', options: [], isOther: true }] });
+});
+
+test('a replayed DSH question resumes only the same operation with its original deadline', async () => {
+  const { decisions, live, abortController, delivery, resolve } = setup();
+  live.request.toolInput = { questions: [{ id: 'choice', question: 'Pick one?', options: [{ label: 'A' }] }] };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  const original = decisions.questions.getState('req')!;
+  abortController.abort(new DshRemoteError('gateway/disconnected', 'mux closed'));
+  decisions.cancel('req');
+  expect(decisions.questions.getState('req')).toMatchObject({ remoteAllowed: false, resolution: { phase: 'unknown' } });
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_000);
+  onTestFinished(() => clock.mockRestore());
+  const replay = { ...live, event: { ...live.event, signal: new AbortController().signal }, resolve: vi.fn() };
+  expect(decisions.register({ ...replay, request: { ...live.request, toolUseId: 'other' } }, 'user-questions', 'turn')).toBe(false);
+  expect(decisions.register(replay, 'user-questions', 'turn')).toBe(true);
+  const state = decisions.questions.getState('req')!;
+  expect(state).toMatchObject({ remoteAllowed: true, resolution: { phase: 'idle' },
+    expiresAt: original.expiresAt, operationDigest: original.operationDigest });
+  const answer = decisions.submitQuestion(state.questionId, { behavior: 'allow', updatedInput: { answers: { choice: ['A'] } } },
+    { source: 'mobile', submissionId: 'phone', expectedVersion: state.questionVersion,
+      operationDigest: state.operationDigest, beforeDispatch: vi.fn() });
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await answer).kind).toBe('confirmed');
+  expect(replay.resolve).toHaveBeenCalledTimes(1);
+  expect(resolve).not.toHaveBeenCalled();
+});
+
+test('a question expiring during disconnect resumes on desktop without extending mobile access', async () => {
+  const { decisions, live, abortController, delivery } = setup();
+  live.request.toolInput = { questions: [{ id: 'choice', question: 'Pick one?', options: [{ label: 'A' }] }] };
+  expect(decisions.register(live, 'user-questions', 'turn')).toBe(true);
+  const original = decisions.questions.getState('req')!;
+  abortController.abort(new DshRemoteError('gateway/disconnected', 'mux closed'));
+  decisions.cancel('req');
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(original.expiresAt));
+  onTestFinished(() => clock.mockRestore());
+  decisions.expire();
+  const replay = { ...live, event: { ...live.event, signal: new AbortController().signal }, resolve: vi.fn() };
+  expect(decisions.register(replay, 'user-questions', 'turn')).toBe(true);
+  const state = decisions.questions.getState('req')!;
+  expect(state).toMatchObject({ status: 'pending', remoteAllowed: false, requiresLocalAction: true,
+    expiresAt: original.expiresAt, resolution: { phase: 'idle', source: null } });
+  const answer = { behavior: 'allow' as const, updatedInput: { answers: { choice: ['A'] } } };
+  const rejected = await decisions.submitQuestion(state.questionId, answer, { source: 'mobile', submissionId: 'late',
+    expectedVersion: state.questionVersion, operationDigest: state.operationDigest, beforeDispatch: vi.fn() });
+  expect(rejected.kind).toBe('known_not_applied');
+  expect(replay.resolve).not.toHaveBeenCalled();
+  const desktop = decisions.submitQuestion('req', answer);
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await desktop).kind).toBe('confirmed');
+  expect(replay.resolve).toHaveBeenCalledTimes(1);
 });
 
 test('disabling remote questions before dispatch leaves desktop answering available', async () => {

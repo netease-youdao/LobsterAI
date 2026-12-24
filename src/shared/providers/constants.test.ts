@@ -216,7 +216,14 @@ describe('ProviderRegistry', () => {
     expect(ProviderRegistry.resolveModelSupportsThinking(ProviderName.Qwen, 'qwen3.5-plus', false)).toBe(false);
     expect(ProviderRegistry.resolveModelSupportsThinking(ProviderName.Minimax, 'MiniMax-M2.7', false)).toBe(false);
     expect(ProviderRegistry.resolveModelSupportsThinking(ProviderName.Minimax, 'MiniMax-M2.5', false)).toBe(false);
-    expect(ProviderRegistry.resolveModelSupportsThinking('custom_0', 'glm-5.1', false)).toBe(false);
+    // Custom providers upgrade globally known reasoning models unless explicitly overridden.
+    expect(ProviderRegistry.resolveModelSupportsThinking('custom_0', 'glm-5.1', false)).toBe(true);
+    expect(ProviderRegistry.resolveModelSupportsThinking('custom_0', 'glm-5.1', false, false)).toBe(false);
+    expect(ProviderRegistry.resolveModelSupportsThinking('custom_0', 'anthropic/claude-sonnet-4.6', false)).toBe(true);
+    expect(ProviderRegistry.resolveModelSupportsImage('custom_0', 'anthropic/claude-sonnet-4.6', false)).toBe(true);
+    expect(ProviderRegistry.resolveModelContextWindow('custom_0', 'Pro/deepseek-ai/DeepSeek-V4-Pro')).toBe(1_000_000);
+    expect(ProviderRegistry.resolveModelSupportsThinking('custom_0', 'Pro/deepseek-ai/DeepSeek-V4-Pro', false)).toBe(true);
+    expect(ProviderRegistry.resolveModelMaxTokens('custom_0', 'moonshotai/kimi-k3')).toBe(1_048_576);
     expect(ProviderRegistry.resolveModelSupportsThinking('lobsterai-server', 'glm-5.1-YoudaoInner', false)).toBe(false);
     expect(ProviderRegistry.resolveModelSupportsThinking('lobsterai-server', 'glm-5.1-YoudaoInner', true)).toBe(true);
     expect(ProviderRegistry.resolveModelSupportsThinking('custom_0', 'unknown-model', true)).toBe(true);

@@ -7,6 +7,10 @@ import {
   ComputerUseKitId,
   ComputerUseSkillId,
 } from '../../shared/computerUse/constants';
+import {
+  DSH_BRIDGE_ASK_USER_PATH,
+  LOBSTER_HOST_IPC_ORIGIN,
+} from '../../shared/dshEngine/hostConstants';
 import { type InstalledKitRecord, KitStoreKey } from '../../shared/kit/constants';
 import { McpAuthMode } from '../../shared/mcp/auth';
 import { McpManagedConnection } from '../../shared/mcp/constants';
@@ -165,9 +169,7 @@ describe.each(MAC_RUNTIMES)('McpRuntime Computer Use integration ($target)', (ma
       getStore: () => sqliteStore as never,
       syncOpenClawConfig: vi.fn(async () => ({ success: true, changed: false })),
     });
-    (runtime as unknown as { bridgeServer: { askUserCallbackUrl: string } }).bridgeServer = {
-      askUserCallbackUrl: 'http://127.0.0.1:1234/ask-user',
-    };
+    (runtime as unknown as { hostIpcSocketPath: string | null }).hostIpcSocketPath = '/tmp/lobster-test.sock';
     vi.stubEnv('LOBSTER_COMPUTER_USE_RUNTIME_ARCHIVE', generatedArchive);
 
     const servers = await runtime.refreshResolvedServersCache();
@@ -180,7 +182,9 @@ describe.each(MAC_RUNTIMES)('McpRuntime Computer Use integration ($target)', (ma
     });
     expect(servers[0].requestTimeoutMs).toBeGreaterThanOrEqual(180_000);
     expect(servers[0].args?.[0]).toContain('computer-use-mcp-server.mjs');
-    expect(servers[0].env?.[ComputerUseMcpEnv.AskUserUrl]).toBe('http://127.0.0.1:1234/ask-user');
+    expect(servers[0].env?.[ComputerUseMcpEnv.AskUserUrl]).toBe(`${LOBSTER_HOST_IPC_ORIGIN}${DSH_BRIDGE_ASK_USER_PATH}`);
+    expect(servers[0].env?.[ComputerUseMcpEnv.HostIpcSocket]).toBe('/tmp/lobster-test.sock');
+    expect(servers[0].env?.[ComputerUseMcpEnv.HostPid]).toBe(String(process.pid));
     expect(servers[0].env?.[ComputerUseMcpEnv.ClientModulePath]).toContain(path.join(
       'node_modules',
       '@lobsterai',
@@ -454,9 +458,7 @@ describe('McpRuntime Computer Use timeout and skill toggle policy', () => {
       getStore: () => sqliteStore as never,
       syncOpenClawConfig: vi.fn(async () => ({ success: true, changed: false })),
     });
-    (runtime as unknown as { bridgeServer: { askUserCallbackUrl: string } }).bridgeServer = {
-      askUserCallbackUrl: 'http://127.0.0.1:1234/askuser',
-    };
+    (runtime as unknown as { hostIpcSocketPath: string | null }).hostIpcSocketPath = '/tmp/lobster-test.sock';
     return { kv, sqliteStore, runtime };
   }
 

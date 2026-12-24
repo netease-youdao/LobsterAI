@@ -14,6 +14,7 @@ import {
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { gatewayFailureLabel, getGatewayErrorCode, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
 import { hasLayerDecompositionWarning } from '../../../shared/media/warnings';
+import { ProviderName } from '../../../shared/providers/constants';
 import purchaseOfferFirstBadge from '../../assets/purchase-offer-first.svg';
 import purchaseOfferLimitedBadge from '../../assets/purchase-offer-limited.svg';
 import { dedupeArtifactsForDisplay, orderArtifactsByReplyReferences } from '../../services/artifactParser';
@@ -286,18 +287,14 @@ export const ActivityIndicator: React.FC<{
   );
 };
 
-const getSystemMessageDisplayContent = (message: CoworkMessage, content: string): string => {
-  const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : null;
-  if (!errorText) return content;
-
-  const key = classifyErrorKey(errorText) ?? classifyErrorKey(content);
-  return key ? i18nService.t(key) : content;
-};
-
 const getSystemMessageErrorKey = (message: CoworkMessage, content: string): string | null => {
   const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : null;
   if (!errorText) return classifyErrorKey(content);
-  return classifyErrorKey(errorText) ?? classifyErrorKey(content);
+  const detail = message.metadata?.errorDetail;
+  const provider = detail?.modelSource === CoworkErrorModelSource.LobsterAIPlan
+    ? ProviderName.LobsteraiServer
+    : typeof detail?.provider === 'string' ? detail.provider : undefined;
+  return classifyErrorKey(errorText, provider) ?? classifyErrorKey(content, provider);
 };
 
 const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
@@ -819,7 +816,7 @@ const AssistantTurnBlock: React.FC<{
     const gatewayCode = getGatewayErrorCode(message.metadata);
     const displayContent = gatewayCode
       ? gatewayFailureLabel(gatewayCode, message.metadata?.errorDetail?.retryAttempts, key => i18nService.t(key))
-      : getSystemMessageDisplayContent(message, normalizedContent);
+      : message.metadata?.error && errorKey ? i18nService.t(errorKey) : normalizedContent;
     const content = mapDisplayText ? mapDisplayText(displayContent) : displayContent;
     if (!content.trim() && !isContextCompactionMessage(message)) return null;
 

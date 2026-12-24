@@ -23,6 +23,7 @@ export interface ProviderConfig {
     supportsImage?: boolean;
     supportsVideo?: boolean;
     supportsThinking?: boolean;
+    thinkingLevelMap?: Record<string, string | null>;
     contextWindow?: number;
     maxTokens?: number;
     customParams?: Record<string, unknown>;

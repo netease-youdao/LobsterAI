@@ -265,6 +265,13 @@ describe('atomic profile writes', () => {
 });
 
 describe('extension startup evidence', () => {
+  test('a listener resource failure takes precedence over plugin activation errors', () => {
+    const diagnostics = new ExtensionBootDiagnostics();
+    diagnostics.observe('dsh: startup failed: 2 required plugins did not activate');
+    diagnostics.observe('Error: listen ENOBUFS: no buffer space available 127.0.0.1');
+    expect(diagnostics.canFallback).toBe(false);
+  });
+
   test('recognizes a required plugin failure before stderr truncation and honors higher priority causes', () => {
     const diagnostics = new ExtensionBootDiagnostics();
     diagnostics.observe('warning: extension reported an error');

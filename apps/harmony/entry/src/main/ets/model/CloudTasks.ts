@@ -254,7 +254,6 @@ function timelineOutputs(files:CloudShareFile[], linked:Map<string,CloudTimeline
   }
   return outputs;
 }
-
 interface Snapshot { artifacts?:ArtifactPage; task:Task; snapshotId:string; snapshotSeq:string; messages:Messages; tools?:CloudToolPage; questions?:QuestionPage; run?:Run }
 export interface CloudContentRef { url:string; sizeBytes:string|number; sha256:string; format?:string }
 export interface ToolRef extends CloudContentRef { version:string; format:string }

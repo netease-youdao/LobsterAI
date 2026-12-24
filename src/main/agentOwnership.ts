@@ -314,7 +314,7 @@ export class AgentOwnerStore {
   assertDeletable(agentId: string, actor: RemoteOwner | null): void {
     this.assertAccess(agentId, actor);
     if (agentId === AgentId.Main) throw new AgentAccessError(AgentAccessErrorCode.DefaultProtected);
-    const access = sessionVisibilitySql(actor);
+    const access = sessionVisibilitySql(actor, 's', true);
     const foreign = this.db.prepare(`SELECT 1 FROM cowork_sessions s WHERE s.agent_id=? AND NOT (${access.sql}) LIMIT 1`)
       .get(agentId, ...access.parameters);
     if (foreign) throw new AgentAccessError(AgentAccessErrorCode.ForeignSessions);

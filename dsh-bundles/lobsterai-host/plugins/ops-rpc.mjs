@@ -161,7 +161,8 @@ export function apply(ctx) {
   }
 
   async function runSyncMcpServers(payload) {
-    state.remoteBrowserInApp = false;
+    state.legacyBrowserMcpInApp = false;
+    state.remoteBrowserInApp = state.nativeBrowserInApp === true;
     const mcpManager = ctx.get('mcpManager');
     const tools = ctx.get('tools');
     if (!mcpManager && !tools) {
@@ -272,8 +273,9 @@ export function apply(ctx) {
     }
     const browsers = servers.filter(entry => entry?.enabled !== false && entry?.name === 'lobster-browser');
     const browserBinding = browsers[0]?.env?.LOBSTERAI_DESKTOP_BROWSER_BINDING;
-    state.remoteBrowserInApp = browsers.length === 1 && activeRegistered.has('lobster-browser')
+    state.legacyBrowserMcpInApp = browsers.length === 1 && activeRegistered.has('lobster-browser')
       && typeof browserBinding === 'string' && browserBinding.endsWith(':in-app');
+    state.remoteBrowserInApp = state.nativeBrowserInApp === true || state.legacyBrowserMcpInApp === true;
     state.reconcileToolDisclosure?.();
 
     return {
@@ -395,6 +397,7 @@ export function apply(ctx) {
               remoteTurnEvidenceVersion: 1,
               desktopTurnStopVersion: 1,
               remoteModelReceiptVersion: ctx.get('sessionController') ? 1 : 0,
+              sessionServicesReady: Boolean(ctx.get('workspaceRegistry') && ctx.get('sessionController')),
               pluginsReady: { ...state.pluginsReady },
               providers: llm ? llm.listProviders() : [],
               mcpServers: [
@@ -424,6 +427,14 @@ export function apply(ctx) {
               return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
             }
             const result = await state.listCatalogModels(payload);
+            return jsonResponse({ ok: true, result });
+          }
+
+          case 'resolveCatalogModels': {
+            if (!state.resolveCatalogModels) {
+              return jsonResponse({ ok: false, error: 'lobster-model-bridge is not active' }, 503);
+            }
+            const result = await state.resolveCatalogModels(payload);
             return jsonResponse({ ok: true, result });
           }
 
@@ -849,6 +860,11 @@ export function apply(ctx) {
             };
             if (typeof p.searchPolicy === 'string' && validSearchPolicies.has(p.searchPolicy)) {
               state.searchPolicy = p.searchPolicy;
+            }
+            if (typeof p.remoteBrowserInApp === 'boolean') {
+              state.nativeBrowserInApp = p.remoteBrowserInApp;
+              state.remoteBrowserInApp = state.nativeBrowserInApp || state.legacyBrowserMcpInApp === true;
+              state.reconcileToolDisclosure?.();
             }
             state.resetWebSearchCooldown?.();
             ctx.emit('web/providers-changed');

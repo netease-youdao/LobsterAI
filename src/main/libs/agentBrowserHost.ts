@@ -60,7 +60,7 @@ import {
 import type {
   BrowserToolRequest,
   BrowserToolResponse,
-} from './mcpBridgeServer';
+} from './hostBridgeTypes';
 
 export const BrowserMcpTool = {
   ListPages: 'list_pages',

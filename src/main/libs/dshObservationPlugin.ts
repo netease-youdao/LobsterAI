@@ -3,6 +3,7 @@ import * as path from 'path';
 import { pathToFileURL } from 'url';
 
 import { DSH_INSTANCE_HEADER, DSH_OBSERVER_READY_PREFIX } from '../../shared/dshEngine/analytics';
+import { LOBSTER_HOST_IPC_HOSTNAME, LOBSTER_HOST_IPC_LLM_BASE_URL } from '../../shared/dshEngine/hostConstants';
 
 /** No imports or runtime dependencies: the generated ESM runs inside DSH. */
 export function buildDshObservationPluginSource(): string {
@@ -10,16 +11,23 @@ export function buildDshObservationPluginSource(): string {
 export function apply(ctx, config) {
   try {
     const target = new URL(config.baseUrl);
-    if (target.protocol !== 'http:' || target.hostname !== '127.0.0.1'
-      || target.pathname !== '/v1' || target.search || target.hash
-      || target.username || target.password || !target.port
+    const isLoopback = target.hostname === '127.0.0.1' && target.pathname === '/v1' && Boolean(target.port);
+    const isHostIpc = target.hostname === ${JSON.stringify(LOBSTER_HOST_IPC_HOSTNAME)}
+      && (target.pathname === '/llm/v1' || target.pathname === '/v1')
+      && !target.port;
+    if (target.protocol !== 'http:' || (!isLoopback && !isHostIpc)
+      || target.search || target.hash
+      || target.username || target.password
       || !/^[a-f0-9-]{36}$/.test(config.instanceId)) return;
+    const normalizedTarget = target.href.replace(/\\/$/, '');
     ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
       // Only our contribution is guarded. Downstream exceptions keep their
       // original semantics, and next() must never be invoked twice.
       try {
         const actual = new URL(request.baseURL);
-        if (actual.href.replace(/\\/$/, '') === target.href) {
+        const normalizedActual = actual.href.replace(/\\/$/, '');
+        if (normalizedActual === normalizedTarget
+          || (isHostIpc && (normalizedActual === ${JSON.stringify(LOBSTER_HOST_IPC_LLM_BASE_URL)} || normalizedActual.startsWith(normalizedTarget + '/')))) {
           headers.set(${JSON.stringify(DSH_INSTANCE_HEADER)}, config.instanceId);
         }
       } catch { /* Observation must not fail inference. */ }

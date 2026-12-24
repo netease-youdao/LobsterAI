@@ -63,6 +63,7 @@ import { CloudModelChoice,followModelRows,selectedFollowModel } from '../model/C
 import { CloudReadFailure,cloudRead,turnRejected,withCloudReadAuthorization } from '../model/CloudRequest';
 import { visibleText,cloudCopyText,conversationPageMaxWidth } from '../model/Conversation';
 import { ReplyMarkdown } from './ReplyMarkdown';
+import { QuestionMarkdown } from './QuestionMarkdown';
 import { interfaceText } from '../model/InterfaceText';
 
 
@@ -841,15 +842,15 @@ export struct CloudDetailContent {
       }.width('100%')
       Scroll(this.questionScroller) {
         Column({space:12}) {
-          Text(this.question?.prompt || this.tr('待回答')).fontSize(15.5).lineHeight('22fp').fontWeight(600).fontColor($r('app.color.ink'))
+          QuestionMarkdown({source:this.question?.prompt || this.tr('待回答'),size:15.5,lineHeight:'22fp',weight:400})
           Column() {
           ForEach(this.question?.options || [],(option:CloudChoice,index:number) => {
             if (index>0) { Divider() }
             Row({space:14}) {
               ConversationChoiceMark({multiple:this.question?.inputPolicy?.multiple!==false,checked:this.choices.includes(option.id)})
               Column({space:3}) {
-                Text(option.label || option.id).fontSize(16).lineHeight('24fp').fontColor($r('app.color.ink')).width('100%')
-                if (option.description?.trim()) { Text(option.description).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.secondary')).width('100%') }
+                QuestionMarkdown({source:option.label || option.id,size:16,lineHeight:'24fp',weight:400})
+                if (option.description?.trim()) { QuestionMarkdown({source:option.description,size:12.5,lineHeight:'17fp',weight:400,color:$r('app.color.secondary')}) }
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             }.id('cloud-question-choice-'+index).width('100%').constraintSize({minHeight:44}).padding({top:11,bottom:11})
               .alignItems(option.description?.trim() ? VerticalAlign.Top : VerticalAlign.Center)

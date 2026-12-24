@@ -160,8 +160,14 @@ struct RemoteConversationListBridge: UIViewRepresentable {
                 preservesExpansionPosition = false
             }
             let finished = requestedHistory && !value.isLoadingHistory
+            // Initial conversation history loading can finish after SwiftUI has already laid out
+            // the cached rows. That transition does not change the snapshot token
+            // or bottom-layout request, so it must explicitly trigger the first
+            // bottom correction instead of leaving the list at its provisional
+            // top offset.
+            let loadingFinished = configuration?.isLoadingHistory == true && !value.isLoadingHistory
             let followBottom = configuration == nil || resumeAfterExpansion ||
-                configuration?.bottomLayoutRequest != value.bottomLayoutRequest
+                configuration?.bottomLayoutRequest != value.bottomLayoutRequest || loadingFinished
             let returnToBottom = configuration != nil &&
                 configuration?.scrollToBottomRequest != value.scrollToBottomRequest
             // iOS 14+ uses the stable SwiftUI entry anchor. Keep the legacy List

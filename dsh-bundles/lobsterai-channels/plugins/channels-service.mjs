@@ -5,6 +5,8 @@
  * Fetch route `POST /api/lobsterai/channels` via `ctx.connection.fetch.register`.
  */
 
+import http from 'node:http';
+
 import { ChannelManager, RETAINED_IM_PLATFORMS } from './channel-registry.mjs';
 import { WeixinChannelDriver } from './drivers/weixin.mjs';
 
@@ -12,6 +14,7 @@ export const name = 'lobster-channels-service';
 export const inject = ['connection'];
 
 const CHANNELS_ROUTE_PATH = '/api/lobsterai/channels';
+const HOST_IPC_HOSTNAME = 'lobsterai.ipc';
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -20,9 +23,56 @@ function jsonResponse(body, status = 200) {
   });
 }
 
+function postJsonOverIpcSocket(socketPath, pathname, payload, secret, signal) {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('Aborted'));
+      return;
+    }
+    const req = http.request({
+      socketPath,
+      method: 'POST',
+      path: pathname,
+      headers: {
+        host: HOST_IPC_HOSTNAME,
+        'content-type': 'application/json',
+        'content-length': String(body.byteLength),
+        ...(secret ? { authorization: `Bearer ${secret}` } : {}),
+      },
+      signal,
+    }, (res) => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => {
+        if ((res.statusCode ?? 500) < 200 || (res.statusCode ?? 500) >= 300) {
+          resolve(null);
+          return;
+        }
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        } catch {
+          resolve({ ok: true });
+        }
+      });
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
 async function notifyElectronBridge(payload, signal) {
+  const hostIpcSocket = (process.env.LOBSTERAI_HOST_IPC_SOCKET || '').trim();
+  const bridgeSecret = process.env.LOBSTERAI_HOST_IPC_SECRET || process.env.LOBSTERAI_DSH_BRIDGE_SECRET || '';
+  if (hostIpcSocket) {
+    try {
+      return await postJsonOverIpcSocket(hostIpcSocket, '/dsh-bridge/channel-event', payload, bridgeSecret, signal);
+    } catch {
+      return null;
+    }
+  }
   const bridgeUrl = (process.env.LOBSTERAI_DSH_BRIDGE_URL || '').replace(/\/+$/, '');
-  const bridgeSecret = process.env.LOBSTERAI_DSH_BRIDGE_SECRET || '';
   if (!bridgeUrl) return null;
   try {
     const res = await fetch(`${bridgeUrl}/dsh-bridge/channel-event`, {

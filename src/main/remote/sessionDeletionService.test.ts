@@ -308,3 +308,34 @@ test('uses stopDesktopSession for local ActiveDshBinding runs, keeps cancelSessi
   expect(fBatch.exists('first')).toBe(true);
   expect(fBatch.exists('second')).toBe(true);
 });
+
+test('allows local deletion of same-owner restored_readonly history without remote tombstones while rejecting foreign, quarantined, and remote deletion', async () => {
+  const f = fixture(['readonly', 'live', 'foreign-readonly', 'quarantined']);
+  f.db.prepare("UPDATE cowork_session_ownership SET ownership_status='restored_readonly' WHERE session_id='readonly'").run();
+  f.db.prepare("UPDATE cowork_session_ownership SET ownership_status='restored_readonly', owner_user_id='other' WHERE session_id='foreign-readonly'").run();
+  f.db.prepare("UPDATE cowork_session_ownership SET ownership_status='quarantined' WHERE session_id='quarantined'").run();
+  f.db.prepare("DELETE FROM remote_sync WHERE local_id IN ('readonly', 'foreign-readonly')").run();
+  f.remote.remove('run:readonly');
+  f.remote.remove('deletionGuard:readonly');
+
+  // Remote mobile deletion must still reject local restored_readonly history.
+  expect(() => f.service.deleteRemote('readonly', owner, vi.fn())).toThrow();
+  expect(f.exists('readonly')).toBe(true);
+
+  // Foreign restored_readonly and quarantined sessions remain undeletable.
+  await expect(f.service.deleteLocal('foreign-readonly')).rejects.toThrow();
+  await expect(f.service.deleteLocal('quarantined')).rejects.toThrow();
+  expect(f.exists('foreign-readonly')).toBe(true);
+  expect(f.exists('quarantined')).toBe(true);
+
+  // Local batch deletion handles mixed restored_readonly + live sessions without creating orphan guards or tombstones for read-only rows.
+  f.remote.updateRun('live', RemoteRunStatus.Succeeded);
+  await f.service.deleteLocalBatch(['readonly', 'live']);
+  expect(f.exists('readonly')).toBe(false);
+  expect(f.exists('live')).toBe(false);
+  expect(f.remote.get('deletionGuard:readonly')).toBeNull();
+  expect(f.remote.get('localGcDeleted:readonly')).toBeNull();
+  expect(f.remote.get('localGcDeleted:live')).not.toBeNull();
+  expect(f.cleanup).toHaveBeenCalledWith('readonly');
+  expect(f.cleanup).toHaveBeenCalledWith('live');
+});

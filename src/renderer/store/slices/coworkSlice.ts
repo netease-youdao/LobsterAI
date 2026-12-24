@@ -534,6 +534,7 @@ const applyPendingMediaStatusUpdates = (
 
 const toSessionSummary = (session: CoworkSession): CoworkSessionSummary => ({
   id: session.id,
+  readOnlyHistory: session.readOnlyHistory,
   title: session.title,
   scheduledTaskId: session.scheduledTaskId,
   status: session.status,
@@ -1536,16 +1537,22 @@ const coworkSlice = createSlice({
     updateCurrentSessionRecoveryTokens(state, action: PayloadAction<{
       sessionId: string;
       readOnlyHistory?: boolean;
+      readOnlyRestoreToken?: string;
       legacyContinuationToken?: string;
       historyRecoveryToken?: string;
     }>) {
-      const { sessionId, legacyContinuationToken, historyRecoveryToken } = action.payload;
+      const { sessionId, readOnlyRestoreToken, legacyContinuationToken, historyRecoveryToken } = action.payload;
       if (state.currentSession?.id !== sessionId) return;
       const hadTokens = Boolean(
         state.currentSession.legacyContinuationToken || state.currentSession.historyRecoveryToken,
       );
       const hasTokens = Boolean(legacyContinuationToken || historyRecoveryToken);
-      if (action.payload.readOnlyHistory !== undefined) state.currentSession.readOnlyHistory = action.payload.readOnlyHistory;
+      if (action.payload.readOnlyHistory !== undefined) {
+        state.currentSession.readOnlyHistory = action.payload.readOnlyHistory;
+        const summary = state.sessions.find(item => item.id === sessionId);
+        if (summary) summary.readOnlyHistory = action.payload.readOnlyHistory;
+      }
+      if ('readOnlyRestoreToken' in action.payload) state.currentSession.readOnlyRestoreToken = readOnlyRestoreToken;
       state.currentSession.legacyContinuationToken = legacyContinuationToken;
       state.currentSession.historyRecoveryToken = historyRecoveryToken;
       // When previously-present recovery tokens clear, drop transient client-only

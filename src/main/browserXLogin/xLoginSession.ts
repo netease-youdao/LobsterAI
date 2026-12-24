@@ -16,7 +16,7 @@ import {
 } from '../../shared/browserWebAccess/xLogin';
 import { BrowserMcpTool } from '../libs/agentBrowserHost';
 import { ExternalBrowserHost } from '../libs/externalBrowserHost';
-import type { BrowserToolRequest, BrowserToolResponse } from '../libs/mcpBridgeServer';
+import type { BrowserToolRequest, BrowserToolResponse } from '../libs/hostBridgeTypes';
 import {
   canOfferXLogin,
   ChromeExecutable,

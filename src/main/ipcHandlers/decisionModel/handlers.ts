@@ -19,7 +19,7 @@ import {
 } from '../../libs/decisionModelConfig';
 import { discoverDecisionModels } from '../../libs/decisionModelDiscovery';
 import { handleDecisionToolRequest } from '../../libs/decisionModelTool';
-import type { DecisionToolHandler } from '../../libs/mcpBridgeServer';
+import type { DecisionToolHandler } from '../../libs/hostBridgeTypes';
 
 export interface DecisionModelStoreLike {
   get<T>(key: string): T | undefined;
@@ -28,7 +28,7 @@ export interface DecisionModelStoreLike {
 
 export interface DecisionModelHandlerDeps {
   getStore: () => DecisionModelStoreLike;
-  setDecisionToolHandler: (handler: DecisionToolHandler) => void;
+  setDecisionToolHandler?: (handler: DecisionToolHandler) => void;
   syncOpenClawConfig: (options: { reason: string; restartGatewayIfRunning?: boolean }) => Promise<unknown>;
 }
 
@@ -45,7 +45,7 @@ export function isDecisionModelFeatureActive(store: DecisionModelStoreLike): boo
 const sessionFetch: DecisionFetch = (url, init) => session.defaultSession.fetch(url, init);
 
 export function registerDecisionModelHandlers(deps: DecisionModelHandlerDeps): void {
-  deps.setDecisionToolHandler((request, signal) => handleDecisionToolRequest(request, {
+  deps.setDecisionToolHandler?.((request, signal) => handleDecisionToolRequest(request, {
     getConfig: () => readDecisionModelConfig(deps.getStore()),
     fetch: sessionFetch,
   }, signal));

@@ -1433,6 +1433,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const readOnlyHistory = currentSession?.readOnlyHistory === true;
   useRemoteSessionRead(readOnlyHistory ? null : currentSession);
   const sessionId = currentSession?.id;
+  useEffect(() => {
+    if (readOnlyHistory && sessionId) return coworkService.watchReadOnlyRecovery(sessionId);
+  }, [readOnlyHistory, sessionId]);
   const pendingPermissions = useSelector(selectPendingPermissions);
   const enterpriseAccountContext = useSelector(selectEnterpriseAccountContext);
   const isStreaming = useSelector(selectIsStreaming);
@@ -2228,6 +2231,20 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       setIsRunningSessionRecovery(false);
     }
   }, [currentSession?.id, currentSession?.historyRecoveryToken]);
+
+  const handleRestoreReadOnlySession = useCallback(async () => {
+    const sessionId = currentSession?.id;
+    const token = currentSession?.readOnlyRestoreToken;
+    if (!sessionId || !token || runningSessionRecoveryRef.current) return;
+    runningSessionRecoveryRef.current = true;
+    setIsRunningSessionRecovery(true);
+    try {
+      await coworkService.restoreReadOnlySession(sessionId, token);
+    } finally {
+      runningSessionRecoveryRef.current = false;
+      setIsRunningSessionRecovery(false);
+    }
+  }, [currentSession?.id, currentSession?.readOnlyRestoreToken]);
 
   const handleAdjustPlan = useCallback((messageId: string) => {
     if (!currentSession?.id || !latestProposedPlan || latestProposedPlan.messageId !== messageId) return;
@@ -8284,12 +8301,24 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           )}
           {readOnlyHistory ? (
             <div role="status" className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-sm text-secondary">
-              <span>{i18nService.t('coworkReadOnlyHistory')}</span>
-              {onNewChat && (
-                <button type="button" onClick={onNewChat} className="shrink-0 font-medium text-primary hover:underline">
-                  {i18nService.t('newChat')}
-                </button>
-              )}
+              <span>{i18nService.t(currentSession?.readOnlyRestoreToken ? 'coworkReadOnlyHistoryRestorable' : 'coworkReadOnlyHistory')}</span>
+              <div className="flex shrink-0 items-center gap-3">
+                {currentSession?.readOnlyRestoreToken && (
+                  <button
+                    type="button"
+                    disabled={isRunningSessionRecovery}
+                    onClick={() => { void handleRestoreReadOnlySession(); }}
+                    className="shrink-0 font-medium text-primary hover:underline disabled:opacity-50"
+                  >
+                    {i18nService.t(isRunningSessionRecovery ? 'coworkRestoringReadOnlySession' : 'coworkRestoreReadOnlySession')}
+                  </button>
+                )}
+                {onNewChat && (
+                  <button type="button" onClick={onNewChat} className="shrink-0 font-medium text-primary hover:underline">
+                    {i18nService.t('newChat')}
+                  </button>
+                )}
+              </div>
             </div>
           ) : <CoworkPromptInput
             ref={promptInputRef}

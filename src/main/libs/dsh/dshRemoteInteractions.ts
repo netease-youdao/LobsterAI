@@ -7,7 +7,7 @@ import { analyzeCommandDanger,CommandDangerReason } from '../../../common/comman
 import type { ApprovalDecisionOptions, ApprovalReconcileOptions, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../../shared/remote/constants';
-import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus, type RemoteQuestionItem } from '../../../shared/remote/questions';
+import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus, type RemoteQuestionItem, RemoteQuestionStatus } from '../../../shared/remote/questions';
 import { t } from '../../i18n';
 import { sameOwner } from '../../remote/canonical';
 import { type QuestionRegistration, RemoteQuestionService } from '../../remote/remoteQuestionService';
@@ -19,6 +19,7 @@ import { describeExecApproval } from '../agentEngine/openclawApprovalAdapters';
 import type { CoworkRuntimeEvents, PermissionRequest, PermissionResult } from '../agentEngine/types';
 import type { DshApprovalCallContext } from './dshHostManager';
 import type { DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
+import { isDshTransportError } from './dshTurnRecovery';
 import { type DshTypertClient, type DshWaterfallEvent, type DshWaterfallOutcome,DshWaterfallReceipt } from './dshTypertClient';
 
 type NativeReceipt = { owner: RemoteOwner; submissionId: string; eventId: string; sessionId: string; outcomeHash: string };
@@ -524,8 +525,12 @@ export class DshRemoteInteractions {
       }
       const { items, rawIdByWireId } = normalized;
       wireIdByRawId = normalized.wireIdByRawId;
+      // The deadline is part of the operation digest. Replay must preserve the
+      // original deadline and still match the owner, turn, call and questions.
+      const previous = this.questions.getState(request.requestId);
+      const expiresAt = previous ? Date.parse(previous.expiresAt) : now + REMOTE_INTERACTION_TTL_MS;
       const state = this.questions.register({
-        kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt: now + REMOTE_INTERACTION_TTL_MS, remoteOnlyExpiry: true, questions: items,
+        kind: 'native', operation, requestId: request.requestId, sessionId, createdAt: now, expiresAt, remoteOnlyExpiry: true, questions: items,
         resolve: async (response, submissionId) => {
           const answers = items.map(q => {
             const values = response.answers[q.questionId] ?? [];
@@ -542,7 +547,8 @@ export class DshRemoteInteractions {
           return { kind: result === DshWaterfallReceipt.Stale ? 'known_not_applied' : 'unknown' };
         },
       });
-      if (!state || state.requiresLocalAction && !state.remoteAllowed && state.resolution.phase === 'idle') return false;
+      if (!state || state.status !== RemoteQuestionStatus.Pending) return false;
+      if (state.requiresLocalAction && !state.remoteAllowed && state.resolution.phase === 'idle' && expiresAt > now) return false;
     }
     this.live.set(request.requestId, {
       ...item,
@@ -642,7 +648,8 @@ export class DshRemoteInteractions {
     if (!item) return;
     this.live.delete(id);
     try {
-      if (item.question) this.questions.cancelRequest(id);
+      if (item.question && isDshTransportError(item.event.signal.reason)) this.questions.suspend(id);
+      else if (item.question) this.questions.cancelRequest(id);
       else this.approvals.cancelRequest(id);
     } catch {
       // The original dispatcher has been detached even if its durable projection is unavailable.

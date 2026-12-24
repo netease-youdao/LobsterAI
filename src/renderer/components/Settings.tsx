@@ -22,16 +22,21 @@ import {
 import { OpenClawEnginePhase } from '../../shared/openclawEngine/constants';
 import {
   applyModelRuntimeProfileDefaults,
-  buildModelCapabilityOverrides,
+  buildThinkingLevelMapFromLevels,
+  GEMINI_MODEL_THINKING_LEVELS,
+  getSupportedThinkingLevelsFromMap,
   migrateKimiK3LegacyCustomParams,
   ModelRuntimeProfile,
   ModelRuntimeProfileSource,
+  ModelThinkingLevel,
+  type ModelThinkingLevelMap,
   OpenClawApi,
   ProviderAuthType,
   ProviderName,
   ProviderRegistry,
   resolveCodingPlanBaseUrl,
   resolveModelRuntimeProfile,
+  sanitizeModelThinkingLevelMap,
 } from '../../shared/providers';
 import { isUrlOnDomain } from '../../shared/url/hostname';
 import { defaultConfig, FontPreferences, getVisibleProviders, isCustomProvider, normalizeFontPreference, resolveArtifactAutoPreviewEnabled, ShortcutAction, type ShortcutConfig } from '../config';
@@ -129,6 +134,7 @@ import {
   type ProvidersConfig,
   type ProviderType,
   resolveBaseUrl,
+  resolveModelEditorCapabilityOverrides,
   shouldAutoSwitchProviderBaseUrl,
   shouldUseOpenAIResponsesForProvider,
 } from './settings/modelProviderUtils';
@@ -1354,10 +1360,12 @@ const Settings: React.FC<SettingsProps> = ({
   const [newModelId, setNewModelId] = useState('');
   const [newModelSupportsImage, setNewModelSupportsImage] = useState(false);
   const [newModelSupportsThinking, setNewModelSupportsThinking] = useState(false);
+  const [newModelThinkingLevelMap, setNewModelThinkingLevelMap] = useState<ModelThinkingLevelMap | undefined>(undefined);
   const [newModelContextWindow, setNewModelContextWindow] = useState<string>('');
   const [newModelMaxTokens, setNewModelMaxTokens] = useState<string>('');
   const [newModelCustomParams, setNewModelCustomParams] = useState<string>('');
   const [modelFormError, setModelFormError] = useState<string | null>(null);
+  const modelCapabilityTouchedRef = useRef({ image: false, thinking: false });
 
   // About tab
   const [appVersion, setAppVersion] = useState('');
@@ -3468,10 +3476,12 @@ const Settings: React.FC<SettingsProps> = ({
     setNewModelId(prefill);
     setNewModelSupportsImage(false);
     setNewModelSupportsThinking(false);
+    setNewModelThinkingLevelMap(undefined);
     setNewModelContextWindow('');
     setNewModelMaxTokens('');
     setNewModelCustomParams('');
     setModelFormError(null);
+    modelCapabilityTouchedRef.current = { image: false, thinking: false };
   };
 
   const handleEditModel = (
@@ -3484,6 +3494,7 @@ const Settings: React.FC<SettingsProps> = ({
     maxTokens?: number,
   ) => {
     const providerConfig = providers[activeProvider];
+    const existingModel = providerConfig?.models?.find(model => model.id === modelId);
     const effectiveApiFormat = getEffectiveApiFormat(
       activeProvider,
       providerConfig?.apiFormat,
@@ -3496,7 +3507,9 @@ const Settings: React.FC<SettingsProps> = ({
       modelId,
       api: effectiveApiFormat === 'openai'
         ? OpenClawApi.OpenAICompletions
-        : OpenClawApi.AnthropicMessages,
+        : effectiveApiFormat === 'gemini'
+          ? OpenClawApi.GoogleGenerativeAI
+          : OpenClawApi.AnthropicMessages,
     });
     const kimiK3Migration = runtimeProfile === ModelRuntimeProfile.MoonshotKimiK3
       ? migrateKimiK3LegacyCustomParams(customParams, maxTokens)
@@ -3511,6 +3524,7 @@ const Settings: React.FC<SettingsProps> = ({
     setNewModelId(modelId);
     setNewModelSupportsImage(!!supportsImage);
     setNewModelSupportsThinking(!!supportsThinking);
+    setNewModelThinkingLevelMap(existingModel?.thinkingLevelMap);
     setNewModelContextWindow(contextWindow !== undefined ? String(contextWindow) : '');
     setNewModelMaxTokens(effectiveMaxTokens !== undefined ? String(effectiveMaxTokens) : '');
     setNewModelCustomParams(
@@ -3519,6 +3533,7 @@ const Settings: React.FC<SettingsProps> = ({
         : '',
     );
     setModelFormError(null);
+    modelCapabilityTouchedRef.current = { image: false, thinking: false };
   };
 
   const handleDeleteModel = (modelId: string) => {
@@ -3593,7 +3608,9 @@ const Settings: React.FC<SettingsProps> = ({
       modelId,
       api: effectiveApiFormat === 'openai'
         ? OpenClawApi.OpenAICompletions
-        : OpenClawApi.AnthropicMessages,
+        : effectiveApiFormat === 'gemini'
+          ? OpenClawApi.GoogleGenerativeAI
+          : OpenClawApi.AnthropicMessages,
     });
 
     const parsedContextWindow = parseContextWindowInput(newModelContextWindow);
@@ -3627,15 +3644,18 @@ const Settings: React.FC<SettingsProps> = ({
     const effectiveMaxTokens = parsedMaxTokens ?? kimiK3Migration?.migratedMaxTokens;
 
     const editingModel = currentModels.find(model => model.id === editingModelId);
-    const capabilityOverrides = buildModelCapabilityOverrides(
-      activeProvider,
+    const capabilityOverrides = resolveModelEditorCapabilityOverrides({
+      provider: activeProvider,
       modelId,
-      {
+      selected: {
         supportsImage: newModelSupportsImage,
         supportsThinking: newModelSupportsThinking,
       },
+      touched: modelCapabilityTouchedRef.current,
+      isEditing: isEditingModel,
+      existingOverrides: editingModel?.capabilityOverrides,
       runtimeProfile,
-    );
+    });
     const resolvedProfileMetadata = applyModelRuntimeProfileDefaults({
       supportsImage: ProviderRegistry.resolveModelSupportsImage(
         activeProvider,
@@ -3668,11 +3688,28 @@ const Settings: React.FC<SettingsProps> = ({
       supportsImage: capabilityOverrides?.image,
       supportsThinking: capabilityOverrides?.thinking,
     });
+    const sanitizedThinkingLevelMap = resolvedProfileMetadata.supportsThinking
+      ? sanitizeModelThinkingLevelMap(newModelThinkingLevelMap)
+      : undefined;
+    const protocolFilteredLevels = sanitizedThinkingLevelMap
+      ? getSupportedThinkingLevelsFromMap(sanitizedThinkingLevelMap).filter(
+          (level) => effectiveApiFormat !== 'gemini' || GEMINI_MODEL_THINKING_LEVELS.includes(level),
+        )
+      : [];
+    const hasNonOffThinkingLevel = protocolFilteredLevels.some(
+      (level) => level !== ModelThinkingLevel.Off,
+    );
+    const resolvedThinkingLevelMap = sanitizedThinkingLevelMap && hasNonOffThinkingLevel
+      ? (effectiveApiFormat === 'gemini'
+          ? buildThinkingLevelMapFromLevels(protocolFilteredLevels, sanitizedThinkingLevelMap)
+          : sanitizedThinkingLevelMap)
+      : undefined;
     const nextModel = {
       id: modelId,
       name: modelName,
       supportsImage: resolvedProfileMetadata.supportsImage ?? false,
       ...(resolvedProfileMetadata.supportsThinking ? { supportsThinking: true } : {}),
+      ...(resolvedThinkingLevelMap ? { thinkingLevelMap: resolvedThinkingLevelMap } : {}),
       ...(resolvedProfileMetadata.contextWindow !== undefined
         ? { contextWindow: resolvedProfileMetadata.contextWindow }
         : {}),
@@ -3710,10 +3747,12 @@ const Settings: React.FC<SettingsProps> = ({
     setNewModelId('');
     setNewModelSupportsImage(false);
     setNewModelSupportsThinking(false);
+    setNewModelThinkingLevelMap(undefined);
     setNewModelContextWindow('');
     setNewModelMaxTokens('');
     setNewModelCustomParams('');
     setModelFormError(null);
+    modelCapabilityTouchedRef.current = { image: false, thinking: false };
   };
 
   const handleCancelModelEdit = () => {
@@ -3724,10 +3763,12 @@ const Settings: React.FC<SettingsProps> = ({
     setNewModelId('');
     setNewModelSupportsImage(false);
     setNewModelSupportsThinking(false);
+    setNewModelThinkingLevelMap(undefined);
     setNewModelContextWindow('');
     setNewModelMaxTokens('');
     setNewModelCustomParams('');
     setModelFormError(null);
+    modelCapabilityTouchedRef.current = { image: false, thinking: false };
   };
 
   const handleModelDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -5473,6 +5514,11 @@ const Settings: React.FC<SettingsProps> = ({
             setNewModelMaxTokens={setNewModelMaxTokens}
             newModelCustomParams={newModelCustomParams}
             setNewModelCustomParams={setNewModelCustomParams}
+            newModelThinkingLevelMap={newModelThinkingLevelMap}
+            setNewModelThinkingLevelMap={setNewModelThinkingLevelMap}
+            onTouchCapability={(capability) => {
+              modelCapabilityTouchedRef.current[capability] = true;
+            }}
             activeProviderConfig={providers[activeProvider]}
             modelFormError={modelFormError}
             setModelFormError={setModelFormError}

@@ -52,6 +52,7 @@ import {
   OpenClawLoopbackRepairOutcome,
 } from '../../shared/openclawEngine/constants';
 import type { ModelThinkingLevel } from '../../shared/providers/modelThinking';
+import type { RemoteSettingsState } from '../../shared/remote/constants';
 import { CoworkUiEvent } from '../components/cowork/constants';
 import {
   getSessionRestoreWindow,
@@ -1056,6 +1057,10 @@ class CoworkService {
     // Describes one refused request while the gateway keeps running; broadcasting
     // it as "starting" would pin the global startup overlay until a later event.
     if (isConfigApplyPendingStatus(status)) return;
+    if (status.phase === OpenClawEnginePhase.Error &&
+      (this.openClawStatus?.phase !== status.phase || this.openClawStatus.errorCode !== status.errorCode)) {
+      this.logDiagnostic('warn', `[Engine] startup failed code=${status.errorCode ?? 'unknown'}`);
+    }
     const wasRunning = this.openClawStatus?.phase === OpenClawEnginePhase.Running;
     this.openClawStatus = status;
     this.openClawStatusListeners.forEach((listener) => {
@@ -2202,6 +2207,27 @@ class CoworkService {
     return result;
   }
 
+  // The reset notification precedes device registration. A session bound to a
+  // known data space only becomes eligible once the bridge verifies that space.
+  watchReadOnlyRecovery(sessionId: string): () => void {
+    const remote = window.electron.remote;
+    let active = true;
+    let registration: string | undefined;
+    const update = (state: RemoteSettingsState) => {
+      if (!active || !state.recoveryNewTasksOnly || state.accountTransitionPending) return;
+      const next = JSON.stringify([state.accountEpoch, state.deviceId, state.connected]);
+      if (next === registration) return;
+      const refresh = registration !== undefined || !!state.deviceId;
+      registration = next;
+      if (refresh) void this.refreshSessionRecoveryTokens(sessionId);
+    };
+    const unsubscribe = remote.onChanged(update);
+    void remote.state(false).then(state => {
+      if (registration === undefined) update(state);
+    }).catch(() => { /* A later registration notification can still refresh the session. */ });
+    return () => { active = false; unsubscribe(); };
+  }
+
   async refreshSessionRecoveryTokens(sessionId: string, awaitRecovery = false): Promise<void> {
     const cowork = window.electron?.cowork;
     if (!cowork?.getSession) return;
@@ -2213,6 +2239,7 @@ class CoworkService {
       store.dispatch(updateCurrentSessionRecoveryTokens({
         sessionId,
         readOnlyHistory: result.session.readOnlyHistory,
+        readOnlyRestoreToken: result.session.readOnlyRestoreToken,
         legacyContinuationToken: result.session.legacyContinuationToken,
         historyRecoveryToken: result.session.historyRecoveryToken,
       }));
@@ -2248,6 +2275,31 @@ class CoworkService {
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: error instanceof Error ? error.message : i18nService.t('coworkForkFailed'),
       }));
+    }
+  }
+
+  async restoreReadOnlySession(id: string, token: string): Promise<boolean> {
+    try {
+      const result = await accountBoundRequest(() => window.electron.cowork.restoreReadOnlySession(id, token));
+      if (!result.success) throw new Error(result.error || i18nService.t('coworkRestoreReadOnlySessionFailed'));
+      if (store.getState().cowork.currentSession?.id === id) {
+        await this.loadSession(id, { historyReplaced: true, isCurrent: () => store.getState().cowork.currentSession?.id === id });
+      }
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: i18nService.t('coworkRestoreReadOnlySessionSuccess'),
+      }));
+      return true;
+    } catch (error) {
+      if (store.getState().cowork.currentSession?.id === id) {
+        void this.refreshSessionRecoveryTokens(id);
+      }
+      window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, {
+        detail: {
+          message: error instanceof Error ? error.message : i18nService.t('coworkRestoreReadOnlySessionFailed'),
+          tone: ToastTone.Error,
+        },
+      }));
+      return false;
     }
   }
 
@@ -3346,9 +3398,20 @@ class CoworkService {
   async restartOpenClawGateway(): Promise<OpenClawEngineStatus | null> {
     const engineApi = window.electron?.openclaw?.engine;
     if (!engineApi?.restartGateway) {
+      this.logDiagnostic('warn', '[Engine] Restart IPC unavailable');
       return null;
     }
-    const result = await engineApi.restartGateway();
+    const started = performance.now();
+    this.logDiagnostic('info', `[Engine] Restart requested phase=${this.openClawStatus?.phase ?? 'unknown'}`);
+    let result;
+    try {
+      result = await engineApi.restartGateway();
+    } catch (error) {
+      this.logDiagnostic('warn', `[Engine] Restart IPC failed elapsedMs=${Math.round(performance.now() - started)}`);
+      throw error;
+    }
+    this.logDiagnostic(result?.success ? 'info' : 'warn',
+      `[Engine] Restart completed success=${result?.success === true} phase=${result?.status?.phase ?? 'unknown'} elapsedMs=${Math.round(performance.now() - started)}`);
     if (result?.status) {
       this.notifyOpenClawStatus(result.status);
       return result.status;
@@ -3374,6 +3437,7 @@ class CoworkService {
 
     const engineApi = window.electron?.openclaw?.engine;
     if (!engineApi?.repairGatewayState) {
+      this.logDiagnostic('warn', '[Engine] Quick Repair IPC unavailable');
       return {
         success: false,
         error: i18nService.t('openClawRepairApiUnavailable'),
@@ -3382,7 +3446,18 @@ class CoworkService {
     // Own the loading state here so it survives Settings closing and also
     // covers Quick Repair. Gateway phase changes are not repair completion.
     const repairPromise = Promise.resolve().then(async () => {
-      const result = await engineApi.repairGatewayState();
+      const started = performance.now();
+      this.logDiagnostic('info', `[Engine] Quick Repair requested phase=${this.openClawStatus?.phase ?? 'unknown'} code=${this.openClawStatus?.errorCode ?? 'none'}`);
+      let result;
+      try {
+        result = await engineApi.repairGatewayState();
+      } catch (error) {
+        this.logDiagnostic('warn', `[Engine] Quick Repair IPC failed elapsedMs=${Math.round(performance.now() - started)}`);
+        throw error;
+      }
+      this.logDiagnostic(result?.success ? 'info' : 'warn',
+        `[Engine] Quick Repair completed success=${result?.success === true} phase=${result?.status?.phase ?? 'unknown'}`
+        + ` code=${result?.errorCode ?? result?.status?.errorCode ?? 'none'} elapsedMs=${Math.round(performance.now() - started)}`);
       const historyWarning = result && resolveOpenClawRepairHistoryWarning(result);
       if (historyWarning) {
         window.dispatchEvent(new CustomEvent('app:showToast', {

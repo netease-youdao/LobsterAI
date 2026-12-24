@@ -84,6 +84,36 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '27-session-list-identity.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js',
+    expect: 'SessionPathMismatchError',
+    occurrences: 3,
+  },
+  ...[
+    ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, 8);', 1],
+    ['dsh-otel/lib/index.js', 'requireReporter("./lobsterai-reporters.mjs")', 2],
+    ['dsh-otel/lib/lobsterai-reporters.mjs', 'export { EventLogReporter, SessionLogReporter };', 1],
+    ['dsh-plugin-manager/lib/index.js', '(await import("execa")).execa(', 7],
+  ].map(([file, expect, occurrences]) => ({
+    patch: '26-win32-cold-start.cjs',
+    platform: 'win32',
+    file: 'node_modules/@deepseek-ai/' + file,
+    expect,
+    occurrences,
+  })),
+  {
+    patch: '25-openai-stream-error.cjs',
+    file: 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js',
+    expect: 'onLobsterStreamError: options?.onLobsterStreamError,',
+    occurrences: 1,
+  },
+  {
+    patch: '25-openai-stream-error.cjs',
+    file: 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js',
+    expect: 'options?.onLobsterStreamError?.(error.error.code, error.error.type);',
+    occurrences: 1,
+  },
+  {
     patch: '24-win32-startup-feedback.cjs',
     file: 'node_modules/@deepseek-ai/dsh-subprocess-local/lib/runner.js',
     expect: 'if (post(currentThread(), marker, 0, 0)) get(msg, null, marker, marker);',
@@ -103,6 +133,7 @@ const PATCH_SENTINELS = [
   },
   ...[
     'await this.repairSessionMembership(duplicates)',
+    'deferredMembership: new Set()',
     'await this.host.detachPreviousWorkspace(sessionId, this.id)',
     'await confirmedWorkspaceDeletions(this)',
     'forgetDeletedSession(id) {',
@@ -112,6 +143,12 @@ const PATCH_SENTINELS = [
     expect,
     occurrences: 1,
   })),
+  {
+    patch: '22-workspace-membership.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-workspace-controller/lib/index.js',
+    expect: '!host.deferredMembership.has(id) || host.candidateMatches(id, change.value.path)',
+    occurrences: 1,
+  },
   {
     patch: '22-workspace-membership.cjs',
     file: 'node_modules/@deepseek-ai/dsh-workspace/lib/workspace-deletions.mjs',
@@ -629,6 +666,7 @@ for (const patchFile of listPatchFiles()) {
   if (typeof transform.apply !== 'function') {
     fail(`Patch ${name} does not export an apply(runtimeRoot) function`);
   }
+  if (transform.platform && transform.platform !== target.platform) continue;
   try {
     const detail = transform.apply(outDir);
     log(`Applied ${name}: ${detail || transform.description || 'ok'}`);

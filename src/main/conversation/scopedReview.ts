@@ -6,6 +6,7 @@ import { ReviewScope, type ReviewScopeRequest,SCOPED_REVIEW_PREFIX } from '../..
 import { ReviewSourceReason, type ReviewSourceRequest, type ReviewSourceResponse,ReviewSourceStatus } from '../../shared/artifactPreview/reviewSource';
 import { artifactContentRevision, type ResolvedArtifactOutput } from '../../shared/artifactPreview/workspace';
 import { parseWorkspaceDiff } from '../../shared/artifactPreview/workspaceDiff';
+import { withReadOnlyGitKeychain } from '../libs/macGitKeychain';
 import { inspectNewFile } from './environmentSnapshot';
 import { matchesPatch, readGitFile, readWorktreeFile } from './reviewSource';
 const exec = promisify(execFile);
@@ -19,9 +20,9 @@ export class ScopedReviewStore {
   private captures = new Map<string, Capture>();
   private sourceCache = new Map<string, Extract<ReviewSourceResponse, { status: 'ready' }>>();
   constructor(private getCwd: (sessionId: string) => string | undefined) {}
-  private git(cwd: string, args: string[]) {
+  private async git(cwd: string, args: string[]) {
     return exec('git', ['--no-optional-locks', '-C', cwd, ...args], { timeout: 8000, maxBuffer: 2_100_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat' } }).then(value => value.stdout);
+      env: await withReadOnlyGitKeychain({ ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat' }) }).then(value => value.stdout);
   }
   private async resolveRef(cwd: string, ref: string): Promise<string> {
     if (!ref || ref.length > 256 || ref.startsWith('-') || /[\x00-\x20]/.test(ref)) throw new Error('Invalid review reference');
