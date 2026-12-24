@@ -1381,21 +1381,6 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
     }
 }
 
-struct ConversationArtifactActivityView: UIViewControllerRepresentable {
-    let url: URL
-    let done: () -> Void
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        controller.completionWithItemsHandler = { _, _, _, _ in
-            DispatchQueue.main.async(execute: done)
-        }
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
-}
-
 struct ConversationArtifactDocumentPicker: UIViewControllerRepresentable {
     let url: URL
     let onDone: (Bool) -> Void
@@ -1562,7 +1547,7 @@ private struct ConversationArtifactReader: View {
                 shareExportDirectory = nil
             }
         }) { prepared in
-            ConversationArtifactActivityView(url: prepared.url, done: { shareExport = nil })
+            FileShareSheet(item: prepared.url) { shareExport = nil }
                 .onAppear { AppAnalytics.record(.file, [.operation: "open_share_sheet", .resourceSource: "preview"]) }
         }
         .sheet(item: $filesExport, onDismiss: {

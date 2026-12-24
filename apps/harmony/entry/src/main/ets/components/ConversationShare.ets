@@ -18,6 +18,7 @@ import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
 import { webview } from '@kit.ArkWeb';
 import { systemShare } from '@kit.ShareKit';
+import { observeSharePanel } from '../model/SharePanel';
 import { ShareRow, ShareBlock } from '../model/ConversationShare';
 import { ArtifactLoader } from '../model/Artifacts';
 import { ToolBlock } from '../model/ToolCalls';
@@ -482,10 +483,9 @@ export struct ConversationShare {
       this.current(epoch);
       const data = new systemShare.SharedData({utd:'general.png',uri:fileUri.getUriFromPath(path),title:this.tr('对话分享')});
       const controller = new systemShare.ShareController(data);
-      try {
-        controller.on('dismiss',finish);
-        this.detachSheet = () => { try { controller.off('dismiss',finish); } catch (_) {} };
-      } catch (_) { /* Older system share panels only report show completion. */ }
+      this.detachSheet = observeSharePanel(controller, () => {
+        if (valid()) this.getUIContext().getPromptAction().showToast({message:this.tr('操作成功')});
+      }, finish);
       this.handedOff = true;
       opened = true;
       analytics.record('conversation_action',{operation:'open_share_sheet',page:'conversation_share',

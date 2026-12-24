@@ -1,6 +1,7 @@
 import SwiftUI
 import Combine
 import ImageIO
+import Toaster
 import UniformTypeIdentifiers
 
 enum ConversationShareSource {
@@ -322,7 +323,7 @@ struct ConversationShareView<Store: ObservableObject>: View {
         .foregroundColor(LobsterTheme.Colors.primaryText)
         .lobsterDuoLayoutScope()
         .sheet(isPresented: $sharing) {
-            if let url = job.output { ConversationShareActivity(url: url) }
+            if let url = job.output { FileShareSheet(item: url) }
         }
         .onAppear {
             guard rows.isEmpty, let current = source.rows(for: sessionID) else { return }
@@ -654,11 +655,22 @@ private struct SharePrimaryButtonStyle: ButtonStyle {
     }
 }
 
-private struct ConversationShareActivity: UIViewControllerRepresentable {
-    let url: URL
+struct FileShareSheet: UIViewControllerRepresentable {
+    let item: Any
+    var done: () -> Void = {}
+
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: [item], applicationActivities: nil)
+        controller.completionWithItemsHandler = { _, completed, _, error in
+            DispatchQueue.main.async {
+                done()
+                guard completed, error == nil else { return }
+                Toast(text: L10n.text("share.operationSuccess"), duration: 1.8).show()
+            }
+        }
+        return controller
     }
+
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 

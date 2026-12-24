@@ -9,6 +9,7 @@
 "common.retry" = "重试";
 "common.reload" = "重新加载";
 "common.back" = "返回";
+"share.operationSuccess" = "操作成功";
 
 "team.choose" = "选择空间";
 "team.enterprise_spaces" = "企业空间";
