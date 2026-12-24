@@ -209,6 +209,46 @@ export interface CloudMessage extends ConversationMessage { assets?:CloudShareFi
 interface Messages { items:CloudMessage[]; beforeCursor?:string; nextCursor?:string }
 interface ArtifactPage { items:CloudShareFile[]; nextCursor?:string; snapshotId?:string; snapshotSeq?:string }
 function artifactKey(f:CloudShareFile):string { return JSON.stringify([f.artifactId,f.version]); }
+
+function replacesCloudOutput(current:CloudShareFile, candidate:CloudShareFile):boolean {
+  if (decimal(candidate.firstSeq) && decimal(current.firstSeq)) {
+    const seq = BigInt(candidate.firstSeq!), prior = BigInt(current.firstSeq!);
+    if (seq !== prior) return seq > prior;
+  }
+  if (candidate.artifactId && candidate.artifactId === current.artifactId &&
+      decimal(candidate.version) && decimal(current.version)) {
+    const version = BigInt(candidate.version), prior = BigInt(current.version);
+    if (version !== prior) return version > prior;
+  }
+  // Loading older pages can append legacy files without sequence numbers.
+  if (decimal(candidate.firstSeq) !== decimal(current.firstSeq)) return decimal(candidate.firstSeq);
+  const created = Date.parse(candidate.createdAt || ''), previous = Date.parse(current.createdAt || '');
+  return Number.isFinite(created) && (!Number.isFinite(previous) || created > previous);
+}
+
+// A rewrite can have a new artifact ID. Resolve it before assigning files to messages or standalone rows.
+function timelineOutputs(files:CloudShareFile[], linked:Map<string,CloudTimelineItem>):CloudShareFile[] {
+  const outputs:CloudShareFile[] = [];
+  const positions = new Map<string,number>();
+  for (const file of files) {
+    const run = file.runId || linked.get(file.messageId || '')?.message?.runId;
+    const name = file.fileName;
+    if (!run || !name?.trim()) {
+      outputs.push(file);
+      continue;
+    }
+    const key = JSON.stringify([run,name]);
+    const index = positions.get(key);
+    if (index === undefined) {
+      positions.set(key,outputs.length);
+      outputs.push(file);
+    } else if (replacesCloudOutput(outputs[index],file)) {
+      outputs[index] = file;
+    }
+  }
+  return outputs;
+}
+
 interface Snapshot { artifacts?:ArtifactPage; task:Task; snapshotId:string; snapshotSeq:string; messages:Messages; tools?:CloudToolPage; questions?:QuestionPage; run?:Run }
 export interface CloudContentRef { url:string; sizeBytes:string|number; sha256:string; format?:string }
 export interface ToolRef extends CloudContentRef { version:string; format:string }
@@ -378,7 +418,7 @@ export class CloudTaskDetail {
     this.questions.forEach(q => rows.push({key:'question/'+q.questionId,seq:q.firstSeq,question:q}));
     const linked = new Map<string,CloudTimelineItem>();
     rows.forEach(row => { if (row.message?.role==='assistant') linked.set(row.message.messageId,row); });
-    for (const file of this.artifacts) {
+    for (const file of timelineOutputs(this.artifacts,linked)) {
       const row = linked.get(file.messageId || '');
       if (row) {
         if (!row.files) row.files = [];
