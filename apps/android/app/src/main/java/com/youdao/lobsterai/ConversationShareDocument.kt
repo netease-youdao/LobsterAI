@@ -27,7 +27,7 @@ internal object ConversationShareDocument {
                     "${prefix}TOKEN${formulas.size}END".also { formulas += latex to display }
                 }
             }
-            val node = parser.parse(protected)
+            val node = RemoteMarkdownQuotedStrong.parse(protected, parser::parse)
             node.accept(object : org.commonmark.node.AbstractVisitor() {
                 override fun visit(link: org.commonmark.node.Link) { link.destination = "#"; visitChildren(link) }
             })
