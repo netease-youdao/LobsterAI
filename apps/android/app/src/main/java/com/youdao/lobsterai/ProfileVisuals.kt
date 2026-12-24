@@ -176,6 +176,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
     appearance: AppAppearanceStore? = null, languageCode: AppLanguage = AppLanguage.ENGLISH,
     onFeedback: (() -> Unit)? = null, onFontSize: () -> Unit = {}, onAccountClosure: (() -> Unit)? = null, onUsage: (() -> Unit)? = null,
     onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null, isFreeUser: Boolean = false,
+    planActionLabel: String? = null,
     beforeClearCache: (() -> Unit)? = null, availableAppVersion: String? = null, onTrial: (() -> Unit)? = null,
     balance: @Composable () -> Unit) {
     val colors = drawerPalette()
@@ -206,7 +207,8 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                     }
                     onPurchase?.let { purchase ->
                         Box(Modifier.heightIn(min = 44.dp).clickable(role = Role.Button, onClick = purchase), contentAlignment = Alignment.Center) {
-                            Text(if (isFreeUser) storageText("升级", "Upgrade", languageCode) else storageText("查看套餐", "View plans", languageCode),
+                            Text(planActionLabel ?: if (isFreeUser) storageText("升级", "Upgrade", languageCode) else storageText("查看套餐", "View plans", languageCode),
+                                maxLines = 1,
                                 style = LobsterTypography.Emphasis, color = if (isFreeUser) primaryActionText() else colors.primary,
                                 modifier = Modifier.background(if (isFreeUser) colors.primary else colors.accountSurface,
                                     RoundedCornerShape(50)).padding(horizontal = 14.dp, vertical = 8.dp))
