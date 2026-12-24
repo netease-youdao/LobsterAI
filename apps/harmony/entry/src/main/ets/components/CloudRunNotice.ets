@@ -1,6 +1,7 @@
 import { ActivityIndicator } from './ActivityIndicator';
 import { glassMenu } from './GlassSurface';
 import { iconTint } from './IconTint';
+import { moreHorizontalIcon } from './MoreHorizontalIcon';
 import { ActiveProcessIndicator } from './ActiveProcessIndicator';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { RunNotice } from '../model/CloudTasks';
@@ -28,12 +29,27 @@ export struct CloudRunNotice {
     const seconds = Math.floor((Date.parse(this.notice.until || '')-this.now)/1000);
     return seconds>0 ? this.tr('预计最多约 %d 分钟内完成核对').replace('%d',String(Math.ceil(seconds/60))) : '';
   }
+  private async copy(value?:string):Promise<void> {
+    if (!value) return;
+    let message = '已复制';
+    try {
+      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,value));
+    } catch (_) {
+      message = '复制失败';
+    }
+    try {
+      this.getUIContext().getPromptAction().showToast({message:this.tr(message)});
+    } catch (_) {
+      // The page may have closed while the clipboard write was pending.
+    }
+  }
   @Builder
   copyMenu() {
     Menu() {
-      MenuItem({content:this.tr('复制诊断信息')}).onClick(() => {
-        pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,this.notice.diagnostics || '')).catch(() => {});
-      })
+      if (this.notice.runId) {
+        MenuItem({content:this.tr('复制运行 ID')}).onClick(() => this.copy(this.notice.runId))
+      }
+      MenuItem({content:this.tr('复制诊断信息')}).onClick(() => this.copy(this.notice.diagnostics))
     }.attributeModifier(glassMenu)
   }
   @Builder
@@ -53,7 +69,21 @@ export struct CloudRunNotice {
   }
   build() {
     if (this.notice.diagnostics) {
-      Column() { this.failure() }.alignItems(HorizontalAlign.Start).width('100%').bindContextMenu(this.copyMenu(),ResponseType.LongPress,{placement:Placement.BottomLeft})
+      Column() {
+        Column() { this.failure() }.alignItems(HorizontalAlign.Start).width('100%')
+          .bindContextMenu(this.copyMenu(),ResponseType.LongPress,{placement:Placement.BottomLeft})
+        if (this.notice.runId) {
+          Row() {
+            Text(this.tr('运行 ID：%s').replace('%s',this.notice.runId!))
+              .fontSize(12).fontColor($r('app.color.secondary')).wordBreak(WordBreak.BREAK_ALL).flexShrink(1)
+            Button({type:ButtonType.Normal,stateEffect:false}) {
+              moreHorizontalIcon(16,$r('app.color.secondary'))
+            }.width(44).height(44).padding(0).backgroundColor(Color.Transparent).flexShrink(0)
+              .accessibilityText(this.tr('更多信息'))
+              .bindMenu(this.copyMenu(),{placement:Placement.BottomRight,showInSubWindow:false})
+          }.width('100%')
+        }
+      }.alignItems(HorizontalAlign.Start).width('100%')
     } else if (this.notice.diagnostics!==undefined) {
       Column() { this.failure() }.alignItems(HorizontalAlign.Start).width('100%')
     } else if (this.notice.process) {

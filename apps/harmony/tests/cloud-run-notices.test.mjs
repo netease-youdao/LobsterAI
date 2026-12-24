@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {runNotice,readPastRuns,CloudTaskDetail} from '../entry/src/main/ets/model/CloudTasks.ts';
+import {runNotice,readPastRuns,CloudTaskDetail,cloudFailureNotice} from '../entry/src/main/ets/model/CloudTasks.ts';
 const notice=(run,m=[],t=[],historical=false)=>runNotice('task',run,m,t,historical);
 test('run failure precedence, personal credits and stable diagnostic fields match Android',()=>{
   const failed={id:'r',attemptId:'try',status:'failed'};
   assert.deepEqual(notice({...failed,reason:'RUN_BUDGET_EXCEEDED',error:{code:'different',message:'old'}}),{
-    budget:true,credit:false,label:'本轮执行时间已用完。',diagnostics:'RUN_BUDGET_EXCEEDED\ntask\nr\ntry'});
+    runId:'r',budget:true,credit:false,label:'本轮执行时间已用完。',diagnostics:'RUN_BUDGET_EXCEEDED\ntask\nr\ntry'});
   assert.equal(notice({...failed,reason:'EXTERNAL_RESULT_UNCONFIRMED'}).label,'本次回复未能完整保存。');
   assert.equal(notice({...failed,reason:'TOOL_OUTCOME_UNKNOWN'}).label,'写入结果未能确认。');
   assert.equal(notice({...failed,error:{code:'FREE_QUOTA_EXCEEDED',businessCode:41606,message:'企业额度不足'}}).credit,false);
@@ -13,6 +13,14 @@ test('run failure precedence, personal credits and stable diagnostic fields matc
   assert.equal(credit.credit,true);assert.equal(credit.label,'本月额度已用完');
   assert.equal(credit.diagnostics,'MONTHLY_QUOTA_EXCEEDED\n40201\ntask\nr\ntry');
   assert.equal(notice({status:'succeeded'}),undefined);
+});
+test('failure footer identifies the current or historical run even without a reply',()=>{
+  const failed={id:'run-1',attemptId:'attempt',status:'failed'};
+  assert.equal(notice(failed).runId,'run-1');
+  assert.equal(notice({...failed,id:'run-2',error:{message:'failed'}},[],[],true).runId,'run-2');
+  assert.equal(notice({...failed,id:'bad id'}).runId,undefined);
+  assert.equal(notice({...failed,id:undefined}).runId,undefined);
+  assert.equal(cloudFailureNotice({message:'rejected'},['task','diagnostic']).runId,undefined);
 });
 test('queue, active tool and reconciliation hints use only the current run',()=>{
   assert.equal(notice({status:'queued',queueInfo:{reason:'SANDBOX_STARTING',aheadInScope:5}}).label,'云端正在为任务做准备');
