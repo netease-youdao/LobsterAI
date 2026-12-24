@@ -10,6 +10,13 @@ import { hasNoRemoteAgentPublicationAuthority } from './remoteAgentPublicationEv
 export const RemotePublicationKind = { Session: 'session', Agent: 'agent', Source: 'source' } as const;
 type Kind = typeof RemotePublicationKind[keyof typeof RemotePublicationKind];
 interface Origin { route: string | null; data_space_id: string | null; owner_user_id: string | null; owner_scope_key: string | null }
+export function matchesPublicationSource(
+  origin: Origin, owner: RemoteOwner, current: { route: string; dataSpaceId: string | null },
+): boolean {
+  return origin.owner_user_id === owner.userId && origin.owner_scope_key === owner.scopeKey
+    && (origin.route === current.route || (origin.route === null && !!origin.data_space_id))
+    && (origin.data_space_id === null || origin.data_space_id === current.dataSpaceId);
+}
 export interface AutomationSessionFilter { sql: string; parameters: Array<string | null> }
 const exists = (db: Database.Database, table: string): boolean => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
 const normalize = (route: string): string => {
@@ -137,6 +144,13 @@ export class RemotePublicationOrigins {
     this.db.prepare('UPDATE remote_publication_origins SET owner_user_id=?,owner_scope_key=? WHERE kind=? AND local_id=? AND owner_user_id IS NULL')
       .run(owner.userId, owner.scopeKey, kind, id);
     this.promote(owner);
+  }
+  /** Continuing local history cannot give it a new publication destination. */
+  canContinueOnCurrentTarget(kind: Kind, id: string, owner: RemoteOwner): boolean {
+    const origin = this.get(kind, id);
+    if (!origin) return true; // A task created locally with sync disabled has no binding.
+    const current = this.captureSource(owner);
+    return !!current && matchesPublicationSource(origin, owner, current);
   }
   private spaces(owner: RemoteOwner, route: string): string[] {
     return [...new Set((this.db.prepare('SELECT route,data_space_id FROM remote_publication_routes WHERE owner_user_id=? AND owner_scope_key=?')

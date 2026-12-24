@@ -219,6 +219,7 @@ export interface CoworkMessage {
 // Cowork session
 export interface CoworkSession {
   readOnlyHistory?: boolean;
+  readOnlyRestoreToken?: string;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
@@ -441,6 +442,7 @@ export interface CoworkSessionSummary {
   forkMode?: CoworkForkMode;
   forkGitBranch?: string | null;
   goal?: CoworkGoal | null;
+  readOnlyHistory?: boolean;
   createdAt: number;
   updatedAt: number;
 }

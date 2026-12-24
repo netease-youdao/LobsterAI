@@ -34,6 +34,7 @@ export interface AgentSidebarTaskNode {
   forkGitBranch?: string | null;
   imPlatform?: Platform | null;
   isExternalDshSession?: boolean;
+  readOnlyHistory?: boolean;
   itemKind?: AgentSidebarItemKind;
   delegatedRun?: SubagentSessionSummary;
   callerAgentId?: string | null;
