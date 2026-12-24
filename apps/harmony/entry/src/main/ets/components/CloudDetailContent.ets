@@ -33,8 +33,8 @@ import { ArtifactGroup } from './ArtifactGroup';
 import { ArtifactCard } from './ArtifactCard';
 import { ConversationShare } from './ConversationShare';
 import { ShareRow,selectedFor } from '../model/ConversationShare';
-import { cloudFileSize, CloudShareFile,cloudShareRows,cloudLinkedFile,matchingOriginals } from '../model/CloudShare';
-import { Artifact, validArtifactBytes } from '../model/Artifacts';
+import { cloudFileSize, CloudShareFile,cloudShareRows,cloudLinkedFile,matchingOriginals,cloudArtifact } from '../model/CloudShare';
+import { Artifact } from '../model/Artifacts';
 import { downloadFailureMessage, OriginalVersion,httpFileSource,downloadOriginal } from '../model/ArtifactDownload';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { CloudReplyDetails } from './CloudReplyDetails';
@@ -1126,8 +1126,7 @@ export struct CloudDetailContent {
     finally { this.attachmentLoading = this.attachmentLoading.filter(k => k!==key); }
   }
   private conversationFile(f:CloudShareFile,forList:boolean = false):Artifact {
-    return {artifactId:f.assetId || f.artifactId,artifactVersion:f.version,referenceMode:'pinned',sha256:f.sha256,name:f.fileName || '文件',
-      sizeBytes:f.sizeBytes,mimeType:f.mimeType,availability:forList && !validArtifactBytes(f.sizeBytes,f.sha256) ? 'unavailable' : 'ready'};
+    return cloudArtifact(f,forList);
   }
   private syncFileNames():void {
     if (this.namedArtifacts===this.detail.artifacts) return;
