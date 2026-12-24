@@ -133,6 +133,7 @@ const PATCH_SENTINELS = [
   },
   ...[
     'await this.repairSessionMembership(duplicates)',
+    'deferredMembership: new Set()',
     'await this.host.detachPreviousWorkspace(sessionId, this.id)',
     'await confirmedWorkspaceDeletions(this)',
     'forgetDeletedSession(id) {',
@@ -142,6 +143,12 @@ const PATCH_SENTINELS = [
     expect,
     occurrences: 1,
   })),
+  {
+    patch: '22-workspace-membership.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-workspace-controller/lib/index.js',
+    expect: '!host.deferredMembership.has(id) || host.candidateMatches(id, change.value.path)',
+    occurrences: 1,
+  },
   {
     patch: '22-workspace-membership.cjs',
     file: 'node_modules/@deepseek-ai/dsh-workspace/lib/workspace-deletions.mjs',

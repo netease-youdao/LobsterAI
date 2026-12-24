@@ -36,7 +36,7 @@ test('device setup uses the grouped canvas through both safe areas and restores 
   const methods = index.match(/  private (?:pageCanvas|syncShellBars)\([\s\S]*?\n  }/g);
   const page = runInNewContext(stripTypeScriptTypes('new class {\n'+methods.join('\n')+'\n}'),{$r:id=>id});
   let paint;
-  Object.assign(page,{pageVisible:true,host:()=>({}),shellBars:{rootPage:(_,color)=>{paint=color;}}});
+  Object.assign(page,{pageVisible:true,cancelResend(){},host:()=>({}),shellBars:{rootPage:(_,color)=>{paint=color;}}});
   for (const [devicesOpen,drawerOpen,expected] of [
     [true,false,'profile_canvas'],[true,true,'drawer_canvas'],[true,false,'profile_canvas'],[false,false,'home_canvas']
   ]) {
