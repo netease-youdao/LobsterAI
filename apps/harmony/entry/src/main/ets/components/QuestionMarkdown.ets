@@ -25,7 +25,7 @@ function questionMarkdownParts(source:string):QuestionMarkdownPart[] {
 @Component
 export struct QuestionMarkdown {
   @Prop source:string = '';
-  @Prop size:number = 16;
+  @Prop textSize:number = 16;
   @Prop lineHeight:string = '24fp';
   @Prop weight:number = 400;
   @Prop color:ResourceColor = $r('app.color.ink');
@@ -33,7 +33,7 @@ export struct QuestionMarkdown {
   build() {
     Text() {
       ForEach(questionMarkdownParts(this.source),(part:QuestionMarkdownPart) => {
-        Span(part.text).fontSize(this.size).lineHeight(this.lineHeight)
+        Span(part.text).fontSize(this.textSize).lineHeight(this.lineHeight)
           .fontWeight(part.bold ? 600 : this.weight).fontColor(this.color);
       },(part:QuestionMarkdownPart,index:number) => String(index)+'-'+part.text);
     }.width('100%').lineHeight(this.lineHeight);
