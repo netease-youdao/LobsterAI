@@ -2416,6 +2416,21 @@ extension CloudTaskSnapshot {
         in sections: [ResponseSection],
         isInProgress: Bool, interrupted: Bool = false
     ) -> ProcessPresentation {
+        // Keep every timestamp in the transcript for turnInterval. Only collapse labels for display.
+        let sections = sections.map { section -> ResponseSection in
+            guard case .activity(let id, let steps) = section, steps.count > 1 else { return section }
+            var displayed: [ActivityStep] = []
+            for step in steps {
+                if case .thinking(_, let text, let runID, _, true) = step,
+                   case .thinking(_, let previous, let previousRunID, _, true) = displayed.last,
+                   runID == previousRunID,
+                   text.trimmingCharacters(in: .whitespacesAndNewlines) == previous.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    continue
+                }
+                displayed.append(step)
+            }
+            return .activity(id: id, steps: displayed)
+        }
         guard !isInProgress else {
             return ProcessPresentation(folded: [], visible: sections)
         }
