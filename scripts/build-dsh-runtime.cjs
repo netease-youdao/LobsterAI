@@ -83,6 +83,76 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['runner.js', 'sendMessage(this.host, { type: "lobster-job-owned" })'],
+    ['index.js', 'if (owner.lobsterEscalationPending) owner.signal("SIGKILL");'],
+    ['index.js', 'this.lobsterForced = this.runner.kill("SIGKILL");'],
+    ['index.js', 'if (owner.lobsterForced) internals.onForcedRunnerExit?.();'],
+    ['index.js', 'onForcedRunnerExit: () => this.live.delete(handle)'],
+  ].map(([target, expect]) => ({
+    patch: '31-win32-job-escalation.cjs',
+    file: `node_modules/@deepseek-ai/dsh-subprocess-local/lib/${target}`,
+    expect,
+    occurrences: 1,
+  })),
+  ...[
+    ['runner.js', 'this.lobsterJobTerminated = true;'],
+    ['runner.js', 'this.lobsterJobTerminated && exitCode === 1 ? "lobster-job-terminated"'],
+    ['index.js', 'if (terminated) owner.lobsterJobTerminated = true;'],
+    ['runner-launch-2f_K_dxk.js', 'const drainMs = cancelledCapture ? Math.min(100, spec.graceMs) : spec.graceMs;'],
+  ].map(([target, expect]) => ({
+    patch: '30-win32-cancel-drain.cjs',
+    file: `node_modules/@deepseek-ai/dsh-subprocess-local/lib/${target}`,
+    expect,
+    occurrences: 1,
+  })),
+  {
+    patch: '29-win32-electron-foreground.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-pwsh-local/lib/index.js',
+    expect: '`${ENCODING_PREAMBLE}${lobsterPwshCommand(spec)}`',
+    occurrences: 1,
+  },
+  ...[
+    ['dsh-sandbox-windows-acl/lib/runner.js', 'prepareNodeOptions(process.env, file);'],
+    ['dsh-sandbox-windows-acl/lib/lobster-stdio.cjs', 'adapter.installPipes();'],
+    ['dsh-sandbox-windows-acl/lib/windows-stdio.mjs', "tracingChannel('child_process.spawn')"],
+    ['dsh-tool-pwsh/lib/index.js', '&& electronLaunch(args.command))'],
+  ].map(([target, expect]) => ({
+    patch: '28-win32-stdio.cjs',
+    file: `node_modules/@deepseek-ai/${target}`,
+    expect,
+    occurrences: 1,
+  })),
+  ...['dsh-bash-local', 'dsh-pwsh-local', 'dsh-subprocess-local'].map(pkg => ({
+    patch: '26-shell-environment.cjs',
+    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
+    expect: pkg === 'dsh-subprocess-local' ? 'delete env.ELECTRON_RUN_AS_NODE;' : '{ ELECTRON_RUN_AS_NODE: void 0 }',
+    occurrences: 1,
+  })),
+  {
+    patch: '26-shell-environment.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-subprocess-local/lib/index.js',
+    expect: 'lobsterPrepareAclRunner(spec.argv, env);',
+    occurrences: 2,
+  },
+  {
+    patch: '26-shell-environment.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js',
+    expect: 'lobsterRestoreChildMode(process.env);',
+    occurrences: 1,
+  },
+  {
+    patch: '27-read-image-cancel.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-fs/lib/index.js',
+    expect: 'const progress = lobsterImageProgress(ctx, exec);',
+    occurrences: 1,
+  },
+  {
+    patch: '27-read-image-cancel.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js',
+    expect: "progress?.phase('queue');",
+    occurrences: 1,
+  },
   {
     patch: '27-session-list-identity.cjs',
     file: 'node_modules/@deepseek-ai/dsh-session-persistence-jsonl/lib/index.js',

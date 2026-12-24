@@ -182,6 +182,7 @@ export const CoworkIpcChannel = {
   DeleteSession: 'cowork:session:delete',
   DeleteSessions: 'cowork:session:deleteBatch',
   StopSession: 'cowork:session:stop',
+  DesktopStopControl: 'cowork:session:stop-control',
   SubTaskHistory: 'cowork:subTask:history',
   SubagentList: 'cowork:subagent:list',
   SubagentListByAgent: 'cowork:subagent:listByAgent',

@@ -40,6 +40,13 @@ const fixture = () => {
 };
 
 describe('MediaDefaultPolicyManager', () => {
+  test('avoids legacy lookups after migration, including the check after the policy request', async () => {
+    const f = fixture();
+    f.values.set(mediaPreferenceKey(owner), migrateMediaPreferences(null, null));
+    await f.manager.state(owner);
+    expect(f.deps.get.mock.calls).toEqual([[mediaPreferenceKey(owner)], [mediaPreferenceKey(owner)]]);
+  });
+
   test('binds the same default selection at IM dispatch and rejects a later login', async () => {
     const { manager, context } = fixture();
     const bind = vi.fn();

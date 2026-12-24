@@ -300,6 +300,7 @@ export class RemoteStore {
   private readonly getStmt: Database.Statement;
   private readonly hasStateKeyStmt: Database.Statement;
   private readonly ownerStmt: Database.Statement;
+  private readonly ownershipRecordStmt: Database.Statement;
   private readonly controlBindingStmt: Database.Statement;
   private readonly syncStmt: Database.Statement;
   private readonly isRunIsolatedStmt: Database.Statement;
@@ -409,6 +410,7 @@ export class RemoteStore {
     this.getStmt = db.prepare('SELECT value FROM remote_state WHERE key=?');
     this.hasStateKeyStmt = db.prepare('SELECT 1 FROM remote_state WHERE key=?');
     this.ownerStmt = db.prepare("SELECT owner_user_id,owner_scope_key FROM cowork_session_ownership WHERE session_id=? AND ownership_status='confirmed'");
+    this.ownershipRecordStmt = db.prepare('SELECT * FROM cowork_session_ownership WHERE session_id=?');
     this.controlBindingStmt = db.prepare('SELECT local_id,session_id,device_id,sync_environment,migration_frozen FROM remote_sync WHERE local_id=?');
     this.syncStmt = db.prepare('SELECT * FROM remote_sync WHERE local_id=?');
     this.isRunIsolatedStmt = db.prepare('SELECT 1 FROM remote_run_isolation WHERE session_id=?');
@@ -1279,8 +1281,7 @@ export class RemoteStore {
   }
   /** Absence is anonymous; quarantined rows must never be treated as anonymous. */
   ownershipRecord(sessionId: string): SessionOwnershipRecord | null {
-    return this.db.prepare('SELECT * FROM cowork_session_ownership WHERE session_id=?')
-      .get(sessionId) as SessionOwnershipRecord | undefined ?? null;
+    return this.ownershipRecordStmt.get(sessionId) as SessionOwnershipRecord | undefined ?? null;
   }
   associateHistorical(sessionId: string, owner: RemoteOwner, associatedAt: number, source: string = OWNERSHIP_MANUAL_SOURCE): void {
     if (!this.db.inTransaction || this.depth === 0) throw new Error('Historical association requires a trusted session transaction');

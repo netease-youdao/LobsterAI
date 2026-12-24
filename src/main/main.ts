@@ -61,7 +61,6 @@ import {
   extractStageIdFromPath,
 } from '../shared/attachments/constants';
 import type { CoworkStagedAttachmentInput } from '../shared/attachments/types';
-import { createAccountOwnerKey } from '../shared/auth/accountOwner';
 import {
   AuthAccessPolicy,
   type AuthAccessState,
@@ -289,6 +288,7 @@ import type { ShellOpenFailureReason as ShellOpenFailureReasonType } from '../sh
 import { type ShellGetBrowserAppsInput, ShellIpc, ShellOpenFailureReason } from '../shared/shell/constants';
 import { CoreSkillId } from '../shared/skills/constants';
 import { isUrlOnDomain } from '../shared/url/hostname';
+import { AccountStoreKey, mediaScopeForIdentity, readAccountIdentity, remoteOwnerForIdentity } from './accountIdentity';
 import { AgentManager } from './agentManager';
 import { APP_NAME, APP_USER_MODEL_ID, DB_FILENAME } from './appConstants';
 import {
@@ -396,6 +396,7 @@ import {
   registerDataMigrationHandlers,
 } from './ipcHandlers/dataMigration';
 import { readDecisionModelConfig, registerDecisionModelHandlers } from './ipcHandlers/decisionModel/handlers';
+import { registerDesktopStop } from './ipcHandlers/desktopStop';
 import {
   isAllowedDshEmbedWebviewUrl,
   registerDshHostHandlers,
@@ -853,7 +854,6 @@ import { RemoteOwnershipClaimProbe } from './remote/remoteOwnershipClaimProbe';
 import { remotePerformance, RemotePerformanceStage } from './remote/remotePerformanceLog';
 import { probeRemoteProfile } from './remote/remoteProfileProbe';
 import { normalizePublicationRoute } from './remote/remotePublicationOrigins';
-import { stopOwnedSessionWithRecovery } from './remote/remoteQuarantineRecovery';
 import { PREVENT_SLEEP_STORE_KEY, RemoteSettingsController } from './remote/remoteSettingsController';
 import { logSettingsOpenFromRenderer } from './remote/remoteSettingsOpenLog';
 import { deferStartupHistory, releaseStartupHistory } from './remote/remoteStartup';
@@ -2470,7 +2470,7 @@ const getAuthAccessState = (): AuthAccessState => {
   return evaluateAuthAccessState({
     policy: resolvedAuthAccessPolicy,
     enterpriseLoginHidden: enterpriseConfig?.ui?.login === 'hide',
-    hasCredentials: Boolean(store.get('auth_tokens')),
+    hasCredentials: Boolean(store.get(AccountStoreKey.Tokens)),
     lastSessionChangeReason: lastAuthGateSessionChangeReason,
     privacyAgreed: store.get<boolean>('privacy_agreed') === true,
   });
@@ -3723,7 +3723,9 @@ const bindCoworkRuntimeForwarder = (): void => {
     if (beforeMessageId) {
       console.log('[ThinkingOrder] IPC forwarding with beforeMessageId=', beforeMessageId, 'type=', messageType);
     }
-    console.log('[CoworkForwarder] forwarding message: sessionId=', sessionId, 'type=', messageType, 'windowCount=', windows.length);
+    const { toolName, toolUseId, seq, remoteRunId } = message.metadata ?? {};
+    console.log('[CoworkForwarder] forwarding message: sessionId=', sessionId, 'type=', messageType, 'windowCount=', windows.length,
+      ...(toolUseId ? [{ seq, runId: remoteRunId, callId: toolUseId, tool: toolName }] : []));
     windows.forEach((win) => {
       if (win.isDestroyed()) return;
       try {
@@ -5965,14 +5967,14 @@ if (!gotTheLock) {
    * Helper: Persist auth tokens into the kv store.
    */
   const saveAuthTokens = (accessToken: string, refreshToken: string) => {
-    getStore().set('auth_tokens', { accessToken, refreshToken });
+    getStore().set(AccountStoreKey.Tokens, { accessToken, refreshToken });
   };
 
   // Pending profile responses can recheck the session and cached user after teardown.
   const isAuthStoreClosed = () => isQuitting && !store?.getDatabase().open;
   const getAuthTokens = (): { accessToken: string; refreshToken: string } | null => {
     if (isAuthStoreClosed()) return null;
-    return getStore().get<{ accessToken: string; refreshToken: string }>('auth_tokens') || null;
+    return getStore().get<{ accessToken: string; refreshToken: string }>(AccountStoreKey.Tokens) || null;
   };
 
   const captureAuthStateSnapshot = (): AuthStateSnapshot | null => {
@@ -5992,7 +5994,7 @@ if (!gotTheLock) {
   );
 
   const clearAuthTokens = () => {
-    getStore().delete('auth_tokens');
+    getStore().delete(AccountStoreKey.Tokens);
   };
 
   const getEnterpriseAccountHeaders = (): Record<string, string> => (
@@ -6019,46 +6021,13 @@ if (!gotTheLock) {
     }
   };
 
-  const getCurrentMediaAccountScope = (): MediaAccountScope | null => {
-    if (!getAuthTokens()) return null;
-    try {
-      const user = getStore().get<Record<string, unknown>>(LogReporterStoreKey.AuthUser);
-      const enterpriseContext = getPersistedEnterpriseAccountContext(getStore());
-      if (
-        !enterpriseContext
-        && (
-          user?.accountMode === EnterpriseAccountMode.Enterprise
-          || cachedSubscriptionStatus === AuthSubscriptionStatus.Enterprise
-        )
-      ) {
-        return null;
-      }
-      const ownerAccountKey = createAccountOwnerKey({
-        user,
-        enterpriseId: enterpriseContext?.enterpriseId,
-      });
-      return ownerAccountKey
-        ? { ownerAccountKey, accountGeneration: authAccountGeneration }
-        : null;
-    } catch (error) {
-      console.warn('[MediaGeneration] failed to resolve authenticated account owner:', error);
-      return null;
-    }
-  };
+  const currentIdentity = () => isAuthStoreClosed() ? null : readAccountIdentity(getStore().getDatabase());
+  const getCurrentMediaAccountScope = (): MediaAccountScope | null => mediaScopeForIdentity(
+    currentIdentity(), authAccountGeneration, cachedSubscriptionStatus === AuthSubscriptionStatus.Enterprise,
+  );
   resolveCurrentMediaAccountScope = getCurrentMediaAccountScope;
-  const remoteScopePendingKey = 'remote_account_scope_pending';
-  const getCurrentRemoteOwner = (): RemoteOwner | null => {
-    if (getStore().get<boolean>(remoteScopePendingKey) || !getAuthTokens()) return null;
-    const user = getAuthUser();
-    const value = user?.userId ?? user?.id;
-    // Server users.id only: yid and display-name fallbacks are deliberately forbidden.
-    if ((typeof value !== 'string' && typeof value !== 'number') || !/^[1-9]\d*$/.test(String(value))) return null;
-    if (typeof value === 'number' && !Number.isSafeInteger(value)) return null;
-    const enterprise = getPersistedEnterpriseAccountContext(getStore());
-    if (!enterprise && user?.accountMode === EnterpriseAccountMode.Enterprise) return null;
-    return { userId: String(value), scopeKey: enterprise ? `enterprise:${enterprise.enterpriseId}` : 'personal' };
-  };
-
+  const remoteScopePendingKey = AccountStoreKey.RemotePending;
+  const getCurrentRemoteOwner = (): RemoteOwner | null => remoteOwnerForIdentity(currentIdentity());
 
   const captureEnterpriseAuthSessionSnapshot = (
     accountScope = getCurrentMediaAccountScope(),
@@ -6259,15 +6228,17 @@ if (!gotTheLock) {
   };
 
   const serverRouteContexts = new ServerRouteContextTracker();
-  const captureRemoteRouteContext = () => {
-    const scope = getCurrentMediaAccountScope();
+  const captureRemoteRouteContext = (scope = getCurrentMediaAccountScope()) => {
     return serverRouteContexts.capture(getServerApiBaseUrl(),
       `${scope?.ownerAccountKey ?? 'unresolved'}:${authAccountGeneration}:${ownershipAccountEpoch}`);
   };
   const getRemoteRouteEpoch = (): number => serverRouteContexts.peekEpoch();
   const getAuthSessionKey = (): string | null => {
-    const context = captureRemoteRouteContext();
-    return getAuthTokens() ? `${context.authSessionKey}:${context.routeEpoch}` : null;
+    const identity = currentIdentity();
+    const context = captureRemoteRouteContext(mediaScopeForIdentity(
+      identity, authAccountGeneration, cachedSubscriptionStatus === AuthSubscriptionStatus.Enterprise,
+    ));
+    return identity ? `${context.authSessionKey}:${context.routeEpoch}` : null;
   };
 
   resolveAppUpdateGraySession = () => {
@@ -6551,10 +6522,14 @@ if (!gotTheLock) {
     canUse: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id)
       && !getIMGatewayManager()?.getIMStore()?.getSessionMappingByCoworkSessionId(id),
   });
+  // Windows remain alive while quit drains the runtime. Reject UI work before
+  // resolving the owner (which itself reads SQLite), including after awaits.
+  const canAccessCoworkIpcStore = () => !isQuitting && store?.getDatabase().open === true;
   captureCoworkPermissionAccount = () => {
+    if (!canAccessCoworkIpcStore()) return () => false;
     const epoch = getRemoteAccountEpoch();
     const owner = JSON.stringify(getCurrentRemoteOwner());
-    return () => epoch === getRemoteAccountEpoch() && owner === JSON.stringify(getCurrentRemoteOwner());
+    return () => canAccessCoworkIpcStore() && epoch === getRemoteAccountEpoch() && owner === JSON.stringify(getCurrentRemoteOwner());
   };
   const readRemoteState = (): RemoteSettingsState => {
     const owner = remoteDisplayOwner;
@@ -6857,7 +6832,7 @@ if (!gotTheLock) {
     const previous = getStore().get<{ phase: string; identity: string }>(key);
     if (previous && (previous.phase !== 'ready' || previous.identity !== payloadHash([actor, route]))) fence();
     else getStore().set(key, { phase: 'ready', identity: payloadHash([actor, route]) });
-    for (const setting of ['auth_tokens', LogReporterStoreKey.AuthUser, 'enterprise_account_context', 'app_config', remoteScopePendingKey]) {
+    for (const setting of [AccountStoreKey.Tokens, LogReporterStoreKey.AuthUser, AccountStoreKey.Enterprise, 'app_config', remoteScopePendingKey]) {
       getStore().onCriticalChange(setting, () => {
         if (setting === 'app_config') refreshEndpointsTestMode(getStore());
         const next = getCurrentRemoteOwner();
@@ -8876,23 +8851,21 @@ if (!gotTheLock) {
     const scope = getCurrentMediaAccountScope();
     if (!scope) return;
     const serverBaseUrl = getServerApiBaseUrl();
-    for (const tracker of getMediaTaskStore().tasks()) {
-      if (tracker.ownerAccountKey !== scope.ownerAccountKey || tracker.serverBaseUrl !== serverBaseUrl) continue;
+    const { tasks, intents, trackedTaskIds } = getMediaTaskStore().recoverySnapshot(scope.ownerAccountKey, serverBaseUrl);
+    for (const tracker of tasks) {
       for (const asset of tracker.savedAssets ?? []) {
-        if (fs.existsSync(asset.filePath)) (tracker.mediaType === 'image' ? persistedGeneratedImageAssetsByUrl : persistedGeneratedVideoAssetsByUrl)
-          .set(`${tracker.sessionId}:${mediaSourceKey(asset.originalUrl || asset.url)}`, asset);
+        // Check file existence on use, not for every historical file on every tick.
+        const cache = tracker.mediaType === 'image' ? persistedGeneratedImageAssetsByUrl : persistedGeneratedVideoAssetsByUrl;
+        const key = `${tracker.sessionId}:${mediaSourceKey(asset.originalUrl || asset.url)}`;
+        if (!cache.has(key)) cache.set(key, asset);
       }
       if (!tracker.delivered && !pendingMediaTasks.has(tracker.taskId) && getCoworkStore().sessionExists(tracker.sessionId)) {
         registerMediaTaskForPolling({ ...tracker, accountGeneration: scope.accountGeneration });
       }
     }
     // Task records are never removed, so ids seen here stay tracked; misses re-read the store.
-    const trackedTaskIds = new Set(getMediaTaskStore().tasks()
-      .filter(task => task.serverBaseUrl === serverBaseUrl)
-      .map(task => task.taskId));
-    for (const intent of getMediaTaskStore().intents()) {
-      if (intent.rejected || intent.ownerAccountKey !== scope.ownerAccountKey || intent.serverBaseUrl !== serverBaseUrl
-        || !getCoworkStore().sessionExists(intent.sessionId)) continue;
+    for (const intent of intents) {
+      if (!getCoworkStore().sessionExists(intent.sessionId)) continue;
       if (intent.taskId) {
         mediaUsage.accept(intent.toolCallId, { taskId: intent.taskId, protocolVersion: MediaProtocol.Durable });
         const tracked = trackedTaskIds.has(intent.taskId)
@@ -9027,7 +9000,7 @@ if (!gotTheLock) {
     const pendingAssets = imageAssets.filter(asset => {
       const key = `${sessionId}:${mediaSourceKey(asset.url)}`;
       const cached = persistedGeneratedImageAssetsByUrl.get(key);
-      if (cached) {
+      if (cached && fs.existsSync(cached.filePath)) {
         cachedAssets.push(cached);
         return false;
       }
@@ -9081,7 +9054,7 @@ if (!gotTheLock) {
     const pendingAssets = videoAssets.filter(asset => {
       const key = `${sessionId}:${mediaSourceKey(asset.url)}`;
       const cached = persistedGeneratedVideoAssetsByUrl.get(key);
-      if (cached) {
+      if (cached && fs.existsSync(cached.filePath)) {
         cachedAssets.push(cached);
         return false;
       }
@@ -11387,7 +11360,8 @@ if (!gotTheLock) {
     getMainWindow: () => mainWindow,
     getHostManager: () => getDshBootstrap().hostManager,
     getSessionExtensionRegistry: () => getDshBootstrap().sessionExtensionRegistry,
-    getRecoveryTask: id => accountRuntimeReady && remoteCredentialsAllowed && canViewCoworkSession(id) ? getDshBootstrap().runtimeAdapter.getRecoveryTask(id) : null,
+    getRecoveryTask: id => canAccessCoworkIpcStore() && accountRuntimeReady && remoteCredentialsAllowed && canViewCoworkSession(id)
+      ? getDshBootstrap().runtimeAdapter.getRecoveryTask(id) : null,
     getRuntimeDir: () => getDshBootstrap().runtimeDir,
     getExecutablePath: () => getDshBootstrap().executablePath,
     getNodeToolchain: () => getDshBootstrap().resolveNodeToolchain(),
@@ -12626,21 +12600,14 @@ if (!gotTheLock) {
     },
   );
 
-  ipcMain.handle(CoworkIpcChannel.StopSession, async (_event, sessionId: string) => {
-    try {
-      const epoch = getRemoteAccountEpoch();
-      const stopping = stopOwnedSessionWithRecovery(getCoworkStore().remote, getCoworkEngineRouter(), getCurrentRemoteOwner(), sessionId, () => {
-        if (getRemoteAccountEpoch() !== epoch) throw new Error(t('authAccountChanged'));
-      });
+  registerDesktopStop({
+    canAccessStore: canAccessCoworkIpcStore,
+    store: getCoworkStore, runtime: getCoworkEngineRouter, bootstrap: () => dshBootstrap,
+    owner: getCurrentRemoteOwner, epoch: getRemoteAccountEpoch, sender: () => mainWindow?.webContents,
+    pause: sessionId => {
       preparingContinuations.get(sessionId)?.abort();
       remoteSessionCommands?.cancelPendingFollowUp(sessionId);
-      return { success: true, pending: (await stopping) === false };
-    } catch (error) {
-      return {
-        success: false,
-        error: error instanceof Error ? error.message : 'Failed to stop session',
-      };
-    }
+    },
   });
 
   ipcMain.handle(CoworkIpcChannel.MarkSessionViewed, async (event, sessionId: string) => {
@@ -12980,7 +12947,11 @@ if (!gotTheLock) {
     },
   );
   registerRecoveredSteers(getCoworkStore, getCurrentRemoteOwner, getRemoteAccountEpoch, () => mainWindow?.webContents,
-    { ...buildMessageEditAttachmentDeps(), discard: ids => getAttachmentStageService().discardMany(ids) });
+    {
+      ...buildMessageEditAttachmentDeps(),
+      discard: ids => getAttachmentStageService().discardMany(ids),
+      canAccessStore: canAccessCoworkIpcStore,
+    });
 
   ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string, options?: { awaitRecovery?: boolean }) => {
     try {

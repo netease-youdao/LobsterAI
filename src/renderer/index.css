@@ -935,7 +935,9 @@ select::-ms-expand {
   background-clip: text;
   -webkit-background-clip: text;
   color: transparent;
-  animation: shimmer-text-sweep 2.4s linear infinite;
+  /* Background-position repaints text every frame. Keep the entry effect,
+     then let the breathing dot and sidebar spinner signal ongoing work. */
+  animation: shimmer-text-sweep 2.4s linear 2 forwards;
 }
 
 @keyframes shimmer-text-sweep {

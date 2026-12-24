@@ -11,7 +11,6 @@ import ComposeIcon from '../icons/ComposeIcon';
 import DefaultAgentIcon from '../icons/DefaultAgentIcon';
 import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
-import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import TrashIcon from '../icons/TrashIcon';
 import AgentTaskRow from './AgentTaskRow';
@@ -19,6 +18,7 @@ import { createSessionBatchKey } from './batchSelection';
 import { AgentSidebarItemKind } from './constants';
 import ExpandAgentTasksRow from './ExpandAgentTasksRow';
 import ExpertUpdateBadge from './ExpertUpdateBadge';
+import { SidebarRunningIcon } from './SidebarRunningIcon';
 import type { AgentSidebarAgentNode, AgentSidebarAgentSummary, AgentSidebarTaskNode } from './types';
 
 interface AgentTreeNodeProps {
@@ -409,7 +409,7 @@ const AgentTreeNode: React.FC<AgentTreeNodeProps> = ({
               title={runningLabel}
               aria-label={runningLabel}
             >
-              <LoadingIcon className="h-3 w-3 animate-spin text-secondary" aria-hidden="true" />
+              <SidebarRunningIcon />
             </span>
           )}
 

@@ -2,12 +2,152 @@ import Database from 'better-sqlite3';
 import { expect, test, vi } from 'vitest';
 
 import { CoworkSessionStatusValue } from '../../../shared/cowork/constants';
+import { DesktopStopStage } from '../../../shared/cowork/desktopStop';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshStepContextSource } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import { RemoteStore } from '../../remote/remoteStore';
 import { DshDesktopStop } from './dshDesktopStop';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from './dshRemoteTurnEvidence';
 import type { DshTypertClient } from './dshTypertClient';
+
+function desktopFixture(turn?: { requestId: string; dshSessionId: string; streamFinished: Promise<void> }) {
+  const binding = { runId: 'request', sessionKey: 'session-1', remoteRunId: 'remote-1' };
+  const kv = new Map<string, unknown>();
+  const run = { status: RemoteRunStatus.Running as string, runId: binding.remoteRunId };
+  const put = vi.fn((key: string, value: unknown) => kv.set(key, value));
+  const store = {
+    transaction: (operation: () => void) => operation(),
+    get: (key: string) => kv.get(key) ?? null, put, remove: (key: string) => kv.delete(key),
+    assertActor: vi.fn(), run: () => run, isPriorDesktopDispatch: () => false,
+    updateRun: vi.fn((_id: string, status: string) => { run.status = status; }),
+  };
+  const callOps = vi.fn();
+  const client = { callOps } as unknown as DshTypertClient;
+  const settle = vi.fn((_id: string, _request: string, status: string) => { run.status = status; });
+  const stops = new DshDesktopStop({
+    store: () => store as unknown as RemoteStore, runSessionTransaction: store.transaction,
+    evidence: { binding: () => binding } as unknown as DshRemoteTurnEvidence,
+    owner: () => null, route: () => 'local', client: () => client, activeTurn: () => turn, settle,
+  });
+  return { stops, callOps, store, run, settle, binding, request: () => stops.request('s', binding.runId) };
+}
+
+const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+
+test.each([true, false])('follow completion wakes a guarded inspection even if it precedes the receipt (%s)', async early => {
+  const stream = Promise.withResolvers<void>();
+  const { request, callOps, settle } = desktopFixture({ requestId: 'request', dshSessionId: 'session-1', streamFinished: stream.promise });
+  const receipt = Promise.withResolvers<unknown>();
+  const proof = Promise.withResolvers<unknown>();
+  callOps.mockReturnValueOnce(receipt.promise).mockReturnValueOnce(proof.promise);
+  const pending = request();
+  if (early) stream.resolve();
+  receipt.resolve({ status: DshRemoteTurnStatus.Running, turn: 3, hasActiveRun: true });
+  if (!early) {
+    await flush();
+    expect(callOps).toHaveBeenCalledOnce();
+    stream.resolve();
+  }
+  await flush();
+  expect(callOps.mock.calls.map(args => args[0])).toEqual([DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectDesktopTurn]);
+  expect(settle).not.toHaveBeenCalled();
+  proof.resolve({ status: DshRemoteTurnStatus.Cancelled, turn: 3, hasActiveRun: false });
+  expect(await pending).toBe(true);
+  expect(settle).toHaveBeenCalledOnce();
+});
+
+test('a disconnected stream wakes only once and cannot release a live command', async () => {
+  const { request, callOps, settle } = desktopFixture({ requestId: 'request', dshSessionId: 'session-1', streamFinished: Promise.resolve() });
+  const active = { status: DshRemoteTurnStatus.Running, turn: 3, hasActiveRun: true, foreground: 1 };
+  callOps.mockResolvedValueOnce(active).mockResolvedValueOnce(active)
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Cancelled, turn: 3, hasActiveRun: false });
+  const pending = request();
+  await flush();
+  expect(callOps).toHaveBeenCalledTimes(2);
+  expect(settle).not.toHaveBeenCalled();
+  expect(await pending).toBe(true);
+  expect(callOps.mock.calls.map(args => args[0])).toEqual([DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectDesktopTurn, DshOpsAction.InspectDesktopTurn]);
+});
+
+test('a different native session cannot wake polling for this request', async () => {
+  const { request, callOps } = desktopFixture({ requestId: 'request', dshSessionId: 'other', streamFinished: Promise.resolve() });
+  callOps.mockResolvedValueOnce({ status: DshRemoteTurnStatus.Running, turn: 3 })
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Cancelled, turn: 3, hasActiveRun: false });
+  const pending = request();
+  await flush();
+  expect(callOps).toHaveBeenCalledOnce();
+  expect(await pending).toBe(true);
+});
+
+test('seven clicks and history recovery join one durable operation, even with a lost cancellation reply', async () => {
+  const { request, callOps, stops, store, settle, run } = desktopFixture();
+  const receipt = Promise.withResolvers<unknown>();
+  callOps.mockReturnValueOnce(receipt.promise)
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Cancelled, turn: 2, hasActiveRun: false });
+  const clicks = Array.from({ length: 7 }, request);
+  const history = stops.resumePending('s', 'request');
+  expect(store.put).toHaveBeenCalledOnce();
+  expect(store.updateRun).toHaveBeenCalledOnce();
+  expect(stops.describe('s')).toMatchObject({ pending: true, stage: DesktopStopStage.Sending });
+  expect(settle).not.toHaveBeenCalled();
+  receipt.reject(new Error('simulated missing response'));
+  expect(await Promise.all([...clicks, history])).toEqual(Array(8).fill(true));
+  expect(callOps.mock.calls.map(args => args[0])).toEqual([DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectDesktopTurn]);
+  expect(callOps.mock.calls[0][1].stopId).toBeTruthy();
+  expect(callOps.mock.calls[0][1].stopId).toBe(callOps.mock.calls[1][1].stopId);
+  expect(callOps.mock.calls[0][2]).not.toBe(callOps.mock.calls[1][2]);
+  expect(settle).toHaveBeenCalledOnce();
+  expect(run.status).toBe(RemoteRunStatus.Cancelled);
+  expect(stops.isPending('s')).toBe(false);
+});
+
+test('a replaced stop is rechecked after an older in-flight response, even with the same request id', async () => {
+  const { request, callOps, store, settle, stops } = desktopFixture();
+  const response = Promise.withResolvers<unknown>();
+  callOps.mockReturnValueOnce(response.promise)
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Interrupted, hasActiveRun: false });
+  const initial = request();
+  const saved = store.get('desktopStop:s') as Record<string, unknown>;
+  store.put('desktopStop:s', { ...saved, stopId: 'replacement' });
+  const successor = stops.resumePending('s', 'request');
+  response.resolve({ status: DshRemoteTurnStatus.Cancelled, hasActiveRun: false });
+  expect(await initial).toBe(false);
+  expect(await successor).toBe(true);
+  expect(settle).toHaveBeenCalledExactlyOnceWith('s', 'request', RemoteRunStatus.Interrupted);
+  expect(callOps.mock.calls[1][1].stopId).toBe('replacement');
+});
+
+test('a valid cancellation receipt does not settle a live tool and cannot be applied to its successor', async () => {
+  const { request, callOps, stops, settle, binding } = desktopFixture();
+  const follow = Promise.withResolvers<unknown>();
+  callOps.mockImplementationOnce(async (_action, params) => ({
+    stopId: params.stopId, status: DshRemoteTurnStatus.Running, turn: 3, canCancel: true,
+    cancelRequested: true, foreground: 1, hasActiveRun: true,
+  })).mockReturnValueOnce(follow.promise);
+  const pending = request();
+  await vi.waitFor(() => expect(callOps).toHaveBeenCalledTimes(2));
+  expect(stops.describe('s')).toMatchObject({ pending: true, stage: DesktopStopStage.Draining, foreground: 1, canRestart: false });
+  binding.remoteRunId = 'successor';
+  follow.resolve({ status: DshRemoteTurnStatus.Cancelled, hasActiveRun: false });
+  expect(await pending).toBe(false);
+  expect(settle).not.toHaveBeenCalled();
+  expect(stops.isPending('s')).toBe(false);
+});
+
+test('a healthy service with an inconclusive stop does not offer shared restart or replace the original intent', async () => {
+  const { request, callOps, stops, store } = desktopFixture();
+  callOps.mockImplementation(async action => {
+    if (action === DshOpsAction.Health) return {};
+    throw new Error('unavailable operation');
+  });
+  expect(await request()).toBe(false);
+  expect(await request()).toBe(false);
+  expect(stops.describe('s')).toMatchObject({ pending: true, canRestart: false });
+  expect(store.put).toHaveBeenCalledOnce();
+  callOps.mockResolvedValue({ status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false });
+  expect(await request()).toBe(true);
+  expect(stops.isPending('s')).toBe(false);
+});
 
 test('recovery of a delivered reply after CUA reset rechecks ownership and pending input after inspection', async () => {
   const sessionKey = 'session-original', runId = 'desktop-resume';

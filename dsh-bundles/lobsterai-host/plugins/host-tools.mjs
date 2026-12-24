@@ -12,6 +12,7 @@
  * bridge with the DSH `AbortSignal` so user cancellation aborts host work.
  */
 
+import { randomUUID } from 'node:crypto';
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 
@@ -31,6 +32,23 @@ import {
 
 export const name = 'lobster-host-tools';
 export const inject = ['tools'];
+
+// Aborting fetch alone loses the completion witness while the Electron
+// provider may still be writing. Cancel its invocation, keep reading the reply.
+async function executeOnDesktop(state, payload, signal) {
+  signal.throwIfAborted();
+  const invocation = randomUUID();
+  const cancel = () => {
+    void callLobsterBridge(state, '/dsh-bridge/tool-cancel', { invocation }, AbortSignal.timeout(3000))
+      .catch(() => { /* The original invocation remains authoritative. */ });
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await callLobsterBridge(state, '/dsh-bridge/tool-execute', { ...payload, invocation });
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
 
 const MEMORY_TOOL_NAMES = new Set([
   'lobster_memory_search',
@@ -333,9 +351,8 @@ function createBridgeTool(ctx, state, spec) {
           };
         }
       }
-      const result = await callLobsterBridge(
+      const result = await executeOnDesktop(
         state,
-        '/dsh-bridge/tool-execute',
         {
           toolName,
           ...(Array.isArray(bound?.remoteAllowedAgentIds) ? { remoteRequestId: bound.remoteRequestId } : {}),
@@ -370,6 +387,19 @@ function createBridgeTool(ctx, state, spec) {
 
 export function apply(ctx) {
   const state = getHostState(ctx);
+  ctx.on('tools/execute', async (exec, next) => {
+    const started = Date.now();
+    const fields = { session: exec.agent?.id, name: exec.name, call: exec.callId, host: process.pid };
+    const cancel = () => ctx.logger.info('[DesktopTool] cancel', fields, Date.now() - started);
+    exec.signal.addEventListener('abort', cancel, { once: true });
+    try {
+      ctx.logger.debug('[DesktopTool] dispatch', fields);
+      return await next();
+    } finally {
+      exec.signal.removeEventListener('abort', cancel);
+      if (exec.signal.aborted || Date.now() - started >= 5000) ctx.logger.info('[DesktopTool] settled', fields, Date.now() - started);
+    }
+  });
   /** @type {Map<string, () => void>} */
   const builtinDisposers = new Map();
   /** @type {Map<string, () => void>} */

@@ -163,6 +163,7 @@ export const DshOpsAction = {
   RecoverDesktopSteers: 'recoverDesktopSteers',
   CancelRemoteTurn: 'cancelRemoteTurn',
   CancelDesktopTurn: 'cancelDesktopTurn',
+  DesktopCommands: 'desktopCommands',
   CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',
   InspectBoundDesktopTurn: 'inspectBoundDesktopTurn',
   InspectDesktopTurn: 'inspectDesktopTurn',

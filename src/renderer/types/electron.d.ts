@@ -1318,7 +1318,10 @@ interface IElectronAPI {
       error?: string;
     }>;
     refreshTurnUsage?: (options: { sessionId: string; messageId: string }) => Promise<CoworkTurnUsage | null>;
-    stopSession: (sessionId: string) => Promise<{ success: boolean; pending?: boolean; error?: string }>;
+    stopSession: (sessionId: string, target?: import('../../shared/cowork/desktopStop').DesktopStopTarget) =>
+      Promise<{ success: boolean; pending?: boolean; stale?: boolean; error?: string }>;
+    desktopStopControl: (input: import('../../shared/cowork/desktopStop').DesktopStopControl) =>
+      Promise<import('../../shared/cowork/desktopStop').DesktopStopSnapshot>;
     deleteSession: (sessionId: string) => Promise<{ success: boolean; error?: string }>;
     deleteSessions: (sessionIds: string[]) => Promise<{ success: boolean; error?: string }>;
     setSessionPinned: (options: {

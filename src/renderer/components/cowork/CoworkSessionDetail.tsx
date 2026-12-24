@@ -367,6 +367,7 @@ import UserMessageContent from './UserMessageContent';
 import UserMessageInlineEditor from './UserMessageInlineEditor';
 import UserMessageItem from './UserMessageItem';
 import { useSessionExtensions } from './useSessionExtensions';
+import { useSessionSubagents } from './useSessionSubagents';
 import { resolveTurnKey, useTurnEntryAnimation } from './useTurnEntryAnimation';
 import { useUserMessageEdit } from './useUserMessageEdit';
 import { WecomRecoveryNotice } from './WecomRecoveryNotice';
@@ -469,7 +470,6 @@ type AutoScrollDetachSource = typeof AutoScrollDetachSource[keyof typeof AutoScr
 const AUTO_PREVIEW_ARTIFACT_SETTLE_MS = 600;
 const MAX_AUTO_PREVIEW_HANDLED_TURNS = 128;
 const LOCAL_SERVICE_PROCESS_DIRECTORY_RETRY_DELAY_MS = 900;
-const SUBAGENT_PANEL_POLL_INTERVAL_MS = 5_000;
 const INVALID_FILE_NAME_PATTERN = /[<>:"/\\|?*\u0000-\u001F]/g;
 const SELECTED_TEXT_ACTION_HALF_WIDTH = 150;
 const SELECTED_TEXT_ACTION_SUPPRESS_MS = 250;
@@ -1439,6 +1439,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const pendingPermissions = useSelector(selectPendingPermissions);
   const enterpriseAccountContext = useSelector(selectEnterpriseAccountContext);
   const isStreaming = useSelector(selectIsStreaming);
+  const stoppingTurn = useSelector((state: RootState) => Boolean(sessionId && state.cowork.stopRequests[sessionId]));
   const recovery = useDshMessageRecovery(currentSession?.id, isStreaming);
   // Restored history shares the local action restrictions of IM sessions, but has its own notice.
   const remoteManaged = useSelector(selectRemoteManaged) || readOnlyHistory;
@@ -2396,7 +2397,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [artifactTabsIsOverflowing, setArtifactTabsIsOverflowing] = useState(false);
   const [artifactPanelMinWidth, setArtifactPanelMinWidth] = useState(MIN_PANEL_WIDTH);
   const [artifactPanelMaxWidth, setArtifactPanelMaxWidth] = useState(MAX_PANEL_WIDTH);
-  const [subagents, setSubagents] = useState<SubagentSessionSummary[]>([]);
+  const { subagents, subagentsLoading, fetchSubagents } = useSessionSubagents(
+    sessionId, isSubagentPreviewTabOpen, currentSession?.status === CoworkSessionStatusValue.Running,
+  );
   const subagentWaitPhase = useMemo(
     () => getSubagentWaitPhase(currentSession?.messages ?? [], subagents),
     [currentSession?.messages, subagents],
@@ -2410,7 +2413,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         : null;
   // The optimistic session exists only until its start request returns.
   const isAwaitingRunStart = currentSession?.id.startsWith(COWORK_TEMP_SESSION_ID_PREFIX) ?? false;
-  const [subagentsLoading, setSubagentsLoading] = useState(false);
   const [selectedSubagent, setSelectedSubagent] = useState<SubagentSessionSummary | null>(null);
   const [contentRowWidth, setContentRowWidth] = useState(0);
   const [promptInputAreaHeight, setPromptInputAreaHeight] = useState(0);
@@ -2492,65 +2494,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const shouldShowArtifactAddButton = !isNewTabPreviewTabOpen;
   const shouldPinArtifactAddTab = shouldShowArtifactAddButton
     && (artifactTabsIsOverflowing || artifactTabsCanScrollLeft || artifactTabsCanScrollRight);
-  const fetchSubagents = useCallback(async (targetSessionId: string, options: { showLoading?: boolean } = {}) => {
-    if (!targetSessionId) return;
-    if (options.showLoading) {
-      setSubagentsLoading(true);
-    }
-    try {
-      const result = await window.electron?.cowork?.listSubagentSessions(targetSessionId);
-      if (targetSessionId !== currentSession?.id) return;
-      if (!result?.success || !result.runs) {
-        setSubagents([]);
-        return;
-      }
-      setSubagents(result.runs.map((run) => ({
-        id: run.id,
-        agentId: run.agentId,
-        task: run.task,
-        label: run.label,
-        sessionKey: run.sessionKey,
-        childCoworkSessionId: run.childCoworkSessionId,
-        parentSessionId: targetSessionId,
-        status: run.status,
-        createdAt: run.createdAt,
-        endedAt: run.endedAt,
-      })));
-    } catch {
-      if (targetSessionId === currentSession?.id) {
-        setSubagents([]);
-      }
-    } finally {
-      if (targetSessionId === currentSession?.id) {
-        setSubagentsLoading(false);
-      }
-    }
-  }, [currentSession?.id]);
-
-  useEffect(() => {
-    if (!sessionId) return;
-    void fetchSubagents(sessionId, { showLoading: subagents.length === 0 });
-  }, [fetchSubagents, messagesLength, sessionId, subagents.length]);
-
-  useEffect(() => {
-    if (!sessionId) return undefined;
-    const hasRunningSubagents = subagents.some(subagent => subagent.status === 'running');
-    const shouldPoll = isSubagentPreviewTabOpen ||
-      hasRunningSubagents ||
-      currentSession?.status === CoworkSessionStatusValue.Running;
-    if (!shouldPoll) return undefined;
-    const timer = window.setInterval(() => {
-      void fetchSubagents(sessionId);
-    }, SUBAGENT_PANEL_POLL_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [
-    currentSession?.status,
-    fetchSubagents,
-    isSubagentPreviewTabOpen,
-    sessionId,
-    subagents,
-  ]);
-
   const subagentsByRunId = useMemo(() => new Map(
     subagents.map(subagent => [subagent.id, subagent]),
   ), [subagents]);
@@ -2833,8 +2776,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setRenamingArtifactTabId(null);
     setIsExpandedPromptInputHidden(false);
     setIsExpandedConversationPreviewOpen(false);
-    setSubagents([]);
-    setSubagentsLoading(false);
     // StrictMode replays this effect after the one-shot source selection has been consumed.
     setSelectedSubagent(previous => subagentSelectionForSession(previous, sessionId));
     loadedFileIdsRef.current = new Set();
@@ -7242,7 +7183,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             }}
             resolveLocalFilePath={resolveLocalFilePath}
             localServiceDirectory={currentSession?.cwd}
-            showActivityIndicator={!recovery}
+            showActivityIndicator={!recovery && !stoppingTurn}
             activityStatusOverride={activityStatusOverride}
             activityStartedAt={manualCompactionStartedAt}
             showCopyButtons={!isStreaming}
@@ -7267,11 +7208,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       const turnMessageIds = getTurnMessageIds(turn);
       // Persistent busy-state indicator at the insertion point of the
       // running turn (Codex/ChatGPT style: visible for the whole run).
-      const phase = recovery && recovery.messageId === turn.userMessage?.id ? recovery.phase : undefined;
+      const phase = !stoppingTurn && recovery && recovery.messageId === turn.userMessage?.id ? recovery.phase : undefined;
       const outcome = turn.userMessage?.metadata?.dshDelivery;
       const local = followUps?.find(item => item.submissionId === turn.userMessage?.id);
       const canAct = isLastTurn && !isSessionBusy && !remoteManaged && !isExportingImage && !messageEdit.editing && !messageEdit.pending;
-      const showActivityIndicator = isSessionBusy && isLastTurn && !phase && !outcome && !local;
+      const showActivityIndicator = isSessionBusy && !stoppingTurn && isLastTurn && !phase && !outcome && !local;
       const showAssistantBlock = turn.assistantItems.length > 0
         || showActivityIndicator
         || Boolean(getDisplayableConversationTurnUsage(turn));
@@ -7410,6 +7351,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 onAdjustPlan={handleAdjustPlan}
                 searchTargetMessageId={activeConversationSearchMatch?.messageId}
                 isStreamingTurn={isStreaming && isLastTurn}
+                isStoppingTurn={stoppingTurn && isLastTurn}
                 hasRunningSubagents={turnHasRunningSubagents}
                 continuationMessageId={continuationMessageId}
                 onContinueGeneration={handleContinueGeneration}
