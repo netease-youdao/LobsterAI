@@ -6490,4 +6490,126 @@ describe('DshRuntimeAdapter', () => {
       db.close();
     }
   });
+
+  test('retries selectModel once when sessionController recovers after transient unavailability', async () => {
+    const { store } = createInMemoryStore({
+      id: 'transient-sc',
+      cwd: '/tmp/work',
+      claudeSessionId: DSH_SESSION_ID_PREFIX + 'native-sc',
+      messages: [],
+    });
+    const selectModel = vi.fn()
+      .mockRejectedValueOnce(new Error('typert gateway: session/selectModel: active Service "sessionController" is unavailable'))
+      .mockResolvedValueOnce({ selected: {} });
+    const verifySessionServicesHealth = vi.fn(async () => true);
+    const promptSession = vi.fn(async () => ({ accepted: true }));
+    const client = {
+      selectModel,
+      promptSession,
+      onWaterfall: () => () => {},
+      followSession: async function* () {
+        yield { type: 'event', event: { type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: 'ok' }] } } } };
+        yield { type: 'event', event: { type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } } };
+      },
+    } as unknown as DshTypertClient;
+    const adapter = new DshRuntimeAdapter({
+      store,
+      resolveModelSelection: () => ({ provider: 'lobsterai-server', model: 'yd-fast' }),
+      hostManager: {
+        start: async () => {},
+        isReady: () => true,
+        getClient: () => client,
+        bindSessionContext: async () => ({}),
+        deleteSessionFiles: async () => ({}),
+        verifySessionServicesHealth,
+      },
+    });
+    const complete = vi.fn();
+    adapter.on('complete', complete);
+    await adapter.continueSession('transient-sc', 'hello');
+    expect(verifySessionServicesHealth).toHaveBeenCalledOnce();
+    expect(selectModel).toHaveBeenCalledTimes(2);
+    expect(complete).toHaveBeenCalledOnce();
+  });
+
+  test('marks desktop message unsent and suppresses raw typert gateway error when sessionController stays unavailable', async () => {
+    const { store, messages } = createInMemoryStore({
+      id: 'degraded-sc',
+      cwd: '/tmp/work',
+      claudeSessionId: DSH_SESSION_ID_PREFIX + 'native-sc-down',
+      messages: [
+        {
+          id: 'desktop-msg-1',
+          type: 'user',
+          content: 'summarize features',
+          timestamp: 1,
+          metadata: { submissionOwner: { kind: 'personal', accountId: 'acc-1' } },
+        },
+      ],
+    });
+    const selectModel = vi.fn(async () => {
+      throw new Error('typert gateway: session/selectModel: active Service "sessionController" is unavailable');
+    });
+    const verifySessionServicesHealth = vi.fn(async () => false);
+    const client = {
+      selectModel,
+      onWaterfall: () => () => {},
+    } as unknown as DshTypertClient;
+    const adapter = new DshRuntimeAdapter({
+      store,
+      resolveModelSelection: () => ({ provider: 'lobsterai-server', model: 'yd-fast' }),
+      hostManager: {
+        start: async () => {},
+        isReady: () => true,
+        getClient: () => client,
+        bindSessionContext: async () => ({}),
+        deleteSessionFiles: async () => ({}),
+        verifySessionServicesHealth,
+      },
+    });
+    const errorSpy = vi.fn();
+    const stoppedSpy = vi.fn();
+    adapter.on('error', errorSpy);
+    adapter.on('sessionStopped', stoppedSpy);
+    await adapter.continueSession('degraded-sc', 'summarize features', {
+      skipInitialUserMessage: true,
+      requestId: 'desktop-msg-1',
+    });
+
+    expect(verifySessionServicesHealth).toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(stoppedSpy).toHaveBeenCalledOnce();
+    expect(messages.at(-1)?.metadata?.dshDelivery).toBe(DshDeliveryOutcome.Unsent);
+  });
+
+  test('translates raw typert gateway sessionController error to a friendly message for non-desktop turns', async () => {
+    const { store } = createInMemoryStore({
+      id: 'degraded-sc-im',
+      cwd: '/tmp/work',
+      claudeSessionId: DSH_SESSION_ID_PREFIX + 'native-sc-im',
+      messages: [],
+    });
+    const selectModel = vi.fn(async () => {
+      throw new Error('typert gateway: session/selectModel: active Service "sessionController" is unavailable');
+    });
+    const verifySessionServicesHealth = vi.fn(async () => false);
+    const client = {
+      selectModel,
+      onWaterfall: () => () => {},
+    } as unknown as DshTypertClient;
+    const adapter = new DshRuntimeAdapter({
+      store,
+      resolveModelSelection: () => ({ provider: 'lobsterai-server', model: 'yd-fast' }),
+      hostManager: {
+        start: async () => {},
+        isReady: () => true,
+        getClient: () => client,
+        bindSessionContext: async () => ({}),
+        deleteSessionFiles: async () => ({}),
+        verifySessionServicesHealth,
+      },
+    });
+    await expect(adapter.continueSession('degraded-sc-im', 'hello from IM')).rejects.toThrow(/本地对话服务暂时不可用|local chat service is temporarily unavailable/i);
+    expect(verifySessionServicesHealth).toHaveBeenCalled();
+  });
 });

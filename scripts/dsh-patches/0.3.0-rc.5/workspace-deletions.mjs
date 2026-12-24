@@ -80,5 +80,6 @@ export async function forgetWorkspaceSessions(registry, deleted) {
     registry.sessionPaths.delete(id);
     registry.missingSessionPaths.delete(id);
     registry.invalidSessionPaths.delete(id);
+    registry.host?.deferredMembership?.delete(id);
   }
 }

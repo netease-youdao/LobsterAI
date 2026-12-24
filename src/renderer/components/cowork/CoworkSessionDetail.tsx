@@ -36,6 +36,7 @@ import {
   normalizeCoworkSelectedTextSnippets,
 } from '../../../shared/cowork/selectedText';
 import { CoworkSteerDelivery } from '../../../shared/cowork/steer';
+import { DshDeliveryOutcome } from '../../../shared/dshEngine/hostConstants';
 import { classifyWaitingNotificationKind, WaitingNotificationKind } from '../../../shared/notifications/constants';
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
 import { resolveArtifactAutoPreviewEnabled, ShortcutAction } from '../../config';
@@ -131,6 +132,7 @@ import type {
   CoworkMessageMetadata,
   CoworkPermissionRequest,
   CoworkPermissionResult,
+  OpenClawEngineStatus,
   SubagentSessionSummary,
 } from '../../types/cowork';
 import {
@@ -184,6 +186,7 @@ import {
 } from '../artifacts/browserPreviewTabs';
 import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery';
+import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import { DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
@@ -396,6 +399,8 @@ interface CoworkSessionDetailProps {
   minimizedPermission?: CoworkPermissionRequest | null;
   onRestorePermission?: () => void;
   onRespondToPermission?: (result: CoworkPermissionResult) => void;
+  engineStatus?: OpenClawEngineStatus | null;
+  engineDockNudgeTick?: number;
 }
 
 const LOCAL_SERVICE_RESOLVED_CANDIDATE_SOURCES = new Set<string>([
@@ -1424,6 +1429,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   minimizedPermission,
   onRestorePermission,
   onRespondToPermission,
+  engineStatus,
+  engineDockNudgeTick,
 }) => {
   const dispatch = useDispatch();
   const isMac = window.electron.platform === 'darwin';
@@ -8231,6 +8238,40 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         )}
         <div ref={promptContentAnchorRef} className={COWORK_DETAIL_CONTENT_CLASS}>
           <EnterpriseQuotaPrompt signal={activeEnterpriseQuotaSignal} surface="task" />
+          {(() => {
+            const trailingUserMessage = lastTurn?.userMessage;
+            const trailingOutcome = trailingUserMessage?.metadata?.dshDelivery;
+            const trailingLocal = followUps?.find(item => item.submissionId === trailingUserMessage?.id);
+            const hasUnsentMessage = Boolean(
+              !isSessionBusy && !remoteManaged && trailingUserMessage && (
+                trailingOutcome === DshDeliveryOutcome.Unsent
+                || trailingOutcome === DshDeliveryOutcome.Unconfirmed
+                || trailingLocal?.phase === FollowUpPhase.Failed
+              ),
+            );
+            const handleResendLastMessage = hasUnsentMessage && trailingUserMessage
+              ? () => {
+                if (trailingLocal?.phase === FollowUpPhase.Failed) {
+                  promptInputRef.current?.retryFollowUp(trailingLocal);
+                  return;
+                }
+                void coworkService.continueSession({
+                  sessionId: currentSession.id,
+                  retryMessageId: trailingUserMessage.id,
+                  prompt: trailingUserMessage.content,
+                });
+              }
+              : undefined;
+            return (
+              <ComposerEngineDock
+                compact={isArtifactPanelExpanded}
+                engineStatus={engineStatus}
+                nudgeTick={engineDockNudgeTick}
+                hasUnsentMessage={hasUnsentMessage}
+                onResendLastMessage={handleResendLastMessage}
+              />
+            );
+          })()}
           {showExternalGoalStatusBar && (
             <div className={`relative z-10 ${showExternalSteerPreview ? 'mb-1.5' : '-mb-px'}`}>
               <div ref={setGoalStatusBarPortalTarget} />

@@ -170,6 +170,7 @@ import {
   type DshWaterfallEvent,
   type DshWaterfallOutcome,
 } from '../dsh/dshTypertClient';
+import { isSessionControllerUnavailableError } from '../dsh/dshWorkspaceIndexRecovery';
 import { LocalDshExcludedReason } from '../dsh/localDshSessionBindingStore';
 import { isSafeDshSessionDirName } from '../dsh/localDshSessionDeletions';
 import { createCoworkLlmTrace } from '../llmTrace';
@@ -332,7 +333,7 @@ export interface DshRuntimeAdapterDeps {
   hostManager: Pick<
     DshHostManager,
     'start' | 'isReady' | 'getClient' | 'bindSessionContext' | 'deleteSessionFiles'
-  > & Partial<Pick<DshHostManager, 'setPermissionPreset' | 'consumeApprovalCallContext' | 'hasLiveHost' | 'isStopping'>>;
+  > & Partial<Pick<DshHostManager, 'setPermissionPreset' | 'consumeApprovalCallContext' | 'hasLiveHost' | 'isStopping' | 'verifySessionServicesHealth'>>;
   store: DshCoworkStorePort;
   resolveModelSelection?: (
     sessionId: string,
@@ -4250,12 +4251,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const previousClaudeSessionId = session.claudeSessionId;
         const staged = pendingModelBinding(this.store.remote, sessionId, previousClaudeSessionId);
         const requestedAgentPreset = session.dshAgentPreset?.trim();
-        const nativeId = staged.read() ?? (await client.createSession({
+        const nativeId = staged.read() ?? (await this.retryOnTransientSessionServiceUnavailable(() => client.createSession({
           cwd: params.workspaceRoot || session.cwd,
           ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
             ? { agentPreset: requestedAgentPreset }
             : {}),
-        })).sessionId;
+        }))).sessionId;
         if (abortController.signal.aborted) return;
         params.checkAccount?.();
         if (this.store.getSession(sessionId, 0)?.claudeSessionId !== previousClaudeSessionId) throw new Error('Original session history changed');
@@ -4447,14 +4448,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           : (modelSelection.reasoningEffort
             ?? this.sessionThinkingLevels.get(sessionId)
             ?? (persistedThinking || undefined));
-        await selectModelWithReasoningFallback(client, {
+        await this.retryOnTransientSessionServiceUnavailable(() => selectModelWithReasoningFallback(client, {
           sessionId: dshSessionId,
           provider: modelSelection.isDshPluginModel
             ? modelSelection.provider
             : canonicalizeDshProviderId(modelSelection.provider),
           model: modelSelection.model,
           reasoningEffort: resolvedEffort,
-        });
+        }));
         if (abortController.signal.aborted) return;
       }
 
@@ -4528,6 +4529,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         } catch (error) {
           clearStartingAbort();
           params.checkAccount?.();
+          if (isSessionControllerUnavailableError(error)) {
+            await this.hostManager.verifySessionServicesHealth?.().catch(() => false);
+            const friendly = new Error(t('dshSessionControllerUnavailable'), { cause: error });
+            this.store.updateSession(sessionId, { status: 'error' });
+            this.emit('sessionStatus', sessionId, 'error');
+            this.emit('error', sessionId, friendly.message);
+            throw friendly;
+          }
           const msg = error instanceof Error ? error.message : String(error);
           this.store.updateSession(sessionId, { status: 'error' });
           this.emit('sessionStatus', sessionId, 'error');
@@ -4767,6 +4776,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (desktopMessageId && !accepted) {
           this.setDeliveryOutcome(sessionId, turn.userMessageId, turn.admission ? DshDeliveryOutcome.Unconfirmed : DshDeliveryOutcome.Unsent);
         }
+        if (isSessionControllerUnavailableError(error)) {
+          await this.hostManager.verifySessionServicesHealth?.().catch(() => false);
+          if (desktopMessageId && !accepted) {
+            this.store.updateSession(sessionId, { status: 'idle' });
+            this.emit('sessionStatus', sessionId, 'idle');
+            this.emit('sessionStopped', sessionId, { runIds: [], startedAt: turn.startedAt });
+            return;
+          }
+          const friendly = new Error(t('dshSessionControllerUnavailable'), { cause: error });
+          this.store.updateSession(sessionId, { status: 'error' });
+          this.emit('sessionStatus', sessionId, 'error');
+          this.emit('error', sessionId, friendly.message);
+          throw friendly;
+        }
         const msg = error instanceof Error ? error.message : String(error);
         this.store.updateSession(sessionId, { status: 'error' });
         this.emit('sessionStatus', sessionId, 'error');
@@ -4789,6 +4812,28 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
     } catch (error) {
       starting.notDispatched?.();
+      if (isSessionControllerUnavailableError(error)) {
+        await this.hostManager.verifySessionServicesHealth?.().catch(() => false);
+        if (this.startingTurns.get(sessionId) === starting
+          && this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent)) {
+          console.warn('[DSH] sessionController unavailable while preparing message; marked unsent for recovery');
+          this.store.updateSession(sessionId, { status: 'idle' });
+          this.emit('sessionStatus', sessionId, 'idle');
+          this.emit('sessionStopped', sessionId, { runIds: [], startedAt: starting.since });
+          return;
+        }
+        const friendly = new Error(t('dshSessionControllerUnavailable'), { cause: error });
+        if (this.startingTurns.get(sessionId) === starting && !abortController.signal.aborted) {
+          if (desktopMessageId) {
+            this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent);
+          }
+          if (markedRunningBeforeTurn) {
+            this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Error });
+            this.emit('sessionStatus', sessionId, CoworkSessionStatusValue.Error);
+          }
+        }
+        throw friendly;
+      }
       if (this.startingTurns.get(sessionId) === starting && (waitingForOwner || isDshTransportError(error) || isDshHostStoppingError(error))
         && this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent)) {
         console.warn('[DSH] Could not prepare the pending message:', error);
@@ -4809,6 +4854,18 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       throw error;
     } finally {
       clearStartingAbort();
+    }
+  }
+
+  private async retryOnTransientSessionServiceUnavailable<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isSessionControllerUnavailableError(error)) throw error;
+      const healthy = await this.hostManager.verifySessionServicesHealth?.().catch(() => false);
+      if (!healthy) throw error;
+      console.warn('[DshRuntimeAdapter] sessionController recovered after transient unavailability; retrying once');
+      return await operation();
     }
   }
 
