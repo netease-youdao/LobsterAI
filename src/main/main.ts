@@ -551,6 +551,7 @@ import { clearLegacyDevelopmentServerHttpCache } from './libs/developmentHttpCac
 import {
   buildDevelopmentProtocolArgs,
   DevelopmentProtocolSwitch,
+  resolveDesktopUserDataDirectory,
   resolveDevelopmentLaunchContext,
 } from './libs/developmentProtocolContext';
 import { createDshAccountConfigSync } from './libs/dsh/dshAccountConfigSync';
@@ -2236,7 +2237,9 @@ const developmentLaunchContext = resolveDevelopmentLaunchContext({
 
 const configureUserDataPath = (): void => {
   const appDataPath = app.getPath('appData');
-  const preferredUserDataPath = developmentLaunchContext.userDataDir || path.join(appDataPath, APP_NAME);
+  const preferredUserDataPath = resolveDesktopUserDataDirectory(
+    appDataPath, APP_NAME, process.execPath, developmentLaunchContext.userDataDir,
+  );
   const currentUserDataPath = app.getPath('userData');
 
   if (currentUserDataPath !== preferredUserDataPath) {

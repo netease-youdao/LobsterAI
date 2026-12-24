@@ -52,27 +52,25 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('packs both host copies from identical sources and excludes development tests', async () => {
+test('keeps both bundle sources inside app.asar and excludes development tests', async () => {
   const root = tempDir();
   const out = path.join(root, 'resources');
-  const source = path.join('dsh-bundles', 'lobsterai-host');
-  const files = ['package.json', 'cordis.patch.yml', 'plugins/ops-rpc.mjs'];
-  const excluded = 'plugins/ops-rpc.test.mjs';
+  const source = 'dsh-bundles';
+  const files = ['lobsterai-host/plugins/ops-rpc.mjs', 'lobsterai-channels/plugins/channels-service.mjs'];
+  const excluded = 'lobsterai-host/plugins/ops-rpc.test.mjs';
   for (const file of [...files, excluded]) write(root, path.join(source, file));
-  const matchers = getFileMatchers(builderConfig, 'extraResources', out, {
+  const matchers = getFileMatchers(builderConfig, 'files', out, {
     defaultSrc: root,
     globalOutDir: out,
     customBuildOptions: {},
     macroExpander: (value: string) => value,
   });
   const copies = matchers.filter((matcher: { from: string }) => path.relative(root, matcher.from) === source);
-  expect(copies).toHaveLength(2);
+  expect(copies).toHaveLength(1);
+  expect(builderConfig.extraResources.some((entry: { from?: string }) => entry.from?.startsWith(source))).toBe(false);
   await copyFiles(copies);
-  for (const dir of ['dsh-bundles', 'dsh-recovery']) {
-    const bundle = path.join(out, dir, 'lobsterai-host');
-    for (const file of files) expect(fs.readFileSync(path.join(bundle, file), 'utf8')).toBe('fixture');
-    expect(fs.existsSync(path.join(bundle, excluded))).toBe(false);
-  }
+  for (const file of files) expect(fs.readFileSync(path.join(out, source, file), 'utf8')).toBe('fixture');
+  expect(fs.existsSync(path.join(out, source, excluded))).toBe(false);
 });
 
 test('app files ship the bundles without source maps or the tsc output tree', async () => {

@@ -345,6 +345,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorIncompleteResponse: '模型未能生成完整回复，请稍后重试。',
     coworkErrorEngineNotReady: 'AI 引擎正在启动中，请稍等几秒后重试。',
     dshInitialConfigFailed: 'AI 引擎配置同步未完成，请重试。',
+    dshChannelsUnavailable: '即时通讯组件暂时不可用，请修复 AI 引擎后重试。',
     serverModelMetadataUnavailable: '套餐模型信息暂不可用，请刷新后重试。',
     dshPluginLocalApprovalRequired: '此插件操作需要在桌面端使用工作区写入权限并单独确认。',
     dshPluginConfirmOperation: '该插件可能发送项目数据或调用外部模型并产生费用。请核对本次操作和参数。',
@@ -1022,6 +1023,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkErrorIncompleteResponse: 'The model failed to generate a complete response. Please try again.',
     coworkErrorEngineNotReady: 'AI engine is starting up. Please wait a few seconds and try again.',
     dshInitialConfigFailed: 'The AI engine could not finish syncing its configuration. Please try again.',
+    dshChannelsUnavailable: 'Messaging is unavailable. Repair the AI engine and try again.',
     serverModelMetadataUnavailable:
       'Package model information is temporarily unavailable. Refresh and try again.',
     serverModelRuntimeProfileUnsupported:

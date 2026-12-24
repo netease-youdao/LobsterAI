@@ -25,6 +25,7 @@ import {
   DSH_BRIDGE_DELIVERY_WITNESS_PATH,
   DSH_BRIDGE_SUBAGENT_BINDING_PATH,
   DSH_BRIDGE_WEB_SEARCH_PATH,
+  DSH_CHANNELS_BUNDLE_NAME,
   DSH_HOST_BUNDLE_NAME,
   DSH_HOST_PID_FILENAME,
   DSH_PROFILE_DIR_NAME,
@@ -65,6 +66,7 @@ import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProces
 import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
 import { createConfigRetry, isConfigConnectionReset } from './dshConfigRetry';
+import { BundleDirectory, managedBundlePaths, prepareManagedBundles } from './dshManagedBundles';
 import {
   type DshPluginModelCatalogSnapshot,
   extractDshPluginModels,
@@ -82,7 +84,7 @@ import {
   writeDshCliShim,
 } from './dshProfileManager';
 import { DshExtensionBootError, DshProfileRecovery, ExtensionBootDiagnostics } from './dshProfileRecovery';
-import { checkHostBundle, checkHostHealth, DshProfileLinkLostError, DshStartupError, selectHostBundle } from './dshStartupChecks';
+import { checkBundle, checkChannelsHealth, checkHostHealth, DshProfileLinkLostError, DshStartupError } from './dshStartupChecks';
 import { DshTypertClient } from './dshTypertClient';
 import { PluginRecovery } from './pluginRecovery';
 
@@ -416,6 +418,7 @@ export type DshBridgeDeliveryWitnessHandler = (
 
 export interface DshHostStatus {
   phase: DshHostPhase;
+  channelsUnavailable?: boolean;
   profileRecovery?: DshProfileRecoveryState;
   origin: string | null;
   authenticatedWebUrl: string | null;
@@ -452,7 +455,6 @@ export interface DshHostManagerOptions {
   runtimeDir: string;
   /** Bundled `@lobsterai/dsh-bundle` directory. */
   hostBundleDir: string;
-  recoveryBundleDir?: string;
   /** Optional bundled `@lobsterai/dsh-channels` directory. */
   channelsBundleDir?: string | null;
   /** Path to LobsterAI's `SKILLs` directory. */
@@ -585,23 +587,20 @@ export function resolveBundledDshPaths(options: {
 }): {
   runtimeDir: string;
   hostBundleDir: string;
-  recoveryBundleDir?: string;
   channelsBundleDir: string | null;
 } {
   const baseDir = options.isPackaged && options.resourcesDir
-    ? options.resourcesDir
+    ? path.join(options.resourcesDir, 'app.asar')
     : options.appRootDir;
   const runtimeDir = options.isPackaged && options.resourcesDir
     ? resolvePackagedDshRuntimeDir(options.resourcesDir)
     : path.join(options.appRootDir, 'vendor', 'dsh-runtime', 'current');
-  const hostBundleDir = path.join(baseDir, 'dsh-bundles', 'lobsterai-host');
-  const candidateChannels = path.join(baseDir, 'dsh-bundles', 'lobsterai-channels');
-  const channelsBundleDir = fs.existsSync(path.join(candidateChannels, 'package.json'))
+  const hostBundleDir = path.join(baseDir, BundleDirectory.Root, BundleDirectory.Host);
+  const candidateChannels = path.join(baseDir, BundleDirectory.Root, BundleDirectory.Channels);
+  const channelsBundleDir = options.isPackaged || fs.existsSync(path.join(candidateChannels, 'package.json'))
     ? candidateChannels
     : null;
-  const recoveryBundleDir = options.isPackaged && options.resourcesDir
-    ? path.join(options.resourcesDir, 'dsh-recovery', 'lobsterai-host') : undefined;
-  return { runtimeDir, hostBundleDir, recoveryBundleDir, channelsBundleDir };
+  return { runtimeDir, hostBundleDir, channelsBundleDir };
 }
 
 /**
@@ -751,7 +750,9 @@ export class DshHostManager extends EventEmitter {
   private runtimeVersion: string | null = null;
   private lastError: string | null = null;
   private startupErrorCode?: OpenClawEngineErrorCode;
-  private activeHostBundleDir: string;
+  private readonly activeHostBundleDir: string;
+  private activeChannelsBundleDir: string | null = null;
+  private channelsUnavailable = false;
   private startedAt: number | null = null;
   private restartCount = 0;
   private stopping = false;
@@ -810,8 +811,8 @@ export class DshHostManager extends EventEmitter {
   constructor(options: DshHostManagerOptions) {
     super();
     this.options = options;
-    this.activeHostBundleDir = options.hostBundleDir;
     this.dshHomeDir = path.join(options.userDataDir, DSH_PROFILE_DIR_NAME);
+    this.activeHostBundleDir = managedBundlePaths(this.dshHomeDir).host;
     this.hostPidFilePath = path.join(this.dshHomeDir, DSH_HOST_PID_FILENAME);
     this.profileDir = resolveLobsterDshProfileDir(this.dshHomeDir);
     this.pluginRecovery = new PluginRecovery(this.profileDir, () => isAutomaticBaseMode(this.profileRecovery));
@@ -828,7 +829,6 @@ export class DshHostManager extends EventEmitter {
     const { runtimeDir, executablePath, hostBundleDir, channelsBundleDir, skipElectronRunAsNode } = this.options;
     return new DshHostManager({
       userDataDir, runtimeDir, executablePath, hostBundleDir, channelsBundleDir, skipElectronRunAsNode,
-      recoveryBundleDir: this.options.recoveryBundleDir,
       skillsDir: path.join(userDataDir, 'skills'), maxAutoRestarts: 0,
       baseEnv: {
         HOME: userDataDir, USERPROFILE: userDataDir, TMPDIR: userDataDir, TEMP: userDataDir, TMP: userDataDir,
@@ -841,6 +841,7 @@ export class DshHostManager extends EventEmitter {
   getStatus(): DshHostStatus {
     return {
       phase: this.phase,
+      ...(this.channelsUnavailable ? { channelsUnavailable: true } : {}),
       profileRecovery: this.profileRecovery,
       origin: this.origin,
       authenticatedWebUrl: this.authenticatedWebUrl,
@@ -902,10 +903,13 @@ export class DshHostManager extends EventEmitter {
    * external package-manager operations such as `dsh plugin add/remove`.
    */
   ensureProfileIntegrity(): EnsureAppOwnedProfileResult {
+    if (this.phase === DshHostPhase.Stopped || this.phase === DshHostPhase.Failed) {
+      this.prepareBundleCopies(false);
+    }
     return ensureAppOwnedProfile({
       profileDir: path.join(this.dshHomeDir, 'profiles', this.launchProfile),
       hostBundleDir: this.activeHostBundleDir,
-      channelsBundleDir: this.options.channelsBundleDir,
+      channelsBundleDir: this.activeChannelsBundleDir,
     });
   }
 
@@ -1391,9 +1395,16 @@ export class DshHostManager extends EventEmitter {
 
   // ── Internal Boot & Supervision ────────────────────────────────────────────
 
+  private prepareBundleCopies(refresh: boolean): void {
+    this.activeChannelsBundleDir = prepareManagedBundles(
+      this.dshHomeDir, this.options.hostBundleDir, this.options.channelsBundleDir, refresh,
+    );
+    this.channelsUnavailable = !!this.options.channelsBundleDir && !this.activeChannelsBundleDir;
+  }
+
   private async doStart(options: DshRestartOptions = {}, fallback?: DshProfileRecoveryState, retriedLink = false): Promise<void> {
     const startRequestedAt = performance.now();
-    const retryBundle = options.repairProfile && this.startupErrorCode === OpenClawEngineErrorCode.RuntimeFilesMissing;
+    this.channelsUnavailable = false;
     this.lastError = null;
     this.startupErrorCode = undefined;
     this.profileRecovery = undefined;
@@ -1407,10 +1418,7 @@ export class DshHostManager extends EventEmitter {
         throw new Error(`DSH runtime binary not found at ${runtimeBinPath}`);
       }
       this.runtimeVersion = this.readRuntimeVersion();
-      this.activeHostBundleDir = selectHostBundle(
-        this.options.hostBundleDir, this.options.recoveryBundleDir,
-        retryBundle ? this.activeHostBundleDir === this.options.hostBundleDir : this.activeHostBundleDir === this.options.recoveryBundleDir,
-      );
+      this.prepareBundleCopies(!!options.repairProfile);
 
       assertProfileDirectory(this.dshHomeDir);
       assertProfileDirectory(path.dirname(this.profileDir));
@@ -1439,7 +1447,17 @@ export class DshHostManager extends EventEmitter {
       // DSH resolves the package through the profile junction. If only that
       // lookup fails, the existing profile fallback creates a fresh junction.
       const profileBundle = path.join(path.dirname(profile.manifestPath), 'node_modules', DSH_HOST_BUNDLE_NAME);
-      checkHostBundle(profileBundle, this.activeHostBundleDir);
+      checkBundle(profileBundle, DSH_HOST_BUNDLE_NAME, this.activeHostBundleDir);
+      if (this.activeChannelsBundleDir) {
+        const channelLink = path.join(path.dirname(profile.manifestPath), 'node_modules', DSH_CHANNELS_BUNDLE_NAME);
+        try {
+          checkBundle(channelLink, DSH_CHANNELS_BUNDLE_NAME, this.activeChannelsBundleDir);
+        } catch {
+          this.channelsUnavailable = true;
+          this.activeChannelsBundleDir = null;
+          this.ensureProfileIntegrity();
+        }
+      }
       if (!base) {
         recovery.capture();
         canRetryBase = profile.preservedUserBundles.length > 0 || recovery.hasOverrides();
@@ -1521,6 +1539,7 @@ export class DshHostManager extends EventEmitter {
       });
       await client.connect(launchUrl);
       await checkHostHealth(client, this.activeHostBundleDir, profileBundle);
+      if (this.activeChannelsBundleDir) this.channelsUnavailable = !await checkChannelsHealth(client);
       await this.pluginRecovery.verify(client);
       const healthyAt = performance.now();
       const startupTag = `[DshStartup] pid=${owner?.pid ?? 'unknown'}`;

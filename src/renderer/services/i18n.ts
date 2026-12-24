@@ -2759,7 +2759,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkOpenClawConfigStalledHint:
       '最新设置没能应用到 AI 引擎，重启 AI 引擎后仍未恢复，已停止自动重试。任务仍可正常进行，会沿用引擎当前已生效的设置。一键修复会清理残留的配置锁并重新应用设置，聊天记录、模型配置和工作区文件会保留。',
     dshNetworkBusyHint: '系统网络资源暂时不足。一键修复会清理残留的引擎进程，重新检测连接并启动引擎。',
-    dshBundleRepairHint: '内置组件加载失败。一键修复会检查本地组件和备用副本，重新连接可用的组件并启动引擎。',
+    dshBundleRepairHint: '内置组件加载失败。一键修复会从应用内重建组件并启动引擎。',
+    dshChannelsUnavailable: '即时通讯组件暂时不可用，消息和定时任务通知可能无法送达。你可以继续聊天。',
+    dshChannelsRepairFailed: '即时通讯组件仍无法加载。请退出应用并使用最新安装包覆盖安装。',
     dshSessionUnavailableHint: '会话服务启动失败。一键修复会检查引擎配置，重启引擎并验证会话服务。',
     dshNetworkRepairFailed: '系统网络资源仍然不足。请关闭占用大量网络连接的应用后重试。',
     dshBundleRepairFailed: '本地组件仍无法加载。请退出应用，使用官网最新安装包覆盖安装。',
@@ -9644,7 +9646,9 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkOpenClawConfigStalledHint:
       "Your latest settings couldn't be applied to the AI engine, even after restarting the AI engine, so automatic retries stopped. Tasks keep running with the settings the engine already has. Quick Repair clears leftover configuration locks and applies the settings again. Chats, model settings, and workspace files are retained.",
     dshNetworkBusyHint: 'Network resources are temporarily low. Quick Repair will stop leftover engine processes, check connectivity and start the engine.',
-    dshBundleRepairHint: 'A built-in component failed to load. Quick Repair will check the installed and backup copies, reconnect a working copy and start the engine.',
+    dshBundleRepairHint: 'A built-in component failed to load. Quick Repair will rebuild components from the app and start the engine.',
+    dshChannelsUnavailable: 'Messaging is unavailable. Messages and scheduled notifications may fail to arrive. You can continue chatting here.',
+    dshChannelsRepairFailed: 'Messaging is still unavailable. Quit the app and reinstall using the latest installer.',
     dshSessionUnavailableHint: 'The session service failed to start. Quick Repair will check the configuration, restart the engine and verify the session service.',
     dshNetworkRepairFailed: 'Network resources are still low. Close apps using many connections and try again.',
     dshBundleRepairFailed: 'The local component still cannot load. Quit the app and reinstall using the latest official installer.',
