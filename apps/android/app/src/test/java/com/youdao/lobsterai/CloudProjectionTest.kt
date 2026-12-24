@@ -49,6 +49,16 @@ class CloudProjectionTest {
         assertTrue(CloudImageOperation(json.put("billingStatus", "refunded")).visible)
     }
 
+    @Test fun failureNoticeUsesOnlyTheFailedRunsOwnId() {
+        val run = cloudObject("id" to "run-1", "attemptId" to "attempt", "status" to "failed")
+        assertEquals("run-1", run.runFailureNotice()?.runId)
+        run.put("error", cloudObject("message" to "failed"))
+        assertEquals("run-1", run.runFailureNotice()?.runId)
+        assertNull(run.put("id", "invalid id").runFailureNotice()?.runId)
+        assertNull(cloudObject("status" to "running", "id" to "run-2").runFailureNotice())
+        assertNull(cloudObject("diagnosticId" to "rejection", "error" to run.get("error")).runFailure()?.runId)
+    }
+
     @Test fun executionBudgetFailureUsesLocalizedCopyForReasonOrCode() {
         val reason = cloudObject("status" to "failed", "reason" to "RUN_BUDGET_EXCEEDED", "budgetSeconds" to 1800)
         val code = cloudObject("status" to "failed", "error" to cloudObject("code" to "RUN_BUDGET_EXCEEDED",
