@@ -26,16 +26,63 @@ test('cloud share selects the adjacent question and reply with exact original an
   }
   originals.set('u1',[{...files[0],version:'2'}]);assert.equal(rows()[0].eligible,false);
 });
-test('cloud choices keep separate replies, attach files to the final answer and exclude unfinished and reference messages',()=>{
+test('thinking alone preserves separate replies, files on the last reply and reference eligibility',()=>{
   const msg=(id,run,fields)=>({messageId:id,runId:run,role:'assistant',revision:'1',...fields});
   const messages=[msg('thought','old',{blocks:[{type:'thinking',text:'过程'}]}),msg('a','old',{text:'中间结果'}),msg('b','old',{text:'完整结果'}),
     msg('ref','live',{contentRef:{}}),msg('active','live',{text:'生成中'})];
   const detail=new CloudTaskDetail();detail.messages=messages;
   detail.artifacts=[{artifactId:'file',version:'1',sha256:'hash',messageId:'a',runId:'old',fileName:'结果.pdf'}];
   const rows=cloudShareRows(detail.timeline(),new Map(),{id:'live',status:'running'},new Map([['old',{status:'succeeded'}]]));
-  assert.deepEqual(rows.map(r=>r.id),['a','b','ref','active']);
-  assert.deepEqual(rows.map(r=>r.eligible),[true,true,false,false]);assert.equal(rows[1].blocks.at(-1).file,'结果.pdf');
+  assert.deepEqual(rows.map(r=>r.id),['a','b']);
+  assert.ok(rows.every(row=>row.eligible));
+  assert.equal(rows[1].blocks.at(-1).file,'结果.pdf');
   assert.deepEqual(selectedFor(rows,'b'),['b']);
+  const finished=cloudShareRows(detail.timeline(),new Map(),{id:'live',status:'succeeded'},new Map([['old',{status:'succeeded'}]]));
+  assert.equal(finished.find(row=>row.id==='ref').eligible,false);
+  detail.messages=messages.slice(1);
+  const plain=cloudShareRows(detail.timeline(),new Map(),{id:'live',status:'running'},new Map([['old',{status:'succeeded'}]]));
+  assert.deepEqual(plain.filter(row=>row.eligible).map(row=>row.id),['a','b']);
+});
+
+test('cloud share keeps the question and final answer across multiple tool calls',()=>{
+  const detail=new CloudTaskDetail();
+  const message=(messageId,firstSeq,text,role='assistant')=>({messageId,firstSeq,text,role,runId:'r'});
+  detail.messages=[
+    message('q','1','整理三条 AI 新闻','user'),
+    message('plan','2','先检索新闻。'),
+    message('check','4','正在核对原文。'),
+    message('progress','6','准备整理。'),
+    message('answer','7','以下是三条新闻。')
+  ];
+  detail.tools=[
+    {toolCallId:'search',runId:'r',firstSeq:'3',status:'succeeded'},
+    {toolCallId:'read',runId:'r',firstSeq:'5',status:'succeeded'}
+  ];
+  const choices=status=>cloudShareRows(detail.timeline(),new Map(),{id:'r',status},new Map());
+  assert.deepEqual(choices('running').map(row=>row.id),['q']);
+  const rows=choices('succeeded');
+  assert.deepEqual(rows.map(row=>row.id),['q','answer']);
+  assert.deepEqual(selectedFor(rows,'answer'),['q','answer']);
+  assert.deepEqual(rows.filter(row=>row.eligible).flatMap(row=>row.blocks.map(block=>block.text)),
+    ['整理三条 AI 新闻','以下是三条新闻。']);
+  detail.messages=detail.messages.slice(0,3);
+  assert.deepEqual(choices('succeeded').map(row=>row.id),['q']);
+});
+
+test('file-only result stays shareable after progress and a tool call',()=>{
+  const detail=new CloudTaskDetail();
+  detail.messages=[
+    {messageId:'q',runId:'r',role:'user',firstSeq:'1',text:'Export'},
+    {messageId:'plan',runId:'r',role:'assistant',firstSeq:'2',text:'Preparing'},
+    {messageId:'progress',runId:'r',role:'assistant',firstSeq:'4',text:'Checking'},
+    {messageId:'result',runId:'r',role:'assistant',firstSeq:'5'}
+  ];
+  detail.tools=[{toolCallId:'write',runId:'r',firstSeq:'3',status:'succeeded'}];
+  detail.artifacts=[{artifactId:'report',version:'1',messageId:'result',fileName:'report.pdf'}];
+  const rows=cloudShareRows(detail.timeline(),new Map(),{id:'r',status:'succeeded'},new Map());
+  assert.deepEqual(rows.map(row=>row.id),['q','result']);
+  assert.deepEqual(rows[1].blocks.map(block=>block.file),['report.pdf']);
+  assert.deepEqual(selectedFor(rows,'result'),['q','result']);
 });
 
 test('original attachment cards follow message order and require every referenced version and hash',()=>{

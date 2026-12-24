@@ -976,7 +976,7 @@ export struct CloudDetailContent {
     });
     for (let i=0;i<rows.length;i++) {
       const row = rows[i], m = row.message;
-      if (m?.role!=='assistant' || m.contentRef) continue;
+      if (row.processMessage || m?.role!=='assistant' || m.contentRef) continue;
       const owner = !m.runId || m.runId===run?.id ? run : this.pastRuns.get(m.runId);
       if (!cloudCopyText(m,!!m.contentRef,owner?.status)) continue;
       const label = cloudReplyModel(owner,m.modelLabel);

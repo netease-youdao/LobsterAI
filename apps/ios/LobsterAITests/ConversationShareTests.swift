@@ -114,7 +114,103 @@ final class ConversationShareTests: XCTestCase {
         XCTAssertEqual(rows.map(\.id), ["q", "a", "partial"])
         XCTAssertEqual(ConversationShareSelection.defaults(in: rows, messageID: "a"), ["q", "a"])
         XCTAssertEqual(rows.first?.messages.first?.blocks.last?.name, "example.txt")
-        XCTAssertEqual(cloud.shareRows(try snapshot("running")).filter(\.eligible).map(\.id), ["q"])
+        XCTAssertEqual(cloud.shareRows(try snapshot("running")).map(\.id), ["q"])
+    }
+
+    func testCloudProgressAfterLastToolFoldsBeforeFinalReplyAndShare() throws {
+        let snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data("""
+        {
+          "task":{"id":"task","title":"CSV","version":"1","canContinue":true},
+          "snapshotId":"s","snapshotSeq":"5","run":{"id":"r","status":"succeeded","version":"1"},
+          "messages":{"snapshotId":"s","snapshotSeq":"5","items":[
+            {"messageId":"q","role":"user","runId":"r","firstSeq":"1","text":"What is this?"},
+            {"messageId":"progress","role":"assistant","runId":"r","firstSeq":"3","text":"Trying Python."},
+            {"messageId":"answer","role":"assistant","runId":"r","firstSeq":"5","blocks":[
+              {"type":"markdown","text":"A CSV file."},{"type":"markdown","text":"Three rows."}]}
+          ]},
+          "tools":{"snapshotId":"s","snapshotSeq":"5","items":[
+            {"toolCallId":"read","runId":"r","firstSeq":"2","name":"exec","status":"succeeded"}]},
+          "artifacts":{"snapshotId":"s","snapshotSeq":"5","items":[
+            {"artifactId":"report","version":"1","runId":"r","firstSeq":"4","fileName":"report.pdf"}]},
+          "questions":{"snapshotId":"s","snapshotSeq":"5","items":[]}
+        }
+        """.utf8))
+        let entries = snapshot.conversationEntries
+        guard case .response(_, _, let sections, _) = entries.last else { return XCTFail("Missing response") }
+        let live = CloudTaskSnapshot.processPresentation(in: sections, isInProgress: true)
+        XCTAssertEqual(live.visible.map(\.id), ["activity/tool/read", "message/progress", "message/answer"])
+        let settled = CloudTaskSnapshot.processPresentation(in: sections, isInProgress: false)
+        XCTAssertEqual(settled.folded.map(\.id), ["activity/tool/read", "message/progress"])
+        XCTAssertEqual(settled.visible.map(\.id), ["message/answer"])
+        XCTAssertEqual(CloudTaskSnapshot.trailingReplyTexts(in: sections), ["A CSV file.\nThree rows."])
+        XCTAssertEqual(snapshot.lastVisibleAssistantRowIDByRun(entries: entries, runs: [:]), ["r": "message/answer"])
+        let rows = CloudWorkspace().shareRows(snapshot)
+        XCTAssertEqual(rows.map(\.id), ["q", "answer"])
+        XCTAssertEqual(rows.last?.messages.first?.blocks.last?.artifactId, "report")
+        XCTAssertEqual(ConversationShareSelection.defaults(in: rows, messageID: "answer"), ["q", "answer"])
+
+        var history = snapshot
+        history.run = try JSONDecoder().decode(CloudTaskSnapshot.Run.self, from: Data(
+            #"{"id":"next","version":"1","status":"running"}"#.utf8
+        ))
+        XCTAssertEqual(CloudWorkspace().shareRows(history).map(\.id), ["q", "answer"])
+        let textOnly = CloudTaskSnapshot.processPresentation(in: Array(sections.dropFirst()), isInProgress: false)
+        XCTAssertTrue(textOnly.folded.isEmpty)
+        XCTAssertEqual(textOnly.visible.map(\.id), ["message/progress", "message/answer"])
+    }
+
+    func testCloudThinkingAlonePreservesBothRepliesAndShareChoices() throws {
+        let snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data("""
+        {
+          "task":{"id":"task","title":"Results","version":"1","canContinue":true},
+          "snapshotId":"s","snapshotSeq":"3","run":{"id":"r","status":"succeeded","version":"1"},
+          "messages":{"snapshotId":"s","snapshotSeq":"3","items":[
+            {"messageId":"thought","role":"assistant","runId":"r","blocks":[{"type":"thinking","text":"Planning"}]},
+            {"messageId":"first","role":"assistant","runId":"r","text":"First result"},
+            {"messageId":"second","role":"assistant","runId":"r","text":"Second result"}
+          ]},
+          "tools":{"snapshotId":"s","snapshotSeq":"3","items":[]},
+          "artifacts":{"snapshotId":"s","snapshotSeq":"3","items":[]},
+          "questions":{"snapshotId":"s","snapshotSeq":"3","items":[]}
+        }
+        """.utf8))
+        guard case .response(_, _, let sections, _) = snapshot.conversationEntries.last else {
+            return XCTFail("Missing response")
+        }
+        let settled = CloudTaskSnapshot.processPresentation(in: sections, isInProgress: false)
+        XCTAssertEqual(settled.folded.count, 1)
+        XCTAssertEqual(settled.visible.map(\.id), ["message/first", "message/second"])
+        XCTAssertEqual(CloudWorkspace().shareRows(snapshot).filter(\.eligible).map(\.id), ["first", "second"])
+    }
+
+    func testCloudShareOmitsNarrationAcrossToolCallsEvenWithoutAFinalReply() throws {
+        var snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data("""
+        {
+          "task":{"id":"task","title":"News","version":"1","canContinue":true},
+          "snapshotId":"s","snapshotSeq":"7","run":{"id":"r","status":"succeeded","version":"1"},
+          "messages":{"snapshotId":"s","snapshotSeq":"7","items":[
+            {"messageId":"q","role":"user","runId":"r","firstSeq":"1","text":"整理三条 AI 新闻"},
+            {"messageId":"plan","role":"assistant","runId":"r","firstSeq":"2","text":"我先检索近期新闻。"},
+            {"messageId":"check","role":"assistant","runId":"r","firstSeq":"4","text":"已找到候选，接下来核对原文。"},
+            {"messageId":"answer","role":"assistant","runId":"r","firstSeq":"7","text":"以下是三条新闻。"}
+          ]},
+          "tools":{"snapshotId":"s","snapshotSeq":"7","items":[
+            {"toolCallId":"search","runId":"r","firstSeq":"3","name":"search","status":"succeeded"},
+            {"toolCallId":"read","runId":"r","firstSeq":"6","name":"read","status":"succeeded"}]},
+          "artifacts":{"snapshotId":"s","snapshotSeq":"7","items":[]},
+          "questions":{"snapshotId":"s","snapshotSeq":"7","items":[]}
+        }
+        """.utf8))
+        let cloud = CloudWorkspace()
+        let rows = cloud.shareRows(snapshot)
+        XCTAssertEqual(rows.map(\.id), ["q", "answer"])
+        XCTAssertEqual(rows.filter(\.eligible).flatMap(\.messages).flatMap(\.blocks).compactMap(\.text),
+                       ["整理三条 AI 新闻", "以下是三条新闻。"])
+        XCTAssertEqual(ConversationShareSelection.defaults(in: rows, messageID: "answer"), ["q", "answer"])
+
+        snapshot.messages.items.removeLast()
+        XCTAssertEqual(cloud.shareRows(snapshot).map(\.id), ["q"])
+        XCTAssertNil(snapshot.lastVisibleAssistantRowIDByRun(entries: snapshot.conversationEntries, runs: [:])["r"])
     }
 
     func testCloudShareKeepsFileOnlyRepliesWhileOmittingEmptyProcessRows() throws {
@@ -141,6 +237,30 @@ final class ConversationShareTests: XCTestCase {
         XCTAssertEqual(file.type, "artifact")
         XCTAssertEqual(file.name, "report.pdf")
         XCTAssertEqual(ConversationShareSelection.defaults(in: rows, messageID: "result"), ["question", "result"])
+    }
+
+    func testCloudShareKeepsFileOnlyResultAfterProgressAndTool() throws {
+        let snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data("""
+        {
+          "task":{"id":"task","title":"Files","version":"1","canContinue":true},
+          "snapshotId":"s","snapshotSeq":"5","run":{"id":"r","status":"succeeded","version":"1"},
+          "messages":{"snapshotId":"s","snapshotSeq":"5","items":[
+            {"messageId":"q","role":"user","runId":"r","firstSeq":"1","text":"Export"},
+            {"messageId":"plan","role":"assistant","runId":"r","firstSeq":"2","text":"Preparing"},
+            {"messageId":"progress","role":"assistant","runId":"r","firstSeq":"4","text":"Checking"},
+            {"messageId":"result","role":"assistant","runId":"r","firstSeq":"5"}
+          ]},
+          "tools":{"snapshotId":"s","snapshotSeq":"5","items":[
+            {"toolCallId":"write","runId":"r","firstSeq":"3","status":"succeeded"}]},
+          "artifacts":{"snapshotId":"s","snapshotSeq":"5","items":[
+            {"messageId":"result","artifactId":"report","version":"1","fileName":"report.pdf"}]},
+          "questions":{"snapshotId":"s","snapshotSeq":"5","items":[]}
+        }
+        """.utf8))
+        let rows = CloudWorkspace().shareRows(snapshot)
+        XCTAssertEqual(rows.map(\.id), ["q", "result"])
+        XCTAssertEqual(rows.last?.messages.first?.blocks.map(\.name), ["report.pdf"])
+        XCTAssertEqual(ConversationShareSelection.defaults(in: rows, messageID: "result"), ["q", "result"])
     }
 
     func testStripCoverageAndBudget() throws {
