@@ -34,6 +34,16 @@ test('a running step names itself without a finished-step counter', () => {
   expect(html).not.toContain('步');
 });
 
+test('a tool shows its step time and keeps the older turn time in the tooltip', () => {
+  const props = {
+    fingerprint: 'turn:144', startTimestamp: NOW - 1_792_000, liveStatusText: '正在运行命令',
+  };
+  const html = renderAt({ ...props, stepTimestamp: NOW - 4_000 });
+  expect(html).toContain('>本步 4s</span>');
+  expect(html).toContain('title="本轮累计 29m 52s"');
+  expect(renderAt({ ...props, stepTimestamp: null })).not.toContain('29m 52s');
+});
+
 test('a silent gap after the turn has shown something reads as working, not thinking', () => {
   const html = renderToStaticMarkup(React.createElement(ActivityIndicator, {
     fingerprint: 'turn:5', startTimestamp: null, hasContent: true,

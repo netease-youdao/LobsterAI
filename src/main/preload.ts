@@ -141,13 +141,6 @@ import {
 } from '../shared/cowork/sideChat';
 import type { CoworkSteerRequest } from '../shared/cowork/steer';
 import {
-  type DarklineExecuteRequest,
-  type DarklineExecuteResponse,
-  DarklineIpc,
-  type DarklineWebViewerRequest,
-  type DarklineWebViewerResponse,
-} from '../shared/darkline/constants';
-import {
   DataMigrationIpc,
   type DataMigrationPreviewRequest,
   type DataMigrationProgressEvent,
@@ -1092,8 +1085,10 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.HydrateSessionModes, options),
     refreshTurnUsage: (options: { sessionId: string; messageId: string }): Promise<CoworkTurnUsage | null> =>
       ipcRenderer.invoke(CoworkIpcChannel.RefreshTurnUsage, options),
-    stopSession: (sessionId: string) =>
-      ipcRenderer.invoke(CoworkIpcChannel.StopSession, sessionId),
+    stopSession: (sessionId: string, target?: import('../shared/cowork/desktopStop').DesktopStopTarget) =>
+      ipcRenderer.invoke(CoworkIpcChannel.StopSession, sessionId, target),
+    desktopStopControl: (input: import('../shared/cowork/desktopStop').DesktopStopControl) =>
+      ipcRenderer.invoke(CoworkIpcChannel.DesktopStopControl, input),
     deleteSession: (sessionId: string) => ipcRenderer.invoke(CoworkIpcChannel.DeleteSession, sessionId),
     deleteSessions: (sessionIds: string[]) =>
       ipcRenderer.invoke(CoworkIpcChannel.DeleteSessions, sessionIds),
@@ -1715,12 +1710,6 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(ArtifactWorkspaceIpc.RenameFile, request) as Promise<RenameArtifactFileResponse>,
     listWorkspaceDirectory: (request?: ListWorkspaceDirectoryRequest) =>
       ipcRenderer.invoke(ArtifactWorkspaceIpc.ListDirectory, request ?? {}) as Promise<ListWorkspaceDirectoryResponse>,
-  },
-  darkline: {
-    execute: (request: DarklineExecuteRequest) =>
-      ipcRenderer.invoke(DarklineIpc.Execute, request) as Promise<DarklineExecuteResponse>,
-    openWebViewer: (request?: DarklineWebViewerRequest) =>
-      ipcRenderer.invoke(DarklineIpc.OpenWebViewer, request ?? {}) as Promise<DarklineWebViewerResponse>,
   },
   autoLaunch: {
     get: () => ipcRenderer.invoke(AppSettingsIpc.GetAutoLaunch),

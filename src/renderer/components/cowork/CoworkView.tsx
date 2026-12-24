@@ -781,7 +781,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       // Stop immediately if user cancelled while startup request was in flight.
       if (isPendingStartCancelled() && startedSession) {
-        await coworkService.stopSession(startedSession.id);
+        await coworkService.stopSession(startedSession.id, startedSession);
         if (getPendingCancellationAction() === 'delete') {
           await coworkService.deleteSession(startedSession.id);
         }
@@ -907,7 +907,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       pendingStartRef.current.cancelled = true;
       pendingStartRef.current.cancellationAction = 'stop';
     }
-    await coworkService.stopSession(currentSession.id);
+    await coworkService.stopSession(currentSession.id, currentSession);
   }, [currentSession]);
 
   const handleHomeCategorySelect = (entryId: HomeShowcasePrimaryEntryId | null) => {

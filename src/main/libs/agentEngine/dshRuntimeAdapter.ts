@@ -1073,6 +1073,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     client: () => this.hostManager.isReady() || this.hostManager.hasLiveHost?.() ? this.hostManager.getClient() : null,
     route: () => this.store.desktopStopRoute?.() ?? '',
     evidence: this.remoteEvidence,
+    activeTurn: id => this.activeTurns.get(id),
     beforeOfflineSettle: async (id, requestId, check) => {
       if (this.activeTurns.has(id) || this.settlingTurns.has(id)) return;
       if (!this.remoteEvidence.binding(id, requestId)) return;
@@ -2903,6 +2904,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
   cancelSessionConfirmed(sessionId: string, timeoutMs?: number, checkAccess?: () => void): Promise<boolean> {
     return this.remoteEvidence.cancel(sessionId, timeoutMs, undefined, checkAccess).catch(() => false);
+  }
+
+  describeDesktopStop(sessionId: string, wake = false) {
+    return this.desktopStops.describe(sessionId, wake);
+  }
+
+  desktopRestartTargets(): string[] {
+    return [...new Set([...this.activeTurns.keys(), ...this.startingTurns.keys(), ...this.settlingTurns.keys()])].sort();
   }
 
   async stopDesktopSession(sessionId: string, checkAccess?: () => void): Promise<boolean> {

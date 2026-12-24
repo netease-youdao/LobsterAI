@@ -1,3 +1,4 @@
+import { net } from 'electron';
 import fs from 'fs';
 import http from 'http';
 import type { AddressInfo } from 'net';
@@ -220,6 +221,43 @@ describe('LobsterHostIpcServer', () => {
 describe('ModelGateway over Host IPC and in-process dispatch', () => {
   afterEach(() => {
     stopOpenClawTokenProxy();
+  });
+
+  test.each(['lobsterai-server', 'github-copilot'])('distinguishes a local reset from a real 502 for %s', async provider => {
+    const ipcServer = new LobsterHostIpcServer({ runtimeDir: createTempRuntimeDir() });
+    serversToStop.push(ipcServer);
+    ipcServer.registerRoute(DshHostIpcRoutePrefix.Llm, handleModelGatewayHttpRequest);
+    const endpoint = await ipcServer.start();
+    configureModelGateway({
+      getAuthTokens: () => ({ accessToken: 'access', refreshToken: 'refresh' }),
+      refreshToken: vi.fn(),
+      getServerBaseUrl: () => 'https://server.example',
+      getClientVersion: () => 'test',
+      getInboundAuthToken: () => endpoint.secret,
+      resolveOAuthProviderUpstream: () => ({ baseUrl: 'https://oauth.example', headers: {} }),
+    });
+    const { createHostIpcFetch } = await import('../../../dsh-bundles/lobsterai-host/plugins/host-ipc-client.mjs');
+    const client = createHostIpcFetch(endpoint.socketPath);
+    const upstream = vi.spyOn(net, 'fetch')
+      .mockRejectedValueOnce(new Error('net::ERR_CONNECTION_RESET private-detail'))
+      .mockResolvedValueOnce(new Response('Bad Gateway', {
+        status: 502,
+        headers: { 'X-LobsterAI-Proxy-Error': 'upstream_network_error' },
+      }));
+    const send = () => client.fetch(LOBSTER_HOST_IPC_LLM_BASE_URL + '/v1/' + provider + '/chat/completions', {
+      method: 'POST', headers: { authorization: 'Bearer ' + endpoint.secret }, body: '{}',
+    });
+    try {
+      await expect(send()).rejects.toThrow(/^LobsterAI proxy network request failed$/);
+      expect(upstream).toHaveBeenCalledOnce();
+      const response = await send();
+      expect(response.status).toBe(502);
+      expect(response.headers.has('x-lobsterai-proxy-error')).toBe(false);
+      expect(await response.text()).toBe('Bad Gateway');
+    } finally {
+      upstream.mockRestore();
+      client.close();
+    }
   });
 
   test('streams SSE and refreshes OAuth token on 401 via DSH host-ipc-client.mjs', async () => {

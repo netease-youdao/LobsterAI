@@ -570,6 +570,9 @@ struct ProfileView: View {
     /// Unified, understated account + membership + credits card (no prominent placeholder avatar).
     private var accountPlanCard: some View {
         profileCard {
+            if showsTrial {
+                TrialEntryButton(placement: .settings)
+            }
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
@@ -661,9 +664,6 @@ struct ProfileView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(HomeRecentTaskButtonStyle())
-            if showsTrial {
-                TrialEntryButton(placement: .settings)
-            }
         }
     }
 

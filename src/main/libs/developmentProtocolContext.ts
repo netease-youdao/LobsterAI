@@ -5,6 +5,16 @@ export const DevelopmentProtocolSwitch = {
   StartUrl: 'lobsterai-dev-start-url',
 } as const;
 
+const PACKAGING_E2E_NAME = 'LobsterAIPackagingE2E';
+
+export function resolveDesktopUserDataDirectory(
+  appData: string, appName: string, executable: string, developmentDirectory?: string,
+): string {
+  if (developmentDirectory) return developmentDirectory;
+  const binary = path.basename(executable).replace(/\.exe$/i, '');
+  return path.join(appData, binary.toLowerCase() === PACKAGING_E2E_NAME.toLowerCase() ? PACKAGING_E2E_NAME : appName);
+}
+
 interface DevelopmentEnvironment {
   NODE_ENV?: string;
   ELECTRON_START_URL?: string;

@@ -1036,7 +1036,7 @@
 "iap.employee.label" = "员工7折";
 "iap.employee.original" = "原价 %@/月";
 "iap.employee.recurring" = "员工7折，按 %@/月自动续订，优惠无期限，可随时取消。";
-"iap.employee.trial_recurring" = "试用到期后按员工7折价 %@/月自动续订，每月获得 %@ 积分，可随时取消。";
+"iap.employee.trial_recurring" = "试用到期后按员工 7 折价 %@/月自动续订，可随时取消。%@";
 "iap.employee.switch_renewing" = "当前 Apple 订阅仍在自动续费。请先在 Apple 订阅管理中取消续订，等本期到期后再切换，避免重复扣费。";
 "iap.employee.switch_active" = "已关闭自动续订，当前权益仍然有效。请在本期到期后再切换订阅。";
 "iap.employee.switch_other" = "此 Apple 账户仍有其他有效订阅。请先确认已关闭自动续订，等原订阅到期后再切换。";
@@ -1057,7 +1057,7 @@
 "iap.employee.account" = "请使用开通当前订阅的 Apple 账户，恢复购买后再确认员工价。";
 "iap.employee.unavailable" = "暂时无法核实员工七折，未按原价下单。已有订阅仍按原安排续费，请稍后重试。";
 "iap.employee.trial_required" = "首次订阅需先开通 Apple 免费试用，才能确认员工优惠。当前未找到可用试用或历史订阅，未发起扣款。";
-"iap.employee.trial_note" = "试用后首次扣款及后续续费可享 %@/月，共 12 个月。需在试用期内另行确认优惠。未确认或优惠结束后按 %@/月续订，每月 %@ 积分。";
+"iap.employee.trial_note" = "试用期内另行确认员工优惠后，前 12 个付费月按 %@/月续订。未确认或优惠结束后按 %@/月续订。%@";
 "iap.employee.trial_footer" = "试用开通后还需确认员工优惠。未确认将按 %@/月自动续订。";
 "iap.employee.trial_cta" = "先免费试用 7 天";
 "iap.employee.trial_started" = "试用已开通，请确认员工优惠";
@@ -1075,6 +1075,7 @@
 "iap.change.scheduled" = "当前继续享用%@，%@将于下次续订时生效。";
 "iap.change.scheduled_date" = "当前继续享用%@，%@将于下次续订（%@）生效。";
 "iap.change.upgrade_hint" = "使用原 Apple 账户升级后立即生效。如有退款，Apple 按剩余时长计算。";
+"iap.upgrade.estimate_at" = "使用原 Apple 账户升级后立即生效。按 %@ 的剩余时长估算退款，积分用量和升级时间都会影响结算。";
 "iap.upgrade.preview_bonus" = "预计补发 %@ 积分，升级后本期可用 %@ 积分";
 "iap.upgrade.preview_freeze" = "预计冻结 %@ 积分，升级后本期可用 %@ 积分";
 "iap.upgrade.even" = "预计无需调整，升级后本期可用 %@ 积分";
@@ -2061,6 +2062,7 @@
 "billing.invoiceType" = "发票类型";
 "billing.ordinary" = "普通发票";
 "billing.special" = "专用发票";
+"billing.specialInvoiceHint" = "当前仅支持在线申请普通发票，如需开具专用发票，请联系客服。";
 "billing.header" = "发票抬头";
 "billing.nameHint" = "请输入姓名";
 "billing.companyHint" = "请输入企业全称";
@@ -2986,6 +2988,8 @@
 "trial.invitation_highlight" = "0 元";
 "trial.invitation_terms" = "免费试用 7 天标准版，之后按月自动续订";
 "trial.credits" = "1000 积分";
+"trial.credits.first_paid" = "按当前活动，首个付费月预计共 %@ 积分，以首次扣款时的活动为准。之后每月 %@ 积分。";
+"trial.credits.recurring" = "常规每月 %@ 积分。首个付费月赠分以扣款时的活动为准。";
 "trial.page.title" = "新用户专享";
 "trial.hero.title" = "免费领 7 天会员";
 "trial.hero.highlight" = "免费";
@@ -3010,14 +3014,14 @@
 "trial.footer.staff" = "7 天后按员工7折价 %@/月 自动续订标准版，可随时取消";
 "trial.campaign.title" = "活动说明";
 "trial.campaign.eligibility" = "仅限未付费的个人账号。iOS、Android 和官网共用 1 次试用资格，积分有效期 7 天。";
-"trial.campaign.renewal" = "到期后将以 %@/月 自动续订标准版，每月获得 %@ 积分；可随时取消。";
-"trial.campaign.employee_renewal" = "试用期内确认员工优惠后，前 12 个月按 %@/月续订标准版。未确认或优惠结束后按 %@/月自动续订。每月获得 %@ 积分，可随时取消。";
+"trial.campaign.renewal" = "到期后按 %@/月自动续订标准版，可随时取消。%@";
+"trial.campaign.employee_renewal" = "试用期内确认员工优惠后，前 12 个月按 %@/月续订标准版。未确认或优惠结束后按 %@/月自动续订，可随时取消。%@";
 "trial.campaign.consent_title" = "请确认订阅协议";
 "trial.campaign.continue" = "继续开通";
 "trial.campaign.agreement_hint" = "请先勾选订阅协议";
 "trial.eligibility" = "每个 LobsterAI 账号在各端合计只能试用 1 次，还需符合 Apple 首购优惠条件。";
 "trial.conditions" = "免费试用所选套餐 7 天，获赠 1000 积分。试用结束时，未用完的体验积分自动失效。";
-"trial.renewal" = "免费试用结束后，以每月 %@ 自动续订，每月 %@ 积分。";
+"trial.renewal" = "免费试用结束后按 %@/月自动续订。%@";
 "trial.cancel" = "如不续订，请至少在试用结束前 24 小时前往 App Store 订阅管理取消。";
 "trial.start" = "免费试用 7 天，之后 %@/月";
 "trial.unavailable" = "当前账户暂无可用的免费试用。";
@@ -3033,8 +3037,10 @@
 "iap.refund.consent_short" = "向 Apple 提供退款审核信息（可选）";
 "iap.refund.consent" = "同意在申请退款时向 Apple 提供订阅交付情况和基于积分用量的退款建议（可选）";
 "iap.refund.details" = "了解详情";
-"iap.refund.agree_action" = "同意并%@";
-"iap.refund.privacy" = "当你向 Apple 申请订阅退款时，LobsterAI 可向 Apple 提交该笔订阅的交付情况、购买前是否提供功能介绍或试用，以及根据积分用量作出的退款建议。不会发送对话、文件内容或任务详情。退款由 Apple 决定。\n\n此项可选，关闭不影响购买和已购权益。你可随时在「设置」的「隐私与权限」或订阅页更改。积分抵扣需另行确认。";
+"iap.refund.selected" = "已勾选";
+"iap.refund.unselected" = "未勾选";
+"iap.refund.agree_action" = "同意提供退款信息并%@";
+"iap.refund.privacy" = "当你向 Apple 申请订阅退款时，LobsterAI 可向 Apple 提交该笔订阅的交付情况、购买前是否提供功能介绍或试用，以及根据积分用量作出的退款建议。不会发送对话、文件内容或任务详情。退款由 Apple 决定。\n\n此项可选，关闭不影响购买和已购权益。如需更改，请前往「我的」→「隐私与权限」→「Apple 退款审核信息授权」。积分抵扣需另行确认。";
 "iap.refund.load_error" = "暂时无法读取退款审核授权，请重试。";
 "iap.refund.save_error" = "暂时无法确认修改结果，请刷新核对。";
 "iap.refund.checkout" = "已确认退款积分抵扣。后续符合条件的付费周期最多抵扣 %@，可在「了解详情」中暂停。";

@@ -5,6 +5,7 @@ import { describe, expect, test } from 'vitest';
 import {
   buildDevelopmentProtocolArgs,
   DevelopmentProtocolSwitch,
+  resolveDesktopUserDataDirectory,
   resolveDevelopmentLaunchContext,
 } from './developmentProtocolContext';
 
@@ -12,6 +13,15 @@ const profile = path.resolve('fixtures', 'expert profile');
 const entryPoint = path.resolve('fixtures', 'LobsterAI');
 
 describe('development protocol launch context', () => {
+  test('keeps packaged Windows E2E builds out of the installed desktop profile', () => {
+    const appData = path.resolve('appData');
+    const resolve = (name: string, override?: string) =>
+      resolveDesktopUserDataDirectory(appData, 'LobsterAI', path.resolve('bin', name), override);
+    expect(resolve('LobsterAIPackagingE2E.exe')).toBe(path.join(appData, 'LobsterAIPackagingE2E'));
+    expect(resolve('LobsterAI.exe')).toBe(path.join(appData, 'LobsterAI'));
+    expect(resolve('electron.exe', profile)).toBe(profile);
+  });
+
   test('ordinary source launches retain their existing environment and defaults without protocol arguments', () => {
     expect(resolveDevelopmentLaunchContext({ isPackaged: false, environment: {} })).toEqual({
       userDataDir: undefined,

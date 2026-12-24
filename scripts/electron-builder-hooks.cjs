@@ -353,11 +353,17 @@ function verifyPackagedDshRuntimeAsar(resourcesDir, { isWindows = false } = {}) 
     'dsh-runtime/package.json',
     'dsh-runtime/lib/bin.js',
     'dsh-runtime/node_modules/@deepseek-ai/dsh-app-boot/package.json',
+    'dsh-bundles/lobsterai-host/package.json',
+    'dsh-bundles/lobsterai-host/cordis.patch.yml',
+    'dsh-bundles/lobsterai-host/plugins/ops-rpc.mjs',
+    'dsh-bundles/lobsterai-channels/package.json',
+    'dsh-bundles/lobsterai-channels/cordis.patch.yml',
+    'dsh-bundles/lobsterai-channels/plugins/channels-service.mjs',
   ]) {
     try {
       const stat = asar.statFile(asarPath, rel.split('/').join(path.sep));
-      if (!stat || stat.files) {
-        throw new Error('not a file');
+      if (!stat || stat.files || !stat.size || (rel.startsWith('dsh-bundles/') && stat.unpacked)) {
+        throw new Error('expected a non-empty file in app.asar');
       }
     } catch (error) {
       throw new Error(
@@ -370,10 +376,6 @@ function verifyPackagedDshRuntimeAsar(resourcesDir, { isWindows = false } = {}) 
 
   const requiredDiskPaths = [
     path.join(resourcesDir, 'app.asar.unpacked', 'dsh-runtime', 'package-manager', 'pnpm', 'package.json'),
-    ...['dsh-bundles', 'dsh-recovery'].flatMap(root =>
-      ['package.json', 'cordis.patch.yml', 'plugins/ops-rpc.mjs'].map(file =>
-        path.join(resourcesDir, root, 'lobsterai-host', file))),
-    path.join(resourcesDir, 'dsh-bundles', 'lobsterai-channels', 'package.json'),
   ];
   if (isWindows) {
     requiredDiskPaths.push(path.join(resourcesDir, 'SKILLs'));
@@ -486,7 +488,6 @@ async function afterPack(context) {
       const resourcesDir = path.join(appPath, 'Contents', 'Resources');
       verifyPackagedDshRuntimeAsar(resourcesDir);
       removeAllBinDirsInResourceTree(path.join(resourcesDir, 'app.asar.unpacked'), 'app.asar.unpacked');
-      removeAllBinDirsInResourceTree(path.join(resourcesDir, 'dsh-bundles'), 'dsh-bundles');
       applyMacIconFix(appPath);
     } else {
       console.warn(`[electron-builder-hooks] App not found at ${appPath}, skipping macOS post-pack steps`);

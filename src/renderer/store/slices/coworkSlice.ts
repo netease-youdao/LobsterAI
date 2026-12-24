@@ -122,7 +122,7 @@ interface CoworkState {
   steerDrafts: Record<string, string>;
   /** Keyed by sessionId, stores follow-up inputs queued while a turn is active. */
   pendingSteers: Record<string, CoworkPendingSteer[]>;
-  stopRequests: Record<string, { id: number; phase: CoworkStopPhase }>;
+  stopRequests: Record<string, { id: number; phase: CoworkStopPhase; runId?: string; failed?: boolean }>;
   /** Keyed by sessionId, stores steer requests rejected by the runtime. */
   rejectedSteers: Record<string, CoworkPendingSteer[]>;
   /** Sessions with any unread background activity. */
@@ -831,9 +831,19 @@ const coworkSlice = createSlice({
       }
     },
 
-    beginStopRequest(state, action: PayloadAction<{ sessionId: string; id: number }>) {
+    beginStopRequest(state, action: PayloadAction<{ sessionId: string; id: number; runId?: string }>) {
       const { sessionId, id } = action.payload;
-      state.stopRequests[sessionId] = { id, phase: CoworkStopPhase.Requesting };
+      state.stopRequests[sessionId] = { id, phase: CoworkStopPhase.Requesting, runId: action.payload.runId };
+    },
+
+    endStopRequest(state, action: PayloadAction<{ sessionId: string; id: number; failed?: boolean }>) {
+      const { sessionId, id, failed } = action.payload;
+      const current = state.stopRequests[sessionId];
+      if (current?.id !== id) return;
+      if (failed) {
+        current.failed = true;
+        current.phase = CoworkStopPhase.Unconfirmed;
+      } else delete state.stopRequests[sessionId];
     },
 
     markStopUnconfirmed(state, action: PayloadAction<{ sessionId: string; id: number }>) {
@@ -1883,6 +1893,7 @@ export const {
   setSteerDraft,
   setSteerDelivery,
   beginStopRequest,
+  endStopRequest,
   markStopUnconfirmed,
   addPendingSteer,
   updateSteerStatus,

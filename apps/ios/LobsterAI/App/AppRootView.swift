@@ -853,7 +853,7 @@ struct AppRootView: View {
               !loginClient.isSessionExpired, !loginClient.isLoginInProgress, !loginClient.isAccountClosurePresented,
               appUpdate.version == nil || appUpdate.dismissed, cloud.sharingRequest == nil,
               protocolBlockAlert == nil, !isShowingManualDisconnectAlert,
-              navigation.destination == .home || navigation.showsConversation else { return nil }
+              navigation.destination == .home else { return nil }
         return promotions.sheet
     }
 
@@ -2297,7 +2297,12 @@ private struct AppUpdateState {
     let revision = AppConfiguration.requestRevision
     var checked = false
     var version: String?
+    #if DEBUG
+    // Keep the Settings update entry without blocking the home screen or campaigns.
+    var dismissed = true
+    #else
     var dismissed = false
+    #endif
     var readyToPresent = false
 }
 

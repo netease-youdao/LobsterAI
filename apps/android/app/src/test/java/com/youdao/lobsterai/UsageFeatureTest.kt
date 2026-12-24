@@ -12,6 +12,32 @@ import java.time.LocalDate
 class UsageFeatureTest {
     private val date=LocalDate.parse("2026-10-23")
     private val cn=AppLanguage.SIMPLIFIED_CHINESE
+    @Test fun trialShowsOnlySpendableCampaignCredits() {
+        val balance = UsageParser.balance(JSONObject("""
+            {"totalCreditsRemaining":1000,"creditItems":[
+                {"type":"subscription","label":"标准","creditsRemaining":0.00,"expiresAt":"2026-12-30T11:07:00"},
+                {"type":"campaign","label":"新订阅用户活动","creditsRemaining":1000,"expiresAt":"2026-12-30T11:07:00"}
+            ]}
+        """))
+        assertEquals(BigDecimal("1000"), balance.total)
+        assertEquals(2, balance.credits.size)
+        val item = balance.availableCredits.single()
+        assertEquals("新订阅用户活动", item.label)
+        assertEquals(BigDecimal("1000"), item.remaining)
+        assertEquals("2026-12-30T11:07:00", item.expires)
+    }
+    @Test fun availableCreditsKeepPaidItemsInOrderAndHandleExhaustion() {
+        val balance = UsageParser.balance(JSONObject("""
+            {"totalCreditsRemaining":7700.01,"creditItems":[
+                {"type":"campaign","label":"新订阅用户活动","creditsRemaining":0},
+                {"type":"bonus","label":"限时赠送","creditsRemaining":700},
+                {"type":"subscription","label":"标准","creditsRemaining":7000},
+                {"type":"boost","label":"加油包","creditsRemaining":0.01}
+            ]}
+        """))
+        assertEquals(listOf("限时赠送", "标准", "加油包"), balance.availableCredits.map { it.label })
+        assertTrue(UsageBalance(BigDecimal.ZERO, balance.credits.take(1)).availableCredits.isEmpty())
+    }
     @Test fun yearWindowPadsMissingDaysAndExcludesExtraDay() {
         val days=UsageCalendar.window(listOf(UsageDay(date.minusDays(365),99),UsageDay(date,12),UsageDay(date,20)),date)
         assertEquals(365,days.size); assertEquals(20L,days.sumOf { it.tokens }); assertEquals(date.minusDays(364),days.first().date)

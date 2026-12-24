@@ -390,6 +390,26 @@ describe('executeDshScheduledTask', () => {
     });
   });
 
+  test('reports an undelivered announcement when messaging components are missing', async () => {
+    const runtime = new Runtime();
+    runtime.startSession.mockImplementation(async (id: string) => {
+      queueMicrotask(() => runtime.emit('complete', id));
+    });
+    const result = await executeDshScheduledTask({
+      hostManager: { isReady: () => true, start: vi.fn() },
+      runtimeAdapter: runtime,
+      coworkStore: {
+        prepareScheduledTaskSession: () => 'scheduled',
+        getScheduledRunSummary: () => 'Task completed',
+      },
+      getDefaultCwd: () => '/tmp/ops',
+      channelsBundleDir: null,
+    }, makeTask({ delivery: { mode: DeliveryMode.Announce, channel: 'feishu', to: 'room' } }),
+    new AbortController().signal, 'missing-channel');
+    expect(result.deliveryStatus).toBe(RunDeliveryStatus.NotDelivered);
+    expect(result.deliveryError).toBeTruthy();
+  });
+
   test('injects IM delivery guidance and sends proactive message for non-POPO announce tasks', async () => {
     const runtime = new Runtime();
     runtime.startSession.mockImplementation(async (sessionId: string) => {

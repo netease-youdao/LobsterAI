@@ -3,13 +3,13 @@ import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'reac
 import { createPortal } from 'react-dom';
 
 import { i18nService } from '../../services/i18n';
-import LoadingIcon from '../icons/LoadingIcon';
 import SidebarFilterIcon from '../icons/SidebarFilterIcon';
 import Tooltip, { TooltipAlign, TooltipPosition } from '../ui/Tooltip';
 import {
   SIDEBAR_HEADER_BUTTON_FOCUS_CLASS_NAME,
   SIDEBAR_HEADER_TOOLTIP_BUBBLE_CLASS_NAME,
 } from './sidebarHeaderTooltip';
+import { SidebarRunningIcon } from './SidebarRunningIcon';
 import {
   DEFAULT_SIDEBAR_TASK_FILTER,
   EMPTY_SIDEBAR_TASK_STATUS_COUNTS,
@@ -88,7 +88,7 @@ const renderStatusOptionBadge = (
       hasAttention: false,
       badge: (
         <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium leading-none tabular-nums text-secondary">
-          <LoadingIcon className="h-3 w-3 animate-spin" aria-hidden="true" />
+          <SidebarRunningIcon />
           {formatSidebarTaskStatusCount(counts.running)}
         </span>
       ),

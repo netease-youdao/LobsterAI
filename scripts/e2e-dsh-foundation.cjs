@@ -110,6 +110,44 @@ async function verifyCredentialRecovery(host) {
 
 const E2E_EXTERNAL_PLUGIN_NAME = '@dsh-external/dsh-e2e-loader-probe';
 
+async function verifyBundleRecovery(host, cwd, sessionId) {
+  const {
+    DSH_CHANNELS_BUNDLE_NAME, DSH_CHANNELS_ROUTE_PATH, DSH_HOST_BUNDLE_NAME, DshChannelsAction, DshOpsAction,
+  } = require('../dist-electron/shared/dshEngine/hostConstants.js');
+  const { managedBundlePaths } = require('../dist-electron/main/libs/dsh/dshManagedBundles.js');
+  const { dshHomeDir, profileDir } = host.getStatus();
+  const copies = managedBundlePaths(dshHomeDir);
+  const targets = [[DSH_HOST_BUNDLE_NAME, copies.host], [DSH_CHANNELS_BUNDLE_NAME, copies.channels]];
+  assert.equal(path.dirname(dshHomeDir), cwd);
+  const realHome = fs.realpathSync.native(cwd);
+  for (let round = 1; round <= 3; round++) {
+    await host.stop();
+    for (const [name, target] of targets) {
+      const link = path.join(profileDir, 'node_modules', name);
+      const expected = path.join(realHome, path.relative(cwd, target));
+      assert(!path.relative(realHome, expected).startsWith('..'));
+      assert.equal(fs.realpathSync.native(target), expected);
+      assert.equal(fs.realpathSync.native(link), expected);
+      // Reproduce the empty target left by older Electron junction cleanup,
+      // exclusively inside the throwaway home. Also exercise missing links.
+      for (const entry of fs.readdirSync(target)) removeTree(path.join(target, entry));
+      if (round === 2) fs.unlinkSync(link);
+    }
+    if (round === 3) await host.restart({ repairProfile: true });
+    else await host.start();
+    const client = host.getClient();
+    assert((await client.callOps(DshOpsAction.Health)).pluginsReady.approvalGuard);
+    assert(!host.getStatus().channelsUnavailable);
+    const result = await client.postAuthenticatedRoute(DSH_CHANNELS_ROUTE_PATH,
+      JSON.stringify({ action: DshChannelsAction.ListStatus }), AbortSignal.timeout(6000));
+    assert.equal(result.status, 200);
+    assert(Array.isArray(JSON.parse(result.body).result.statuses));
+    assert.equal((await client.getSessionProjections(sessionId)).values.title, '改'.repeat(26));
+    assert((await client.createSession({ cwd })).sessionId);
+    log(`Bundle recovery ${round}/3 passed: host health, channels, history and session creation.`);
+  }
+}
+
 async function verifyProfileRecovery(host, sessionId, cwd) {
   const { DshProfileRecoveryState: State } = require('../dist-electron/shared/dshEngine/pluginRecovery.js');
   const { DshHostPhase, DshOpsAction, DshPermissionPreset } = require('../dist-electron/shared/dshEngine/hostConstants.js');
@@ -440,6 +478,7 @@ async function main() {
     assert.equal(cold?.projections?.values?.title, '改'.repeat(26));
     assert.equal(cold?.projections?.values?.sessionListMetadata?.blank, false);
     log('Recovered cold session title and list metadata without activating an agent.');
+    await verifyBundleRecovery(first, cwd, renamedSessionId);
     await verifyProfileRecovery(first, renamedSessionId, cwd);
     if (process.platform === 'win32') {
       await step('bundled Git with no system Git', electron, [path.join(__dirname, 'verify-dsh-git-install.cjs'), layout.runtimeDir], { env: childEnv });

@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 
 import { UsageFailureCode } from '../../../shared/analytics/usage';
+import { ToolOutcome } from '../../../shared/cowork/toolOutcome';
 import { dshToolResultMetadata } from './dshRemoteResultMetadata';
 
 test('retains only known native edit codes for analytics and transcript replay', () => {
@@ -17,4 +18,16 @@ test('retains only known native edit codes for analytics and transcript replay',
   }
   expect(dshToolResultMetadata({ isError: true, error: { code: 'untrusted /path' } })).toEqual({ isFinal: true, isError: true });
   expect(dshToolResultMetadata({ message: { isError: false } })).toEqual({ isFinal: true, isError: false });
+});
+
+test.each([
+  ['TOOL_OUTCOME_UNKNOWN', ToolOutcome.Interrupted],
+  ['TOOL_NOT_STARTED', ToolOutcome.NotStarted],
+  ['ABORTED', ToolOutcome.Cancelled],
+  ['FS_ABORTED', ToolOutcome.Cancelled],
+  ['ABORTED_BEFORE_DISPATCH', ToolOutcome.Cancelled],
+])('keeps the durable outcome for %s without copying native error text', (code, toolOutcome) => {
+  const meta = dshToolResultMetadata({ error: { code, message: 'sensitive' } });
+  expect(meta).toMatchObject({ isFinal: true, isError: true, toolOutcome });
+  expect(JSON.stringify(meta)).not.toContain('sensitive');
 });

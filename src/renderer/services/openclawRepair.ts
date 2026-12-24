@@ -42,6 +42,7 @@ export function credentialStartupHintKey(message?: string): string | undefined {
 
 export function resolveOpenClawRepairError(result: OpenClawGatewayRepairResult, includeBackupPath = true): string {
   if (result.errorCode === OpenClawGatewayRepairErrorCode.Busy) return i18nService.t('openClawRepairBusyError');
+  if (result.status?.channelsUnavailable) return i18nService.t('dshChannelsRepairFailed');
   if (result.errorCode === OpenClawGatewayRepairErrorCode.ConfigApplyPending) return i18nService.t('openClawRepairConfigApplyPendingError');
   switch (result.status?.errorCode) {
     case OpenClawEngineErrorCode.NetworkResourcesUnavailable: return i18nService.t('dshNetworkRepairFailed');
