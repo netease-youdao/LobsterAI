@@ -329,6 +329,7 @@ export struct ConversationShare {
     const red = 32 + index % 8 * 24;
     const green = 48 + Math.floor(index/8) * 24;
     await web.runJavaScript('window.positionCardStrip('+[top,geometry.height,geometry.viewportHeight,geometry.captureHeight,red,green].join(',')+')');
+    let blankFrames = 0;
     for (let i = 0; i < 100; i++) {
       await new Promise<void>(resolve => setTimeout(resolve,50));
       this.current(epoch);
@@ -360,11 +361,32 @@ export struct ConversationShare {
           await pixels.release();
           continue;
         }
+        // The marker is outside the card. Check the brand inside the first strip too.
+        if (top === 0 && !await this.headerPainted(pixels,geometry)) {
+          this.current(epoch);
+          if (++blankFrames >= 3) throw new Error('Blank share header');
+          await pixels.release();
+          continue;
+        }
         this.current(epoch);
         return pixels;
       } catch (e) { await pixels.release(); throw e as Error; }
     }
     throw new Error('准备图片超时，请返回后重试。');
+  }
+  private async headerPainted(pixels:image.PixelMap, geometry:ShareExportGeometry):Promise<boolean> {
+    const width = 240 * geometry.scale;
+    const height = Math.min(80,geometry.viewportHeight) * geometry.scale;
+    const bgra = new Uint8Array(width * height * 4);
+    await pixels.readPixels({pixels:bgra.buffer,offset:0,stride:width * 4,
+      region:{x:0,y:0,size:{width:width,height:height}}});
+    let visiblePixels = 0;
+    for (let i = 0; i < bgra.length; i += 4) {
+      if (bgra[i+3] >= 200 && Math.min(bgra[i],bgra[i+1],bgra[i+2]) < 200) {
+        if (++visiblePixels >= 16) return true;
+      }
+    }
+    return false;
   }
   private async generate(epoch:number):Promise<void> {
     if (!this.active || this.phase!=='generate' || this.epoch!==epoch || this.running===epoch) return;

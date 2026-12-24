@@ -650,6 +650,7 @@ class ConversationShareDeviceTest {
         fun page(body: String, after: String="") = """<html><head><meta name="viewport" content="width=540,initial-scale=1"><style>html,body{margin:0;width:540px}</style></head><body><main id="capture">$body</main><script>window.shareConfiguration={jobID:'failure',blocks:[]}</script><script src="conversation-share.js"></script>$after</body></html>"""
         try {
             for(html in listOf(
+                page("<div style=\"height:1200px;visibility:hidden\">Valid layout, blank frame</div>"),
                 page("<img src=\"missing.png\">"),
                 page("<div style=\"height:32001px\">too big</div>"),
                 page("<div style=\"height:100px\">change</div>","<script>conversationShare.position=async()=>({height:999,revision:999});</script>"))) {
