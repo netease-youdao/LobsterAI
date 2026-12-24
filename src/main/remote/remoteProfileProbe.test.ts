@@ -57,6 +57,38 @@ test('a later matching app backup can recover even when an earlier candidate is 
   expect(fs.readFileSync(path.join(userData, 'Local State.old'), 'utf8')).toBe(source);
 });
 
+test.each([true, false])('a valid reply and successful exit suffice even with a lingering pipe (exit first: %s)', async exitFirst => {
+  const userData = fixture();
+  fs.writeFileSync(path.join(userData, 'Local State.old'), JSON.stringify({ os_crypt: { encrypted_key: 'original' } }));
+  const child = Object.assign(new EventEmitter(), {
+    connected: true,
+    disconnect: vi.fn(),
+    send: () => queueMicrotask(() => {
+      if (exitFirst) child.emit('exit', 0);
+      child.emit('message', { values: ['verified'] });
+      if (!exitFirst) child.emit('exit', 0);
+    }),
+  });
+  spawn.mockReturnValue(child);
+  await expect(probeRemoteProfile(userData, [Buffer.from('sample')])).resolves.toEqual(['verified']);
+  expect(child.disconnect).toHaveBeenCalledOnce();
+});
+
+test.each([1, null])('rejects a reply if the helper exits unsuccessfully without closing the pipe (%s)', async code => {
+  const userData = fixture();
+  fs.writeFileSync(path.join(userData, 'Local State.old'), JSON.stringify({ os_crypt: { encrypted_key: 'original' } }));
+  const child = Object.assign(new EventEmitter(), {
+    send: () => queueMicrotask(() => {
+      child.emit('message', { values: ['unverified'] });
+      child.emit('exit', code);
+    }),
+  });
+  spawn.mockReturnValue(child);
+  await expect(probeRemoteProfile(userData, [Buffer.from('sample')])).rejects.toMatchObject({
+    diagnosticReason: RemoteIdentityErrorReason.ProbeIncomplete,
+  });
+});
+
 test('missing app backups allow fallback while a broken candidate keeps the decision pending', async () => {
   const userData = fixture();
   await expect(probeRemoteProfile(userData, [])).resolves.toBeNull();

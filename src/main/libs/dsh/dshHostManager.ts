@@ -64,6 +64,7 @@ import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
 import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { createConfigRetry, isConfigConnectionReset } from './dshConfigRetry';
 import {
   type DshPluginModelCatalogSnapshot,
   extractDshPluginModels,
@@ -757,6 +758,7 @@ export class DshHostManager extends EventEmitter {
   private restartPromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
   private terminatingChild: SupervisedProcess | null = null;
+  private childExitDeadline = 0;
   private disconnectedAt: number | null = null;
   private restartTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -868,6 +870,13 @@ export class DshHostManager extends EventEmitter {
 
   isStopping(): boolean {
     return this.stopping || this.stopPromise !== null;
+  }
+
+  /** Only the bounded wait for a signalled child may borrow quit time. */
+  getPendingExitMs(): number {
+    return this.stopping && this.terminatingChild && !this.terminatingChild.closed
+      ? Math.max(0, this.childExitDeadline - performance.now())
+      : 0;
   }
 
   getDisconnectedAt(): number | null {
@@ -1557,24 +1566,39 @@ export class DshHostManager extends EventEmitter {
   private async replayCachedSyncs(clientArg?: DshTypertClient): Promise<void> {
     const client = clientArg ?? this.client;
     if (!client || !client.isConnected()) return;
+    const owner = this.child;
+    const retry = createConfigRetry(() => !this.stopping && this.child === owner
+      && this.client === client && client.isConnected() ? client : null);
+    // Only repeat the failed configuration write, never a turn or an earlier
+    // successful setting. Non-transport errors must still fail startup.
+    const replay = async (action: DshOpsAction, payload: unknown): Promise<Record<string, unknown>> => {
+      for (;;) {
+        try {
+          return await client.callOps(action, payload);
+        } catch (error) {
+          if (!isConfigConnectionReset(error) || !await retry()) throw error;
+          console.warn(`[DSH Host] Retrying cached configuration after a connection reset (${action})`);
+        }
+      }
+    };
     if (this.lastProvidersPayload) {
-      const result = await client.callOps(DshOpsAction.SyncProviders, this.lastProvidersPayload);
+      const result = await replay(DshOpsAction.SyncProviders, this.lastProvidersPayload);
       this.applySyncProvidersResult(result);
     }
     if (this.lastSkillsPolicy) {
-      await client.callOps(DshOpsAction.SyncSkillsPolicy, this.lastSkillsPolicy);
+      await replay(DshOpsAction.SyncSkillsPolicy, this.lastSkillsPolicy);
     }
     if (this.lastMemoryPolicy) {
-      await client.callOps(DshOpsAction.SyncMemoryPolicy, this.lastMemoryPolicy);
+      await replay(DshOpsAction.SyncMemoryPolicy, this.lastMemoryPolicy);
     }
     if (this.lastWebAccessPolicy) {
-      await client.callOps(DshOpsAction.SyncWebAccessPolicy, this.lastWebAccessPolicy);
+      await replay(DshOpsAction.SyncWebAccessPolicy, this.lastWebAccessPolicy);
     }
     if (this.lastHostTools) {
-      await client.callOps(DshOpsAction.SyncHostTools, { tools: this.lastHostTools });
+      await replay(DshOpsAction.SyncHostTools, { tools: this.lastHostTools });
     }
     if (this.lastMcpServers) {
-      const mcpResult = await client.callOps(DshOpsAction.SyncMcpServers, {
+      const mcpResult = await replay(DshOpsAction.SyncMcpServers, {
         servers: this.lastMcpServers,
         deferSseWait: true,
       });
@@ -1589,20 +1613,20 @@ export class DshHostManager extends EventEmitter {
       }
     }
     if (this.lastAgentSync) {
-      await client.callOps(DshOpsAction.SyncAgents, this.lastAgentSync);
+      await replay(DshOpsAction.SyncAgents, this.lastAgentSync);
     }
     if (this.lastSubagentBindings.size > 0) {
-      await client.callOps(DshOpsAction.SyncSubagentBindings, {
+      await replay(DshOpsAction.SyncSubagentBindings, {
         bindings: [...this.lastSubagentBindings.values()],
         replace: true,
       });
     }
     const preset = this.lastPermissionPreset;
     const verifyPermissions = this.isBaseProfile() || !!this.profileRecovery;
-    const applied = await client.callOps(DshOpsAction.SetPermissionPreset, { preset });
+    const applied = await replay(DshOpsAction.SetPermissionPreset, { preset });
     if (verifyPermissions && applied?.defaultPermissionPreset !== preset) throw new Error('DSH default permission replay failed');
     for (const [sessionId, sessionPreset] of this.lastSessionPermissionPresets.entries()) {
-      const result = await client.callOps(DshOpsAction.SetPermissionPreset, {
+      const result = await replay(DshOpsAction.SetPermissionPreset, {
         preset: sessionPreset,
         sessionId,
       });
@@ -1920,10 +1944,14 @@ export class DshHostManager extends EventEmitter {
       this.terminatingChild = null;
       return;
     }
+    const deadlineMs = 10_000;
+    const requestedAt = performance.now();
+    this.childExitDeadline = requestedAt + deadlineMs;
     await new Promise<void>((resolve, reject) => {
       const exited = () => {
         clearTimeout(escalate);
         clearTimeout(deadline);
+        console.log(`[DSH Host] Child exit confirmed in ${Math.round(performance.now() - requestedAt)}ms`);
         resolve();
       };
       const escalate = setTimeout(() => {
@@ -1932,11 +1960,13 @@ export class DshHostManager extends EventEmitter {
       const deadline = setTimeout(() => {
         child.off('exit', exited);
         reject(new Error('Could not confirm the previous DSH host exited'));
-      }, 10_000);
+      }, deadlineMs);
       child.once('exit', exited);
       child.kill('SIGTERM');
+    }).finally(() => {
+      this.childExitDeadline = 0;
+      this.terminatingChild = null;
     });
-    this.terminatingChild = null;
   }
 
   // ── Authenticated Local Callback Bridge ────────────────────────────────────

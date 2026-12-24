@@ -166,6 +166,14 @@ test('applyOptimisticPinnedTaskOrder reorders pinned sessions and keeps omitted 
   ]);
 });
 
+test('a writable summary clears the old read-only state on a pinned preview even when the flag is omitted', () => {
+  const writable = makeSession('recovered', 1, 1, CoworkSessionStatusValue.Completed, true);
+  const current = [{ ...writable, readOnlyHistory: true }];
+  const next = reconcilePinnedSidebarSessions(current, [writable]);
+  expect(next[0].readOnlyHistory).toBeFalsy();
+  expect(reconcilePinnedSidebarSessions(next, current)[0].readOnlyHistory).toBe(true);
+});
+
 test('reconcilePinnedSidebarSessions syncs live pinned updates while preserving other agents pins', () => {
   const current = [
     { ...makeSession('other-agent-pin', 100, 200, CoworkSessionStatusValue.Completed, true, 10), agentId: 'writer', cwd: '/tmp/writer' },
@@ -333,6 +341,20 @@ test('toAgentSidebarTaskNode carries IM platform, cwd, fork lineage, and forkGit
 
 test('collapseAgentSidebarTaskList resets one agent history list to preview mode', () => {
   expect(collapseAgentSidebarTaskList(['agent-1', 'agent-2'], 'agent-1')).toEqual(['agent-2']);
+});
+
+test('only a credential reset invalidates all loaded sidebar pages immediately', () => {
+  vi.useFakeTimers();
+  const refreshHistory = vi.fn();
+  const onSessionsChanged = vi.fn((_listener: (data?: CoworkSessionsChangedPayload) => void) => vi.fn());
+  vi.stubGlobal('window', { electron: { cowork: { onSessionsChanged } }, setTimeout, clearTimeout });
+  const cleanup = subscribeToSidebarSessionChanges(vi.fn(), vi.fn(), refreshHistory);
+  const notify = onSessionsChanged.mock.calls[0][0];
+  notify({ sessionIds: ['one'] });
+  expect(refreshHistory).not.toHaveBeenCalled();
+  notify({ sessionIds: [], historyReset: true });
+  expect(refreshHistory).toHaveBeenCalledOnce();
+  cleanup();
 });
 
 test('scheduled task deletion immediately removes only confirmed sessions across consecutive notifications', () => {

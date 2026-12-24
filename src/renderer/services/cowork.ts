@@ -52,6 +52,7 @@ import {
   OpenClawLoopbackRepairOutcome,
 } from '../../shared/openclawEngine/constants';
 import type { ModelThinkingLevel } from '../../shared/providers/modelThinking';
+import type { RemoteSettingsState } from '../../shared/remote/constants';
 import { CoworkUiEvent } from '../components/cowork/constants';
 import {
   getSessionRestoreWindow,
@@ -2206,6 +2207,27 @@ class CoworkService {
     return result;
   }
 
+  // The reset notification precedes device registration. A session bound to a
+  // known data space only becomes eligible once the bridge verifies that space.
+  watchReadOnlyRecovery(sessionId: string): () => void {
+    const remote = window.electron.remote;
+    let active = true;
+    let registration: string | undefined;
+    const update = (state: RemoteSettingsState) => {
+      if (!active || !state.recoveryNewTasksOnly || state.accountTransitionPending) return;
+      const next = JSON.stringify([state.accountEpoch, state.deviceId, state.connected]);
+      if (next === registration) return;
+      const refresh = registration !== undefined || !!state.deviceId;
+      registration = next;
+      if (refresh) void this.refreshSessionRecoveryTokens(sessionId);
+    };
+    const unsubscribe = remote.onChanged(update);
+    void remote.state(false).then(state => {
+      if (registration === undefined) update(state);
+    }).catch(() => { /* A later registration notification can still refresh the session. */ });
+    return () => { active = false; unsubscribe(); };
+  }
+
   async refreshSessionRecoveryTokens(sessionId: string, awaitRecovery = false): Promise<void> {
     const cowork = window.electron?.cowork;
     if (!cowork?.getSession) return;
@@ -2217,6 +2239,7 @@ class CoworkService {
       store.dispatch(updateCurrentSessionRecoveryTokens({
         sessionId,
         readOnlyHistory: result.session.readOnlyHistory,
+        readOnlyRestoreToken: result.session.readOnlyRestoreToken,
         legacyContinuationToken: result.session.legacyContinuationToken,
         historyRecoveryToken: result.session.historyRecoveryToken,
       }));
@@ -2252,6 +2275,31 @@ class CoworkService {
       window.dispatchEvent(new CustomEvent('app:showToast', {
         detail: error instanceof Error ? error.message : i18nService.t('coworkForkFailed'),
       }));
+    }
+  }
+
+  async restoreReadOnlySession(id: string, token: string): Promise<boolean> {
+    try {
+      const result = await accountBoundRequest(() => window.electron.cowork.restoreReadOnlySession(id, token));
+      if (!result.success) throw new Error(result.error || i18nService.t('coworkRestoreReadOnlySessionFailed'));
+      if (store.getState().cowork.currentSession?.id === id) {
+        await this.loadSession(id, { historyReplaced: true, isCurrent: () => store.getState().cowork.currentSession?.id === id });
+      }
+      window.dispatchEvent(new CustomEvent('app:showToast', {
+        detail: i18nService.t('coworkRestoreReadOnlySessionSuccess'),
+      }));
+      return true;
+    } catch (error) {
+      if (store.getState().cowork.currentSession?.id === id) {
+        void this.refreshSessionRecoveryTokens(id);
+      }
+      window.dispatchEvent(new CustomEvent<ToastEventDetail>(APP_SHOW_TOAST_EVENT, {
+        detail: {
+          message: error instanceof Error ? error.message : i18nService.t('coworkRestoreReadOnlySessionFailed'),
+          tone: ToastTone.Error,
+        },
+      }));
+      return false;
     }
   }
 

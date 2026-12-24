@@ -336,6 +336,7 @@ interface ShellActionResponse {
 // Cowork types for IPC
 interface CoworkSession {
   readOnlyHistory?: boolean;
+  readOnlyRestoreToken?: string;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
@@ -389,6 +390,7 @@ interface CoworkSessionSummary {
   forkedAt?: number | null;
   forkMode?: 'none' | 'conversation' | 'worktree';
   forkGitBranch?: string | null;
+  readOnlyHistory?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -1336,6 +1338,7 @@ interface IElectronAPI {
     deleteRecoveredSteer: (sessionId: string, id: string) => Promise<void>;
     onRecoveredSteersChanged: (callback: (id: string, clientIds: string[]) => void) => () => void;
     createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
+    restoreReadOnlySession: (id: string, token: string) => Promise<{ success: boolean; error?: string }>;
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;

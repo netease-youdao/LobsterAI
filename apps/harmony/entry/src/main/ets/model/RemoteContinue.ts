@@ -1,8 +1,8 @@
 import type { AgentDirectory,CatalogAgent } from './AgentCatalog';
+import { compareRevision } from './ArtifactHistory.ts';
 import type { Desktop } from './DesktopCatalog';
 import type { UploadedInput } from './InputUpload';
 import type { CommandRequest,StopTarget } from './RemoteStop';
-import { compareRevision } from './ArtifactHistory.ts';
 import { effectiveSessionModel } from './SessionModelSelection.ts';
 
 interface Features { fileUpload?:boolean; sessionControl?:boolean; textInput?:boolean; modelSelection?:boolean }

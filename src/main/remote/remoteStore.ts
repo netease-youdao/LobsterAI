@@ -1324,6 +1324,17 @@ export class RemoteStore {
     this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
     this.markProjectionDirty(sessionId);
   }
+  /** Restores a same-machine read-only history session back to confirmed local-only ownership for its original owner. */
+  restoreReadOnlyOwnership(sessionId: string, owner: RemoteOwner): void {
+    if (!this.db.inTransaction || this.depth === 0) throw new Error('Read-only history restore requires a trusted session transaction');
+    const updated = this.db.prepare(`
+      UPDATE cowork_session_ownership
+      SET ownership_status='confirmed'
+      WHERE session_id=? AND ownership_status=? AND owner_user_id=? AND owner_scope_key=?
+    `).run(sessionId, RemoteHistoryRestore.ReadOnly, owner.userId, owner.scopeKey);
+    if (updated.changes !== 1) throw new Error(t('coworkHistoryRecoveryChanged'));
+    this.signOwnership(sessionId, owner);
+  }
   /** Read-only restore records may only disclose local history to their original account and space. */
   assertHistoryReader(sessionId: string, actor: RemoteOwner | null): boolean {
     const row = this.ownershipRecord(sessionId);

@@ -25,7 +25,7 @@ import {
 } from './dshHostManager';
 import { ProfileFile } from './dshProfileFiles';
 import { DshExtensionBootError } from './dshProfileRecovery';
-import type { DshTypertClient } from './dshTypertClient';
+import { DshSocketErrorCode, type DshTypertClient } from './dshTypertClient';
 
 const tempDirs: string[] = [];
 
@@ -82,6 +82,28 @@ describe('profile recovery through the host lifecycle', () => {
     return { manager, health, callOps, phases, launch, profileDir, patch, snapshot, bases, hostBundleDir };
   }
 
+  test('recovers cached providers before Ready without a second launch or permission replay', async () => {
+    const { manager, launch, phases, callOps, health } = fixture();
+    await manager.syncProviders({ providers: [] });
+    const reset = Object.assign(new Error('Connection reset'), { code: DshSocketErrorCode.ConnectionReset });
+    callOps.mockResolvedValueOnce(health).mockRejectedValueOnce(reset)
+      .mockResolvedValueOnce(health).mockRejectedValueOnce(reset);
+    try {
+      await manager.start();
+      expect(launch).toHaveBeenCalledOnce();
+      expect(phases).not.toContain(DshHostPhase.Failed);
+      expect(phases.at(-1)).toBe(DshHostPhase.Ready);
+      expect(callOps.mock.calls.map(([action]) => action)).toEqual([
+        DshOpsAction.Health, DshOpsAction.SyncProviders,
+        DshOpsAction.Health, DshOpsAction.SyncProviders,
+        DshOpsAction.Health, DshOpsAction.SyncProviders,
+        DshOpsAction.SetPermissionPreset,
+      ]);
+    } finally {
+      await manager.stop();
+    }
+  });
+
   test('a missing component switches to the installed spare before spawning and survives restart', async () => {
     const spare = createTempDir();
     createHostBundle(spare);
@@ -102,6 +124,23 @@ describe('profile recovery through the host lifecycle', () => {
     } finally {
       await manager.stop();
     }
+  });
+
+  test('does not retry cached config after stop or a non-transport failure', async () => {
+    const { manager, callOps } = fixture();
+    await manager.syncProviders({ providers: [] });
+    const client = { isConnected: () => true, callOps } as unknown as DshTypertClient;
+    manager['client'] = client;
+    const invalid = new Error('Invalid config');
+    callOps.mockRejectedValueOnce(invalid);
+    await expect(manager['replayCachedSyncs']()).rejects.toBe(invalid);
+    const reset = Object.assign(new Error('Connection reset'), { code: DshSocketErrorCode.ConnectionReset });
+    callOps.mockRejectedValueOnce(reset);
+    const pending = manager['replayCachedSyncs']();
+    await Promise.resolve();
+    manager['stopping'] = true;
+    await expect(pending).rejects.toBe(reset);
+    expect(callOps).toHaveBeenCalledTimes(2);
   });
 
   test.each([false, true])('rebuilds a lost link only once during startup (repeated loss: %s)', async repeated => {

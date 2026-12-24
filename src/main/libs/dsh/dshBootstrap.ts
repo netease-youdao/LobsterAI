@@ -133,6 +133,7 @@ import {
 } from '../loopbackSelfTest';
 import { appendPythonRuntimeToEnv } from '../pythonRuntime';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { createConfigBatch } from './dshConfigRetry';
 import { DshDelegatedMemoryRecorder } from './dshDelegatedMemoryRecorder';
 import { DshDelegatedRunPromoter } from './dshDelegatedRunPromoter';
 import {
@@ -214,6 +215,9 @@ export interface DshBootstrapSyncInput {
 export type DshInitialConfigSyncFn = () => Promise<{ success?: boolean } | boolean | void>;
 
 export interface DshBootstrapSyncOptions {
+  reason?: string;
+  /** Prevent replay after quitting or an account transition. */
+  isCurrent?: () => boolean;
   /**
    * Startup fast path: await only turn-critical in-memory syncs and local MCP
    * registration, then run remote SSE MCP handshakes, OAuth MCP token refresh,
@@ -624,6 +628,7 @@ export class DshBootstrap {
   private initialSyncPromise: Promise<boolean> | null = null;
   private lastInitialConfigSyncFn: DshInitialConfigSyncFn | null = null;
   private lifecycleGeneration = 0;
+  private configRevision = 0;
   private startupBlockStatus: DshCompatEngineStatus | null = null;
   private mcpNamesById = new Map<string, string>();
   private lastMcpServerRecords: LobsterMcpServerRecord[] = [];
@@ -1128,6 +1133,17 @@ export class DshBootstrap {
         message: 'Synchronizing DeepSeek Harness configuration...',
       };
     }
+    // A healthy host can still have no providers. Callers joining a bootstrap
+    // use the returned phase to decide whether they may dispatch a turn.
+    if (mapped.phase === OpenClawEnginePhase.Running && this.lastInitialConfigSyncFn && !this.initialConfigSynced) {
+      const pending = this.initialSyncPromise !== null || !this.started;
+      return {
+        ...mapped,
+        phase: pending ? OpenClawEnginePhase.Starting : OpenClawEnginePhase.Error,
+        message: t(pending ? 'coworkErrorEngineNotReady' : 'dshInitialConfigFailed'),
+        canRetry: !pending,
+      };
+    }
     return mapped;
   }
 
@@ -1557,14 +1573,19 @@ export class DshBootstrap {
     if (this.started) {
       if (!this.hostManager.isReady()) await this.hostManager.start();
       if (options?.syncInitialConfig && !this.initialConfigSynced) {
-        await this.runInitialConfigSync(options.syncInitialConfig);
+        this.lastInitialConfigSyncFn = options.syncInitialConfig;
+        if (await this.runInitialConfigSync(options.syncInitialConfig) && this.isReadyForTurns()) {
+          this.scheduler.start();
+        }
+        this.emitStatusChange();
       }
       return this.getEngineStatus();
     }
 
     if (this.startPromise) {
       await this.startPromise;
-      if (options?.syncInitialConfig && !this.initialConfigSynced && this.hostManager.isReady()) {
+      if (options?.syncInitialConfig && !this.lastInitialConfigSyncFn && !this.initialConfigSynced && this.hostManager.isReady()) {
+        this.lastInitialConfigSyncFn = options.syncInitialConfig;
         await this.runInitialConfigSync(options.syncInitialConfig);
       }
       return this.getEngineStatus();
@@ -1739,7 +1760,7 @@ export class DshBootstrap {
         return this.getEngineStatus();
       }
 
-      this.scheduler.start();
+      if (!options?.syncInitialConfig || this.initialConfigSynced) this.scheduler.start();
       this.started = true;
       this.startingInProgress = false;
       this.emitStatusChange();
@@ -1768,6 +1789,7 @@ export class DshBootstrap {
     if (!options.force && this.initialSyncPromise) {
       return this.initialSyncPromise;
     }
+    if (options.force) this.initialConfigSynced = false;
     const generation = this.lifecycleGeneration;
     const run = (async (): Promise<boolean> => {
       const outcome = await syncFn();
@@ -1820,8 +1842,7 @@ export class DshBootstrap {
       console.log('[DshBootstrap] Quick Repair starting', { phase, profileRecovery, repairProfile });
       const status = await this.restart({ repairProfile });
       if (generation !== this.lifecycleGeneration) return busy();
-      const configFailed = status.phase === OpenClawEnginePhase.Running
-        && Boolean(this.lastInitialConfigSyncFn) && !this.initialConfigSynced;
+      const configFailed = manager.isReady() && Boolean(this.lastInitialConfigSyncFn) && !this.initialConfigSynced;
       if (configFailed) console.warn('[DshBootstrap] Quick Repair restarted the Host but configuration sync failed');
       return {
         success: status.phase === OpenClawEnginePhase.Running && !configFailed && !isAutomaticBaseMode(status.profileRecovery),
@@ -1859,7 +1880,7 @@ export class DshBootstrap {
         await this.runInitialConfigSync(syncFn, { force: Boolean(options?.syncInitialConfig) });
       }
       if (generation !== this.lifecycleGeneration) return this.getEngineStatus();
-      this.scheduler.start();
+      if (!syncFn || this.initialConfigSynced) this.scheduler.start();
       this.started = true;
       this.startingInProgress = false;
       this.emitStatusChange();
@@ -1999,8 +2020,22 @@ export class DshBootstrap {
     mcpServerConnected?: boolean;
     error?: string;
   }> {
+    const generation = this.lifecycleGeneration;
+    const revision = ++this.configRevision;
+    const reason = options.reason && /^[a-z0-9:_-]{1,80}$/i.test(options.reason) ? options.reason : 'unspecified';
     try {
       const deferExternalSync = options.deferExternalSync === true;
+      const manager = this.hostManager;
+      const owner = manager.isReady() ? manager.getClient() : null;
+      const batch = createConfigBatch(() =>
+        owner && revision === this.configRevision && generation === this.lifecycleGeneration
+          && options.isCurrent?.() !== false && !manager.isStopping() && manager.isReady()
+          && manager.getClient() === owner ? owner : null, reason, deferExternalSync);
+      const completed = () => {
+        if (batch.retries) {
+          console.info(`[DshBootstrap] Configuration recovered (reason=${reason} retries=${batch.retries})`);
+        }
+      };
       const providersPayload = buildDshProvidersPayload({
         providers: input.providers,
         modelAuthProxyUrl: input.modelAuthProxyUrl,
@@ -2010,25 +2045,24 @@ export class DshBootstrap {
 
       this.lastMcpServerRecords = input.mcpServers;
 
-      const coreSyncTasks: Array<Promise<unknown>> = [
-        this.hostManager.syncProviders(providersPayload),
-        this.hostManager.syncSkillsPolicy(input.skillsPolicy),
-      ];
-      if (typeof input.memoryEnabled === 'boolean') {
-        coreSyncTasks.push(this.hostManager.syncMemoryPolicy({ enabled: input.memoryEnabled }));
+      batch.add(() => manager.syncProviders(providersPayload));
+      batch.add(() => manager.syncSkillsPolicy(input.skillsPolicy));
+      const { memoryEnabled, webAccessPolicy, agents } = input;
+      if (typeof memoryEnabled === 'boolean') {
+        batch.add(() => manager.syncMemoryPolicy({ enabled: memoryEnabled }));
       }
-      if (input.webAccessPolicy) {
-        coreSyncTasks.push(this.hostManager.syncWebAccessPolicy(input.webAccessPolicy));
+      if (webAccessPolicy) {
+        batch.add(() => manager.syncWebAccessPolicy(webAccessPolicy));
       }
       if (!options.skipHostToolsSync) {
-        coreSyncTasks.push(this.bridgeWiring.syncDynamicHostTools());
+        batch.add(() => this.bridgeWiring.syncDynamicHostTools());
       }
-      if (input.agents) {
-        const workspaceDirectories = [...new Set(input.agents.map(
+      if (agents) {
+        const workspaceDirectories = [...new Set(agents.map(
           agent => agent.workingDirectory || this.options.getDefaultCwd(agent.id),
         ))];
         const knownSessions = this.listActiveDshSessionsForWorkspaceSync();
-        coreSyncTasks.push(this.hostManager.syncAgents(input.agents, workspaceDirectories, knownSessions));
+        batch.add(() => manager.syncAgents(agents, workspaceDirectories, knownSessions));
       }
 
       let needsReauthIds: string[] = [];
@@ -2043,8 +2077,8 @@ export class DshBootstrap {
           this.mcpOAuthManager,
         );
         this.mcpNamesById = namesById;
-        coreSyncTasks.push(
-          this.hostManager.syncMcpServers(immediateMcpServers, { deferSseWait: true }).then((mcpSyncResult) => {
+        batch.add(() =>
+          manager.syncMcpServers(immediateMcpServers, { deferSseWait: true }).then((mcpSyncResult) => {
             if (mcpSyncResult && typeof mcpSyncResult === 'object') {
               if (mcpSyncResult.available === false) {
                 console.warn('[DshBootstrap] syncMcpServers reported mcpManager unavailable');
@@ -2057,8 +2091,9 @@ export class DshBootstrap {
           }),
         );
 
-        await Promise.all(coreSyncTasks);
+        await batch.wait();
 
+        if (generation !== this.lifecycleGeneration) return { success: false, changed: false, needsReauthMcpIds: [] };
         if (this.hostManager.isReady()) {
           this.initialConfigSynced = true;
         }
@@ -2081,6 +2116,7 @@ export class DshBootstrap {
           }
         }
 
+        completed();
         return { success: true, changed: true, needsReauthMcpIds: [] };
       }
 
@@ -2094,8 +2130,8 @@ export class DshBootstrap {
         ? mcpSpecResult.namesById.get(options.waitForMcpServerId)
         : undefined;
       let mcpServerConnected = false;
-      coreSyncTasks.push(
-        this.hostManager.syncMcpServers(
+      batch.add(() =>
+        manager.syncMcpServers(
           mcpSpecResult.servers,
           waitForServerName ? { waitForServerName } : undefined,
         ).then((mcpSyncResult) => {
@@ -2112,18 +2148,20 @@ export class DshBootstrap {
         }),
       );
 
-      await Promise.all(coreSyncTasks);
+      await batch.wait();
 
+      if (generation !== this.lifecycleGeneration) return { success: false, changed: false, needsReauthMcpIds: [] };
       this.mcpOAuthRefreshScheduler.updateTrackedServers(
         input.mcpServers.filter((s) => s.enabled && s.oauthEnabled).map((s) => s.id),
         needsReauthIds,
       );
       this.notifyNeedsReauthMcpIds(needsReauthIds, 'syncAllConfig');
 
-      if (input.imInstances) {
-        if (this.hostManager.isReady() && this.channelsBundleDir) {
-          const synced = await this.channelsBridge.syncInstances(input.imInstances);
-          this.lastImInstances = input.imInstances
+      const { imInstances } = input;
+      if (imInstances && manager.isReady() && this.channelsBundleDir) {
+        batch.add(async () => {
+          const synced = await this.channelsBridge.syncInstances(imInstances);
+          this.lastImInstances = imInstances
             .filter((entry) => !synced.skippedRetiredPlatforms.includes(entry.platform))
             .map((entry) => ({
               platform: entry.platform as DshChannelInstanceConfig['platform'],
@@ -2133,10 +2171,12 @@ export class DshBootstrap {
               cwd: entry.cwd,
               config: entry.config ?? {},
             }));
-        }
+        });
+        await batch.wait();
       }
 
-      if (this.hostManager.isReady()) {
+      completed();
+      if (generation === this.lifecycleGeneration && this.hostManager.isReady()) {
         this.initialConfigSynced = true;
       }
 
@@ -2148,8 +2188,10 @@ export class DshBootstrap {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error('[DshBootstrap] syncAllConfig failed:', message);
-      return { success: false, changed: false, needsReauthMcpIds: [], error: message };
+      console.error('[DshBootstrap] syncAllConfig failed:', message, `(reason=${reason})`);
+      return {
+        success: false, changed: false, needsReauthMcpIds: [], error: message,
+      };
     }
   }
 
@@ -2174,6 +2216,7 @@ export class DshBootstrap {
       await this.initialSyncPromise;
     }
     signal.throwIfAborted();
+    if (this.lastInitialConfigSyncFn && !this.isReadyForTurns()) throw new Error(t('dshInitialConfigFailed'));
 
     return executeDshScheduledTask(
       {

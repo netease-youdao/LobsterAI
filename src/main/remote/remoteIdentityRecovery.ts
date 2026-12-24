@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { RemoteHistoryRestore, RemoteInitializationFailure as Failure, RemoteSecurityJournalFile } from '../../shared/remote/constants';
+import { RemoteHistoryRestore, RemoteInitializationFailure as Failure, type RemoteOwner, RemoteSecurityJournalFile } from '../../shared/remote/constants';
 import { detachRemoteSidecars, hasUnrestoredRemoteSidecars, rollbackRemoteSidecarDetach } from '../libs/dataMigration/archiveWhitelist';
 import { detachRemoteHistory } from '../libs/dataMigration/remoteHistoryRestore';
 import {
@@ -61,6 +61,8 @@ interface Options {
   assertCurrent(): void;
   probe(userData: string, bytes: Buffer[], options?: RemoteProfileProbeOptions): Promise<string[] | null>;
   mode?: RemoteIdentityRecoveryMode;
+  owner?: RemoteOwner | null;
+  route?: string | null;
   syncKeyRing?: (identityDir: string, userData: string) => void;
 }
 
@@ -83,6 +85,8 @@ export async function recoverRemoteIdentity({
   assertCurrent,
   probe,
   mode = RemoteIdentityRecoveryMode.Enable,
+  owner = null,
+  route = null,
   syncKeyRing = defaultSyncKeyRing,
 }: Options): Promise<RemoteIdentityRecoveryOutcome> {
   assertCurrent();
@@ -304,7 +308,14 @@ export async function recoverRemoteIdentity({
   const rollback = detachRemoteSidecars(userData, fresh);
   try {
     store.db.transaction(() => {
-      detachRemoteHistory(store.db, fresh, false);
+      detachRemoteHistory(
+        store.db,
+        fresh,
+        false,
+        explicitReset && owner
+          ? { preserveWritableForOwner: owner, currentRoute: route }
+          : undefined,
+      );
       store.put(RemoteHistoryRestore.NewTasksOnly, true);
     })();
   } catch (error) { rollback(); store.remove(RemoteHistoryRestore.PendingDetach); throw error; }

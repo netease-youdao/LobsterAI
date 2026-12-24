@@ -28,7 +28,6 @@
 		A10000000000000000000021 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000011 /* AppDelegate.swift */; };
 		A10000000000000000000023 /* LoginClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* LoginClient.swift */; };
 		A10000000000000000000024 /* LoginIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* LoginIntegration.swift */; };
-		BD7200000000000000000024 /* TeamLoginOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7200000000000000000014 /* TeamLoginOverlay.swift */; };
 		A20000000000000000000001 /* AppRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011 /* AppRootView.swift */; };
 		A20000000000000000000002 /* LobsterTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012 /* LobsterTheme.swift */; };
 		A20000000000000000000003 /* LobsterIcon.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000013 /* LobsterIcon.swift */; };
@@ -101,9 +100,7 @@
 		AA0100000000000000000003 /* AppAppearanceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0100000000000000000011 /* AppAppearanceStore.swift */; };
 		AA0100000000000000000004 /* AppAppearanceStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0100000000000000000014 /* AppAppearanceStoreTests.swift */; };
 		AB1500000000000000000001 /* RemoteAuthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB1500000000000000000010 /* RemoteAuthService.swift */; };
-		BD7100000000000000000001 /* TeamLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7100000000000000000010 /* TeamLogin.swift */; };
 		AB1500000000000000000002 /* RemoteAuthService.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB1500000000000000000010 /* RemoteAuthService.swift */; };
-		BD7100000000000000000002 /* TeamLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7100000000000000000010 /* TeamLogin.swift */; };
 		AB1500000000000000000003 /* RemoteCredentials.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000013 /* RemoteCredentials.swift */; };
 		AB1500000000000000000004 /* LoginClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000013 /* LoginClient.swift */; };
 		AB1500000000000000000005 /* AccountSessionRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB1500000000000000000011 /* AccountSessionRecoveryTests.swift */; };
@@ -140,9 +137,11 @@
 		AF2610260000000000000200 /* RLogEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000100 /* RLogEvent.swift */; };
 		AF2610260000000000000201 /* RLogReporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000101 /* RLogReporter.swift */; };
 		AF2610260000000000000202 /* AppAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000102 /* AppAnalytics.swift */; };
+		AF2612160000000000000202 /* AppleAdsAttribution.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2612160000000000000102 /* AppleAdsAttribution.swift */; };
 		AF2610260000000000000300 /* RLogEvent.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000100 /* RLogEvent.swift */; };
 		AF2610260000000000000301 /* RLogReporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000101 /* RLogReporter.swift */; };
 		AF2610260000000000000302 /* AppAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000102 /* AppAnalytics.swift */; };
+		AF2612160000000000000302 /* AppleAdsAttribution.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2612160000000000000102 /* AppleAdsAttribution.swift */; };
 		AF2610260000000000000303 /* RLogReporterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2610260000000000000103 /* RLogReporterTests.swift */; };
 		AF2710000000000000000001 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
 		AF2710000000000000000002 /* RemoteSessionReadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF2710000000000000000011 /* RemoteSessionReadState.swift */; };
@@ -276,7 +275,6 @@
 		A10000000000000000000011 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		A10000000000000000000013 /* LoginClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginClient.swift; sourceTree = "<group>"; };
 		A10000000000000000000014 /* LoginIntegration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginIntegration.swift; sourceTree = "<group>"; };
-		BD7200000000000000000014 /* TeamLoginOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamLoginOverlay.swift; sourceTree = "<group>"; };
 		A10000000000000000000015 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000000000000000000016 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = LaunchScreen.storyboard; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		A1000000000000000000001C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -341,7 +339,6 @@
 		AA0100000000000000000012 /* ProfileFontSizeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileFontSizeView.swift; sourceTree = "<group>"; };
 		AA0100000000000000000014 /* AppAppearanceStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAppearanceStoreTests.swift; sourceTree = "<group>"; };
 		AB1500000000000000000010 /* RemoteAuthService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteAuthService.swift; sourceTree = "<group>"; };
-		BD7100000000000000000010 /* TeamLogin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamLogin.swift; sourceTree = "<group>"; };
 		AB1500000000000000000011 /* AccountSessionRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountSessionRecoveryTests.swift; sourceTree = "<group>"; };
 		AC7100000000000000000011 /* RemoteActivityTimingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteActivityTimingStore.swift; sourceTree = "<group>"; };
 		AC7100000000000000000012 /* RemoteActiveProcessIndicator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteActiveProcessIndicator.swift; sourceTree = "<group>"; };
@@ -370,6 +367,7 @@
 		AF2610260000000000000100 /* RLogEvent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Analytics/RLogEvent.swift; sourceTree = "<group>"; };
 		AF2610260000000000000101 /* RLogReporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Analytics/RLogReporter.swift; sourceTree = "<group>"; };
 		AF2610260000000000000102 /* AppAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Analytics/AppAnalytics.swift; sourceTree = "<group>"; };
+		AF2612160000000000000102 /* AppleAdsAttribution.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Analytics/AppleAdsAttribution.swift; sourceTree = "<group>"; };
 		AF2610260000000000000103 /* RLogReporterTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RLogReporterTests.swift; sourceTree = "<group>"; };
 		AF2710000000000000000011 /* RemoteSessionReadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadState.swift; sourceTree = "<group>"; };
 		AF2710000000000000000012 /* RemoteSessionReadStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionReadStateTests.swift; sourceTree = "<group>"; };
@@ -511,6 +509,7 @@
 				AF2610260000000000000100 /* RLogEvent.swift */,
 				AF2610260000000000000101 /* RLogReporter.swift */,
 				AF2610260000000000000102 /* AppAnalytics.swift */,
+				AF2612160000000000000102 /* AppleAdsAttribution.swift */,
 				A10000000000000000000011 /* AppDelegate.swift */,
 				L10000000000000000000030 /* Localization */,
 				A20000000000000000000020 /* App */,
@@ -978,6 +977,7 @@
 				AF2610260000000000000200 /* RLogEvent.swift in Sources */,
 				AF2610260000000000000201 /* RLogReporter.swift in Sources */,
 				AF2610260000000000000202 /* AppAnalytics.swift in Sources */,
+				AF2612160000000000000202 /* AppleAdsAttribution.swift in Sources */,
 				AD2710000000000000000001 /* AppNavigationState.swift in Sources */,
 				AD2710000000000000000002 /* AppDrawerShell.swift in Sources */,
 				A10000000000000000000021 /* AppDelegate.swift in Sources */,
@@ -1110,6 +1110,7 @@
 				AF2610260000000000000300 /* RLogEvent.swift in Sources */,
 				AF2610260000000000000301 /* RLogReporter.swift in Sources */,
 				AF2610260000000000000302 /* AppAnalytics.swift in Sources */,
+				AF2612160000000000000302 /* AppleAdsAttribution.swift in Sources */,
 				AD2710000000000000000003 /* AppNavigationState.swift in Sources */,
 				AD2710000000000000000004 /* AppNavigationStateTests.swift in Sources */,
 				BADC0FFEE000000000000063 /* CloudScheduleTests.swift in Sources */,
