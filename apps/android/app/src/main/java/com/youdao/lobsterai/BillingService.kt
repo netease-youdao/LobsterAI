@@ -43,7 +43,7 @@ internal fun billStatus(status: String?) = when (status) {
     else -> "unknown"
 }
 
-internal data class InvoiceDraft(val enterprise: Boolean = false, val special: Boolean = false,
+internal data class InvoiceDraft(val enterprise: Boolean = false,
     val name: String = "", val tax: String = "", val email: String = "") {
     companion object {
         const val LIMIT = 50
@@ -63,7 +63,7 @@ internal data class InvoiceDraft(val enterprise: Boolean = false, val special: B
         require(errors().isEmpty())
         require(orders.size in 1..LIMIT && orders.all { it.eligible } && orders.distinctBy { it.id }.size == orders.size)
         return JSONObject().put("orderNos", JSONArray(orders.map { it.id }))
-            .put("invoiceType", if (enterprise && special) "special" else "ordinary")
+            .put("invoiceType", "ordinary")
             .put("headerType", if (enterprise) "enterprise" else "personal")
             .put("headerName", name.trim()).put("email", email.trim())
             .apply { if (enterprise) put("taxNumber", tax.trim().uppercase(java.util.Locale.ROOT)) }

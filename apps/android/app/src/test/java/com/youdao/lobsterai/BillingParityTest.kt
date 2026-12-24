@@ -33,16 +33,16 @@ class BillingParityTest {
         }
     }
 
-    @Test fun validationTrimsInputAndRestrictsSpecialInvoicesToCompanies() {
+    @Test fun validationTrimsInputAndAlwaysSubmitsOrdinaryInvoiceType() {
         assertEquals(setOf("header", "email"), InvoiceDraft().errors().keys)
         assertEquals("nameTooLong", draft.copy(name = "😀".repeat(101)).errors()["header"])
         assertEquals("invalid.email", draft.copy(email = "bad@domain").errors()["email"])
-        val company = draft.copy(enterprise = true, special = true)
+        val company = draft.copy(enterprise = true)
         assertEquals("taxRequired", company.errors()["tax"])
         assertEquals("invalid.tax", company.copy(tax = "A".repeat(21)).errors()["tax"])
         val payload = company.copy(tax = " abcdef123456789 ").payload(listOf(one))
         assertEquals("ABCDEF123456789", payload.getString("taxNumber"))
-        assertEquals("special", payload.getString("invoiceType"))
+        assertEquals("ordinary", payload.getString("invoiceType"))
         assertEquals("Test", payload.getString("headerName"))
         assertEquals("test@example.com", payload.getString("email"))
         val personal = company.copy(enterprise = false).payload(listOf(two))

@@ -2033,6 +2033,7 @@
 "billing.invoiceType" = "Invoice type";
 "billing.ordinary" = "Standard invoice";
 "billing.special" = "Special VAT invoice";
+"billing.specialInvoiceHint" = "Only standard invoices are available online. To request a special VAT invoice, please contact customer support.";
 "billing.header" = "Invoice title";
 "billing.nameHint" = "Full name";
 "billing.companyHint" = "Registered company name";

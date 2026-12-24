@@ -2033,6 +2033,7 @@
 "billing.invoiceType" = "发票类型";
 "billing.ordinary" = "普通发票";
 "billing.special" = "专用发票";
+"billing.specialInvoiceHint" = "当前仅支持在线申请普通发票，如需开具专用发票，请联系客服。";
 "billing.header" = "发票抬头";
 "billing.nameHint" = "请输入姓名";
 "billing.companyHint" = "请输入企业全称";
