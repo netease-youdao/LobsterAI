@@ -96,7 +96,7 @@ function detailFixture() {
     util:{generateRandomUUID:()=>String(++seq)},settingsRequest:()=>()=>command.promise,settingsConversation:{submitted(){},observe(){}},parseSend:JSON.parse,
     clearTimeout, SettingsRejected:class extends Error {},ModelSelectionUnavailable:class extends Error {},
     commandErrorMessage:(_,reason)=>reason};
-  const view=runInNewContext(stripTypeScriptTypes('new class {\n'+['submitText','releaseSubmittedFiles','desktopDisplayMessages'].map(method).join('\n')+'\n}'),globals);
+  const view=runInNewContext(stripTypeScriptTypes('new class {\n'+['submitText','releaseSubmittedFiles','desktopDisplayMessages','submittedAttachmentIds','leaveTextSend'].map(method).join('\n')+'\n}'),globals);
   const session={deviceId:'pc',id:'session',messages:[...previous]};
   Object.assign(view,{requestNotificationAccess(){this.requested=true},sendEpoch:1,currentId:'session',historyScope:'u',pageVisible:true,liveControl:target,attachments:[],draft:'重复提问',
     detailChoice:{},detailChanges:{notices:[]},current:()=>session,findDesktop:()=>device,remoteTextEnabled:()=>true,
@@ -133,6 +133,25 @@ test('failed desktop preparation removes the local bubble and preserves the draf
   assert.deepEqual(ids(view.desktopDisplayMessages()),['old user','old answer']);
   assert.equal(view.draft,'重复提问');
   assert.deepEqual(failures,['准备失败']);
+});
+
+test('leaving during preparation restores only the original empty editor and ignores late callbacks',async()=>{
+  for(const next of ['', '下一条']) {
+    const {view,prep,saved}=detailFixture();
+    const original=view.draft;
+    Object.assign(view,{cancelLive(){},clearSnapshotRetry(){},readDraft:()=>original});
+    const sending=view.submitText();
+    assert.equal(view.draft,'');
+    view.draft=next;
+    view.leaveTextSend();
+    assert.equal(view.draft,next || original);
+    view.currentId='another';
+    view.draft='other session';
+    prep.resolve({id:'late',session:'session',device:'pc',draft:original});
+    await sending;
+    assert.equal(view.draft,'other session');
+    assert.equal(saved.length,0);
+  }
 });
 
 test('an uncertain receipt keeps the local user in its original account scope',async()=>{
@@ -194,16 +213,35 @@ test('the timeline binds the current source index if a previously hidden process
   assert.notEqual(key(before[first],first),key(after[next],next));
 });
 
+test('a pending turn clears its two images immediately and restores them alongside new edits on failure',async()=>{
+  const {view,prep}=detailFixture();
+  const photos=[{id:'first',image:true},{id:'second',image:true}];
+  view.attachments=photos.slice();
+  const send=view.submitText();
+  assert.equal(view.draft,'');
+  assert.deepEqual(view.desktopDisplayMessages().at(-1).attachments,photos);
+  assert.deepEqual(view.submittedAttachmentIds(),['first','second']);
+  view.attachments.push({id:'later',image:true});
+  view.draft='下一条';
+  prep.reject(new Error('准备失败'));
+  await send;
+  assert.equal(view.submittedAttachmentIds().length,0);
+  assert.deepEqual(view.attachments.map(item=>item.id),['first','second','later']);
+  assert.equal(view.draft,'下一条');
+});
+
 test('desktop continuation keeps rejected attachments and consumes only matching submitted IDs on confirmation',async()=>{
   for(const status of ['rejected','expired','reconciling','accepted','received','applied']) {
     const {view,prep,command}=detailFixture();
     const file={id:'old',uri:'cache://one',image:false,label:'report.pdf'};
     view.attachments=[file];
+    const draft=view.draft;
     const send=view.submitText();
-    prep.resolve({id:'c',body:'{}',draft:view.draft,session:view.currentId,device:'pc',attachmentIds:['old']});
+    view.attachments.push({...file,id:'new'});
+    prep.resolve({id:'c',body:'{}',draft,session:view.currentId,device:'pc',attachmentIds:['old']});
     await new Promise(resolve=>setImmediate(resolve));
     assert.equal(view.pendingText.id,'c');
-    view.attachments.push({...file,id:'new'});
+    assert.deepEqual(view.submittedAttachmentIds(),['old']);
     command.resolve(JSON.stringify({commandId:'c',status,runId:'next'}));
     await send;
     const confirmed=['accepted','received','applied'].includes(status);

@@ -174,7 +174,7 @@ class RemoteConversationStatusPresentationTest {
             inst.runOnMainSync {
                 set(activity, "remoteOptimisticCreate", null)
                 set(activity, "remoteOptimisticContinuation", RemoteOptimisticContinuation(
-                    session.id, question, 0, emptySet(), emptySet(), null, commandId = "cmd"))
+                    session.id, question, emptySet(), emptySet(), emptySet(), null, commandId = "cmd"))
             }
             await { questionAboveReply(question) && top("create question") == null }
             val creditError = reply.copy(status = "error", blocks = listOf(

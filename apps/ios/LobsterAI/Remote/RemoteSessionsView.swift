@@ -4173,6 +4173,20 @@ private struct RemoteConversationDetail: View {
         if let cache = viewModel.detail, cache.session.sessionId == session.sessionId {
             captureContinuationRevealBaseline(for: cache)
         }
+        // Move only this turn's attachments out of the draft with the optimistic bubble.
+        var submittedAttachments = attachments.filter { attachmentIds.contains($0.id) }
+        if !submittedAttachments.isEmpty {
+            attachments.removeAll { attachmentIds.contains($0.id) }
+        }
+        func rollbackSubmission() {
+            guard optimisticContinuation?.id == submission.id else { return }
+            optimisticContinuation = nil
+            continuationRefreshKey = nil
+            if !submittedAttachments.isEmpty {
+                attachments.insert(contentsOf: submittedAttachments, at: 0)
+                submittedAttachments = []
+            }
+        }
         let started = viewModel.sendCurrentMessage(
             text: text,
             attachments: uploads, analytics: analytics,
@@ -4182,25 +4196,19 @@ private struct RemoteConversationDetail: View {
                 }
             },
             onAccepted: { command in
+                submittedAttachments = []
                 self.localModelChanges.seal()
                 if self.optimisticContinuation?.id == submission.id {
                     self.optimisticContinuation?.commandId = command.commandId
                     self.optimisticContinuation?.runId = command.runId ?? self.optimisticContinuation?.runId
                 }
-                self.attachments.removeAll { attachmentIds.contains($0.id) }
             },
             onError: { message in
-                if self.optimisticContinuation?.id == submission.id {
-                    self.optimisticContinuation = nil
-                    self.continuationRefreshKey = nil
-                }
+                rollbackSubmission()
                 self.reportAttachmentError(title: L10n.source("消息未发送"), message: message)
             }
         )
-        if !started, optimisticContinuation?.id == submission.id {
-            optimisticContinuation = nil
-            continuationRefreshKey = nil
-        }
+        if !started { rollbackSubmission() }
         if !started && attachmentErrorMessage == nil {
             reportAttachmentError(
                 title: L10n.source("消息未发送"),

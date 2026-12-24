@@ -115,12 +115,22 @@ function setup(log=analytics){
     readHomeAttachment:(id,_,limit,ctx,active)=>state.read(id,active)
   });
   Object.assign(view,{importSequence:0,generation:0,attachmentEnabled:true,inputLocked:false,picking:false,
-    cloudLocation:false,cloudDetail:false,attachmentLimit:5,attachments:[item('prior')],draft:'saved text',
+    cloudLocation:false,cloudDetail:false,attachmentLimit:5,attachments:[item('prior')],submittedAttachmentIds:[],draft:'saved text',
     getUIContext:()=>({getHostContext:()=>({})}),toast:value=>state.toasts.push(value),
     showAttachmentNotice:(title,messages)=>state.notices.push([title,messages.join('')]),
     showImportProgress:()=>{state.progress=true},closeImportProgress:()=>{state.progress=false}});
   return {view,state};
 }
+
+test('only the next draft is visible while a remote turn is pending',()=>{
+  const {view}=setup();
+  view.remoteDetail=true;
+  view.attachments=[item('one'),item('two'),item('later')];
+  view.submittedAttachmentIds=['one','two'];
+  assert.deepEqual(view.draftAttachments().map(file=>file.id),['later']);
+  view.submittedAttachmentIds=[];
+  assert.deepEqual(view.draftAttachments().map(file=>file.id),['one','two','later']);
+});
 
 test('cancel releases an indefinitely blocked provider, discards partial selection and preserves draft and next import',async()=>{
   const {view,state}=setup();

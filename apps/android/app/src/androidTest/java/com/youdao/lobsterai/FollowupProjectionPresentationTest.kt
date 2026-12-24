@@ -45,7 +45,7 @@ class FollowupProjectionPresentationTest {
                 set(activity, "selectedSession", session)
                 set(activity, "remoteMessages", listOf(old))
                 set(activity, "remoteOptimisticContinuation", RemoteOptimisticContinuation(session.id,
-                    question, 0, emptySet(), setOf(old.id), "weather-run", "2", "send", "aqi-run"))
+                    question, emptySet(), emptySet(), setOf(old.id), "weather-run", "2", "send", "aqi-run"))
                 val screen = state(activity, "screen") as Enum<*>
                 set(activity, "screen", screen.javaClass.enumConstants!!.first { (it as Enum<*>).name == "SESSION_DETAIL" })
             }
