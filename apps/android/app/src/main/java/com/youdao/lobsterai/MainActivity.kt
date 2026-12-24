@@ -5169,7 +5169,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             val fallbackCredits = if (lastAssistantKeyByRun[timelineEntry.runId] == null) {
                                 ws.turnUsage(timelineEntry.runId)?.display(runIsTerminal = !older.cloudActive())
                             } else null
-                            val failure = older.runFailure()
+                            val failure = older.runFailureNotice()
                             if (failure != null || fallbackCredits != null) {
                                 Column(
                                     Modifier.fillMaxWidth().padding(
@@ -5267,17 +5267,35 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun CloudFailureNotice(failure: CloudRunFailure, identifiers: List<String?>, historical: Boolean = false) {
         val diagnostics = (listOf(failure.code, failure.businessCode?.toString()) + identifiers).filterNotNull().joinToString("\n")
-        var menu by remember(diagnostics) { mutableStateOf(false) }
+        val runId = failure.runId
+        var menu by remember(diagnostics, runId) { mutableStateOf(false) }
         val label = t("复制诊断信息")
-        Box(Modifier.pointerInput(diagnostics) { detectTapGestures(onLongPress = { menu = true }) }
-            .semantics { onLongClick(label) { menu = true; true } }) {
-            if (failure.personalCredits) RemoteCreditsExhaustedCard(isHistorical = historical, message = failure.message)
-            else Text(failure.displayMessage(::t), style = LobsterTypography.SecondaryBody, color = catalogSecondaryText())
-            LobsterActionMenu(menu, { menu = false }) {
-                LobsterActionMenuItem(label, LobsterIconName.Copy) {
-                    menu = false
-                    getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, diagnostics))
+        fun copy(title: String, value: String) {
+            menu = false
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(title, value))
+            LobsterHaptics.play(window.decorView, LobsterHaptics.Event.Copied)
+        }
+        Column {
+            Box(Modifier.pointerInput(diagnostics, runId) { detectTapGestures(onLongPress = { menu = true }) }
+                .semantics { onLongClick(label) { menu = true; true } }) {
+                if (failure.personalCredits) RemoteCreditsExhaustedCard(isHistorical = historical, message = failure.message)
+                else Text(failure.displayMessage(::t), style = LobsterTypography.SecondaryBody, color = catalogSecondaryText())
+            }
+            if (runId != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(t("运行 ID：%s").format(runId), modifier = Modifier.weight(1f, fill = false),
+                        style = LobsterTypography.Caption, color = catalogSecondaryText())
+                    IconButton(onClick = { menu = true }, modifier = Modifier.size(44.dp)) {
+                        LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, contentDescription = t("更多信息"), tint = catalogSecondaryText())
+                    }
                 }
+            }
+            LobsterActionMenu(menu, { menu = false }) {
+                if (runId != null) {
+                    val copyId = t("复制运行 ID")
+                    LobsterActionMenuItem(copyId, LobsterIconName.Copy) { copy(copyId, runId) }
+                }
+                LobsterActionMenuItem(label, LobsterIconName.Copy) { copy(label, diagnostics) }
             }
         }
     }
@@ -5286,7 +5304,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     private fun CloudRunStatus(run: JSONObject, rows: List<JSONObject>, ws: CloudWorkspace) {
         val status = run.field("status")
         val id = run.field("id")
-        run.runFailure()?.let { failure ->
+        run.runFailureNotice()?.let { failure ->
             Box(Modifier.padding(top = if (failure.isExecutionBudgetExceeded) 12.dp else 0.dp)) {
                 CloudFailureNotice(failure, listOf(ws.taskId, id, run.field("attemptId")))
             }

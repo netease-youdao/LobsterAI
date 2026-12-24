@@ -1095,6 +1095,8 @@ const english:Record<string,string> = {
   "统计未完成": "Recording incomplete",
   "积分": "Credits",
   "复制诊断信息": "Copy diagnostics",
+  "运行 ID：%s": "Run ID: %s",
+  "复制运行 ID": "Copy run ID",
   "当前可用积分不足，暂时无法继续此任务。": "You don’t have enough credits to continue this task right now.",
   "积分不足": "Insufficient credits",
   "写入结果未能确认。": "The file write outcome could not be confirmed.",
