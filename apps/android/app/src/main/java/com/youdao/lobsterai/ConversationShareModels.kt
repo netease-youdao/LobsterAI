@@ -71,3 +71,15 @@ internal data class ConversationShareGeometry(val height: Int) {
     val pixelHeight = height * scale
     val strips get() = (0 until height step 600).map { it until minOf(it + 600, height) }
 }
+
+// Ignore isolated specks on an empty frame, but keep light, saturated colors.
+internal fun hasShareHeader(pixels: IntArray): Boolean {
+    var visiblePixels = 0
+    for (argb in pixels) {
+        val minChannel = minOf(argb shr 16 and 255, argb shr 8 and 255, argb and 255)
+        if (argb ushr 24 >= 200 && minChannel < 200) {
+            if (++visiblePixels >= 16) return true
+        }
+    }
+    return false
+}

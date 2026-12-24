@@ -240,6 +240,19 @@ enum LobsterTheme {
         }
         let attachment=XCTAttachment(contentsOfFile:output);attachment.name="long-conversation-formulas";attachment.lifetime = .keepAlways;add(attachment)
     }
+    func testWhiteRenderWithValidLayoutCannotReachPreview() async throws {
+        // The DOM still reports the expected message count, height and revision.
+        let doc = try html("Complete reply").replacingOccurrences(
+            of: "</style>", with: "#capture { visibility:hidden; }</style>")
+        do {
+            _ = try await renderer.render(file: file(doc), jobID: "test", blockCount: 2, progress: { _ in })
+            XCTFail("A white PNG must not reach the preview or share sheet")
+        } catch ConversationShareError.rendering {
+            let ready = try await js("window.conversationShare.state().ready") as? Bool
+            XCTAssertEqual(ready, true)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("LobsterAI.png").path))
+        }
+    }
     func testMissingImageFailsInsteadOfSilentlyOmittingIt() async throws {
         let doc = try ConversationShareDocument.html(title:"image",messages:[.init(isUser:false,blocks:[.init(id:"a",content:.image(directory.appendingPathComponent("missing.png")))])],jobID:"test")
         do { _ = try await renderer.render(file:file(doc),jobID:"test",blockCount:1,progress:{_ in}); XCTFail("must not export partial content") }

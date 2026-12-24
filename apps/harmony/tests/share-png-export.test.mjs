@@ -137,7 +137,7 @@ test('a failed strip read releases its snapshot and the compressor', async () =>
   assert.ok(released && png.ended());
 });
 
-for (const [size,top] of [[573,0],[600,0],[32000,600]]) test('capture rejects a blank or stale ArkWeb frame at height '+size, async () => {
+for (const [size,top] of [[573,0],[600,0],[32000,0],[32000,600]]) test('capture rejects a blank or stale ArkWeb frame at height '+size+' offset '+top, async () => {
   const component = readFileSync(new URL('../entry/src/main/ets/components/ConversationShare.ets',import.meta.url),'utf8');
   const method = component.slice(component.indexOf('  private async captureStrip('),component.indexOf('  private async generate('));
   const Capture = runInNewContext(stripTypeScriptTypes('class Capture {\n'+method+'}\nCapture'), {
@@ -147,7 +147,7 @@ for (const [size,top] of [[573,0],[600,0],[32000,600]]) test('capture rejects a 
   const capture = new Capture();
   capture.current = () => {};
   capture.web = {runJavaScript: async () => 1};
-  let attempts = 0, releases = 0;
+  let attempts = 0, releases = 0, alwaysBlank = false;
   capture.getUIContext = () => ({
     vp2px: value => value,
     getComponentSnapshot: () => ({get: async () => {
@@ -155,6 +155,16 @@ for (const [size,top] of [[573,0],[600,0],[32000,600]]) test('capture rejects a 
       return {
         getImageInfo: async () => ({size:{width:geometry.pixelWidth,height:geometry.captureHeight * geometry.scale}}),
         readPixels: async ({pixels,region}) => {
+          if (region.y === 0) {
+            assert.equal(top,0);
+            const header = new Uint8Array(pixels);
+            header.fill(255);
+            if (!alwaysBlank && attempts >= 3) {
+              const color = size === 573 ? [239,205,171,255] : [58,50,48,255];
+              for (let i = 0; i < 32; i++) header.set(color,i*4);
+            }
+            return;
+          }
           assert.equal(region.y,(geometry.viewportHeight+2)*geometry.scale);
           new Uint8Array(pixels).set(stale && !top ? [255,255,255,255] : [173,48,stale || !top ? 32 : 56,255]);
         },
@@ -163,8 +173,16 @@ for (const [size,top] of [[573,0],[600,0],[32000,600]]) test('capture rejects a 
     }})
   });
   const current = await capture.captureStrip(1,geometry,top);
-  assert.equal(attempts,2);
-  assert.equal(releases,1);
+  // First the marker is stale, then a fresh marker accompanies a white header.
+  assert.equal(attempts,top === 0 ? 3 : 2);
+  assert.equal(releases,attempts-1);
   await current.release();
-  assert.equal(releases,2);
+  assert.equal(releases,attempts);
+  if (top === 0) {
+    alwaysBlank = true;
+    const before = attempts;
+    await assert.rejects(capture.captureStrip(1,geometry,top),/Blank share header/);
+    assert.equal(attempts-before,3);
+    assert.equal(releases,attempts);
+  }
 });
