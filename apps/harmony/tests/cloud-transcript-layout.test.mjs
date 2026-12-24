@@ -9,6 +9,8 @@ import {cloudRowSpacing} from '../entry/src/main/ets/model/ConversationMessageSp
 import {withCloudPendingInput} from '../entry/src/main/ets/model/CloudPendingInput.ts';
 import {usageHosts} from '../entry/src/main/ets/model/CloudCredits.ts';
 import {cloudCopyText} from '../entry/src/main/ets/model/Conversation.ts';
+import {cloudShareRows} from '../entry/src/main/ets/model/CloudShare.ts';
+import {selectedFor} from '../entry/src/main/ets/model/ConversationShare.ts';
 
 const page=readFileSync(new URL('../entry/src/main/ets/components/CloudDetailContent.ets',import.meta.url),'utf8');
 const methods=page.slice(page.indexOf('  private spaceTimeline('),page.indexOf('  @Builder\n  activityStep('))+
@@ -39,6 +41,25 @@ test('cloud page treats a folded process as one padded section when expanded or 
   assert.equal(p.rows[2].activityTool,'read');
   assert.ok(p.rows.every(row=>!row.indent));
   assert.equal(p.rows.at(-1).replyFooter,true);
+});
+test('progress after the last tool folds and only the final reply has actions and shares with the question',()=>{
+  const p=view();
+  p.detail.messages=[msg('q','user','1'),msg('progress','assistant','3'),
+    {...msg('answer','assistant','4'),text:'',blocks:[{type:'markdown',text:'A CSV file.'},{type:'markdown',text:'Three rows.'}]}];
+  p.detail.tools=[tool('read','2')];
+  p.updateRows();
+  assert.deepEqual(Array.from(p.rows,row=>row.key),['message/q','tool/read','message/progress','message/answer']);
+  p.detail.run.status='succeeded';
+  p.updateRows();
+  assert.deepEqual(Array.from(p.rows,row=>row.key),['message/q','process/activity/tool/read','message/answer']);
+  p.toggleGroup(p.rows[1].key);
+  const progress=p.rows.find(row=>row.key==='message/progress');
+  assert.equal(progress.sectionKind,'process');
+  assert.deepEqual(Array.from(p.rows.filter(row=>row.replyFooter || row.shareable),row=>row.key),['message/answer']);
+  const rows=cloudShareRows(p.detail.timeline(),new Map(),p.detail.run,p.pastRuns);
+  assert.deepEqual(rows.map(row=>row.id),['q','answer']);
+  assert.equal(rows[1].blocks[0].text,'A CSV file.\nThree rows.');
+  assert.deepEqual(selectedFor(rows,'answer'),['q','answer']);
 });
 test('cloud thought notices and tools share one group in execution order above the answer',()=>{
   const p=view('succeeded');
