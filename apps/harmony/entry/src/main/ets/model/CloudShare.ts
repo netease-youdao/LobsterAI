@@ -1,11 +1,19 @@
+import { validArtifactBytes } from './Artifacts.ts';
+import type { Artifact } from './Artifacts';
 import type { CloudMessage,CloudTimelineItem,Run } from './CloudTasks';
 import type { ShareBlock,ShareRow } from './ConversationShare';
 import type { ToolBlock } from './ToolCalls';
 
 export interface CloudShareFile {
   assetId?:string; artifactId?:string; messageId?:string; runId?:string; version:string; sha256:string;
-  fileName?:string; mimeType?:string; sizeBytes?:string|number; firstSeq?:string;
+  fileName?:string; mimeType?:string; sizeBytes?:string|number; firstSeq?:string; createdAt?:string;
 }
+
+export function cloudArtifact(f:CloudShareFile, forList:boolean = false):Artifact {
+  return {artifactId:f.artifactId || f.assetId,artifactVersion:f.version,referenceMode:'pinned',sha256:f.sha256,name:f.fileName || '文件',
+    sizeBytes:f.sizeBytes,mimeType:f.mimeType,availability:forList && !validArtifactBytes(f.sizeBytes,f.sha256) ? 'unavailable' : 'ready'};
+}
+
 export function cloudLinkedFile(path:string,messageFiles:CloudShareFile[],taskFiles:CloudShareFile[]):CloudShareFile|undefined {
   let destination = path.replace(/\\/g,'/').split(/[?#]/)[0];
   try { destination = decodeURIComponent(destination); } catch { /* Keep literal percent signs in file names. */ }

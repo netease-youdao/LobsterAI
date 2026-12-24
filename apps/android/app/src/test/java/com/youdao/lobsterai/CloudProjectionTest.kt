@@ -183,6 +183,33 @@ class CloudProjectionTest {
         assertEquals("tools", snapshot.nextCloudHistorySection())
     }
 
+    @Test fun cloudReplyShowsLatestSameNameFileEvenWhenLinkedToAnEarlierMessage() {
+        val snapshot = JSONObject("""{"messages":{"items":[
+            {"role":"assistant","messageId":"answer","runId":"r","firstSeq":"180","text":"done"}]},
+            "artifacts":{"items":[
+            {"artifactId":"final","assetId":"new","messageId":"answer","firstSeq":"205","version":"1","fileName":"年度总结.docx","sizeBytes":"81920"},
+            {"artifactId":"draft","assetId":"old","runId":"r","firstSeq":"190","version":"1","fileName":"年度总结.docx","sizeBytes":"81920"},
+            {"artifactId":"pdf","runId":"r","firstSeq":"200","version":"1","fileName":"年度总结.pdf","sizeBytes":"81920"}]}}""")
+        val files = snapshot.cloudTimelineEntries().single().files
+        assertEquals(listOf("final", "pdf"), files.map { it.field("artifactId") })
+        assertEquals("new", files.first().field("assetId"))
+        assertEquals(3, snapshot.getJSONObject("artifacts").cloudRows("items").size)
+        val history = snapshot.getJSONObject("artifacts").getJSONArray("items")
+        history.put(JSONObject("""{"artifactId":"legacy","runId":"r","version":"1","fileName":"年度总结.docx"}"""))
+        assertEquals(files, snapshot.cloudTimelineEntries().single().files)
+    }
+
+    @Test fun cloudFileOnlyRepliesKeepRunsSeparateAndCompareVersionsNumerically() {
+        val snapshot = JSONObject("""{"artifacts":{"items":[
+            {"artifactId":"a","runId":"r","version":"10","fileName":"report.docx"},
+            {"artifactId":"a","runId":"r","version":"9","fileName":"report.docx"},
+            {"artifactId":"b","runId":"other","version":"1","fileName":"report.docx"},
+            {"artifactId":"c","runId":"other","version":"1"},
+            {"artifactId":"d","runId":"other","version":"1"}]}}""")
+        assertEquals(listOf("artifacts/a/10", "artifacts/b/1", "artifacts/c/1", "artifacts/d/1"),
+            snapshot.cloudTimelineEntries().map { it.key })
+    }
+
     @Test fun upgradeUsesExactTicketOriginAndDoesNotAlterQuery() {
         val origin = URL("https://cloud.example")
         val raw = "wss://cloud.example/api/cloud/v1/ws?protocolVersion=1&ticket=short-test"
