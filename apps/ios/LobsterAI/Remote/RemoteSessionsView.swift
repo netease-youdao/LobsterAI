@@ -1339,10 +1339,7 @@ private struct RemoteConversationDetail: View {
                     // Let List render beneath its top safe-area inset so the material
                     // samples scrolling messages instead of an already-clipped canvas.
                     .lobsterTopBar(obscuresContent: true) {
-                        VStack(spacing: 0) {
-                            self.header.zIndex(1)
-                            MobileTopBanner()
-                        }
+                        self.header.zIndex(1)
                     }
                 if !duo {
                     self.inlineInteractionDock
