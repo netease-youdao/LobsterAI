@@ -1056,6 +1056,10 @@ class CoworkService {
     // Describes one refused request while the gateway keeps running; broadcasting
     // it as "starting" would pin the global startup overlay until a later event.
     if (isConfigApplyPendingStatus(status)) return;
+    if (status.phase === OpenClawEnginePhase.Error &&
+      (this.openClawStatus?.phase !== status.phase || this.openClawStatus.errorCode !== status.errorCode)) {
+      this.logDiagnostic('warn', `[Engine] startup failed code=${status.errorCode ?? 'unknown'}`);
+    }
     const wasRunning = this.openClawStatus?.phase === OpenClawEnginePhase.Running;
     this.openClawStatus = status;
     this.openClawStatusListeners.forEach((listener) => {
@@ -3346,9 +3350,20 @@ class CoworkService {
   async restartOpenClawGateway(): Promise<OpenClawEngineStatus | null> {
     const engineApi = window.electron?.openclaw?.engine;
     if (!engineApi?.restartGateway) {
+      this.logDiagnostic('warn', '[Engine] Restart IPC unavailable');
       return null;
     }
-    const result = await engineApi.restartGateway();
+    const started = performance.now();
+    this.logDiagnostic('info', `[Engine] Restart requested phase=${this.openClawStatus?.phase ?? 'unknown'}`);
+    let result;
+    try {
+      result = await engineApi.restartGateway();
+    } catch (error) {
+      this.logDiagnostic('warn', `[Engine] Restart IPC failed elapsedMs=${Math.round(performance.now() - started)}`);
+      throw error;
+    }
+    this.logDiagnostic(result?.success ? 'info' : 'warn',
+      `[Engine] Restart completed success=${result?.success === true} phase=${result?.status?.phase ?? 'unknown'} elapsedMs=${Math.round(performance.now() - started)}`);
     if (result?.status) {
       this.notifyOpenClawStatus(result.status);
       return result.status;
@@ -3374,6 +3389,7 @@ class CoworkService {
 
     const engineApi = window.electron?.openclaw?.engine;
     if (!engineApi?.repairGatewayState) {
+      this.logDiagnostic('warn', '[Engine] Quick Repair IPC unavailable');
       return {
         success: false,
         error: i18nService.t('openClawRepairApiUnavailable'),
@@ -3382,7 +3398,18 @@ class CoworkService {
     // Own the loading state here so it survives Settings closing and also
     // covers Quick Repair. Gateway phase changes are not repair completion.
     const repairPromise = Promise.resolve().then(async () => {
-      const result = await engineApi.repairGatewayState();
+      const started = performance.now();
+      this.logDiagnostic('info', `[Engine] Quick Repair requested phase=${this.openClawStatus?.phase ?? 'unknown'} code=${this.openClawStatus?.errorCode ?? 'none'}`);
+      let result;
+      try {
+        result = await engineApi.repairGatewayState();
+      } catch (error) {
+        this.logDiagnostic('warn', `[Engine] Quick Repair IPC failed elapsedMs=${Math.round(performance.now() - started)}`);
+        throw error;
+      }
+      this.logDiagnostic(result?.success ? 'info' : 'warn',
+        `[Engine] Quick Repair completed success=${result?.success === true} phase=${result?.status?.phase ?? 'unknown'}`
+        + ` code=${result?.errorCode ?? result?.status?.errorCode ?? 'none'} elapsedMs=${Math.round(performance.now() - started)}`);
       const historyWarning = result && resolveOpenClawRepairHistoryWarning(result);
       if (historyWarning) {
         window.dispatchEvent(new CustomEvent('app:showToast', {

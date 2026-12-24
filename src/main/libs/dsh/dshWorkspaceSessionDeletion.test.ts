@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -65,6 +65,39 @@ test('deletion waits for a pending workspace attach and preserves concurrent add
   }, new Set(['deleted']));
   expect(entity.record.sessionIds).toEqual(['earlier', 'newer']);
 });
+
+runtimeTest('a restored log under the wrong project cannot block healthy sessions or change the original', async () => {
+  const { manager, home, root } = fixture();
+  await manager.start();
+  const { sessionId: valid } = await manager.getClient().createSession({ cwd: home });
+  const { sessionId: moved } = await manager.getClient().createSession({ cwd: home });
+  await manager.stop();
+
+  const sessions = path.join(root, 'sessions');
+  const project = readdirSync(sessions).find(dir => existsSync(path.join(sessions, dir, moved)))!;
+  const original = path.join(sessions, project, moved);
+  const other = path.join(sessions, '--other-project--');
+  const misplaced = path.join(other, moved);
+  mkdirSync(other);
+  renameSync(original, misplaced);
+  const log = path.join(misplaced, 'session.v4.jsonl.zstd');
+  const bytes = readFileSync(log);
+  // Restored archives carry the logs but omit the old workspace index.
+  renameSync(path.join(root, 'storages'), path.join(root, 'old-storages'));
+  await manager.start();
+  const listed = async () => (await manager.getClient().listSessions()).items.map(item => item.sessionId);
+  expect(await listed()).toContain(valid);
+  expect(await listed()).not.toContain(moved);
+  await manager.getClient().getSessionProjections(valid);
+  const { sessionId: fresh } = await manager.getClient().createSession({ cwd: home });
+  await manager.restart({ repairProfile: true });
+  expect(await listed()).toContain(fresh);
+  await manager.stop();
+  expect(readFileSync(log).equals(bytes)).toBe(true);
+  renameSync(misplaced, original);
+  await manager.start();
+  expect(await listed()).toEqual(expect.arrayContaining([moved, valid, fresh]));
+}, 90_000);
 
 runtimeTest('deletion detaches only the requested workspace member and stale sync cannot reattach it', async () => {
   const { manager, home, members, read, seed } = fixture();

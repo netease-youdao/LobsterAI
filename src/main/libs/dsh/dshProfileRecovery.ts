@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseDocument } from 'yaml';
 
 import { DshProfileRecoveryState as State } from '../../../shared/dshEngine/pluginRecovery';
+import { isSocketBufferError } from '../loopbackSelfTest';
 import {
   assertProfileDirectory, type FileImage, ProfileFile, profileFileStat, readProfileFile, sameProfileImage,
   withProfileWriterLocks, writeProfileFile,
@@ -252,8 +253,10 @@ export class DshExtensionBootError extends Error {}
 export class ExtensionBootDiagnostics {
   private failed = false;
   private protectedFailure = false;
+  socketBufferFailure = false;
 
   observe(line: string): void {
+    if (isSocketBufferError(line)) this.socketBufferFailure = true;
     if (/credentials-local:|\.credentials\.yaml|host-authentication-token:|browser-session credential|\b(?:ENOSPC|EADDRINUSE|EACCES|EROFS|EPERM|SQLITE_CORRUPT|SQLITE_IOERR)\b/i.test(line)) {
       this.protectedFailure = true;
     }
@@ -264,6 +267,6 @@ export class ExtensionBootDiagnostics {
   }
 
   get canFallback(): boolean {
-    return this.failed && !this.protectedFailure;
+    return this.failed && !this.protectedFailure && !this.socketBufferFailure;
   }
 }

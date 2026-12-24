@@ -7,6 +7,7 @@ import { DSH_CHANNELS_BUNDLE_NAME, DSH_HOST_BUNDLE_NAME, DshPluginHealth } from 
 import {
   type PluginRecoveryStatus, RECOVERABLE_PLUGINS, RecoveryError, RecoveryPhase, RestoreReason,
 } from '../../../shared/dshEngine/pluginRecovery';
+import { removeTreeNoFollow } from '../removeTreeNoFollow';
 import type { DshTypertClient } from './dshTypertClient';
 import { pluginHealth } from './pluginHealth';
 
@@ -155,7 +156,7 @@ export class PluginRecovery {
       throw new Error('No staged update to discard');
     }
     await fs.unlink(this.marker);
-    await fs.rm(path.join(this.root, current.id), { recursive: true, force: true });
+    await removeTreeNoFollow(path.join(this.root, current.id));
   }
 
   async exclusive<T>(operation: () => Promise<T>): Promise<T> {
@@ -206,17 +207,17 @@ export class PluginRecovery {
       const settings = await fingerprint(this.profile, config);
       const scratch = path.join(root, 'scratch');
       await prepare(candidate, scratch);
-      await fs.rm(scratch, { recursive: true, force: true });
+      await removeTreeNoFollow(scratch);
       const journal: Journal = {
         id, ...change, original, phase: RecoveryPhase.Pending, source: source + settings,
         candidate: await fingerprint(candidate, parts),
       };
       await writeAtomically(this.marker, journal);
     } catch (error) {
-      await fs.rm(root, { recursive: true, force: true }).catch((): void => undefined);
+      await removeTreeNoFollow(root).catch((): void => undefined);
       throw error;
     }
-    if (previous) await fs.rm(path.join(this.root, previous.id), { recursive: true, force: true }).catch((): void => undefined);
+    if (previous) await removeTreeNoFollow(path.join(this.root, previous.id)).catch((): void => undefined);
   }
 
   private async identity() {

@@ -5380,6 +5380,7 @@ const scheduleReload = (reason: string, webContents?: WebContents) => {
 
 // 确保应用程序只有一个实例
 const gotTheLock = app.requestSingleInstanceLock();
+if (process.platform === 'win32') console.log('[Main] single-instance lock', { pid: process.pid, acquired: gotTheLock });
 
 if (!gotTheLock) {
   if (isDev) {
@@ -5430,7 +5431,10 @@ if (!gotTheLock) {
   let pendingShowOnFirstFrame = false;
 
   const focusMainWindow = (reason: string) => {
-    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) return;
+    if (isQuitting || !mainWindow || mainWindow.isDestroyed()) {
+      console.log(`[Main] skipped focus after ${reason}`, { isQuitting, hasWindow: !!mainWindow, destroyed: mainWindow?.isDestroyed() });
+      return;
+    }
     try {
       if (!mainWindow.isVisible() && !hasRenderedFirstFrame) {
         pendingShowOnFirstFrame = true;
@@ -5452,7 +5456,7 @@ if (!gotTheLock) {
         mainWindow.setAlwaysOnTop(wasAlwaysOnTop, 'normal');
         mainWindow.flashFrame(false);
       }
-      console.log(`[Main] focused main window after ${reason}`);
+      console.log(`[Main] focused main window after ${reason}`, { visible: mainWindow.isVisible(), focused: mainWindow.isFocused() });
     } catch (error) {
       console.warn(`[Main] failed to focus main window after ${reason}:`, error);
     }
@@ -16777,6 +16781,7 @@ if (!gotTheLock) {
         mainWindow.show();
       }
       markFirstFrameRendered(source);
+      console.log('[Main] initial window ready', { pid: process.pid, source, visible: mainWindow.isVisible(), focused: mainWindow.isFocused() });
       // Initialize main-process i18n from stored language before creating UI elements.
       const initLang = getStore().get<{ language?: string }>('app_config')?.language;
       setLanguage(initLang === 'en' ? 'en' : 'zh');

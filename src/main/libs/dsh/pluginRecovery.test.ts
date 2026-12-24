@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { DSH_HOST_BUNDLE_NAME } from '../../../shared/dshEngine/hostConstants';
 import { RECOVERABLE_PLUGINS, RecoveryError, RecoveryPhase, RestoreReason } from '../../../shared/dshEngine/pluginRecovery';
 import type { DshPluginBundleInfo } from './dshTypertClient';
 import { FiberPhase } from './pluginHealth';
@@ -41,6 +42,27 @@ beforeEach(async () => {
 afterEach(async () => { await fs.rm(root, { recursive: true, force: true }); });
 
 describe('plugin recovery', () => {
+  test('cleanup after failure, rollback and discard preserves linked installation files', async () => {
+    const bundle = path.join(root, 'installation');
+    const link = path.join(profile, 'node_modules', DSH_HOST_BUNDLE_NAME);
+    await fs.mkdir(bundle);
+    await fs.writeFile(path.join(bundle, manifest), 'installed');
+    await fs.mkdir(path.dirname(link), { recursive: true });
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    await fs.symlink(bundle, link, linkType);
+    await expect(recovery.stage(change, async () => { throw new Error('failed'); })).rejects.toThrow('failed');
+    await recovery.stage(change, async (candidate, scratch) => {
+      await fs.symlink(bundle, scratch, linkType);
+      await prepare(candidate);
+    });
+    await recovery.beforeBoot();
+    expect(await recovery.recoverFailure()).toBe(true);
+    await recovery.stage(change, prepare);
+    await recovery.discard();
+    expect(await fs.readFile(path.join(link, manifest), 'utf8')).toBe('installed');
+    expect(await fs.readdir(recovery.root)).toEqual([]);
+  });
+
   test('stages only installation files and restores a missing lockfile offline', async () => {
     await recovery.stage(change, async candidate => {
       expect((await fs.readdir(candidate)).sort()).toEqual(['node_modules', manifest]);
