@@ -265,6 +265,11 @@ internal fun JSONObject.cloudTimelineEntries(): List<CloudTimelineRow> {
                     rawThoughts.filterNot { it.field("displayKind") == "activity" }
                 } else rawThoughts
                 thoughts.forEachIndexed { index, block ->
+                    val previous = steps.lastOrNull()
+                    if (block.field("displayKind") == "activity" && previous?.section == "thinking" &&
+                        previous.runId == owner && previous.item.field("displayKind") == "activity" &&
+                        previous.item.field("text")?.trim() == block.field("text")?.trim()
+                    ) return@forEachIndexed
                     val id = block.field("blockId") ?: block.field("id") ?: index.toString()
                     steps += CloudTimelineRow("thinking", row.key + "/thinking/" + id, block, runId = owner)
                 }
