@@ -85,7 +85,7 @@ export const SHEET_AGENT_TOOL_DEFINITIONS = [
       'add_sheet {name, position?}; rename_sheet {sheet, name}; delete_sheet {sheet}; move_sheet {sheet, position} with position 1 for the first tab;',
       'hide_sheet {sheet}; show_sheet {sheet}; freeze {sheet?, rows?, columns?} keeps that many top rows / left columns in view (0 unfreezes); set_tab_color {sheet, color: #RRGGBB or null}.',
       'Edits run in order, so addresses in later edits refer to the workbook after the earlier edits.',
-      'The reply lists the written cells with their recalculated values, read back from the open workbook as excel_read reports them, and whether the file saved. excel_read reads that same open workbook, so the reply is already the check: when the user asks you to verify the values, report from it instead of calling excel_read again.',
+      'The reply lists the written cells with their recalculated values, read back from the open workbook as excel_read reports them, whether the file saved, and whether an original copy was retained. excel_read reads that same open workbook, so the reply is already the check: when the user asks you to verify the values, report from it instead of calling excel_read again.',
     ].join(' '),
     inputSchema: {
       type: 'object',

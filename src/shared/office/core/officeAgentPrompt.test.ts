@@ -24,6 +24,11 @@ describe('buildOfficeAgentPrompt', () => {
     expect(prompt).toContain('do not check the file with shell commands before or after editing');
   });
 
+  test('tells the agent that live edits retain the original before replacement', () => {
+    expect(prompt).toContain('saves a byte-for-byte original in private recovery storage');
+    expect(prompt).toContain('blocks the write if backup fails');
+  });
+
   test('keeps what each format adds', () => {
     expect(prompt).toContain('use them instead of rewriting the file with scripts');
     expect(prompt).toContain('insert and delete rows and columns');

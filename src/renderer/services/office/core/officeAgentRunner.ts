@@ -18,12 +18,12 @@ export const numberArg = (value: unknown): number | undefined => (typeof value =
  * Whether an edit reached the file. While another program locks the file the edit waits in the
  * editor; usually that program is a desktop app showing the file, which only the user can close.
  */
-export function agentSaveOutcome<TInfo extends OfficePackageInfo>(document: OfficeDocument<TInfo>, lockingApps: string): { saved: boolean; saveProblem?: string } {
+export function agentSaveOutcome<TInfo extends OfficePackageInfo>(document: OfficeDocument<TInfo>, lockingApps: string): { saved: boolean; originalBackedUp: boolean; saveProblem?: string } {
   const state = document.getSnapshot();
   const saved = !document.dirty && state.status !== OfficeSaveState.Error;
-  if (saved || !state.inUse) return { saved };
+  if (saved || !state.inUse) return { saved, originalBackedUp: Boolean(document.originalCopyPath) };
   return {
-    saved,
+    saved, originalBackedUp: Boolean(document.originalCopyPath),
     saveProblem: `The edits are in the LobsterAI editor but not in the file yet: another program locks it, usually ${lockingApps} with the file open. Ask the user to close it there; LobsterAI then saves the edits automatically. Do not write this file with other tools meanwhile.`,
   };
 }
