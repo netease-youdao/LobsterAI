@@ -68,6 +68,10 @@ internal object RemoteMarkdownTables {
         return parts.ifEmpty { listOf(Part.Markdown(source)) }
     }
 
+    /** Reserve ten full-width glyphs plus a rounding allowance inside the cell padding. */
+    fun proseMinimum(columns: Int, contentWidth: Float, fontSize: Float, padding: Int): Float =
+        if (columns >= 3 && contentWidth >= 10 * fontSize) 10.25f * fontSize + 2 * padding else 0f
+
     /** CSS-like auto columns: grow with content; keep legible minimums and scroll when necessary. */
     fun widths(preferred: List<Float>, available: Float, minimum: Float): List<Int> =
         widths(preferred, available, List(preferred.size) { minimum })

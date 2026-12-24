@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteMarkdownTablesTest {
+    @Test fun longReplyColumnsScrollWithoutWideningShortLabelsOrTwoColumnTables() {
+        val content = listOf(28f, 320f, 600f, 200f)
+        val minimum = content.map { maxOf(70f, RemoteMarkdownTables.proseMinimum(4, it, 14f, 12)) }
+        val widths = RemoteMarkdownTables.widths(content, 343f, minimum)
+        assertTrue(widths.sum() > 343)
+        assertEquals(70, widths.first())
+        assertTrue(widths.drop(1).all { it - 24 >= 140 })
+        assertEquals(0f, RemoteMarkdownTables.proseMinimum(2, 600f, 14f, 12), 0f)
+    }
+
     @Test fun extractsMultipleTablesWithoutLosingSurroundingMarkdown() {
         val source = "前文\n\n| 日期 | 温度 |\n| --- | ---: |\n| 10/22 | **15.6** |\n\n后文\n\n| A | B |\n| :---: | --- |\n| 1 | 2 |"
         val parts = RemoteMarkdownTables.parts(source)
