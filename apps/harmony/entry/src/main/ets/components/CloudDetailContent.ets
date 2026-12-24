@@ -33,8 +33,8 @@ import { ArtifactGroup } from './ArtifactGroup';
 import { ArtifactCard } from './ArtifactCard';
 import { ConversationShare } from './ConversationShare';
 import { ShareRow,selectedFor } from '../model/ConversationShare';
-import { cloudFileSize, CloudShareFile,cloudShareRows,cloudLinkedFile,matchingOriginals } from '../model/CloudShare';
-import { Artifact, inlineImage, validArtifactBytes } from '../model/Artifacts';
+import { cloudFileSize, CloudShareFile,cloudShareRows,cloudLinkedFile,matchingOriginals,cloudArtifact,cloudLinkNames } from '../model/CloudShare';
+import { Artifact, inlineImage } from '../model/Artifacts';
 import { inputImageColumns, userAttachmentGroups } from '../model/InputAttachment';
 import { downloadFailureMessage, OriginalVersion,httpFileSource,downloadOriginal } from '../model/ArtifactDownload';
 import { pasteboard } from '@kit.BasicServicesKit';
@@ -1127,8 +1127,7 @@ export struct CloudDetailContent {
     finally { this.attachmentLoading = this.attachmentLoading.filter(k => k!==key); }
   }
   private conversationFile(f:CloudShareFile,forList:boolean = false):Artifact {
-    return {artifactId:f.assetId || f.artifactId,artifactVersion:f.version,referenceMode:'pinned',sha256:f.sha256,name:f.fileName || '文件',
-      sizeBytes:f.sizeBytes,mimeType:f.mimeType,availability:forList && !validArtifactBytes(f.sizeBytes,f.sha256) ? 'unavailable' : 'ready'};
+    return cloudArtifact(f,forList);
   }
   private syncFileNames():void {
     if (this.namedArtifacts===this.detail.artifacts) return;
@@ -1136,7 +1135,7 @@ export struct CloudDetailContent {
     const names:string[] = [], seen = new Set<string>();
     for (const file of this.detail.artifacts) {
       const key = JSON.stringify([file.artifactId,file.version]);
-      if (!seen.has(key) && file.fileName) names.push(file.fileName);
+      if (!seen.has(key)) names.push(...cloudLinkNames(file));
       seen.add(key);
     }
     this.taskFileNames = names;
@@ -1311,7 +1310,7 @@ export struct CloudDetailContent {
     const id = cloudId((mid ? file.assetId : file.artifactId) || ''), version = cloudId(file.version);
     const path = '/api/cloud/v1/tasks/'+cloudId(p.id)+(mid ? '/messages/'+cloudId(mid)+'/attachments/' : '/artifacts/')+id+'/versions/'+version+'/content';
     const meta:OriginalVersion = {environment:JSON.stringify([p.origin,p.environment]),owner:p.owner,session:p.id,id,version,
-      inputMessage:mid || undefined,name:file.fileName || 'image',cloudContent:true,size:cloudFileSize(file.sizeBytes),sha256:file.sha256,mime:'application/octet-stream'};
+      inputMessage:mid || undefined,name:block.name || file.fileName || 'image',cloudContent:true,size:cloudFileSize(file.sizeBytes),sha256:file.sha256,mime:'application/octet-stream'};
     this.fileTransfers++;
     try {
       const result = await downloadOriginal(this.host(),{

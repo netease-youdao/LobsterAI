@@ -4,7 +4,8 @@ import {once} from 'node:events';
 import {createHash} from 'node:crypto';
 import {fixture} from './fixtures/business-forms.mjs';
 import {CloudTaskDetail,cloudAccess} from '../entry/src/main/ets/model/CloudTasks.ts';
-import {cloudLinkedFile,matchingOriginals,cloudShareRows} from '../entry/src/main/ets/model/CloudShare.ts';
+import {cloudArtifact,cloudLinkedFile,matchingOriginals,cloudShareRows} from '../entry/src/main/ets/model/CloudShare.ts';
+import {artifactKind,exportFile,inlineImage,officePreviewName,previewKind} from '../entry/src/main/ets/model/Artifacts.ts';
 import {selectedFor} from '../entry/src/main/ets/model/ConversationShare.ts';
 
 test('cloud share selects the adjacent question and reply with exact original and generated image versions',async t=>{
@@ -110,6 +111,40 @@ test('timeline moves files to the last answer in sequence and keeps pending run 
   assert.deepEqual(rows[2].files.map(f=>f.artifactId),['early','later']);
   assert.equal(rows[0].files,undefined);
   assert.equal(rows[3].files[0].artifactId,'pending');
+});
+
+test('cloud ZIP cards, links and exports use the original archive name and type',()=>{
+  const file={artifactId:'site',version:'1',sha256:'a'.repeat(64),sizeBytes:'43000',mimeType:'text/plain',
+    fileName:'static-website.zip.download.txt',originalFileName:'static-website.zip',previewMode:'downloadOnly'};
+  const card=cloudArtifact(file);
+  assert.deepEqual(cloudArtifact(file,true),card);
+  assert.equal(card.name,'static-website.zip');
+  assert.equal(artifactKind(card),'压缩包');
+  assert.equal(previewKind(card),'external');
+  assert.equal(cloudLinkedFile('downloads/static-website.zip',[],[file]),file);
+  assert.equal(cloudLinkedFile('downloads/static-website.zip.download.txt',[],[file]),file);
+  assert.equal(cloudLinkedFile(file.fileName,[],[file,{...file,version:'2'}]),undefined);
+  assert.equal(exportFile(card).name,'static-website.zip');
+  assert.equal(exportFile(card).mimeType,'application/zip');
+  const legacy=cloudArtifact({...file,originalFileName:undefined,previewMode:undefined});
+  assert.equal(legacy.name,'static-website.zip');
+  assert.equal(previewKind(legacy),'external');
+  const explicitText=cloudArtifact({...file,originalFileName:undefined,previewMode:'text'});
+  assert.equal(explicitText.name,file.fileName);
+  assert.equal(previewKind(explicitText),'text');
+});
+
+test('cloud downloadOnly overrides readers while ordinary text stays readable',()=>{
+  for(const name of ['payload.txt','report.html','report.docx','photo.png','clip.mov.download.txt']){
+    const file=cloudArtifact({fileName:'payload.txt',originalFileName:name,previewMode:'downloadOnly'});
+    assert.equal(file.name,name);
+    assert.equal(previewKind(file),'external');
+    assert.equal(officePreviewName(file),'');
+    assert.equal(inlineImage(file),false);
+  }
+  const text=cloudArtifact({fileName:'notes.txt',originalFileName:'../unsafe.zip'});
+  assert.equal(text.name,'notes.txt');
+  assert.equal(previewKind(text),'text');
 });
 
 test('cloud Markdown links accept one case-insensitive basename across message and task versions',()=>{

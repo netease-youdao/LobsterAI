@@ -4661,18 +4661,21 @@ class MainActivity : AdaptiveOrientationActivity() {
         val asset = requireNotNull(item.field(if (messageId == null) "artifactId" else "assetId"))
         val prefix = "tasks/" + cloudId(id) + (if (messageId == null) "/artifacts/" else "/messages/" + cloudId(messageId) + "/attachments/")
         val path = prefix + cloudId(asset) + "/versions/" + cloudId(item.getString("version")) + "/content"
-        val name = item.field("fileName")?.substringAfterLast('/')?.substringAfterLast('\\')
+        val name = item.cloudFileName()?.substringAfterLast('/')?.substringAfterLast('\\')
             ?.takeIf { it.isNotBlank() && it != "." && it != ".." } ?: "download"
         val size = item.getLong("sizeBytes")
         val hash = item.getString("sha256")
         val file = if (cacheArtifact) ws.api.cachedArtifact(directory, path, name, size, hash, progress)
             else ws.api.download(path, size, hash, File(directory, name))
+        val mime = item.cloudMimeType(name) ?: mimeTypeForName(name)
+        val previewKind = item.cloudPreviewKind()
+        if (previewKind == CLOUD_DOWNLOAD_ONLY) return RemoteDownloadedFile(file, mime, name, previewKind = previewKind)
         val video = withContext(Dispatchers.IO) { DownloadedVideo.verify(this@MainActivity, Uri.fromFile(file), name) }
         if (DownloadedVideo.candidate(name) != null) ws.recordVideo(hash, video != null)
         if (video != null) {
             return RemoteDownloadedFile(file, DownloadedVideo.mime(video), video)
         }
-        return RemoteDownloadedFile(file, item.field("mimeType") ?: mimeTypeForName(name), name)
+        return RemoteDownloadedFile(file, mime, name)
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
@@ -4922,9 +4925,9 @@ class MainActivity : AdaptiveOrientationActivity() {
         @Composable
         fun GeneratedFiles(items: List<JSONObject>, reply: String) {
             ConversationGeneratedFiles {
-                DeliverableRows(items, reply, { it.field("fileName").orEmpty() },
-                    { inlineDeliverable(it.field("fileName"), it.field("mimeType"), it.field("sizeBytes")?.toLongOrNull()) },
-                    { file -> InlineArtifactImage(listOf(ws, id, file.field("artifactId"), file.field("version")), file.field("fileName").orEmpty(),
+                DeliverableRows(items, reply, { it.cloudFileName().orEmpty() },
+                    { it.isCloudInlineImage() },
+                    { file -> InlineArtifactImage(listOf(ws, id, file.field("artifactId"), file.field("version")), file.cloudFileName().orEmpty(),
                         load = { conversationFile(file, null).file }, open = { download(file, false) }) }) { file ->
                     val busy = busyFile != null && busyFile == file.field("artifactId")
                     CloudArtifactButton(file, busy = busy, percent = if (busy) fileProgress.collectAsState().value else null,
@@ -5104,10 +5107,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 row.field("role") == "user" && asset.isCloudInputThumbnail()
                             }) { asset, _ ->
                                 val busy = busyFile != null && busyFile == asset.field("assetId")
-                                val name = ws.attachmentVideoName(asset) ?: asset.field("fileName") ?: t("文件")
+                                val name = ws.attachmentVideoName(asset) ?: asset.cloudFileName() ?: t("文件")
                                 val open = { download(asset, false, mid) }
                                 val label: @Composable () -> Unit = {
-                                    CloudInputFileLabel(name, asset.field("mimeType"), busy, open)
+                                    CloudInputFileLabel(name, asset.cloudMimeType(name), busy, open)
                                 }
                                 if (asset.isCloudInputThumbnail()) {
                                     InlineArtifactImage(
@@ -5125,8 +5128,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                             }
                         } else {
                             val runFiles = ws.snapshot?.optJSONObject("artifacts")?.cloudRows("items").orEmpty()
-                            ConversationLinks((entry.files + runFiles).distinctBy { it.field("artifactId") to it.field("version") },
-                                { it.field("fileName").orEmpty() }, { download(it, false, entry = "markdown_link") }) {
+                            val links = (entry.files + runFiles).distinctBy { it.field("artifactId") to it.field("version") }
+                                .flatMap { file -> file.cloudLinkNames().map { name -> name to file } }
+                            ConversationLinks(links, { it.first }, { download(it.second, false, entry = "markdown_link") }) {
                                 CompositionLocalProvider(LocalCloudMessageSnapshot provides true) {
                                     val effectiveRunId = entry.runId ?: row.field("runId") ?: currentRun?.field("id")
                                     val runIsTerminal = run?.cloudActive() == false || (run == null && row.field("runId") == null && !ws.active)

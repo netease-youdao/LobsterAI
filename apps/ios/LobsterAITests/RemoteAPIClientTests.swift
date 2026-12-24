@@ -3059,6 +3059,60 @@ final class RemoteAPIClientTests: XCTestCase {
         cloud.configure(nil)
     }
 
+    func testCloudDownloadOnlyZIPUsesOriginalNameAndExportsArchiveBytes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let zip = try makePreviewZip(in: root, files: [("index.html", Data("<p>Hello</p>".utf8))])
+        let bytes = try Data(contentsOf: zip)
+        let json = #"""
+        {"artifactId":"site","version":"1","fileName":"static-website.zip.download.txt",
+         "originalFileName":"static-website.zip","previewMode":"downloadOnly","mimeType":"text/plain",
+         "sizeBytes":"\#(bytes.count)","sha256":"\#(CloudWorkspace.digest(bytes))"}
+        """#
+        let file = try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: Data(json.utf8))
+        XCTAssertEqual(file.downloadSize, bytes.count)
+        XCTAssertEqual(file.resolvedFileName, "static-website.zip")
+        XCTAssertEqual(file.artifactLinkNames, ["static-website.zip", "static-website.zip.download.txt"])
+        let preview = file.previewItem(url: zip, namespace: nil)
+        XCTAssertEqual(preview.descriptor.iconStyle, .archive)
+        XCTAssertEqual(preview.descriptor.previewMode, .exportOnly)
+        let done = expectation(description: "export original cloud ZIP")
+        preview.prepareExport { result in
+            defer { done.fulfill() }
+            do {
+                let export = try result.get()
+                defer { try? FileManager.default.removeItem(at: export.directory) }
+                XCTAssertEqual(export.url.lastPathComponent, "static-website.zip")
+                XCTAssertEqual(try Data(contentsOf: export.url), bytes)
+            } catch { XCTFail(error.localizedDescription) }
+        }
+        wait(for: [done], timeout: 5)
+    }
+
+    func testCloudDownloadOnlyOverridesReadersAndPreservesOrdinaryText() throws {
+        func preview(_ fields: [String: String]) throws -> ConversationArtifactPreviewItem {
+            let json = try JSONSerialization.data(withJSONObject: fields)
+            let file = try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: json)
+            return file.previewItem(url: URL(fileURLWithPath: "/content.txt"), namespace: nil)
+        }
+        let blocked = try preview(["fileName": "content.txt", "originalFileName": "report.html",
+                                   "previewMode": "downloadOnly"])
+        XCTAssertEqual(blocked.name, "report.html")
+        XCTAssertEqual(blocked.descriptor.previewMode, .exportOnly)
+        let noOriginal = try preview(["fileName": "payload.txt", "previewMode": "downloadOnly"])
+        XCTAssertEqual(noOriginal.descriptor.previewMode, .exportOnly)
+        let legacy = try preview(["artifactId": "site", "fileName": "site.ZIP.download.txt"])
+        XCTAssertEqual(legacy.name, "site.ZIP")
+        XCTAssertEqual(legacy.descriptor.previewMode, .exportOnly)
+        let explicitText = try preview(["artifactId": "note", "fileName": "site.zip.download.txt", "previewMode": "text"])
+        XCTAssertEqual(explicitText.name, "site.zip.download.txt")
+        XCTAssertEqual(explicitText.descriptor.previewMode, .code(language: "text"))
+        let text = try preview(["fileName": "notes.txt", "originalFileName": "../unsafe.zip"])
+        XCTAssertEqual(text.name, "notes.txt")
+        XCTAssertEqual(text.descriptor.previewMode, .code(language: "text"))
+    }
+
     func testCloudInputThumbnail() throws {
         func input(_ name: String, size: Int = 1024, mode: String = "preview") throws -> CloudTaskSnapshot.Item {
             let data = try JSONSerialization.data(withJSONObject: [

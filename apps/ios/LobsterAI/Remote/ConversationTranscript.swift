@@ -749,6 +749,7 @@ struct ConversationDeliverableItem: Identifiable, Equatable {
     let statusText: String?
     let canOpen: Bool
     let transferState: RemoteArtifactTransferState?
+    var isDownloadOnly = false
 
     var descriptor: ConversationArtifactDescriptor {
         ConversationArtifactDescriptor.describe(fileName: fileName, mimeType: mimeType)
@@ -1228,7 +1229,7 @@ struct ConversationDeliverablesSection: View {
             mimeType: \.mimeType,
             sizeBytes: \.sizeBytes,
             isReadyForInlineImage: { item in
-                loadImageThumbnail != nil && item.canOpen && item.availability == .ready
+                loadImageThumbnail != nil && item.canOpen && !item.isDownloadOnly && item.availability == .ready
             }
         )
     }
@@ -1399,9 +1400,13 @@ struct ConversationArtifactPreviewPage: View {
     @State private var checkedURL: URL?
     @State private var verified: WrappedVideoFile?
 
+    private var needsVideoCheck: Bool {
+        !item.isDownloadOnly && item.representationName == nil && WrappedVideoFile.candidate(item.name) != nil
+    }
+
     var body: some View {
         Group {
-            if WrappedVideoFile.candidate(item.name) == nil || item.representationName != nil {
+            if !needsVideoCheck {
                 ConversationArtifactReader(item: item, back: back).id(item.url)
             } else if checkedURL == item.url {
                 ConversationArtifactReader(item: resolvedItem, back: back).id(item.url)
@@ -1411,7 +1416,7 @@ struct ConversationArtifactPreviewPage: View {
             }
         }
         .task(id: item.url) {
-            guard WrappedVideoFile.candidate(item.name) != nil, item.representationName == nil else { return }
+            guard needsVideoCheck else { return }
             let file = await WrappedVideoFile.resolve(item.url, name: item.name)
             guard !Task.isCancelled else { return }
             verified = file

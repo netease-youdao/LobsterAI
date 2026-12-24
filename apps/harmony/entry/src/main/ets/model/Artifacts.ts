@@ -8,6 +8,7 @@ export function exportUnavailable(file: Artifact): boolean {
   return file.originalAvailable === false && !isPreviewCopy(file);
 }
 export interface Artifact {
+  downloadOnly?: boolean;
   replyMessageIds?:string[];
   previewOnly?: PreviewOrigin;
   sha256?: string;
@@ -70,6 +71,7 @@ const systemOfficeFormats = openXmlFormats.concat([
 ]);
 
 export function previewKind(file: Artifact): string {
+  if (file.downloadOnly) return 'external';
   const e = ext(file);
   const mime = (file.mimeType ?? '').split(';')[0].trim().toLowerCase();
   const csv = e === 'csv' || mime === 'text/csv' || mime === 'application/csv';
@@ -93,6 +95,7 @@ export function previewKind(file: Artifact): string {
 }
 
 export function officePreviewName(file: Artifact): string {
+  if (file.downloadOnly) return '';
   // Preview-only copies need the in-app disclosure and export restrictions.
   if (file.originalAvailable === false || !['office','external'].includes(previewKind(file))) return '';
   const name = safeName(file.name);
@@ -184,6 +187,7 @@ export function fileGroups(artifacts: Artifact[], reply: string): FileGroups {
 }
 
 export function representation(file: Artifact, purpose: 'content' | 'preview' | 'export'): Artifact {
+  if (file.downloadOnly) return file;
   const mime = (file.mimeType ?? '').toLowerCase();
   const copy = file.compatiblePreview;
   const website = file.previewBundle;
