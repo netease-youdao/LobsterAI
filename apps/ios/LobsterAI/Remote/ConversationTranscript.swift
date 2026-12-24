@@ -1169,14 +1169,11 @@ private struct ConversationInlineImageTile: View {
                     LobsterHaptics.play(.primaryAction)
                     onTap()
                 } label: {
-                    ZStack {
-                        shape.fill(LobsterTheme.Colors.secondarySurface)
-                        LobsterActivityIndicator(size: 18)
-                    }
-                    .frame(maxWidth: isSingle ? 260 : .infinity)
-                    .frame(height: isSingle ? 176 : nil)
-                    .aspectRatio(isSingle ? nil : 1, contentMode: .fit)
-                    .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+                    shape.fill(LobsterTheme.Colors.secondarySurface)
+                        .aspectRatio(isSingle ? 260.0 / 176.0 : 1, contentMode: .fit)
+                        .frame(maxWidth: isSingle ? 260 : .infinity)
+                        .overlay(LobsterActivityIndicator(size: 18))
+                        .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
                 }
                 .buttonStyle(PlainButtonStyle())
             }

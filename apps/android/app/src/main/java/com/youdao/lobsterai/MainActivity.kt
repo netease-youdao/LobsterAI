@@ -10487,7 +10487,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
         } else if (failed && fallback != null) fallback()
         else if (failed) ConversationFileCard(name, null, onShare = share, onOpen = open)
-        else Box((if (grid) Modifier.fillMaxSize() else Modifier.widthIn(max = 260.dp).fillMaxWidth().height(176.dp))
+        else Box((if (grid) Modifier.fillMaxSize() else Modifier.width(260.dp).aspectRatio(260f / 176f))
             .background(MaterialTheme.colorScheme.surfaceVariant, shape).clip(shape).clickable(onClick = open),
             contentAlignment = Alignment.Center) { LobsterActivityIndicator(Modifier.size(18.dp)) }
     }
