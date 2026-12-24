@@ -497,7 +497,6 @@ struct CloudTaskDetailView: View {
                                 }
                                 .padding(.horizontal, LobsterTheme.Spacing.large)
                                 .padding(.top, 6).padding(.bottom, 8)
-                                MobileTopBanner()
                             }
                         }
                     if let snapshot = cloud.snapshot, snapshot.task.id == task.id {
