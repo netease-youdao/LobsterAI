@@ -9,6 +9,7 @@
 "common.retry" = "重试";
 "common.reload" = "重新加载";
 "common.back" = "返回";
+"share.operationSuccess" = "操作成功";
 
 "team.choose" = "选择空间";
 "team.enterprise_spaces" = "企业空间";
@@ -2590,6 +2591,8 @@
 "devices.action.viewTasks" = "查看同步任务";
 "devices.syncOnly.guide" = "当前仅同步任务记录。如需用手机发任务或继续对话，请在电脑端 LobsterAI 点击左下角“连接手机”开启“允许手机连接此电脑”（或在“设置 → 设备管理”中开启）。";
 "cloud.error.copyDiagnostics" = "复制诊断信息";
+"cloud.error.runID" = "运行 ID：%@";
+"cloud.error.copyRunID" = "复制运行 ID";
 "cloud.turn.budgetExceeded" = "本轮执行时间已用完。";
 "cloud.turn.externalResultUnconfirmed" = "本次回复未能完整保存。";
 "cloud.turn.toolOutcomeUnknown" = "写入结果未能确认。";

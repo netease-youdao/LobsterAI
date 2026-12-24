@@ -1,4 +1,13 @@
 export interface CreditItem { label:string; labelEn?:string; creditsRemaining:number|string; expiresAt?:string }
+export function availableCredits(items:CreditItem[]):CreditItem[] {
+  if (!Array.isArray(items)) return [];
+  return items.filter(item => {
+    const remaining = item?.creditsRemaining;
+    if (typeof remaining !== 'number' && typeof remaining !== 'string') return false;
+    const value = Number(remaining);
+    return Number.isFinite(value) && value > 0;
+  });
+}
 export interface UsageBalance { totalCreditsRemaining:number|string; creditItems:CreditItem[] }
 export interface UsageToday { todayCreditsUsed:number|string; todayTokensUsed:number }
 export interface UsageStats { summary:UsageToday }

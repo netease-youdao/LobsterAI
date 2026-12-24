@@ -6,6 +6,7 @@ import { iconTint } from './IconTint';
 import { ConversationMessageSpacing } from '../model/ConversationMessageSpacing';
 import { LengthMetrics } from '@kit.ArkUI';
 import { ConversationChoiceMark } from './ConversationChoiceMark';
+import { QuestionMarkdown } from './QuestionMarkdown';
 import { ReadRetryRow } from './ReadStateContent';
 import { interfaceText } from '../model/InterfaceText';
 import { ApprovalDetails,approvalDetails,shownPreview } from '../model/ApprovalDetails';
@@ -411,15 +412,15 @@ export struct ConversationDecisions {
     }
     Scroll() {
       Column({space:12}) {
-        Text(q.question).fontSize(17).lineHeight('24fp').fontWeight(600).fontColor($r('app.color.ink'))
+        QuestionMarkdown({source:q.question,size:17,lineHeight:'24fp',weight:400})
         Column() {
           ForEach(q.options ?? [],(option:QuestionOption,index:number)=>{
             if (index>0) { Divider().strokeWidth(0.5).color($r('app.color.session_modal_border')) }
             Row({space:14}) {
               ConversationChoiceMark({multiple:!!q.multiSelect,checked:(this.choices.get(q.questionId) ?? []).includes(option.label)})
               Column({space:3}) {
-                Text(option.label).fontSize(15).fontColor($r('app.color.ink'))
-                if (option.description) { Text(option.description).fontSize(13).fontColor($r('app.color.secondary')) }
+                QuestionMarkdown({source:option.label,size:15,lineHeight:'22fp',weight:400})
+                if (option.description) { QuestionMarkdown({source:option.description,size:13,lineHeight:'18fp',weight:400,color:$r('app.color.secondary')}) }
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             }.id('question-choice-'+index).width('100%').constraintSize({minHeight:44}).padding({top:11,bottom:11})
               .alignItems(option.description ? VerticalAlign.Top : VerticalAlign.Center).accessibilityGroup(true)

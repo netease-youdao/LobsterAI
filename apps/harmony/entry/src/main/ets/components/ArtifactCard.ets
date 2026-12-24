@@ -152,12 +152,14 @@ export struct ArtifactCard {
       if (action === 'share') {
         let exported = exportFile(file,this.tr('仅预览副本'));
         const name = safeName(exported.name);
-        const video = await verifiedVideoName(path,name).catch(() => '');
+        const video = file.downloadOnly ? '' : await verifiedVideoName(path,name).catch(() => '');
         if (!current()) return;
         if (video && video !== name) exported = {name:video,mimeType:videoMime(video)};
         const sharing = analytics.begin('file_action',{operation:'present_share_sheet',resource_source:'download'});
         try {
-          await shareArtifact(exported,path,this.getUIContext().getHostContext() as common.UIAbilityContext,current);
+          await shareArtifact(exported,path,this.getUIContext().getHostContext() as common.UIAbilityContext,current,() => {
+            if (current()) this.toast('操作成功');
+          });
           sharing.finish(current() ? 'presented' : 'cancelled');
         } catch (e) {
           sharing.failure(e as Error);

@@ -135,6 +135,7 @@
     { "name": "conversation_text", "value": "#151821" },
     { "name": "process_text", "value": "#5C6170" },
     { "name": "chat_bubble", "value": "#F2F3F8" },
+    { "name": "composer_attachment_surface", "value": "#F2F3F8" },
     { "name": "chat_attachment", "value": "#FFFFFF" },
     { "name": "file_pdf", "value": "#EF4444" },
     { "name": "file_table", "value": "#10B981" },

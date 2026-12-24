@@ -7,12 +7,53 @@ import java.net.URL
 import java.time.Instant
 
 class CloudProjectionTest {
+    @Test fun cloudArchiveUsesOriginalNameAndDownloadOnlyAlwaysOverridesReaders() {
+        val file = cloudObject("artifactId" to "site", "version" to "1", "fileName" to "static-website.zip.download.txt",
+            "originalFileName" to "static-website.zip", "previewMode" to "downloadOnly", "mimeType" to "text/plain")
+        val artifact = file.cloudArtifact("task")
+        val version = requireNotNull(artifact.latest)
+        assertEquals("static-website.zip", artifact.name)
+        assertEquals(artifact.name, version.fileName)
+        assertEquals("application/zip", version.mimeType)
+        val names = file.cloudLinkNames()
+        assertEquals(ConversationLink.File(0), conversationLink("sandbox:/static-website.zip", names))
+        assertEquals(ConversationLink.File(1), conversationLink("sandbox:/static-website.zip.download.txt", names))
+        assertEquals("压缩包", deliverableKind(artifact.name, version.mimeType))
+        assertEquals(RemoteFilePreviewKind.EXTERNAL, RemoteFilePreviewKind.resolve(artifact.name, version.mimeType, version.previewKind))
+
+        file.put("originalFileName", "report.html")
+        assertEquals("report.html", file.cloudFileName())
+        assertEquals(RemoteFilePreviewKind.EXTERNAL, RemoteFilePreviewKind.resolve("report.html", "text/html", file.cloudPreviewKind()))
+        file.put("originalFileName", "photo.png")
+        assertFalse(file.isCloudInlineImage())
+        file.remove("originalFileName")
+        file.remove("previewMode")
+        assertEquals("static-website.zip", file.cloudFileName())
+        file.put("previewMode", "text")
+        assertEquals("static-website.zip.download.txt", file.cloudFileName())
+        assertEquals(1, file.cloudLinkNames().size)
+        file.put("fileName", "notes.txt").put("originalFileName", "../unsafe.zip")
+        assertEquals("notes.txt", file.cloudFileName())
+        assertEquals(RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.resolve("notes.txt", "text/plain", file.cloudPreviewKind()))
+    }
+
+    @Test fun failureNoticeUsesOnlyTheFailedRunsOwnId() {
+        val run = cloudObject("id" to "run-1", "attemptId" to "attempt", "status" to "failed")
+        assertEquals("run-1", run.runFailureNotice()?.runId)
+        run.put("error", cloudObject("message" to "failed"))
+        assertEquals("run-1", run.runFailureNotice()?.runId)
+        assertNull(run.put("id", "invalid id").runFailureNotice()?.runId)
+        assertNull(cloudObject("status" to "running", "id" to "run-2").runFailureNotice())
+        assertNull(cloudObject("diagnosticId" to "rejection", "error" to run.get("error")).runFailure()?.runId)
+    }
+
     @Test fun inputThumbnailsRequireAnInlineImageWithinTheSizeLimit() {
         fun file(name: String, bytes: Long = 1024L) = cloudObject(
             "fileName" to name, "sizeBytes" to bytes.toString(), "assetId" to "asset",
         )
         assertTrue(file("cat.JPG").isCloudInputThumbnail())
         assertTrue(file("photo").put("mimeType", "image/png").isCloudInputThumbnail())
+        assertTrue(cloudObject("mimeType" to "image/png", "sizeBytes" to "1024").isCloudInputThumbnail())
         assertFalse(file("sheet.xlsx").isCloudInputThumbnail())
         assertFalse(file("data.csv").isCloudInputThumbnail())
         assertFalse(file("empty.jpg", 0).isCloudInputThumbnail())

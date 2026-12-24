@@ -17,7 +17,8 @@ import java.util.concurrent.TimeUnit
 internal fun cloudObject(vararg pairs: Pair<String, Any?>) = JSONObject().apply { pairs.forEach { (k, v) -> if (v != null) put(k, v) } }
 internal fun JSONObject.field(key: String): String? = if (isNull(key)) null else getString(key).takeIf { it.isNotBlank() }
 internal fun JSONObject.cloudRows(key: String): List<JSONObject> = optJSONArray(key)?.let { a -> (0 until a.length()).map(a::getJSONObject) }.orEmpty()
-internal fun cloudId(raw: String): String = raw.also { require(it.matches(Regex("[A-Za-z0-9_-]{1,64}"))) }
+private val cloudIdPattern = Regex("[A-Za-z0-9_-]{1,64}")
+internal fun cloudId(raw: String): String = raw.also { require(it.matches(cloudIdPattern)) }
 internal fun cloudUuid() = UUID.randomUUID().toString()
 internal fun ByteArray.cloudHash() = MessageDigest.getInstance("SHA-256").digest(this).joinToString("") { "%02x".format(it) }
 /** Immutable snapshot used for retries and random-access multipart reads. */
@@ -65,7 +66,7 @@ private const val EXTERNAL_RESULT_UNCONFIRMED = "EXTERNAL_RESULT_UNCONFIRMED"
 private const val TOOL_OUTCOME_UNKNOWN = "TOOL_OUTCOME_UNKNOWN"
 private const val RECOVERY_DEPENDENCY_UNAVAILABLE = "RECOVERY_DEPENDENCY_UNAVAILABLE"
 
-internal data class CloudRunFailure(val code: String?, val message: String?, val businessCode: Int?) {
+internal data class CloudRunFailure(val code: String?, val message: String?, val businessCode: Int?, val runId: String? = null) {
     val isExecutionBudgetExceeded get() = code == RUN_BUDGET_EXCEEDED
 
     fun displayMessage(translate: (String) -> String): String = when {
@@ -127,6 +128,11 @@ internal fun JSONObject.cloudRecoveryHint(
 
 internal fun JSONObject.runFailure() = runDisplayError()?.let {
     CloudRunFailure(it.field("code"), it.field("message"), it.opt("businessCode")?.toString()?.toIntOrNull())
+}
+
+internal fun JSONObject.runFailureNotice(): CloudRunFailure? {
+    val failure = runFailure() ?: if (field("status") == "failed") CloudRunFailure(null, null, null) else return null
+    return failure.copy(runId = (opt("id") as? String)?.takeIf(cloudIdPattern::matches))
 }
 
 private fun cloudFailure(status: Int, envelope: JSONObject?): CloudFailure {

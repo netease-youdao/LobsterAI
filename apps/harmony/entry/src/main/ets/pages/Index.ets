@@ -47,6 +47,7 @@ import { RemoteBackgroundSync } from '../model/RemoteBackgroundSync';
 import { businessFormsConnection } from '../model/BusinessFormsConnection';
 import { workspaceTeamId } from '../model/Workspace';
 import { readGift, claimGift, Gift, GiftError, showsHomeGift } from '../model/DailyCheckIn';
+import { HomePromotions } from '../components/HomePromotions';
 import { HomeGiftBanner } from '../components/HomeGiftBanner';
 import { currentGiftLogin, giftRequest } from '../model/DailyCheckInRequest';
 import { ConversationDecisions } from '../components/ConversationDecisions';
@@ -1631,8 +1632,19 @@ struct Index {
       turn.device === (this.current()?.deviceId || this.selectedDesktop) ? turn.forDisplay(rows) : rows;
   }
 
+  private submittedAttachmentIds():string[] {
+    const turn = this.outgoingTurn;
+    if (!this.currentId || !turn || turn.session !== this.currentId || turn.scope !== this.historyScope ||
+        turn.device !== this.current()?.deviceId) return [];
+    return (turn.user.attachments || []).map(item => item.id);
+  }
+
   private restoreOutgoing(pending:PendingText):void {
     if (this.outgoingTurn?.commandId === pending.id) return;
+    // A recovered message may still have its saved pre-send text in the editor.
+    if (pending.session && this.currentId === pending.session && this.draft === pending.draft) {
+      this.replaceDraft('');
+    }
     const files:HomeAttachment[] = (pending.attachmentIds || []).map((id,index) =>
       this.attachments.find(file => file.id === id) || {id,uri:'',label:pending.attachmentLabels?.[index] || this.tr('文件'),image:false});
     const turn = new DesktopOutgoingTurn(this.historyScope,pending.device,pending.session,pending.id,pending.draft,files,
@@ -1646,7 +1658,13 @@ struct Index {
     this.clearInputSync();
     this.sendEpoch++; clearTimeout(this.sendPoll); this.cancelLive(); this.liveStale = false;
     this.clearSnapshotRetry();
-    if (!this.outgoingTurn?.commandId) this.outgoingTurn = undefined;
+    if (!this.outgoingTurn?.commandId) {
+      if (this.sendingText && this.currentId && this.outgoingTurn?.session === this.currentId &&
+          this.outgoingTurn.scope === this.historyScope && !this.draft) {
+        this.replaceDraft(this.readDraft(this.currentId));
+      }
+      this.outgoingTurn = undefined;
+    }
     this.pendingText = undefined; this.sendingText = false; this.textStatus = '';
   }
 
@@ -1849,6 +1867,12 @@ struct Index {
       this.textStatus = '';
       this.outgoingTurn = new DesktopOutgoingTurn(scope,target.device,target.session,util.generateRandomUUID(),draft,selectedFiles,
         this.current()?.messages || [],target.run);
+      if (!home && draft) {
+        this.cancelDraftSave();
+        this.writeDraft(target.session,draft);
+        this.replaceDraft('');
+        this.editorGeneration++;
+      }
     }
     this.requestNotificationAccess();
     try {
@@ -1856,8 +1880,8 @@ struct Index {
         const ready = ():boolean => current() && this.pickerOnline !== false && (home ? this.selectedDesktop === target.device &&
           this.initialPermission === selection?.initialPermissionPreset && this.homeModel === selection?.model && this.chosenAgent === selection?.selected && this.agentCatalog === selection?.catalog && canCreate(this.findDesktop(target.device)) :
           !this.liveStale && !this.messageReadFailed && this.detailChoice === detail && !!this.liveControl && this.liveControl.version === target.version && this.liveControl.inputVersion === target.inputVersion &&
-          canContinue(this.liveControl,this.findDesktop(target.device))) && selectedFiles.length === this.attachments.length &&
-          selectedFiles.every((f,i) => f.id === this.attachments[i].id);
+          canContinue(this.liveControl,this.findDesktop(target.device))) && (!home || selectedFiles.length === this.attachments.length) &&
+          selectedFiles.every((f,i) => f.id === this.attachments[i]?.id);
         const uploadKey = JSON.stringify([scope,target.device,target.session,draft,selectedFiles.map(f=>f.id)]);
         const resume = uploadKey === this.uploadKey;
         if (!resume) { this.uploadKey = uploadKey; this.uploadDraft = util.generateRandomUUID(); }
@@ -1871,7 +1895,7 @@ struct Index {
           () => systemDateTime.getUptime(systemDateTime.TimeType.STARTUP),ms => new Promise<void>(resolve => setTimeout(resolve,ms)),selection,files,detail,
           (status:string)=>{ if (ready()) this.textStatus = status; });
         if (!ready()) { return; }
-        this.draftDatabase().write(this.draftOwner,target.session,this.draft);
+        this.draftDatabase().write(this.draftOwner,target.session,home ? this.draft : this.draft || draft);
         pending.baselineOrdinal = this.outgoingTurn?.baselineOrdinal;
         pending.previousRun = target.run;
         this.draftDatabase().savePending(scope,pending);
@@ -1946,9 +1970,8 @@ struct Index {
       if (receipt.status === 'applied') {
         applied = true;
         if (this.submittedModel?.command === pending.id) { this.submittedModel.applied = true; this.reconcileModel(); }
-        if (this.draft === pending.draft) {
-          this.cancelDraftSave(); this.writeDraft(target.session,''); this.replaceDraft(''); this.editorGeneration++;
-        }
+        // The composer may already be editing or picking files for the next turn.
+        if (!this.draft) this.writeDraft(target.session,'');
         const base = JSON.parse(pending.body) as Record<string,Object>;
         if (receipt.runId && (target.run === receipt.runId || this.current()?.messages.some(m => m.runId === receipt.runId)) ||
           !receipt.runId && target.version !== base.expectedControlVersion) {
@@ -1994,7 +2017,10 @@ struct Index {
     } finally {
       if (epoch===this.sendEpoch && this.currentId===target.session && scope===this.historyScope) {
         // Preparation may also return early when the selected inputs change.
-        if (!this.pendingText && !applied) this.outgoingTurn = undefined;
+        if (!this.pendingText && !applied) {
+          this.outgoingTurn = undefined;
+          if (!home && !this.draft) this.draft = pending?.draft || draft;
+        }
         this.sendingText = false;
         // Authorization can replace the connection while a status read is in flight.
         const latest = AppStorage.get<InputConnection>('remoteInputConnection');
@@ -4077,7 +4103,10 @@ struct Index {
   @Builder
   home() {
     Column() {
-      if (!this.currentId) { this.homeNavigation() }
+      if (!this.currentId) {
+        this.homeNavigation()
+        HomePromotions({active:this.canPromptForUpdate() && !this.keyboardVisible && !this.outgoingTurn})
+      }
       if (!this.currentId && this.desktopLock() && this.desktopState()) {
         HomeDesktopStatusBanner({status:this.desktopState()!,cloud:!!this.locationAccess,
           other:this.catalog.items.some(d => d.deviceId !== this.selectedDesktop && canCreate(d)),highlighted:this.statusHighlighted,
@@ -4237,6 +4266,7 @@ struct Index {
           }
         },
         agent:this.composerAgentInfo(),desktopDrafts:this.desktopDrafts,checkDetailAttachments:() => this.checkDetailAttachments(),
+        submittedAttachmentIds:this.submittedAttachmentIds(),
         inputLocked:this.desktopEditorLocked(),placeholder:this.desktopPlaceholder(),
         onReadBlocked:(blocked:boolean) => { this.composerReadBlocked = blocked; },
         onLockedTap:() => this.explainDesktopLock(),remoteDetail:!!this.currentId && this.remoteIds.has(this.currentId),detailChip:!this.desktopEditorLocked() && this.detailPickerAvailable(),

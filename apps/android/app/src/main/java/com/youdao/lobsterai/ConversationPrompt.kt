@@ -141,9 +141,14 @@ internal fun ConversationQuestionOption(label: String, description: String?, mul
             if (checked) LobsterIcon(LobsterIconName.Check, 12.dp, tint = primaryActionText())
         }
         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(label, style = LobsterTypography.Body)
+            RemoteMarkdownNativeLeaf(label, tone = RemoteMarkdownTone.Primary)
             description?.takeIf(String::isNotBlank)?.let {
-                Text(it, style = LobsterTypography.Caption, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                RemoteMarkdownNativeLeaf(
+                    it,
+                    tone = RemoteMarkdownTone.Primary,
+                    typography = LobsterTypography.Caption,
+                    textColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
     }

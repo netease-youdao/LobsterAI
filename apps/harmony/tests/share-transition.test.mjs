@@ -1,4 +1,5 @@
 import {recordingAnalytics} from './fixtures/analytics.mjs';
+import {sharePanel} from './fixtures/share-panel.mjs';
 import { strict as assert } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
@@ -31,13 +32,13 @@ function fixture() {
   }
   class Sheet {
     constructor(){state.sheets.push(this);}
-    on(_,cb){this.dismiss=cb;}
-    off(_,cb){assert.equal(cb,this.dismiss);this.dismiss=undefined;}
+    on(event,cb){this[event]=cb;}
+    off(event,cb){assert.equal(cb,this[event]);this[event]=undefined;}
     show(){state.shown++;return state.show();}
   }
   const analytics=recordingAnalytics();
   state.tracked=analytics.events;
-  const Share=runInNewContext(component+'\nConversationShare',{analytics,
+  const Share=runInNewContext(component+'\nConversationShare',{analytics,...sharePanel(),
     webview:{WebviewController:Web},SystemBarLayer:class{hide(){}},AppStorage:{get:()=>state.owner},
     util:{TextEncoder:class{encodeInto(text){return Buffer.from(text);}},generateRandomUUID:()=>String(++state.clock)},
     fileIo:{mkdir:async()=>{},OpenMode:{CREATE:1,WRITE_ONLY:2},open:async()=>({fd:1}),close:async()=>{},
@@ -142,6 +143,25 @@ test('a loading selector cannot toggle rows, a timeout enables one reload, and d
   await view.prepareSelection();
   assert.equal(view.selectorReady,false);
   assert.deepEqual(view.selected,['m']);
+});
+
+test('only shareCompleted shows success, once per active sheet',async()=>{
+  const {view,state,generate}=fixture();
+  const messages=[];
+  view.getUIContext=()=>({getPromptAction:()=>({showToast:({message})=>messages.push(message)})});
+  await generate();
+  await view.deliver();
+  const late=state.sheets[0].shareCompleted;
+  state.sheets[0].dismiss();
+  late();
+  assert.deepEqual(messages,[]);
+  await view.deliver();
+  const completed=state.sheets[1].shareCompleted;
+  completed();
+  completed();
+  state.sheets[1].dismiss();
+  assert.deepEqual(messages,['操作成功']);
+  assert.equal(state.sheets[1].shareCompleted,undefined);
 });
 
 test('the sheet remains single-flight through dismissal and a late failure cannot affect another export',async()=>{

@@ -495,7 +495,7 @@ struct CloudTaskSnapshot: Decodable {
         var schedule: ScheduleAgentEnvelope?
         var modelLabel: String?
         let role, name, summary, status, fileName, prompt, outcome: String?
-        let previewMode: String?
+        let originalFileName, previewMode: String?
         let inputSummary, outputSummary, reason: String?
 
         var toolInputText: String? { blocks?.first { $0.type == "tool_input" }?.text ?? inputSummary }
@@ -523,7 +523,7 @@ struct CloudTaskSnapshot: Decodable {
                 }
                 return blocks.compactMap(\.text).joined(separator: "\n")
             }
-            return summary ?? prompt ?? fileName ?? name ?? ""
+            return summary ?? prompt ?? resolvedFileName ?? name ?? ""
         }
     }
 
@@ -723,20 +723,12 @@ final class CloudWorkspace: ObservableObject {
     private var listGeneration = UUID()
     private var detailGeneration = UUID()
 
-    struct CloudPreviewTarget: Equatable {
-        var videoHistoryKey: String? = nil
-        let url: URL
-        let name: String
-        let mimeType: String?
-        let sizeBytes: Int64?
-    }
-
     @Published var originalFiles: [String: [CloudTaskSnapshot.Item]] = [:]
     @Published var transferring = false
     var downloadInProgress = false
     var partialDownload: (route: String, hash: String, url: URL, isCachedStore: Bool)?
-    @Published var previewFile: URL?
-    @Published var previewTarget: CloudPreviewTarget?
+    @Published var previewTarget: ConversationArtifactPreviewItem?
+    var previewFile: URL? { previewTarget?.url }
     @Published var artifactDownloadStates: [String: RemoteArtifactTransferState] = [:]
     struct ThumbnailDownload {
         let id = UUID()
@@ -2378,7 +2370,7 @@ extension CloudTaskSnapshot {
             let files = row.kind == .artifact ? [row.item] : row.files
             for file in files where seen.insert(file.artifactVersionID).inserted {
                 guard let runID = file.runId ?? row.item.runId, !runID.isEmpty,
-                      let name = file.fileName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                      let name = file.resolvedFileName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     result.append(file)
                     continue
                 }
@@ -2928,7 +2920,7 @@ extension CloudWorkspace {
                 RemoteContentBlock(blockId: file?.artifactVersionID, type: type, text: text, contentRef: nil,
                     toolCallId: nil, toolName: nil, display: nil, artifactId: file?.artifactId, artifactVersion: file?.version,
                     assetId: file?.assetId, assetVersion: file?.version, referenceMode: nil, version: file?.version,
-                    intent: nil, name: file?.fileName, mimeType: file?.mimeType, sizeBytes: file?.sizeBytes,
+                    intent: nil, name: file?.resolvedFileName, mimeType: file?.mimeType, sizeBytes: file?.sizeBytes,
                     availability: nil, reason: nil)
             }
             var blocks = item.displayText.isEmpty ? [] : [block(type: user ? "text" : "markdown", text: item.displayText)]

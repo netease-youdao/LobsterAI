@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ConversationShareTest {
+    @Test fun headerRequiresVisibleContent() {
+        val pixels = IntArray(240 * 80) { -1 }
+        assertFalse(hasShareHeader(pixels))
+        pixels.fill(0)
+        assertFalse(hasShareHeader(pixels))
+        pixels[0] = 0xff30323a.toInt()
+        assertFalse(hasShareHeader(pixels))
+        pixels.fill(0xff30323a.toInt(), 40 * 240 + 40, 40 * 240 + 76)
+        assertTrue(hasShareHeader(pixels))
+        // Same light blue as the 2x short-image device test.
+        pixels.fill(0xffabcdef.toInt())
+        assertTrue(hasShareHeader(pixels))
+    }
+
     private val session = RemoteSessionSummary("s","d","Desktop","Title","","","succeeded","run")
     private fun message(id: String, ordinal: String, role: String="assistant", run: String="run", text: String="内容") =
         RemoteMessageItem(id,ordinal,"1",role,text,false,listOf(RemoteContentBlock("markdown",text,null)),"complete","complete",run)

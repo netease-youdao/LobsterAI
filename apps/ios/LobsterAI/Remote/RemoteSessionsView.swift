@@ -1426,7 +1426,7 @@ private struct RemoteConversationDetail: View {
                     self.previewExportDirectory = nil
                 }
             }) { item in
-                RemoteArtifactActivityView(url: item.url, done: { self.previewExport = nil })
+                FileShareSheet(item: item.url) { self.previewExport = nil }
             }
         }
         // Apply the parent's page transition to one visual group, including the
@@ -4243,6 +4243,20 @@ private struct RemoteConversationDetail: View {
         if let cache = viewModel.detail, cache.session.sessionId == session.sessionId {
             captureContinuationRevealBaseline(for: cache)
         }
+        // Move only this turn's attachments out of the draft with the optimistic bubble.
+        var submittedAttachments = attachments.filter { attachmentIds.contains($0.id) }
+        if !submittedAttachments.isEmpty {
+            attachments.removeAll { attachmentIds.contains($0.id) }
+        }
+        func rollbackSubmission() {
+            guard optimisticContinuation?.id == submission.id else { return }
+            optimisticContinuation = nil
+            continuationRefreshKey = nil
+            if !submittedAttachments.isEmpty {
+                attachments.insert(contentsOf: submittedAttachments, at: 0)
+                submittedAttachments = []
+            }
+        }
         let started = viewModel.sendCurrentMessage(
             text: text,
             attachments: uploads, analytics: analytics,
@@ -4252,26 +4266,20 @@ private struct RemoteConversationDetail: View {
                 }
             },
             onAccepted: { command in
+                submittedAttachments = []
                 self.localModelChanges.seal()
                 if self.optimisticContinuation?.id == submission.id {
                     self.optimisticContinuation?.commandId = command.commandId
                     self.optimisticContinuation?.runId = command.runId ?? self.optimisticContinuation?.runId
                 }
-                self.attachments.removeAll { attachmentIds.contains($0.id) }
             },
             onError: { message in
-                if self.optimisticContinuation?.id == submission.id {
-                    self.optimisticContinuation = nil
-                    self.continuationRefreshKey = nil
-                }
+                rollbackSubmission()
                 guard self.viewModel.inputVersionConflict == nil else { return }
                 self.reportAttachmentError(title: L10n.source("消息未发送"), message: message)
             }
         )
-        if !started, optimisticContinuation?.id == submission.id {
-            optimisticContinuation = nil
-            continuationRefreshKey = nil
-        }
+        if !started { rollbackSubmission() }
         if !started && attachmentErrorMessage == nil {
             reportAttachmentError(
                 title: L10n.source("消息未发送"),
@@ -5172,7 +5180,7 @@ struct ConversationArtifactListSheet: View {
                 exportDirectory = nil
             }
         }) { item in
-            RemoteArtifactActivityView(url: item.url, done: { export = nil })
+            FileShareSheet(item: item.url) { export = nil }
         }
         .lobsterAlert(isPresented: Binding(
             get: { errorMessage != nil },
@@ -5342,21 +5350,6 @@ private struct RemoteArtifactExport: Identifiable {
     let url: URL
 }
 
-struct RemoteArtifactActivityView: UIViewControllerRepresentable {
-    let url: URL
-    let done: () -> Void
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        controller.completionWithItemsHandler = { _, _, _, _ in
-            DispatchQueue.main.async(execute: done)
-        }
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
-}
-
 private enum RemoteConversationEntry: Identifiable {
     case modelChange(RemoteLocalModelChanges.Notice)
     case message(RemoteMessageItem, [RemoteContentBlock])
@@ -5394,7 +5387,7 @@ private enum RemoteConversationEntry: Identifiable {
     }
 }
 
-private struct RemoteReadableText: View {
+struct RemoteReadableText: View {
     let source: String
     let markdown: Bool
     var foregroundColor = LobsterTheme.Colors.conversationText
@@ -5406,6 +5399,7 @@ private struct RemoteReadableText: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @ScaledMetric(relativeTo: .body) private var bodySize = LobsterTypography.body.pointSize
     @ScaledMetric(relativeTo: .body) private var secondarySize = LobsterTypography.secondaryBody.pointSize
+    @ScaledMetric(relativeTo: .body) private var captionSize = LobsterTypography.caption.pointSize
     @State private var baseCount = 0
     @State private var targetCount = 0
     @State private var anchorDate = Date()
@@ -5416,11 +5410,25 @@ private struct RemoteReadableText: View {
     @State private var applicationActive = UIApplication.shared.applicationState == .active
 
     private var activeSize: CGFloat {
-        typography == .secondaryBody ? secondarySize : bodySize
+        switch typography {
+        case .secondaryBody:
+            return secondarySize
+        case .caption:
+            return captionSize
+        default:
+            return bodySize
+        }
     }
 
     private var lineSpacing: CGFloat {
-        typography == .secondaryBody ? 4.5 : 5.5
+        switch typography {
+        case .secondaryBody:
+            return 4.5
+        case .caption:
+            return 2.5
+        default:
+            return 5.5
+        }
     }
 
     private var shouldSmoothReveal: Bool {
@@ -8559,14 +8567,10 @@ struct ConversationAdaptiveQuestionBody<Content: View>: View {
     var body: some View {
         if #available(iOS 16.0, *) {
             QuestionBodyHeightLimit(maxHeight: maxHeight) {
-                ViewThatFits(in: .vertical) {
+                ScrollView(.vertical, showsIndicators: true) {
                     content
                         .fixedSize(horizontal: false, vertical: true)
-                    ScrollView(.vertical, showsIndicators: true) {
-                        content
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.trailing, 2)
-                    }
+                        .padding(.trailing, 2)
                 }
             }
         } else {
@@ -8616,17 +8620,19 @@ private struct QuestionBodyHeightLimit: Layout {
                 .padding(.top, hasDescription ? 2 : 0)
         }
         VStack(alignment: .leading, spacing: 3) {
-            Text(label)
-                .lobsterFont(size: 16, weight: selected ? .medium : .regular)
-                .foregroundColor(LobsterTheme.Colors.primaryText)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
+            RemoteReadableText(
+                source: label,
+                markdown: true,
+                foregroundColor: LobsterTheme.Colors.primaryText,
+                typography: .body
+            )
             if let description, !description.isEmpty {
-                Text(description)
-                    .lobsterFont(.caption)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                RemoteReadableText(
+                    source: description,
+                    markdown: true,
+                    foregroundColor: LobsterTheme.Colors.secondaryText,
+                    typography: .caption
+                )
             }
         }
         Spacer(minLength: 0)
