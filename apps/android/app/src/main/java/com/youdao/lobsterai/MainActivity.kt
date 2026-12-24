@@ -1619,7 +1619,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                 analyticsEntry = if (isOpen) "drawer" else "history",
             )
         }
-        CompositionLocalProvider(LocalSessionListDeletionActions provides deletionActions) {
+        CompositionLocalProvider(
+            LocalSessionListDeletionActions provides deletionActions,
+            LocalHomeBannerAllowed provides (screen == Screen.HOME),
+        ) {
         AppRevealDrawer(
             state = drawerState,
             gesturesEnabled = hasDrawer && (screen != Screen.SCHEDULES ||
@@ -2305,6 +2308,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         val (desktopAgent, agentGroups) = homeActiveAgent(device)
         val requestAgentPicker = remember(user?.ownerId, device?.id) { mutableStateOf(false) }
         val customAgent = desktopAgent.takeIf { !inCloud && !it.isMain }
+        val showsRecommendations = !keyboardVisible && !scheduleTagged && customAgent == null
         NavigationGlassScaffold(
             constrainReadingWidth = true,
             containerColor = if (isLobsterInDarkTheme()) LobsterColors.DarkCanvas else LobsterColors.Canvas,
@@ -2336,7 +2340,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         DrawerMenuIcon(t("打开菜单"), badge = badge)
                     }
                 }
-                    if (!keyboardVisible) MobileTopBanner(promotions) { openPromotion(promotions, it) }
+                    if (showsRecommendations) MobileTopBanner(promotions) { openPromotion(promotions, it) }
                     if (!awaitingCloudInitialTarget && availability?.placeholder != null) {
                         val cloud = workspace?.canSelectCloud == true
                         val other = remoteSnapshot?.items.orEmpty().any { it.id != device?.id && it.availableForHomeTask }
@@ -2357,7 +2361,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             bottomBar = { Composer(requestAgentPicker, onEditingChanged = { editing = it }) },
         ) { padding ->
             HomeWorkspaceLayout(modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
-                navigationInset = padding.calculateTopPadding(), showsRecommendations = !keyboardVisible && !scheduleTagged,
+                navigationInset = padding.calculateTopPadding(), showsRecommendations = showsRecommendations,
                 headline = t("我能为你做什么？"), isActive = isActive,
                 customAgent = customAgent,
                 restrictionMessage = agentGroups.firstOrNull { it.id == desktopAgent.id }?.restriction?.message,

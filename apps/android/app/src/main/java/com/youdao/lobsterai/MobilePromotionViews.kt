@@ -114,8 +114,11 @@ private fun Artwork(ad: MobileAd, image: ImageBitmap?) {
     }
 }
 
+internal val LocalHomeBannerAllowed = compositionLocalOf { false }
+
 @Composable
 internal fun MobileTopBanner(promotions: MobilePromotions, open: (String) -> Unit) {
+    if (!LocalHomeBannerAllowed.current) return
     val ad = promotions.top ?: return
     val image = key(ad.key) { rememberAdImage(ad.image) }
     if (image == null && ad.image.isNotEmpty()) return

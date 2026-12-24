@@ -323,6 +323,10 @@ private struct HomeMainContent: View {
 
     var body: some View {
         GeometryReader { geometry in
+            let contentReady = !self.viewModel.isLoading && self.viewModel.errorMessage == nil
+            let desktopAgent = contentReady && !cloud.isCloud ? self.headerAgent : nil
+            let customAgent = desktopAgent.flatMap { $0.isMain ? nil : $0 }
+            let showsRecommendations = contentReady && activeSchedule == nil && self.dockedKeyboardFrame.isNull
             VStack(spacing: 0) {
 
                 if self.viewModel.isLoading {
@@ -332,8 +336,6 @@ private struct HomeMainContent: View {
                     HomeErrorView(message: errorMessage, retry: self.viewModel.load)
                         .modifier(HomeKeyboardDismissArea())
                 } else {
-                    let desktopAgent = cloud.isCloud ? nil : self.headerAgent
-                    let customAgent = desktopAgent.flatMap { $0.isMain ? nil : $0 }
                     let selectedDevice = remoteSessionsViewModel.selectedCreateDevice
                     let isRefreshingAgent = selectedDevice.map {
                         remoteSessionsViewModel.loadingAgentCatalogDeviceIds.contains($0.deviceId)
@@ -369,7 +371,7 @@ private struct HomeMainContent: View {
                     } else if !duo || self.dockedKeyboardFrame.isNull {
                     HomeWorkspace(
                         content: self.viewModel.content,
-                        showsRecommendations: self.dockedKeyboardFrame.isNull,
+                        showsRecommendations: showsRecommendations,
                         dailyCheckInBanner: self.dailyCheckInBanner,
                         customAgent: customAgent,
                         isRefreshingAgent: isRefreshingAgent,
@@ -428,7 +430,7 @@ private struct HomeMainContent: View {
             .lobsterTopBar {
                 VStack(spacing: 0) {
                     self.header
-                    if self.dockedKeyboardFrame.isNull { MobileTopBanner() }
+                    if showsRecommendations, customAgent == nil { MobileTopBanner() }
                 }
             }
             .lobsterDuoPageInset()
