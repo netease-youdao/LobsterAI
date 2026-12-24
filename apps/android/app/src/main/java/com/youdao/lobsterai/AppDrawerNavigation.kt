@@ -16,4 +16,17 @@ internal object AppDrawerNavigation {
     fun sessionDetailClosedRoute(currentRoute: String, detailBackRoute: String): String =
         if (currentRoute != "SESSION_DETAIL") currentRoute
         else detailBackRoute.takeUnless { it == "SESSION_DETAIL" } ?: "HOME"
+
+    fun cloudTaskRemoved(
+        currentTaskId: String?,
+        removedTaskId: String,
+        isCloudDetailVisible: Boolean,
+        closeDetail: () -> Unit,
+        retire: (String) -> Unit,
+    ) {
+        if (currentTaskId != removedTaskId) return
+        // A late 404 still removes the task from the list after a drawer switch.
+        if (isCloudDetailVisible) closeDetail()
+        retire(removedTaskId)
+    }
 }
