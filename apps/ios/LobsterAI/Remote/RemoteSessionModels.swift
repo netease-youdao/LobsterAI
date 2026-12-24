@@ -788,6 +788,12 @@ struct RemoteArtifactVersion: Codable, Equatable, Identifiable {
         guard let copy = compatiblePreview, !isPreviewOnly else { return nil }
         let ext: String
         switch (mimeType.lowercased(), copy.mimeType.lowercased()) {
+        case ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/pdf"),
+             ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/pdf"),
+             ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "application/pdf"):
+            guard originalAvailable != false, let size = Int64(copy.sizeBytes), (1...30 * 1024 * 1024).contains(size),
+                  copy.sha256.utf8.count == 64, copy.sha256.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+            ext = "pdf"
         case ("image/bmp", "image/png"), ("image/avif", "image/png"): ext = "png"
         case ("video/mp4", "video/mp4"), ("video/quicktime", "video/mp4"), ("video/webm", "video/mp4"): ext = "mp4"
         default: return nil
@@ -808,6 +814,67 @@ struct RemoteArtifactVersion: Codable, Equatable, Identifiable {
         sha256.count == 64 && sha256.unicodeScalars.allSatisfy {
             CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0)
         }
+    }
+}
+
+struct ConversationArtifactPreviewItem: Identifiable, Equatable {
+    let id = UUID()
+    let url: URL
+    let name: String
+    let mimeType: String?
+    let sizeBytes: Int64?
+
+    var videoHistoryKey: String?
+    var previewKind: String?
+    var isPreviewOnly = false
+    var representationName: String?
+    var loadOriginal: ((@escaping (Result<URL, Error>) -> Void) -> Void)?
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+
+    init(file: RemoteDownloadedArtifact) {
+        let copy = file.loadOriginal == nil ? nil : file.version.compatibleVersion
+        self.init(url: file.url, name: file.name, mimeType: copy?.mimeType ?? file.version.mimeType,
+                  sizeBytes: copy?.validatedSize ?? file.version.validatedSize)
+        representationName = copy?.fileName
+        previewKind = file.version.previewKind
+        isPreviewOnly = file.version.isPreviewOnly
+        loadOriginal = file.loadOriginal
+    }
+
+    func prepareExport(_ completion: @escaping (Result<ConversationPreparedArtifactExport, Error>) -> Void) {
+        let fileName = isPreviewOnly ? ConversationArtifactFileExporter.previewCopyName(name) : name
+        let prepare: (URL) -> Void = { ConversationArtifactFileExporter.prepare(url: $0, name: fileName, completion: completion) }
+        if let loadOriginal {
+            loadOriginal { result in
+                switch result {
+                case .success(let original): prepare(original)
+                case .failure(let error): completion(.failure(error))
+                }
+            }
+        } else {
+            prepare(url)
+        }
+    }
+
+    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil, videoHistoryKey: String? = nil) {
+        self.videoHistoryKey = videoHistoryKey
+        self.url = url
+        self.name = name
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+    }
+
+    var descriptor: ConversationArtifactDescriptor {
+        ConversationArtifactDescriptor.describe(fileName: representationName ?? name, mimeType: mimeType, previewKind: previewKind)
+    }
+
+    var resolvedFileSize: Int64? {
+        if let sizeBytes, sizeBytes > 0 { return sizeBytes }
+        if let value = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, value > 0 {
+            return Int64(value)
+        }
+        return nil
     }
 }
 

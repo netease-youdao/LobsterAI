@@ -250,6 +250,55 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
     wake: async () => { sync.wake(); await sync.settled(); },
     jobs: () => store.entries<any>('fileOutput:').map(row => row.value) };
 }
+describe('Word PDF companions', () => {
+  it.each([true, false])('retains the original when the server accepts a PDF: %s', async accepts => {
+    const f = fixture(false, false, 'report.docx');
+    const original = Buffer.from('Word fixture');
+    const pdf = documentPreviewOnly.documentRasterPdf([]);
+    fs.writeFileSync(f.source, original);
+    const companion = path.join(folder(), 'preview.pdf');
+    fs.writeFileSync(companion, pdf);
+    const capture = vi.spyOn(documentPreviewOnly, 'captureDocumentPreviewOnly').mockImplementation((_name, _snapshot, context) => {
+      expect(context.complexOnly).toBe(true);
+      return captureRemoteFileSnapshot(companion, context.cacheRoot, context.owner, pdf.length, context.assert);
+    });
+    let rejected = false;
+    f.hook(route => {
+      if (route.startsWith('/file-policy')) return ok({ ...policy, artifactPreview: {
+        version: '1', compatiblePreview: true,
+        types: [{ previewKind: 'document', extensions: ['docx', 'pdf'], maxFileBytes: '31457280' }],
+      } });
+      if (!accepts && !rejected && route === '/artifacts/remote/versions') {
+        rejected = true;
+        return new Response(JSON.stringify({ code: 'FILE_TYPE_NOT_ALLOWED' }), { status: 415 });
+      }
+    });
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    now += 2100;
+    await f.tick();
+    await f.tick();
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(f.bytes.get('asset1')).toEqual(original);
+    expect(f.uploads.get('asset1')).toMatchObject({ published: true, fileName: 'report.docx' });
+    if (accepts) {
+      expect(f.bytes.get('asset1-preview')).toEqual(pdf);
+      expect(f.jobs()[0].references.m1.latest.compatiblePreview).toMatchObject({ mimeType: 'application/pdf' });
+      capture.mockResolvedValue(undefined);
+      f.store.updateRun('s', 'succeeded');
+      await f.tick();
+      f.nextRun(2, original.toString());
+      f.store.updateRun('s', 'succeeded');
+      await f.tick();
+      expect(f.jobs()[0].references.m2.latest.compatiblePreview).toMatchObject({ mimeType: 'application/pdf' });
+      expect(f.uploads.size).toBe(1);
+    } else {
+      expect(f.uploads.get('asset1')).not.toHaveProperty('compatiblePreview');
+    }
+  });
+});
+
 describe('video artifact uploads', () => {
   // One 16x16 frame per container. The MP4/MOV samples use MPEG-4 Part 2 and the WebM sample uses VP8.
   const clips = Buffer.from(unzlibSync(Buffer.from(

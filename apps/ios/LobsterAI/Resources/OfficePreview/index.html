@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; base-uri 'none'; form-action 'none'">
+  <style>
+    body { margin: 0; -webkit-text-size-adjust: none; background: #e5e5ea; }
+    @media (prefers-color-scheme: dark) { body { background: #1c1c1e; } }
+    .page { margin: 8px auto; overflow: hidden; background: white; box-shadow: 0 1px 4px #0002; }
+    .page section.docx { transform-origin: top left; width: 210mm; }
+    .docx table td, .docx table th { padding-block: 3pt; }
+    .workbook { height: 100vh; display: flex; flex-direction: column; background: white; font: 11pt -apple-system, sans-serif; }
+    .workbook main { overflow: auto; flex: 1; }
+    .workbook table { border-collapse: collapse; table-layout: auto; }
+    .workbook td { padding: 3px 5px; border: 1px solid #dedee3; white-space: pre-wrap; overflow-wrap: anywhere; }
+    nav { display: flex; overflow-x: auto; border-bottom: 1px solid #dedee3; background: #f5f5f7; }
+    nav:empty { display: none; }
+    button { flex: none; font: inherit; color: #55555d; padding-inline: 16px; min-height: 44px;
+             background: transparent; border: none; border-bottom: 2px solid transparent; }
+    button[aria-pressed=true] { color: #111; background: white; border-bottom-color: currentColor; font-weight: 600; }
+  </style>
+  <script defer src="jszip.min.js"></script>
+  <script defer src="renderer.js"></script>
+  <script defer src="viewer.js"></script>
+</head>
+<body><nav></nav><main></main></body>
+</html>
