@@ -4282,8 +4282,9 @@ struct Index {
           onAccount: () => {
             if (!this.accountLabel) { this.openLogin(); return; }
             this.settle(false);
-            analytics.page('usage','drawer_account');
-            router.pushUrl({url:'pages/Profile',params:{account:this.accountLabel,showUsage:true}});
+            const showUsage = !workspaceTeamId(this.businessAccount?.owner);
+            analytics.page(showUsage ? 'usage' : 'profile','drawer_account');
+            router.pushUrl({url:'pages/Profile',params:{account:this.accountLabel,showUsage}});
           }, onSettings:() => {
             analytics.page('profile','drawer');
             this.settle(false);

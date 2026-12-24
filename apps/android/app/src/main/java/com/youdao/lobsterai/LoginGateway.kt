@@ -147,7 +147,7 @@ internal object LoginGateway {
                 val service = HttpProfileService({ account, _, refresh, rejected -> businessAccessToken(app, account, session, refresh, rejected) })
                 var token = businessAccessToken(app, user, session)
                 fun read(): LobsterClosureEligibility = LobsterClosureEligibility.from(
-                    service.fetch(token).totalCreditsRemaining, service.fetchSubscription(token).status)
+                    service.fetch(token, ProfileEndpoint.PERSONAL).totalCreditsRemaining, service.fetchSubscription(token).status)
                 try { read() } catch (error: Exception) {
                     if (!isBusinessAuthenticationRejected(error)) throw error
                     token = businessAccessToken(app, user, session, true, token)

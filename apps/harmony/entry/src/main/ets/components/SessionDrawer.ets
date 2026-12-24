@@ -1,4 +1,5 @@
-import { workspaceTeamId } from '../model/Workspace';
+import { workspaceProfilePath, workspaceTeamId } from '../model/Workspace';
+import json from '@ohos.util.json';
 import { glassMenu } from './GlassSurface';
 import { analytics } from '../model/AppAnalytics';
 import { localPreview } from '../auth/LocalPreview';
@@ -50,8 +51,10 @@ export struct SessionDrawer {
   @State nickname:string = '';
   @State avatar:string = '';
   @State plan?:AccountPlan = undefined;
+  @State teamName:string = '';
   private profileRevision:number = 0;
   private accountLabelChanged():void {
+    this.teamName = '';
     this.nickname = ''; this.avatar = ''; this.plan = undefined;
     this.loadAccount();
   }
@@ -66,7 +69,7 @@ export struct SessionDrawer {
       }
       return;
     }
-    this.nickname = ''; this.avatar = ''; this.plan = undefined;
+    this.nickname = ''; this.avatar = ''; this.plan = undefined; this.teamName = '';
     this.loadAccount();
     this.startCloud();
   }
@@ -89,9 +92,16 @@ export struct SessionDrawer {
     if (!this.nickname) this.nickname = native?.name || '';
     if (!this.avatar) this.avatar = profileAvatar(native?.avatarUrl);
     const request = historyRequest(conn);
+    const teamId = workspaceTeamId(conn.owner);
     try {
-      const summary = JSON.parse(await request('/api/user/profile-summary')) as AccountSummary;
+      const summary = json.parse(await request(workspaceProfilePath(teamId)),undefined,
+        {bigIntMode:json.BigIntMode.PARSE_AS_BIGINT}) as AccountSummary;
       if (!current()) return;
+      if (teamId) {
+        const team = summary.enterpriseContext;
+        if (!team || String(team.enterpriseId) !== teamId) return;
+        this.teamName = team.enterpriseName?.trim() || team.enterpriseCode || teamId;
+      }
       const nickname = summary.nickname || '';
       const display = await accountService.accountDisplay?.(conn.owner,conn.origin,nickname).catch(() => undefined);
       if (!current() || accountService.accountDisplay && !display) return;
@@ -100,13 +110,13 @@ export struct SessionDrawer {
     } catch (_) {}
     if (!current()) return;
     try {
-      if (workspaceTeamId(conn.owner)) return;
+      if (teamId) return;
       const plan = JSON.parse(await request('/api/subscription')) as AccountPlan;
       if (current()) this.plan = plan;
     } catch (_) {}
   }
   private subtitle():string {
-    if (workspaceTeamId(this.connection?.owner)) return this.tr('企业空间');
+    if (workspaceTeamId(this.connection?.owner)) return this.teamName;
     if (!this.accountLabel) return this.tr('登录后同步任务');
     if (!this.plan) return '';
     const label = planLabel(this.plan,this.language);

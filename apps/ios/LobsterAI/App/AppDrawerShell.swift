@@ -512,6 +512,7 @@ struct AppDrawer: View {
     var dailyCheckInStore: DailyCheckInStore? = nil
     var profileDisplayName: String? = nil
     var profileAvatarURL: URL? = nil
+    var profileTeam: TeamIdentity? = nil
     /// Opens the Credits & Usage page. When nil, the account row falls back to `accountAction`.
     var openCredits: (() -> Void)? = nil
     var pinnedAgentIDs: [String] = []
@@ -1965,8 +1966,11 @@ struct AppDrawer: View {
         HStack(spacing: 4) {
             Button {
                 LobsterHaptics.play(.selectionChanged)
-                // Signed-in account row opens Credits & Usage; Settings has its own gear entry.
-                if currentUser != nil, let openCredits { openCredits() } else { accountAction() }
+                if let currentUser, currentUser.enterpriseID == nil, let openCredits {
+                    openCredits()
+                } else {
+                    accountAction()
+                }
             } label: {
                 HStack(spacing: 10) {
                     accountAvatar
@@ -2011,7 +2015,7 @@ struct AppDrawer: View {
                 ? accountTitle : (accountSubtitle.map { "\(accountTitle)，\($0)" } ?? accountTitle)))
             .accessibilityHint(Text(currentUser == nil
                 ? L10n.source("登录后同步任务")
-                : (openCredits != nil ? L10n.text("drawer.account.credits_hint") : L10n.source("打开个人中心"))))
+                : (currentUser?.enterpriseID == nil && openCredits != nil ? L10n.text("drawer.account.credits_hint") : L10n.source("打开个人中心"))))
             .accessibilityIdentifier("drawer.account")
 
             if let user = currentUser {
@@ -2157,6 +2161,9 @@ struct AppDrawer: View {
             return L10n.source("登录未完成，请重试")
         }
         guard currentUser != nil else { return L10n.source("登录后同步任务") }
+        if let id = currentUser?.enterpriseID {
+            return profileTeam?.id == id ? profileTeam?.name : nil
+        }
         guard let membership = subscription.entitlements?.membership else {
             return nil
         }
