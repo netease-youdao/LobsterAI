@@ -1443,6 +1443,8 @@ enum RemoteInputSelectionError: LocalizedError {
 }
 
 enum RemoteInputPreparationFailure {
+    static let versionConflict = "INPUT_VERSION_CONFLICT"
+
     static func message(for reason: String?) -> String {
         switch reason {
         case "AGENT_UNAVAILABLE":
@@ -1459,8 +1461,8 @@ enum RemoteInputPreparationFailure {
             return L10n.source("附件格式或内容无法处理，请更换附件后重试。")
         case "WORKSPACE_UNAVAILABLE":
             return L10n.source("电脑上的工作区当前不可用，请回电脑检查后重试。")
-        case "INPUT_VERSION_CONFLICT":
-            return L10n.source("会话内容已更新，请刷新后重新发送。")
+        case versionConflict:
+            return L10n.source("会话内容已更新，正在同步最新状态，请稍后重试。")
         case "PREPARATION_FAILED":
             return L10n.source("电脑端准备输入失败，请检查电脑状态后重试。")
         case .some(let value) where !value.isEmpty:
@@ -3487,6 +3489,42 @@ final class RemoteDetailRefreshScheduler {
     }
 }
 
+/// Tracks background refresh separately from the user's ability to send.
+/// The desktop can publish input changes independently of messages and runs.
+struct RemoteInputVersionConflict {
+    let sessionId: String
+    let deviceId: String
+    let inputVersion: String
+    let controlVersion: String
+    private var retryIndex = 0
+    private static let retryDelays: [TimeInterval] = [1, 3, 6, 10]
+
+    init(sessionId: String, deviceId: String, inputVersion: String, controlVersion: String) {
+        self.sessionId = sessionId
+        self.deviceId = deviceId
+        self.inputVersion = inputVersion
+        self.controlVersion = controlVersion
+    }
+
+    func resolved(by session: RemoteSessionSummary) -> Bool {
+        guard session.sessionId == sessionId, session.deviceId == deviceId,
+              let input = RemoteDecimalString.compare(session.inputVersion ?? "0", inputVersion),
+              let control = RemoteDecimalString.compare(session.controlVersion, controlVersion),
+              input != .orderedAscending, control != .orderedAscending else { return false }
+        return input == .orderedDescending || control == .orderedDescending
+    }
+
+    var needsManualRetry: Bool { retryIndex > Self.retryDelays.count }
+
+    mutating func nextRetryDelay() -> TimeInterval? {
+        guard !needsManualRetry else { return nil }
+        defer { retryIndex += 1 }
+        return retryIndex < Self.retryDelays.count ? Self.retryDelays[retryIndex] : nil
+    }
+
+    mutating func restart() { retryIndex = 0 }
+}
+
 enum RemoteDetailRefreshPolicy {
     /// A completed tool step can precede the answer, even after a terminal run event.
     /// Only a current full snapshot ending in a visible reply can retire the fallback.
@@ -3525,6 +3563,7 @@ enum RemoteDetailRefreshPolicy {
         guard summary.sessionId == cache.session.sessionId,
               summary.deviceId == cache.session.deviceId else { return false }
         if RemoteDecimalString.compare(summary.latestSeq, cache.lastAppliedSeq) == .orderedDescending
+            || RemoteDecimalString.compare(summary.inputVersion ?? "0", cache.session.inputVersion ?? "0") == .orderedDescending
             || RemoteDecimalString.compare(summary.controlVersion, cache.session.controlVersion) == .orderedDescending {
             return true
         }

@@ -42,7 +42,7 @@ function setup(detail=false){
     liveControl:detail?{session:'session',device:'pc',version:'1',status:'succeeded'}:undefined,
     findDesktop:id=>id==='pc'?device:undefined,highlightHomeStatus:()=>status.highlights++,
     tr:message=>message,getUIContext:()=>({getPromptAction:()=>({showToast:({message})=>status.toasts.push(message)})}),
-    sessions:[],stopRealtime(){},cancelLive(){},stopPickerMonitor(){},stopBackground(){},
+    sessions:[],cancelResend(){},pauseInputSync(){},stopRealtime(){},cancelLive(){},stopPickerMonitor(){},stopBackground(){},
     savedDraft:'',draftOwner:'user',draftMemory:new Map(),draftTimer:-1,
     draftDatabase:()=>({write:(owner,id,value)=>status.saved.push([owner,id,value]),
       read:(owner,id)=>status.saved.findLast(([o,i])=>o===owner&&i===id)?.[2]||''})

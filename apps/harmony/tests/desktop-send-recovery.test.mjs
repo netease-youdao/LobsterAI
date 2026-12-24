@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { SettingsRejected } from '../entry/src/main/ets/model/AgentSettings.ts';
-import { confirmedDraftIds,parseSend,canContinue,canCreate,commandErrorMessage } from '../entry/src/main/ets/model/RemoteContinue.ts';
+import { InputVersionConflict,inputVersionCode,inputVersionReason,submittedInput,confirmedDraftIds,parseSend,canContinue,canCreate,commandErrorMessage } from '../entry/src/main/ets/model/RemoteContinue.ts';
 import { recoverDesktopSend,UnsentCommand } from '../entry/src/main/ets/model/DesktopSendRecovery.ts';
 import { DesktopOutgoingTurn } from '../entry/src/main/ets/model/DesktopOutgoingTurn.ts';
 
@@ -192,7 +192,7 @@ function screen(t,home=false,initial=false) {
     grant:{status:'active',permissions:['sessions:control','sessions:read']},capabilities:['session.create','session.continue']};
   const transport={conn,now:0,lookup:()=>{throw missing();},duringCaps:()=>{},beforePost:()=>{},reply:()=>receipt};
   const globals={analytics,
-    AppStorage:{get:()=>transport.conn},canContinue,canCreate,settingsConversation:{submitted(){},observe(){}},confirmedDraftIds,parseSend,SettingsRejected,commandErrorMessage,
+    AppStorage:{get:()=>transport.conn},canContinue,canCreate,settingsConversation:{submitted(){},observe(){}},InputVersionConflict,inputVersionCode,inputVersionReason,submittedInput,confirmedDraftIds,parseSend,SettingsRejected,commandErrorMessage,
     DesktopOutgoingTurn,prepareText:async()=>({...saved}),util:{generateRandomUUID:()=>'local-id'},
     UnsentCommand,recoverDesktopSend,clearTimeout(){},setTimeout(fn,ms){transport.now+=ms;fn();},
     systemDateTime:{getUptime:()=>transport.now,TimeType:{STARTUP:1}},
@@ -379,7 +379,7 @@ test('switching desktops or opening cloud disarms stale timers and returning che
   });
   Object.assign(view,{historyScope:scope,currentId:'',homeCloud:[],cloudLocation:false,inForeground:true,
     selectedDesktop:'pc',sendEpoch:1,pageVisible:true,draftDatabase:()=>journal,restoreOutgoing(){},
-    cancelLive(){},clearSnapshotRetry(){},submitText:(check,auto)=>calls.push([check,auto,view.pendingText?.id])});
+    cancelLive(){},clearSnapshotRetry(){},clearInputSync(){},submitText:(check,auto)=>calls.push([check,auto,view.pendingText?.id])});
   view.recoverHome();
   assert.equal(timers[0].delay,250);
   view.selectedDesktop='other';

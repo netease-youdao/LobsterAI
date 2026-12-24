@@ -583,6 +583,7 @@ internal data class RemoteCommandResult(
     val error: String?, val sessionId: String?, val runId: String? = null,
     val acceptedAt: String? = null, val updatedAt: String? = null,
     val executionTarget: RemoteExecutionTarget? = null,
+    val inputVersionConflict: Boolean = false,
 )
 internal data class RemoteExecutionTarget(
     val agentId: String?,
@@ -618,6 +619,9 @@ internal object RemoteCommandParser {
             status = data.requiredStringValue("status"),
             statusVersion = data.requiredStringValue("statusVersion"),
             error = data.optJSONObject("error")?.stringOrNull("message"),
+            inputVersionConflict = data.optJSONObject("error")?.let {
+                it.optInt("code") == RemoteInputConflict.CODE || it.optString("reason") == RemoteInputConflict.REASON
+            } == true,
             sessionId = data.stringOrNull("sessionId"),
             runId = data.stringOrNull("runId"),
             acceptedAt = data.stringOrNull("acceptedAt"),

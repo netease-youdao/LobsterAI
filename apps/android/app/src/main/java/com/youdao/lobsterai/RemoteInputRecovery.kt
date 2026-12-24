@@ -28,7 +28,7 @@ internal object RemoteInputPreparationFailure {
         "ASSET_UNAVAILABLE" -> "电脑端未能读取或验证附件，请确认电脑在线后重试。"
         "ATTACHMENT_INVALID" -> "附件格式或内容无法处理，请更换附件后重试。"
         "WORKSPACE_UNAVAILABLE" -> "电脑上的工作区当前不可用，请回电脑检查后重试。"
-        "INPUT_VERSION_CONFLICT" -> "会话内容已更新，请刷新后重新发送。"
+        RemoteInputConflict.REASON -> "会话内容已更新，请刷新后重新发送。"
         "PREPARATION_FAILED" -> "电脑端准备输入失败，请检查电脑状态后重试。"
         else -> "输入准备失败，请重试。"
     }
