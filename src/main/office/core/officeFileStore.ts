@@ -12,8 +12,8 @@ import { OfficePackageException } from './officeZip';
 
 /**
  * Same file protocol as the Word editor's WordFileStore, for any Office format: opaque handles
- * per owner, one serialized writer per canonical path, durable recovery drafts, and
- * version-checked atomic replacement.
+ * per owner, one serialized writer per canonical path, durable recovery drafts, an immutable copy
+ * of the source before the first replacement in each session, and version-checked atomic writes.
  */
 
 const hash = (bytes: Uint8Array | string): string => createHash('sha256').update(bytes).digest('hex');
@@ -52,6 +52,10 @@ interface FileSession {
   latestRevision: number;
   /** Read-only content is shown but never written back. */
   editable: boolean;
+  /** Set after the first source snapshot has been retained for this editing session. */
+  originalCopyPath?: string;
+  /** Hash of the immutable copy, checked again before each later replacement in this session. */
+  originalCopyVersion?: string;
 }
 
 interface DraftHeader {
@@ -147,6 +151,52 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
 
   private draftPath(filePath: string): string {
     return path.join(this.draftDirectory, `${hash(filePath)}.draft`);
+  }
+
+  private originalCopyPath(filePath: string): string {
+    return path.join(this.draftDirectory, 'originals', `${hash(filePath)}${this.format.extension}`);
+  }
+
+  /**
+   * Retain the exact source bytes before the first replacement in this session. The copy is
+   * written atomically under the private drafts directory, so a failed backup prevents the source
+   * replacement from starting and a process restart still leaves a recoverable original.
+   */
+  private async retainOriginal(session: FileSession, snapshot: OfficeFileSnapshot<TInfo>): Promise<string> {
+    if (session.originalCopyPath) {
+      if (!session.originalCopyVersion
+        || hash(await this.readBounded(session.originalCopyPath, this.format.maxFileBytes)) !== session.originalCopyVersion) {
+        throw new OfficePackageException(OfficeFileError.Io, 'Original backup changed or disappeared');
+      }
+      return session.originalCopyPath;
+    }
+    const originalCopyPath = this.originalCopyPath(session.filePath);
+    await fs.mkdir(path.dirname(originalCopyPath), { recursive: true, mode: 0o700 });
+    try {
+      const existing = await this.readBounded(originalCopyPath, this.format.maxFileBytes);
+      if (hash(existing) === snapshot.version) {
+        session.originalCopyPath = originalCopyPath;
+        session.originalCopyVersion = snapshot.version;
+        return originalCopyPath;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    await replaceFile(originalCopyPath, snapshot.bytes, 0o600, async () => {
+      if (await this.resolvePath(session.requestedPath) !== session.filePath
+        || hash(await this.readBounded(session.filePath, this.format.maxFileBytes)) !== snapshot.version) {
+        throw new OfficePackageException(OfficeFileError.Conflict, 'File changed while backing up');
+      }
+      session.access?.assertAllowed(session.filePath);
+    });
+    // Keep the receipt meaningful even if a platform reports a successful rename before the
+    // destination can be read back through the normal bounded reader.
+    if (hash(await this.readBounded(originalCopyPath, this.format.maxFileBytes)) !== snapshot.version) {
+      throw new OfficePackageException(OfficeFileError.Io, 'Original backup verification failed');
+    }
+    session.originalCopyPath = originalCopyPath;
+    session.originalCopyVersion = snapshot.version;
+    return originalCopyPath;
   }
 
   private async readDraft(filePath: string): Promise<OfficeCheckpoint | undefined> {
@@ -256,8 +306,10 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
     });
   }
 
-  save(owner: number, request: OfficeWriteRequest): Promise<OfficeResult<OfficeSaveReceipt>> {
-    return this.result(async () => {
+  async save(owner: number, request: OfficeWriteRequest): Promise<OfficeResult<OfficeSaveReceipt>> {
+    // Only report a copy verified during this save, including when a lock delays replacement.
+    let originalCopyPath: string | undefined;
+    const result = await this.result(async () => {
       const session = this.session(owner, request?.sessionId);
       return this.serial(session.filePath, async () => {
         this.checkWrite(owner, request);
@@ -268,8 +320,14 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
         if (await this.resolvePath(session.requestedPath) !== session.filePath) {
           throw new OfficePackageException(OfficeFileError.Conflict, 'File link target changed');
         }
-        if (current.version !== version) {
-          if (current.version !== request.baseVersion) throw new OfficePackageException(OfficeFileError.Conflict, 'File changed on disk');
+        const replacing = current.version !== version;
+        if (replacing && current.version !== request.baseVersion) {
+          throw new OfficePackageException(OfficeFileError.Conflict, 'File changed on disk');
+        }
+        if (replacing || session.originalCopyPath) {
+          originalCopyPath = await this.retainOriginal(session, current);
+        }
+        if (replacing) {
           const stat = await fs.stat(session.filePath);
           await fs.access(session.filePath, fsConstants.W_OK);
           if (await isHeldOpen(session.filePath)) {
@@ -290,9 +348,10 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
         await fs.unlink(this.draftPath(session.filePath)).catch(error => {
           console.warn(`${this.format.logTag} Saved file but could not remove recovery checkpoint:`, error);
         });
-        return { version };
+        return originalCopyPath ? { version, originalCopyPath } : { version };
       });
     });
+    return result.success === false && originalCopyPath ? { ...result, originalCopyPath } : result;
   }
 
   discardDraft(owner: number, sessionId: string): Promise<OfficeResult<null>> {

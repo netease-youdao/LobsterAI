@@ -5,7 +5,7 @@ import React, { useEffect, useMemo, useState, useSyncExternalStore } from 'react
 import { i18nService } from '@/services/i18n';
 import { type OfficeDocument, type OfficeDocumentState, OfficeSaveState } from '@/services/office/core/officeDocument';
 import type { OfficeEditorSession } from '@/services/office/core/officeEditorSession';
-import { openLocalPathWithToast } from '@/utils/localFileActions';
+import { openLocalPathWithToast, revealLocalPathWithToast } from '@/utils/localFileActions';
 
 import { OfficeFileError, type OfficePackageInfo, type OfficeResult } from '../../../../../../shared/office/core/officeFile';
 import {
@@ -152,6 +152,7 @@ export function OfficeEditorShell<TInfo extends OfficePackageInfo>({
   }, [readOnly, state.status]);
   const previewActions = useOfficePreviewActions();
   const hasHostHeaderStatus = Boolean(previewActions?.setSaveStatus);
+  const originalCopyPath = document.originalCopyPath;
   const saveStatusConfig = useMemo(() => {
     if (readOnly) {
       return {
@@ -216,6 +217,12 @@ export function OfficeEditorShell<TInfo extends OfficePackageInfo>({
             {' '}{t(state.draftSafe ? 'officeDraftRetained' : 'officeDraftUnsafe')}
           </p>
           <button type="button" onClick={() => { void (document.dirty ? document.flush() : document.refresh()); }}>{t('retry')}</button>
+        </div>
+      )}
+      {originalCopyPath && (
+        <div className="lobster-office-notice" role="status">
+          <p>{t('officeOriginalRetained')}</p>
+          <button type="button" className="mt-2" onClick={() => { void revealLocalPathWithToast(originalCopyPath); }}>{t('showInFolder')}</button>
         </div>
       )}
       {state.inUse && !readOnly && (

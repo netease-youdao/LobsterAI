@@ -18,6 +18,7 @@ version: 2.0.0
      1. 先调 `word_read({ path })` 获取 `revision`、各段落 `id`/`style`/`text`（表格单元格含 `table`/`row`/`cell`）及用户当前 `selection`。
      2. 再调 `word_edit({ path, expectedRevision, edits })`，支持 `replace_text`（保留局部 run 样式）、`set_text`、`insert_paragraph`（`anchor` 为段落 `id`/`"start"`/`"end"`，`\n` 分段，可设 `style`）、`delete_paragraph`、`format_text`、`format_paragraph`、`insert_table`。
      3. 若报 `revision` 冲突则重新 `word_read` 后重试；编辑成功返回的结果即最新内容，无需再次 `word_read`。
+     4. 实时编辑工具在首次实际保存前由应用层保留一份逐字节一致的原稿副本。备份失败时不会替换用户文件。成功后可以明确告知用户原稿已保留。
 
 2. **从零新建 `.docx` 文档**
    - **优先选 `python-docx`**（轻量快速、几乎零依赖折腾，适合绝大多数报告、方案、纪要、合同与含表格/图片的正式文档）；若需复杂页眉页脚、多级目录或已有 Node 流水线，也可选用 **`docx`（docx-js）**（需查具体 API 时再按需局部查阅 `<skill_dir>/docx-js.md`，不要整篇盲读）。

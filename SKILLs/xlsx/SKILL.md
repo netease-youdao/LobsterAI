@@ -18,6 +18,7 @@ version: 2.0.0
      1. 先调 `excel_read({ path, sheet?, range? })` 获取 `revision`、工作表使用范围、单元格值/公式、合并区域与用户当前 `selection`。
      2. 再调 `excel_edit({ path, expectedRevision, edits })`，支持 `set_values`（以 `=` 开头即公式）、`set_formula`（自动相对引用填充区域）、`clear`、`format`、`set_column_width`、`set_row_height`、`merge`/`unmerge`、`insert_rows`/`delete_rows`、`insert_columns`/`delete_columns`、`add_sheet`/`rename_sheet`/`delete_sheet`/`move_sheet`/`hide_sheet`/`show_sheet`、`freeze`、`set_tab_color`。
      3. 编辑返回结果已带重算后的最新值，无需重复调用 `excel_read` 验证；若报 `revision` 冲突则重新 `excel_read` 后重试。
+     4. 实时编辑工具在首次实际保存前由应用层保留一份逐字节一致的原稿副本。备份失败时不会替换用户文件。成功后可以明确告知用户原稿已保留。
 
 2. **从零新建 `.xlsx` 或批量脚本处理**
    - **`openpyxl`**：适合新建结构化报表、写公式、设置数字格式、颜色、边框、冻结窗格与原生图表。
