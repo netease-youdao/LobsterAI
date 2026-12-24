@@ -57,6 +57,7 @@ import {
   OpenClawEnginePhase,
   OpenClawGatewayRepairErrorCode,
 } from '../../../shared/openclawEngine/constants';
+import { OpenClawRepairStage } from '../../../shared/openclawEngine/repair';
 import { type DecisionModelConfig, DEFAULT_DECISION_MODEL_CONFIG } from '../decisionModelConfig';
 import { type LoopbackBlockCheck, LoopbackSelfTestOutcome } from '../loopbackSelfTest';
 import {
@@ -154,6 +155,33 @@ test('preserves Cordis severity and the default levels of ordinary host output',
 });
 
 describe('DSH Quick Repair', () => {
+  test('suspending during an engine restart prevents stale tool sync and scheduler startup', async () => {
+    const { bootstrap, db } = createTestBootstrap();
+    const started = deferred();
+    const finish = deferred();
+    vi.spyOn(bootstrap.hostManager, 'restart').mockImplementation(async () => {
+      started.resolve();
+      await finish.promise;
+    });
+    const tools = vi.spyOn(bootstrap['bridgeWiring'], 'syncDynamicHostTools').mockResolvedValue({ ok: true });
+    const scheduler = vi.spyOn(bootstrap.scheduler, 'start').mockImplementation(() => undefined);
+    try {
+      const repair = bootstrap.repair(() => false);
+      await started.promise;
+      await bootstrap.suspend();
+      finish.resolve();
+      expect(await repair).toMatchObject({ success: false });
+      expect(tools).not.toHaveBeenCalled();
+      expect(scheduler).not.toHaveBeenCalled();
+      expect(bootstrap.isBootstrapInProgress()).toBe(false);
+    } finally {
+      finish.resolve();
+      vi.restoreAllMocks();
+      await bootstrap.stop();
+      db.close();
+    }
+  });
+
   test('requires idle confirmation and only reports success once the original profile is usable', async () => {
     const { bootstrap, db } = createTestBootstrap();
     const manager = bootstrap.hostManager;
@@ -584,6 +612,65 @@ describe('DshBootstrap startup deduplication and initial config sync gate', () =
       expect(syncInitialConfig).toHaveBeenCalledTimes(1);
       expect(schedulerStartSpy).toHaveBeenCalledTimes(1);
       expect(bootstrap.isReadyForTurns()).toBe(true);
+    } finally {
+      await bootstrap.stop();
+      db.close();
+    }
+  });
+
+  test.each([true, false])('Quick Repair checks the initial sync result after socket recovery (synced: %s)', async synced => {
+    let available = false;
+    const { bootstrap, db } = createTestBootstrap({
+      platform: 'win32',
+      detectLoopbackBlock: async () => ({
+        blocked: false, attempts: 1,
+        last: available ? { outcome: LoopbackSelfTestOutcome.Ok, elapsedMs: 2 }
+          : { outcome: LoopbackSelfTestOutcome.Inconclusive, code: 'ENOBUFS', elapsedMs: 1 },
+      }),
+    });
+    const manager = bootstrap.hostManager;
+    const original = manager.getStatus();
+    const restart = vi.spyOn(manager, 'restart').mockImplementation(async () => {
+      vi.spyOn(manager, 'getStatus').mockReturnValue({ ...original, phase: DshHostPhase.Ready });
+    });
+    vi.spyOn(bootstrap['bridgeWiring'], 'syncDynamicHostTools').mockResolvedValue({ ok: true });
+    vi.spyOn(bootstrap.scheduler, 'start').mockImplementation(() => undefined);
+    try {
+      const sync = vi.fn(async () => ({ success: synced }));
+      expect((await bootstrap.start({ syncInitialConfig: sync })).errorCode).toBe(OpenClawEngineErrorCode.NetworkResourcesUnavailable);
+      orphanReapMock.mockImplementationOnce(async () => { available = true; return 1; });
+      vi.spyOn(manager, 'isReady').mockImplementation(() => available);
+      const result = await bootstrap.repair(() => false);
+      expect(result.success).toBe(synced);
+      if (!synced) expect(result).toMatchObject({ failedStage: OpenClawRepairStage.Configuration });
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(orphanReapMock).toHaveBeenLastCalledWith(expect.objectContaining({ platform: 'win32', pidFilePath: expect.any(String) }));
+      expect(restart).toHaveBeenCalledWith({ repairProfile: false });
+    } finally {
+      vi.restoreAllMocks();
+      await bootstrap.stop();
+      db.close();
+    }
+  });
+
+  test('pauses startup and repair when Windows has no socket buffers', async () => {
+    const { bootstrap, db } = createTestBootstrap({
+      platform: 'win32',
+      detectLoopbackBlock: async () => ({
+        blocked: false,
+        attempts: 2,
+        last: { outcome: LoopbackSelfTestOutcome.Inconclusive, code: 'ENOBUFS', elapsedMs: 1 },
+      }),
+    });
+    const start = vi.spyOn(bootstrap.hostManager, 'start').mockResolvedValue();
+    const restart = vi.spyOn(bootstrap.hostManager, 'restart').mockResolvedValue();
+    try {
+      const status = await bootstrap.start();
+      expect(status.errorCode).toBe(OpenClawEngineErrorCode.NetworkResourcesUnavailable);
+      expect(bootstrap.isBootstrapInProgress()).toBe(false);
+      expect(await bootstrap.repair(() => false)).toMatchObject({ success: false, status });
+      expect(start).not.toHaveBeenCalled();
+      expect(restart).not.toHaveBeenCalled();
     } finally {
       await bootstrap.stop();
       db.close();

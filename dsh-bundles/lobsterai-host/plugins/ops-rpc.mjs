@@ -397,6 +397,7 @@ export function apply(ctx) {
               remoteTurnEvidenceVersion: 1,
               desktopTurnStopVersion: 1,
               remoteModelReceiptVersion: ctx.get('sessionController') ? 1 : 0,
+              sessionServicesReady: Boolean(ctx.get('workspaceRegistry') && ctx.get('sessionController')),
               pluginsReady: { ...state.pluginsReady },
               providers: llm ? llm.listProviders() : [],
               mcpServers: [

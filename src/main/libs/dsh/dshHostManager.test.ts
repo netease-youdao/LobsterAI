@@ -5,6 +5,7 @@ import * as path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import {
+  DSH_HOST_BUNDLE_NAME,
   DshHostBundleEnvVar,
   DshHostPhase,
   DshOpsAction,
@@ -12,6 +13,7 @@ import {
   DshSearchPolicy,
 } from '../../../shared/dshEngine/hostConstants';
 import { DshProfileRecoveryState as State, RECOVERABLE_PLUGINS, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
+import { OpenClawEngineErrorCode } from '../../../shared/openclawEngine/constants';
 import { isDshWebCommand } from '../dshOrphanReaper';
 import { fetchOverHostIpc } from '../hostIpcServer';
 import {
@@ -27,6 +29,15 @@ import { DshSocketErrorCode, type DshTypertClient } from './dshTypertClient';
 
 const tempDirs: string[] = [];
 
+function createHostBundle(dir: string): void {
+  fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+    name: DSH_HOST_BUNDLE_NAME, dsh: { bundle: { patch: ['./cordis.patch.yml'] } },
+  }));
+  fs.writeFileSync(path.join(dir, 'cordis.patch.yml'), '[]');
+  fs.writeFileSync(path.join(dir, 'plugins', 'ops-rpc.mjs'), '// stub');
+}
+
 function createTempDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-host-test-'));
   tempDirs.push(dir);
@@ -41,20 +52,20 @@ afterEach(() => {
 });
 
 describe('profile recovery through the host lifecycle', () => {
-  function fixture() {
+  function fixture(recoveryBundleDir?: string) {
     const temp = createTempDir();
     const runtimeDir = path.join(temp, 'runtime');
     const hostBundleDir = path.join(temp, 'host-bundle');
     fs.mkdirSync(path.join(runtimeDir, 'lib'), { recursive: true });
-    fs.mkdirSync(hostBundleDir);
+    createHostBundle(hostBundleDir);
     fs.writeFileSync(path.join(runtimeDir, 'lib', 'bin.js'), '// stub\n');
     fs.writeFileSync(path.join(runtimeDir, 'package.json'), '{"version":"1"}');
-    const health = { ok: true, pluginsReady: { approvalGuard: true } };
+    const health = { ok: true, sessionServicesReady: true, pluginsReady: { approvalGuard: true } };
     const callOps = vi.fn(async (action: string, payload?: { preset?: string }) =>
       action === DshOpsAction.Health ? health : { preset: payload?.preset, defaultPermissionPreset: payload?.preset });
     const client = { connect: vi.fn(), isConnected: () => true, callOps, close: async () => undefined };
     const manager = new DshHostManager({
-      runtimeDir, hostBundleDir, userDataDir: temp, executablePath: process.execPath,
+      runtimeDir, hostBundleDir, recoveryBundleDir, userDataDir: temp, executablePath: process.execPath,
       skillsDir: path.join(temp, 'skills'), clientFactory: () => client as unknown as DshTypertClient,
     });
     const phases: DshHostPhase[] = [];
@@ -68,7 +79,7 @@ describe('profile recovery through the host lifecycle', () => {
     const patch = path.join(profileDir, ProfileFile.Patch);
     const snapshot = path.join(profileDir, '.lobsterai-recovery', 'last-good.json');
     const bases = () => fs.readdirSync(path.dirname(profileDir)).filter(name => name.startsWith('lobsterai-base-'));
-    return { manager, health, callOps, phases, launch, profileDir, patch, snapshot, bases };
+    return { manager, health, callOps, phases, launch, profileDir, patch, snapshot, bases, hostBundleDir };
   }
 
   test('recovers cached providers before Ready without a second launch or permission replay', async () => {
@@ -93,6 +104,28 @@ describe('profile recovery through the host lifecycle', () => {
     }
   });
 
+  test('a missing component switches to the installed spare before spawning and survives restart', async () => {
+    const spare = createTempDir();
+    createHostBundle(spare);
+    const { manager, hostBundleDir, launch, profileDir } = fixture(spare);
+    const link = path.join(profileDir, 'node_modules', DSH_HOST_BUNDLE_NAME);
+    fs.unlinkSync(path.join(hostBundleDir, 'plugins/ops-rpc.mjs'));
+    try {
+      await manager.start();
+      expect(fs.realpathSync(link)).toBe(fs.realpathSync(spare));
+      await manager.restart({ repairProfile: true });
+      expect(fs.realpathSync(link)).toBe(fs.realpathSync(spare));
+      expect(launch).toHaveBeenCalledTimes(2);
+      fs.unlinkSync(path.join(spare, 'package.json'));
+      await expect(manager.restart({ repairProfile: true })).rejects.toMatchObject({
+        errorCode: OpenClawEngineErrorCode.RuntimeFilesMissing,
+      });
+      expect(launch).toHaveBeenCalledTimes(2);
+    } finally {
+      await manager.stop();
+    }
+  });
+
   test('does not retry cached config after stop or a non-transport failure', async () => {
     const { manager, callOps } = fixture();
     await manager.syncProviders({ providers: [] });
@@ -108,6 +141,81 @@ describe('profile recovery through the host lifecycle', () => {
     manager['stopping'] = true;
     await expect(pending).rejects.toBe(reset);
     expect(callOps).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([false, true])('rebuilds a lost link only once during startup (repeated loss: %s)', async repeated => {
+    const { manager, profileDir, hostBundleDir, callOps, launch } = fixture();
+    const link = path.join(profileDir, 'node_modules', DSH_HOST_BUNDLE_NAME);
+    const loseLink = async () => {
+      fs.unlinkSync(link);
+      throw new Error('DSH ops "health" returned non-JSON HTTP 404: not found');
+    };
+    callOps.mockImplementationOnce(loseLink);
+    if (repeated) callOps.mockImplementationOnce(loseLink);
+    try {
+      if (repeated) {
+        await expect(manager.start()).rejects.toThrow('link disappeared');
+      } else {
+        await manager.start();
+        expect(fs.realpathSync(link)).toBe(fs.realpathSync(hostBundleDir));
+        expect(manager.getStatus().phase).toBe(DshHostPhase.Ready);
+      }
+      expect(launch).toHaveBeenCalledTimes(2);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('Quick Repair switches copies on a failed ops route even if the files look intact', async () => {
+    const spare = createTempDir();
+    createHostBundle(spare);
+    const { manager, callOps, profileDir } = fixture(spare);
+    callOps.mockRejectedValueOnce(new Error('DSH ops "health" returned non-JSON HTTP 404: not found'));
+    try {
+      await expect(manager.start()).rejects.toThrow('HTTP 404');
+      await manager.restart({ repairProfile: true });
+      expect(fs.realpathSync(path.join(profileDir, 'node_modules', DSH_HOST_BUNDLE_NAME))).toBe(fs.realpathSync(spare));
+      expect(manager.getStatus().phase).toBe(DshHostPhase.Ready);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('a missing installation file stops repair before profile mutation or spawn', async () => {
+    const { manager, hostBundleDir, launch, patch } = fixture();
+    fs.writeFileSync(patch, '- id: [broken');
+    fs.unlinkSync(path.join(hostBundleDir, 'package.json'));
+    try {
+      await expect(manager.restart({ repairProfile: true })).rejects.toMatchObject({
+        errorCode: OpenClawEngineErrorCode.RuntimeFilesMissing,
+      });
+      expect(launch).not.toHaveBeenCalled();
+      expect(fs.readFileSync(patch, 'utf8')).toBe('- id: [broken');
+      createHostBundle(hostBundleDir);
+      await manager.restart({ repairProfile: true });
+      expect(manager.getStatus().startupErrorCode).toBeUndefined();
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('requires session readiness before committing a known good profile', async () => {
+    const { manager, health, callOps, snapshot, phases } = fixture();
+    health.sessionServicesReady = false;
+    try {
+      await expect(manager.start()).rejects.toMatchObject({
+        errorCode: OpenClawEngineErrorCode.SessionServiceUnavailable,
+      });
+      expect(phases).not.toContain(DshHostPhase.Ready);
+      expect(fs.existsSync(snapshot)).toBe(false);
+      expect(callOps).toHaveBeenCalledTimes(2);
+      callOps.mockResolvedValueOnce({ ...health });
+      health.sessionServicesReady = true;
+      await manager.start();
+      expect(manager.isReady()).toBe(true);
+    } finally {
+      await manager.stop();
+    }
   });
 
   test('replays permissions and restores normal mode after explicit repair without an intermediate failure', async () => {
@@ -285,6 +393,7 @@ describe('resolveBundledDshPaths', () => {
     });
     expect(res.runtimeDir).toBe(path.join(resources, 'app.asar', 'dsh-runtime'));
     expect(res.hostBundleDir).toBe(path.join(resources, 'dsh-bundles', 'lobsterai-host'));
+    expect(res.recoveryBundleDir).toBe(path.join(resources, 'dsh-recovery', 'lobsterai-host'));
     expect(res.channelsBundleDir).toBe(channelsDir);
   });
 
@@ -467,7 +576,7 @@ describe('DshHostManager', () => {
     const runtimeDir = path.join(temp, 'runtime');
     const hostBundleDir = path.join(temp, 'host-bundle');
     fs.mkdirSync(path.join(runtimeDir, 'lib'), { recursive: true });
-    fs.mkdirSync(hostBundleDir, { recursive: true });
+    createHostBundle(hostBundleDir);
     fs.writeFileSync(path.join(runtimeDir, 'lib', 'bin.js'), '// stub\n');
     fs.writeFileSync(path.join(runtimeDir, 'package.json'), '{"version":"0.2.2-rc.5"}');
 
@@ -477,7 +586,7 @@ describe('DshHostManager', () => {
       isConnected: vi.fn(() => true),
       callOps: vi.fn(async (action: string) => {
         order.push(`ops:${action}`);
-        return { ok: true, pluginsReady: { approvalGuard: true } };
+        return { ok: true, sessionServicesReady: true, pluginsReady: { approvalGuard: true } };
       }),
       close: vi.fn(async () => undefined),
     };
@@ -533,7 +642,7 @@ describe('DshHostManager', () => {
 
     fs.mkdirSync(path.join(runtimeDir, 'lib'), { recursive: true });
     fs.mkdirSync(path.join(runtimeDir, 'package-manager', 'pnpm', 'bin'), { recursive: true });
-    fs.mkdirSync(hostBundleDir, { recursive: true });
+    createHostBundle(hostBundleDir);
     fs.mkdirSync(skillsDir, { recursive: true });
 
     fs.writeFileSync(path.join(runtimeDir, 'package.json'), JSON.stringify({ version: '0.2.2-rc.5', type: 'module' }));
@@ -581,7 +690,7 @@ describe('DshHostManager', () => {
     const fakeClient = {
       waitUntilConnected: () => transport.promise,
       connect: vi.fn(async () => undefined),
-      callOps: vi.fn(async () => ({ ok: true, pluginsReady: { approvalGuard: true } })),
+      callOps: vi.fn(async () => ({ ok: true, sessionServicesReady: true, pluginsReady: { approvalGuard: true } })),
       isConnected: vi.fn(() => true),
       close: vi.fn(async () => undefined),
     } as unknown as DshTypertClient;

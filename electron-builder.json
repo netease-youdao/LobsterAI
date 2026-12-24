@@ -138,6 +138,15 @@
       ]
     },
     {
+      "from": "dsh-bundles/lobsterai-host",
+      "to": "dsh-recovery/lobsterai-host",
+      "filter": [
+        "**/*",
+        "!**/*.test.*",
+        "!**/*.spec.*"
+      ]
+    },
+    {
       "from": "dsh-bundles/lobsterai-channels",
       "to": "dsh-bundles/lobsterai-channels",
       "filter": [

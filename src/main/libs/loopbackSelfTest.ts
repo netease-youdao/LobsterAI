@@ -32,6 +32,12 @@ export interface LoopbackSelfTestResult {
 }
 
 export const LOOPBACK_SELF_TEST_TIMEOUT_CODE = 'TIMEOUT';
+export const SOCKET_BUFFER_ERROR = 'ENOBUFS';
+
+export function isSocketBufferError(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | null)?.code === SOCKET_BUFFER_ERROR
+    || /\b(?:listen|connect) ENOBUFS\b/.test(error instanceof Error ? error.message : String(error));
+}
 
 const LOOPBACK_HOST = '127.0.0.1';
 const DEFAULT_TIMEOUT_MS = 3000;
@@ -131,15 +137,17 @@ export async function detectLoopbackBlock(options: DetectLoopbackBlockOptions = 
   const attempts = Math.max(1, options.attempts ?? DEFAULT_ATTEMPTS);
   const retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
   const selfTest = options.selfTest ?? (() => runLoopbackSelfTest());
+  let allDropped = true;
   let last: LoopbackSelfTestResult = { outcome: LoopbackSelfTestOutcome.Inconclusive, elapsedMs: 0 };
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     last = await selfTest();
-    if (last.outcome !== LoopbackSelfTestOutcome.Blocked) {
+    if (last.outcome !== LoopbackSelfTestOutcome.Blocked) allDropped = false;
+    if (last.outcome !== LoopbackSelfTestOutcome.Blocked && last.code !== SOCKET_BUFFER_ERROR) {
       return { blocked: false, attempts: attempt, last };
     }
     if (attempt < attempts) {
       await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
     }
   }
-  return { blocked: true, attempts, last };
+  return { blocked: allDropped, attempts, last };
 }
