@@ -176,6 +176,7 @@ import { SessionExtensionRegistry } from './sessionExtensionRegistry';
 
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
+  channelsUnavailable?: boolean;
   version: string;
   profileRecovery?: DshProfileRecoveryState;
   message?: string;
@@ -297,7 +298,6 @@ export interface DshBootstrapOptions {
   runtimePaths?: {
     runtimeDir: string;
     hostBundleDir: string;
-    recoveryBundleDir?: string;
     channelsBundleDir: string | null;
   };
   /** Optional Node/Electron executable override (useful in tests). */
@@ -419,7 +419,8 @@ export function mapDshHostStatusToEngineStatus(hostStatus: DshHostStatus): DshCo
   const recovery = hostStatus.profileRecovery ? { profileRecovery: hostStatus.profileRecovery } : {};
   switch (hostStatus.phase) {
     case DshHostPhase.Ready:
-      return { phase: OpenClawEnginePhase.Running, version, ...recovery };
+      return { phase: OpenClawEnginePhase.Running, version, ...recovery,
+        ...(hostStatus.channelsUnavailable ? { channelsUnavailable: true } : {}) };
     case DshHostPhase.Starting:
     case DshHostPhase.Restarting:
       return {
@@ -733,7 +734,6 @@ export class DshBootstrap {
       userDataDir: options.userDataDir,
       runtimeDir: this.runtimeDir,
       hostBundleDir: this.hostBundleDir,
-      recoveryBundleDir: bundled.recoveryBundleDir,
       channelsBundleDir: this.channelsBundleDir,
       skillsDir: options.skillsDir,
       emailConfigDir: options.emailConfigDir,
@@ -1096,7 +1096,7 @@ export class DshBootstrap {
         this.runtimeAdapter.syncHostConnection();
         void this.refreshSessionExtensions();
       }
-      if (hostStatus.phase === DshHostPhase.Ready && this.lastImInstances) {
+      if (hostStatus.phase === DshHostPhase.Ready && !hostStatus.channelsUnavailable && this.lastImInstances) {
         void this.channelsBridge.syncInstances(this.lastImInstances).catch((error) => {
           console.warn('[DshBootstrap] Failed to replay IM channels after host ready:', error);
         });
@@ -1845,7 +1845,8 @@ export class DshBootstrap {
       const configFailed = manager.isReady() && Boolean(this.lastInitialConfigSyncFn) && !this.initialConfigSynced;
       if (configFailed) console.warn('[DshBootstrap] Quick Repair restarted the Host but configuration sync failed');
       return {
-        success: status.phase === OpenClawEnginePhase.Running && !configFailed && !isAutomaticBaseMode(status.profileRecovery),
+        success: status.phase === OpenClawEnginePhase.Running && !status.channelsUnavailable
+          && !configFailed && !isAutomaticBaseMode(status.profileRecovery),
         ...(configFailed ? { failedStage: OpenClawRepairStage.Configuration } : {}),
         status,
         ...(status.profileRecovery === DshProfileRecoveryState.Restored || status.profileRecovery === DshProfileRecoveryState.Defaults
@@ -1945,7 +1946,7 @@ export class DshBootstrap {
   }
 
   private async shutdownChannelsGracefully(): Promise<void> {
-    if (!this.channelsBundleDir || !this.hostManager.isReady()) return;
+    if (!this.channelsBundleDir || !this.channelsBridge.isReady()) return;
     try {
       await this.channelsBridge.shutdown(2_000);
     } catch (error) {
@@ -2108,7 +2109,7 @@ export class DshBootstrap {
           this.notifyNeedsReauthMcpIds([], 'syncAllConfig');
         }
 
-        if (input.imInstances && this.hostManager.isReady() && this.channelsBundleDir) {
+        if (input.imInstances && this.channelsBundleDir && this.channelsBridge.isReady()) {
           const { retained } = filterRetainedChannelInstances(input.imInstances);
           this.lastImInstances = retained;
           if (retained.length > 0) {
@@ -2160,7 +2161,7 @@ export class DshBootstrap {
       this.notifyNeedsReauthMcpIds(needsReauthIds, 'syncAllConfig');
 
       const { imInstances } = input;
-      if (imInstances && manager.isReady() && this.channelsBundleDir) {
+      if (imInstances && this.channelsBundleDir && this.channelsBridge.isReady()) {
         batch.add(async () => {
           const synced = await this.channelsBridge.syncInstances(imInstances);
           this.lastImInstances = imInstances

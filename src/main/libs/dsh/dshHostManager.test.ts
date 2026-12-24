@@ -6,6 +6,7 @@ import * as path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import {
+  DSH_CHANNELS_BUNDLE_NAME,
   DSH_HOST_BUNDLE_NAME,
   DshHostBundleEnvVar,
   DshHostPhase,
@@ -30,13 +31,13 @@ import { DshSocketErrorCode, type DshTypertClient } from './dshTypertClient';
 
 const tempDirs: string[] = [];
 
-function createHostBundle(dir: string): void {
+function createHostBundle(dir: string, channels = false): void {
   fs.mkdirSync(path.join(dir, 'plugins'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
-    name: DSH_HOST_BUNDLE_NAME, dsh: { bundle: { patch: ['./cordis.patch.yml'] } },
+    name: channels ? DSH_CHANNELS_BUNDLE_NAME : DSH_HOST_BUNDLE_NAME, dsh: { bundle: { patch: ['./cordis.patch.yml'] } },
   }));
   fs.writeFileSync(path.join(dir, 'cordis.patch.yml'), '[]');
-  fs.writeFileSync(path.join(dir, 'plugins', 'ops-rpc.mjs'), '// stub');
+  fs.writeFileSync(path.join(dir, 'plugins', channels ? 'channels-service.mjs' : 'ops-rpc.mjs'), '// stub');
 }
 
 function createTempDir(): string {
@@ -53,7 +54,7 @@ afterEach(() => {
 });
 
 describe('profile recovery through the host lifecycle', () => {
-  function fixture(recoveryBundleDir?: string) {
+  function fixture(channelsBundleDir?: string) {
     const temp = createTempDir();
     const runtimeDir = path.join(temp, 'runtime');
     const hostBundleDir = path.join(temp, 'host-bundle');
@@ -64,9 +65,10 @@ describe('profile recovery through the host lifecycle', () => {
     const health = { ok: true, sessionServicesReady: true, pluginsReady: { approvalGuard: true } };
     const callOps = vi.fn(async (action: string, payload?: { preset?: string }) =>
       action === DshOpsAction.Health ? health : { preset: payload?.preset, defaultPermissionPreset: payload?.preset });
-    const client = { connect: vi.fn(), isConnected: () => true, callOps, close: async () => undefined };
+    const postAuthenticatedRoute = vi.fn(async () => ({ status: 200, body: '{"ok":true,"result":{"statuses":[]}}' }));
+    const client = { connect: vi.fn(), isConnected: () => true, callOps, postAuthenticatedRoute, close: async () => undefined };
     const manager = new DshHostManager({
-      runtimeDir, hostBundleDir, recoveryBundleDir, userDataDir: temp, executablePath: process.execPath,
+      runtimeDir, hostBundleDir, channelsBundleDir, userDataDir: temp, executablePath: process.execPath,
       skillsDir: path.join(temp, 'skills'), clientFactory: () => client as unknown as DshTypertClient,
     });
     const phases: DshHostPhase[] = [];
@@ -80,7 +82,7 @@ describe('profile recovery through the host lifecycle', () => {
     const patch = path.join(profileDir, ProfileFile.Patch);
     const snapshot = path.join(profileDir, '.lobsterai-recovery', 'last-good.json');
     const bases = () => fs.readdirSync(path.dirname(profileDir)).filter(name => name.startsWith('lobsterai-base-'));
-    return { manager, health, callOps, phases, launch, profileDir, patch, snapshot, bases, hostBundleDir };
+    return { manager, health, callOps, postAuthenticatedRoute, phases, launch, profileDir, patch, snapshot, bases, hostBundleDir };
   }
 
   test('recovers cached providers before Ready without a second launch or permission replay', async () => {
@@ -105,23 +107,48 @@ describe('profile recovery through the host lifecycle', () => {
     }
   });
 
-  test('a missing component switches to the installed spare before spawning and survives restart', async () => {
-    const spare = createTempDir();
-    createHostBundle(spare);
-    const { manager, hostBundleDir, launch, profileDir } = fixture(spare);
+  test('repairs both managed bundles repeatedly and refreshes changed imports after upgrades', async () => {
+    const channels = createTempDir();
+    createHostBundle(channels, true);
+    const { manager, hostBundleDir, launch, profileDir } = fixture(channels);
     const link = path.join(profileDir, 'node_modules', DSH_HOST_BUNDLE_NAME);
-    fs.unlinkSync(path.join(hostBundleDir, 'plugins/ops-rpc.mjs'));
+    const channelLink = path.join(profileDir, 'node_modules', DSH_CHANNELS_BUNDLE_NAME);
+    const file = 'plugins/import.mjs';
+    fs.writeFileSync(path.join(hostBundleDir, file), 'good');
     try {
       await manager.start();
-      expect(fs.realpathSync(link)).toBe(fs.realpathSync(spare));
+      expect(fs.realpathSync(link)).not.toBe(fs.realpathSync(hostBundleDir));
+      expect(fs.realpathSync(channelLink)).not.toBe(fs.realpathSync(channels));
+      for (let i = 0; i < 2; i++) {
+        fs.writeFileSync(path.join(link, file), 'oops');
+        fs.unlinkSync(path.join(channelLink, 'package.json'));
+        await manager.restart();
+        expect(fs.readFileSync(path.join(link, file), 'utf8')).toBe('good');
+        expect(fs.existsSync(path.join(channelLink, 'package.json'))).toBe(true);
+      }
+      fs.writeFileSync(path.join(hostBundleDir, file), 'next');
+      await manager.restart();
+      expect(fs.readFileSync(path.join(link, file), 'utf8')).toBe('next');
+      expect(launch).toHaveBeenCalledTimes(4);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('keeps chat available and reports missing or unhealthy messaging until recovery', async () => {
+    const channels = createTempDir();
+    const { manager, postAuthenticatedRoute } = fixture(channels);
+    try {
+      await manager.start();
+      expect(manager.getStatus()).toMatchObject({ phase: DshHostPhase.Ready, channelsUnavailable: true });
+      expect(postAuthenticatedRoute).not.toHaveBeenCalled();
+      createHostBundle(channels, true);
+      postAuthenticatedRoute.mockResolvedValueOnce({ status: 404, body: 'not found' });
+      await manager.restart();
+      expect(manager.getStatus()).toMatchObject({ phase: DshHostPhase.Ready, channelsUnavailable: true });
       await manager.restart({ repairProfile: true });
-      expect(fs.realpathSync(link)).toBe(fs.realpathSync(spare));
-      expect(launch).toHaveBeenCalledTimes(2);
-      fs.unlinkSync(path.join(spare, 'package.json'));
-      await expect(manager.restart({ repairProfile: true })).rejects.toMatchObject({
-        errorCode: OpenClawEngineErrorCode.RuntimeFilesMissing,
-      });
-      expect(launch).toHaveBeenCalledTimes(2);
+      expect(manager.getStatus().channelsUnavailable).toBeFalsy();
+      expect(postAuthenticatedRoute).toHaveBeenCalledTimes(2);
     } finally {
       await manager.stop();
     }
@@ -186,7 +213,7 @@ describe('profile recovery through the host lifecycle', () => {
         await expect(manager.start()).rejects.toThrow('link disappeared');
       } else {
         await manager.start();
-        expect(fs.realpathSync(link)).toBe(fs.realpathSync(hostBundleDir));
+        expect(fs.realpathSync(link)).not.toBe(fs.realpathSync(hostBundleDir));
         expect(manager.getStatus().phase).toBe(DshHostPhase.Ready);
       }
       expect(launch).toHaveBeenCalledTimes(2);
@@ -195,15 +222,15 @@ describe('profile recovery through the host lifecycle', () => {
     }
   });
 
-  test('Quick Repair switches copies on a failed ops route even if the files look intact', async () => {
-    const spare = createTempDir();
-    createHostBundle(spare);
-    const { manager, callOps, profileDir } = fixture(spare);
+  test('Quick Repair rebuilds a managed copy after a failed ops route even if the files look intact', async () => {
+    const { manager, callOps, profileDir } = fixture();
     callOps.mockRejectedValueOnce(new Error('DSH ops "health" returned non-JSON HTTP 404: not found'));
     try {
       await expect(manager.start()).rejects.toThrow('HTTP 404');
+      const link = path.join(profileDir, 'node_modules', DSH_HOST_BUNDLE_NAME);
+      const original = fs.statSync(link, { bigint: true }).ino;
       await manager.restart({ repairProfile: true });
-      expect(fs.realpathSync(path.join(profileDir, 'node_modules', DSH_HOST_BUNDLE_NAME))).toBe(fs.realpathSync(spare));
+      expect(fs.statSync(link, { bigint: true }).ino).not.toBe(original);
       expect(manager.getStatus().phase).toBe(DshHostPhase.Ready);
     } finally {
       await manager.stop();
@@ -431,11 +458,8 @@ describe('resolveBundledDshPaths', () => {
     expect(res.channelsBundleDir).toBeNull();
   });
 
-  test('resolves packaged layout inside app.asar by default and detects channels bundle when present', () => {
+  test('expects both packaged bundles in app.asar even when the channel source is damaged', () => {
     const resources = createTempDir();
-    const channelsDir = path.join(resources, 'dsh-bundles', 'lobsterai-channels');
-    fs.mkdirSync(channelsDir, { recursive: true });
-    fs.writeFileSync(path.join(channelsDir, 'package.json'), '{"name":"@lobsterai/dsh-channels"}');
 
     const res = resolveBundledDshPaths({
       isPackaged: true,
@@ -443,9 +467,8 @@ describe('resolveBundledDshPaths', () => {
       resourcesDir: resources,
     });
     expect(res.runtimeDir).toBe(path.join(resources, 'app.asar', 'dsh-runtime'));
-    expect(res.hostBundleDir).toBe(path.join(resources, 'dsh-bundles', 'lobsterai-host'));
-    expect(res.recoveryBundleDir).toBe(path.join(resources, 'dsh-recovery', 'lobsterai-host'));
-    expect(res.channelsBundleDir).toBe(channelsDir);
+    expect(res.hostBundleDir).toBe(path.join(resources, 'app.asar', 'dsh-bundles', 'lobsterai-host'));
+    expect(res.channelsBundleDir).toBe(path.join(resources, 'app.asar', 'dsh-bundles', 'lobsterai-channels'));
   });
 
   test('falls back to unpacked resources/dsh-runtime when app.asar/dsh-runtime is absent', () => {
@@ -1234,8 +1257,8 @@ describe('DshHostManager', () => {
     const userDataDir = path.join(temp, 'userData');
     const hostBundleDir = path.join(temp, 'host-bundle');
     const channelsBundleDir = path.join(temp, 'channels-bundle');
-    fs.mkdirSync(hostBundleDir, { recursive: true });
-    fs.mkdirSync(channelsBundleDir, { recursive: true });
+    createHostBundle(hostBundleDir);
+    createHostBundle(channelsBundleDir, true);
 
     const manager = new DshHostManager({
       userDataDir,
@@ -1255,8 +1278,8 @@ describe('DshHostManager', () => {
     expect(fs.lstatSync(channelsLink).isSymbolicLink()).toBe(true);
 
     // Simulate pnpm removing managed symlinks and adding a disabled user plugin dependency.
-    fs.rmSync(hostLink, { recursive: true, force: true });
-    fs.rmSync(channelsLink, { recursive: true, force: true });
+    fs.unlinkSync(hostLink);
+    fs.unlinkSync(channelsLink);
     const pkgPath = path.join(profileDir, 'package.json');
     const manifest = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as {
       dependencies: Record<string, string>;

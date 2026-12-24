@@ -341,6 +341,7 @@ export type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 export interface OpenClawEngineStatus {
   profileRecovery?: DshProfileRecoveryState;
+  channelsUnavailable?: boolean;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;

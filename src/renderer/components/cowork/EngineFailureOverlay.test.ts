@@ -23,6 +23,16 @@ vi.mock('../../services/cowork', () => ({
 vi.mock('../../services/i18n', () => ({ i18nService: { t: (key: string) => key } }));
 vi.mock('../../services/logReporter', () => ({ LogReporterAction: {}, reportYdAnalyzer: vi.fn() }));
 
+test('messaging trouble leaves chat usable and offers repair', () => {
+  snapshot.status = { phase: OpenClawEnginePhase.Running, version: '1', canRetry: false, channelsUnavailable: true };
+  const html = renderToStaticMarkup(React.createElement(EngineFailureOverlay));
+  snapshot.status = null;
+  expect(html).toContain('role="status"');
+  expect(html).toContain('dshChannelsUnavailable');
+  expect(html).toContain('dshProfileRepair');
+  expect(html).not.toContain('coworkOpenClawError');
+});
+
 test('plugin settings keep repair reachable without reopening the retired engine settings tab', () => {
   const view = (status: PluginRecoveryStatus) => renderToStaticMarkup(React.createElement(
     React.Fragment,

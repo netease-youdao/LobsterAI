@@ -13,27 +13,31 @@ const messages: Record<State, string> = {
   [State.BaseBlocked]: 'dshProfileBaseBlocked',
 };
 
+export const ChannelsUnavailable = 'channels-unavailable';
+export type RecoveryNoticeState = State | typeof ChannelsUnavailable;
+
 interface Props {
-  state: State;
+  state: RecoveryNoticeState;
   repairing: boolean;
   error: string | null;
   onRepair: () => void;
 }
 
 export function DshRecoveryDetails({ state, repairing, error, onRepair, blocked }: Props & { blocked?: boolean }) {
-  const limited = isAutomaticBaseMode(state);
+  const channels = state === ChannelsUnavailable;
+  const limited = channels || isAutomaticBaseMode(state);
   return (
     <div>
-      {limited && <p className="font-medium text-foreground">{i18nService.t('dshProfileBaseTitle')}</p>}
-      <p className={limited ? 'mt-1 text-secondary' : ''}>{i18nService.t(messages[state])}</p>
+      {limited && !channels && <p className="font-medium text-foreground">{i18nService.t('dshProfileBaseTitle')}</p>}
+      <p className={limited ? 'mt-1 text-secondary' : ''}>{i18nService.t(channels ? 'dshChannelsUnavailable' : messages[state])}</p>
       {limited && error && <p className="mt-1 text-red-600 dark:text-red-400">{error}</p>}
       {limited && (
         <div className="mt-2 flex flex-wrap items-center gap-3">
           <button type="button" onClick={onRepair} disabled={repairing || blocked}
             className="rounded-lg bg-action px-3 py-1 text-xs font-medium text-action-foreground hover:bg-action-hover disabled:opacity-60">
-            {i18nService.t(repairing ? 'openClawRepairRunning' : state === State.BaseConfig ? 'dshProfileRepair' : 'retry')}
+            {i18nService.t(repairing ? 'openClawRepairRunning' : channels || state === State.BaseConfig ? 'dshProfileRepair' : 'retry')}
           </button>
-          {state !== State.BaseBlocked && (
+          {!channels && state !== State.BaseBlocked && (
             <button type="button" className="text-xs text-secondary hover:text-foreground hover:underline"
               onClick={() => { void dshHostService.openProfileDir(); }}>
               {i18nService.t('dshPluginsOpenDataDir')}
@@ -47,7 +51,7 @@ export function DshRecoveryDetails({ state, repairing, error, onRepair, blocked 
 
 export function DshRecoveryNotice({ suspended, ...props }: Props & { suspended: boolean }) {
   const [dismissed, setDismissed] = useState(false);
-  const limited = isAutomaticBaseMode(props.state);
+  const limited = props.state === ChannelsUnavailable || isAutomaticBaseMode(props.state);
   useEffect(() => {
     if (limited || suspended || dismissed) return;
     const timeout = window.setTimeout(() => setDismissed(true), 6500);

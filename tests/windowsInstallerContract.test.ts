@@ -891,9 +891,8 @@ describe('Windows installer hardening contracts', () => {
     const prevalidate = installerInclude.slice(prevalidateStart, prevalidateEnd);
     expect(prevalidate).toContain(String.raw`IfFileExists "$INSTDIR\resources\app.asar"`);
     expect(prevalidate).toContain(String.raw`resources\app.asar.unpacked\dsh-runtime\package-manager\pnpm\package.json`);
-    expect(prevalidate).toContain('NewInstallPrevalidateBundleAssets:');
-    expect(prevalidate).toContain(String.raw`resources\dsh-bundles\lobsterai-host\package.json`);
-    expect(prevalidate).toContain(String.raw`resources\dsh-bundles\lobsterai-channels\package.json`);
+    expect(prevalidate).not.toContain(String.raw`resources\dsh-bundles`);
+    expect(prevalidate).toContain(String.raw`resources\app.asar`);
     expect(prevalidate).toContain(String.raw`resources\SKILLs\*.*`);
     expect(prevalidate).toContain(String.raw`resources\python-win\python.exe`);
     expect(prevalidate).toContain(String.raw`resources\python-win\python3.exe`);
@@ -1199,12 +1198,8 @@ describe('Windows installer hardening contracts', () => {
     expect(
       files.some((entry) => typeof entry === 'object' && entry.from === 'vendor/dsh-runtime/current' && entry.to === 'dsh-runtime'),
     ).toBe(true);
-    const baseResources = electronBuilderConfig.extraResources ?? [];
     expect(
-      baseResources.some((entry) => typeof entry === 'object' && entry.to === 'dsh-bundles/lobsterai-host'),
-    ).toBe(true);
-    expect(
-      baseResources.some((entry) => typeof entry === 'object' && entry.to === 'dsh-bundles/lobsterai-channels'),
+      files.some((entry) => typeof entry === 'object' && entry.to === 'dsh-bundles'),
     ).toBe(true);
     const winResources = electronBuilderConfig.win?.extraResources ?? [];
     expect(winResources.some((entry) => typeof entry === 'object' && entry.to === 'SKILLs')).toBe(true);
@@ -1233,6 +1228,7 @@ describe('Windows installer hardening contracts', () => {
       '${StdUtils.ExecShellAsUser} $0 "$lobsterOldAppExecutablePath" "open" ""',
     );
     expect(relaunch).toContain('StrCmp $0 "0" LobsterOldAppRelaunchSucceeded');
+    expect(relaunch).toContain('StrCmp $0 "ok" LobsterOldAppRelaunchSucceeded');
     expect(relaunch).toContain('"old-app-relaunch-failed"');
     expect(installerInclude).toContain(
       'StrCmp $lobsterOldInstallRollbackStatus "success" 0 LobsterRollbackDone',
@@ -1367,6 +1363,11 @@ describe('Windows installer hardening contracts', () => {
   });
 
   test('preflights staging drive space and relocates or aborts before materialize', () => {
+    const check = installerInclude.slice(installerInclude.indexOf('!macro customCheckAppRunning'));
+    const probe = check.indexOf('Call lobsterSelectPayloadStagingDir');
+    expect(probe).toBeGreaterThan(0);
+    expect(probe).toBeLessThan(check.indexOf('!insertmacro LobsterCheckInstallTargetWritable'));
+    expect(probe).toBeLessThan(check.indexOf('phase=old-install-rename-start'));
     const start = installerInclude.indexOf('Function lobsterSelectPayloadStagingDir');
     const end = installerInclude.indexOf('FunctionEnd', start);
     const select = installerInclude.slice(start, end);
@@ -1392,6 +1393,7 @@ describe('Windows installer hardening contracts', () => {
     expect(select).toContain('free_mb=');
     expect(select).toContain('needed_mb=');
     expect(select).toContain('CreateDirectory "$INSTDIR\\.lobsterai-staging"');
+    expect(select).toMatch(/LobsterStagingRelocate:\s+StrCmp \$7 "preflight" LobsterStagingSelected/);
     expect(select).toContain('phase=staging-preflight-insufficient');
     expect(select).toContain(
       '!insertmacro customBeforeInstallerQuit "staging-space-insufficient"',

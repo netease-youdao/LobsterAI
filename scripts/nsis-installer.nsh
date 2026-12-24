@@ -883,9 +883,10 @@ FunctionEnd
   ; package is materialized, verify the staging drive can hold the package
   ; plus the fully extracted tree; when it cannot and the install drive can
   ; also absorb the final install, stage inside $INSTDIR instead. Only when
-  ; no drive has room does the install stop -- before anything destructive
-  ; beyond the (rolled back) old-install rename has happened.
+  ; no drive has room does the install stop. Probe before stopping the old
+  ; app, then recheck and create any staging directory at extraction time.
   Function lobsterSelectPayloadStagingDir
+    Exch $7
     !ifdef LOBSTER_PAYLOAD_UNPACKED_MB
     Push $0
     Push $1
@@ -931,6 +932,7 @@ FunctionEnd
     IntCmp $5 $6 LobsterStagingRelocate LobsterStagingNoRoom LobsterStagingRelocate
 
     LobsterStagingRelocate:
+    StrCmp $7 "preflight" LobsterStagingSelected
     CreateDirectory "$INSTDIR"
     CreateDirectory "$INSTDIR\.lobsterai-staging"
     IfFileExists "$INSTDIR\.lobsterai-staging" 0 LobsterStagingRelocateCreateFailed
@@ -955,6 +957,7 @@ FunctionEnd
     Goto LobsterStagingSelected
 
     LobsterStagingQueryFailed:
+    StrCmp $7 "preflight" LobsterStagingSelected
     ; Never turn a failed probe into an install blocker. Extraction plus the
     ; staged-payload validation remain the authority on success.
     FileOpen $9 "$APPDATA\LobsterAI\install-timing.log" a
@@ -976,6 +979,7 @@ FunctionEnd
     Quit
 
     LobsterStagingDefaultOk:
+    StrCmp $7 "preflight" LobsterStagingSelected
     FileOpen $9 "$APPDATA\LobsterAI\install-timing.log" a
     FileSeek $9 0 END
     !insertmacro GetTimestamp $8
@@ -993,6 +997,7 @@ FunctionEnd
     Pop $1
     Pop $0
     !endif
+    Pop $7
   FunctionEnd
 
   ; Remove a relocated staging directory ($INSTDIR\.lobsterai-staging). Runs
@@ -1020,6 +1025,7 @@ FunctionEnd
   ; Template hook (patched extractAppPackage.nsh) invoked in *_app_files
   ; right before the app package is materialized to $appPackageStagingDir.
   !macro customSelectAppPackageStagingDir
+    Push "extract"
     Call lobsterSelectPayloadStagingDir
   !macroend
 
@@ -1146,6 +1152,7 @@ FunctionEnd
     StrCpy $lobsterOldAppRelaunchError "none"
     ${StdUtils.ExecShellAsUser} $0 "$lobsterOldAppExecutablePath" "open" ""
     StrCpy $lobsterOldAppRelaunchError $0
+    StrCmp $0 "ok" LobsterOldAppRelaunchSucceeded
     StrCmp $0 "0" LobsterOldAppRelaunchSucceeded
       StrCpy $lobsterOldAppRelaunchStatus "old-app-relaunch-failed"
       Goto LobsterOldAppRelaunchLog
@@ -1439,6 +1446,9 @@ FunctionEnd
     FileWrite $9 "$8 phase=install-preflight-complete attempt_id=$lobsterInstallerAttemptId installer_version=${VERSION} invocation_source=$lobsterInvocationSource updated_flag=$lobsterUpdatedFlag ui_mode=$lobsterUiMode launcher_fallback=$lobsterLauncherFallback scenario=$lobsterInstallScenario instdir=$INSTDIR$\r$\n"
     FileClose $9
 
+    InitPluginsDir
+    Push "preflight"
+    Call lobsterSelectPayloadStagingDir
     !insertmacro LobsterCheckInstallTargetWritable
 
     StrCmp $lobsterInstallScenario "fresh-install" CustomCheckFreshInstall
@@ -2539,15 +2549,10 @@ FunctionEnd
   StrCpy $lobsterNewInstallValidationReason "app-asar-missing"
   IfFileExists "$INSTDIR\resources\app.asar" 0 NewInstallPrevalidateFailed
 
-  IfFileExists "$INSTDIR\resources\app.asar.unpacked\dsh-runtime\package-manager\pnpm\package.json" NewInstallPrevalidateBundleAssets
+  ; Both bundle sources are now verified inside app.asar during packaging.
+  IfFileExists "$INSTDIR\resources\app.asar.unpacked\dsh-runtime\package-manager\pnpm\package.json" NewInstallPrevalidateSkills
   StrCpy $lobsterNewInstallValidationReason "runtime-unpacked-missing"
   Goto NewInstallPrevalidateFailed
-
-  NewInstallPrevalidateBundleAssets:
-    StrCpy $lobsterNewInstallValidationReason "runtime-bundle-assets-missing"
-    IfFileExists "$INSTDIR\resources\dsh-bundles\lobsterai-host\package.json" 0 NewInstallPrevalidateFailed
-    IfFileExists "$INSTDIR\resources\dsh-bundles\lobsterai-channels\package.json" NewInstallPrevalidateSkills
-    Goto NewInstallPrevalidateFailed
 
   NewInstallPrevalidateSkills:
     StrCpy $lobsterNewInstallValidationReason "skills-content-missing"
