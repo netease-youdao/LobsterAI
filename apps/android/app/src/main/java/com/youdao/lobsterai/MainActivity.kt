@@ -5118,7 +5118,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                         ws.turnUsage(effectiveRunId)?.display(runIsTerminal = true)
                                     } else null
                                     RemoteConversationMessage(row.cloudMessage(run.cloudReplyModel(row.field("modelLabel"))), id,
-                                        showFooter = row.field("role") == "user" || run?.cloudActive() != true, activityAvailable = false, desktopActions = false, generatedFiles = generatedFiles, userAttachments = originalAttachments,
+                                        showFooter = !entry.isProcessMessage && run?.cloudActive() != true,
+                                        activityAvailable = false, desktopActions = false, generatedFiles = generatedFiles, userAttachments = originalAttachments,
                                         responseIsActive = ws.active && row.field("runId") == ws.run?.field("id"),
                                         onCloudShare = if (runIsTerminal) ({ share(mid) }) else null,
                                         cloudCredits = turnCredits)

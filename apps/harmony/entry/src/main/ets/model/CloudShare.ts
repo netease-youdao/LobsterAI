@@ -1,6 +1,8 @@
 import { validArtifactBytes } from './Artifacts.ts';
 import type { Artifact } from './Artifacts';
+import { cloudActivityRows } from './CloudActivity.ts';
 import type { CloudMessage,CloudTimelineItem,Run } from './CloudTasks';
+import { visibleText } from './Conversation.ts';
 import type { ShareBlock,ShareRow } from './ConversationShare';
 import type { ToolBlock } from './ToolCalls';
 
@@ -50,11 +52,14 @@ function fileBlock(file:CloudShareFile,input:boolean,mid:string):ShareBlock {
 }
 export function cloudShareRows(timeline:CloudTimelineItem[],originals:Map<string,CloudShareFile[]>,run:Run|undefined,past:Map<string,Run>):ShareRow[] {
   const rows:ShareRow[] = [];
-  for (const row of timeline) {
+  for (const row of cloudActivityRows(timeline,run?.id,run?.status,[],() => '')) {
     const m = row.message;
-    if (!m) continue;
+    if (!m || row.processMessage) continue;
     const user = m.role==='user', refs = m.assets || [], files = originals.get(m.messageId) || [];
-    const body = m.text || (m.blocks || []).filter(b => b.type!=='thinking' && b.text!=null).map(b => b.text).join('\n');
+    const owner = !m.runId || m.runId===run?.id ? run : past.get(m.runId);
+    const finished = ['succeeded','failed','cancelled'].includes(owner?.status || '');
+    if (!user && owner?.status && !finished) continue;
+    const body = visibleText(m);
     const outputs = row.files || [];
     if (!user && (m.role!=='assistant' || !m.contentRef && !body.trim() && !outputs.length && !refs.length)) continue;
     const blocks:ShareBlock[] = [];
@@ -65,8 +70,7 @@ export function cloudShareRows(timeline:CloudTimelineItem[],originals:Map<string
       if (found) blocks.push(fileBlock(found,true,m.messageId)); else complete = false;
     }
     outputs.forEach(f => blocks.push(fileBlock(f,false,m.messageId)));
-    const owner = !m.runId || m.runId===run?.id ? run : past.get(m.runId);
-    const eligible = complete && !!blocks.length && !m.contentRef && (user || ['succeeded','failed','cancelled'].includes(owner?.status || ''));
+    const eligible = complete && !!blocks.length && !m.contentRef && (user || finished);
     rows.push({id:m.messageId,ids:[m.messageId],revision:m.revision,run:m.runId || '',user,eligible,blocks});
   }
   return rows;
