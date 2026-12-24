@@ -4319,6 +4319,12 @@ enum RemoteActivityPresentation {
         return nil
     }
 
+    // A restored message may still carry the last streaming delta after the run ended.
+    static func canAnimateReply(_ message: RemoteMessage, run: RemoteSessionRun?) -> Bool {
+        guard let run, !isTerminal(run.status), message.role != "user" else { return false }
+        return message.runId == run.runId || message.runId == nil
+    }
+
     static func showsStreamingIndicator(
         for message: RemoteMessage, run: RemoteSessionRun?, latestUser: RemoteMessage? = nil,
         continuation: RemoteOptimisticContinuation? = nil

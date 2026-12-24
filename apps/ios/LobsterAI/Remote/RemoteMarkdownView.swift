@@ -474,6 +474,7 @@ private struct RemoteMarkdownWebView: UIViewRepresentable {
             } ?? true
             // Corrections/replacements are authoritative; never replay an old answer.
             animate = !reduceMotion
+                && (!startsWithSnapshot || isStreaming)
                 && (isStreaming || wasStreaming || wantsInitialReveal || !revealSettled)
                 && isContinuation
             if animate {
