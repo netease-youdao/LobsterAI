@@ -12971,7 +12971,7 @@ if (!gotTheLock) {
     getCoworkStore,
     getCurrentRemoteOwner,
     getRemoteAccountEpoch,
-    () => resolveSessionWorkingDirectory({ agentId: AgentId.Main }),
+    resolveAgentDefaultWorkingDirectory,
     () => mainWindow?.webContents,
     () => dshBootstrap,
     {

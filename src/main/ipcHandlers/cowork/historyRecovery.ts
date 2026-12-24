@@ -26,7 +26,7 @@ export interface CoworkHistoryRecoveryHooks {
 }
 
 export function registerCoworkHistoryRecoveryHandler(getStore: () => CoworkStore, getOwner: () => RemoteOwner | null,
-  getEpoch: () => string, getCwd: () => string, getSender: () => Electron.WebContents | undefined,
+  getEpoch: () => string, getCwd: (agentId: string) => string, getSender: () => Electron.WebContents | undefined,
   getDsh: () => DshBootstrap | null | undefined,
   hooks?: CoworkHistoryRecoveryHooks): void {
   const continuing = new Set<string>();
@@ -56,7 +56,7 @@ export function registerCoworkHistoryRecoveryHandler(getStore: () => CoworkStore
   ipcMain.handle(CoworkIpcChannel.CreateFromHistory, (event, id: string, token: string) => {
     try {
       if (event.sender !== getSender()) throw new Error(t('coworkHistoryRecoveryChanged'));
-      const session = createSessionFromHistory(getStore(), id, token, getOwner(), getEpoch(), getCwd());
+      const session = createSessionFromHistory(getStore(), id, token, getOwner(), getEpoch(), getCwd);
       return { success: true, session };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : t('coworkHistoryRecoveryChanged') };
