@@ -118,7 +118,12 @@ export function cloudActivityRows(timeline:CloudTimelineItem[],runId:string|unde
     const thoughts = (m.blocks || []).filter(b => b.type==='thinking' && !!b.text?.trim());
     const hasSummary = thoughts.some(b => b.displayKind==='summary');
     thoughts.filter(b => !(hasSummary && b.displayKind==='activity')).forEach((b,i) => {
-      steps.push({key:row.key+'/thinking/'+(b.blockId || b.id || String(i)),owner,thought:b.text,notice:b.displayKind==='activity',revision:m.revision});
+      const notice = b.displayKind === 'activity';
+      const previous = steps[steps.length - 1];
+      if (notice && previous?.notice && previous.owner === owner && previous.thought?.trim() === b.text?.trim()) {
+        return;
+      }
+      steps.push({key:row.key+'/thinking/'+(b.blockId || b.id || String(i)),owner,thought:b.text,notice,revision:m.revision});
     });
     if (row.files?.length || m.contentRef || m.assets?.length || m.attachments?.length || m.text?.trim() || m.blocks?.some(b => b.type!=='thinking' && !!b.text?.trim())) {
       flushSteps(); sections.push({key:row.key,answer:row});
