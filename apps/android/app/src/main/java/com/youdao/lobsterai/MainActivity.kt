@@ -1781,7 +1781,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 Screen.DEVICES -> RemoteDevicesScreen(openDrawer)
                                 Screen.SESSIONS -> if (historyCloud && workspace != null) CloudHistory() else RemoteSessionsScreen()
                                 Screen.CLOUD_DETAIL -> androidx.compose.runtime.key(workspace, workspace?.taskId) {
-                                    CloudDetail(openDrawer, drawerState.isOpen)
+                                    CloudDetail(openDrawer, drawerState.isOpen, promotions)
                                 }
                                 Screen.TASK_SEARCH -> {
                                     val owner = user?.userId
@@ -1800,7 +1800,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         })
                                 }
-                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen)
+                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen, promotions)
                             }
                             }
                             if (screen == Screen.PROFILE_PURCHASE) {
@@ -1815,7 +1815,8 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         if (readForeground && !imeVisible && !requiresLogin && !busy &&
             drawerState.isClosedAndSettled && !drawerNavigationPending && !openHistoryDrawer &&
-            screen == Screen.HOME && (availableVersion == null || updateDismissed) &&
+            screen in setOf(Screen.HOME, Screen.CLOUD_DETAIL, Screen.SESSION_DETAIL) &&
+            (screen != Screen.HOME || availableVersion == null || updateDismissed) &&
             !remoteSessionDeleting && !showHomeDevicePicker && !showAttachmentMenu &&
             !showRemoteSessionMenu && !showRemoteDeleteConfirmation && !showRemoteArtifactsSheet &&
             !showDetailModelPicker && !showRemoteDetailAttachmentMenu && previewRemoteAttachment == null &&
@@ -4681,7 +4682,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean) {
+    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
         val ws = workspace ?: return
         val id = ws.taskId ?: return
         val scope = rememberCoroutineScope()
@@ -4998,6 +4999,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         if (menu) ConversationMenu(ws.deletionVersion != null && !cloudSubmitting, { menu = false },
                             onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
                 }
+                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
             Column {
@@ -5037,7 +5039,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         if (answer != null) cloudCommand("answer", pendingQuestion, answer)
                     }
                 }) {
-                    Text(pendingQuestion.field("prompt") ?: t("待回答"), style = LobsterTypography.CardTitle)
+                    RemoteMarkdownNativeLeaf(pendingQuestion.field("prompt") ?: t("待回答"), tone = RemoteMarkdownTone.Primary)
                     Column {
                         choices.forEachIndexed { index, option ->
                             if (index > 0) HorizontalDivider()
@@ -5150,7 +5152,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                         "activity" -> CloudActivitySteps(ws, entry, live = entry.liveActivity)
                         "questions" -> Column {
-                            Text(row.field("prompt") ?: t("待回答"), style = LobsterTypography.SecondaryBody)
+                            RemoteMarkdownNativeLeaf(row.field("prompt") ?: t("待回答"), tone = RemoteMarkdownTone.Primary)
                             if (row.field("questionId") != null && row.field("questionId") == pendingQuestion?.field("questionId")) {
                                 TextButton(onClick = {
                                     if (deferred) AppAnalytics.record(RLogAction.CONVERSATION,
@@ -5979,7 +5981,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                 language = languagePreferenceTitle(languageStore.preference),
                 balanceLabel = t("可用积分"), planName = profilePlanName(),
                 isFreeUser = profileContent?.subscription?.isTrial == true,
-                planActionLabel = profileContent?.subscription?.employeeDiscountLabel(languageStore.language),
                 languageLabel = L10n.text("profile.language.title", languageStore.language),
                 privacyLabel = t("隐私与权限"), logoutLabel = t("退出登录"),
                 onPurchase = if (BuildConfig.SUBSCRIPTIONS_ENABLED) ({
@@ -7476,7 +7477,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean) {
+    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
         val session = selectedSession ?: return
         conversationShareRequest?.takeIf { it.session.id == session.id }?.let { request ->
             ConversationShareScreen(request,
@@ -8044,6 +8045,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                                     }
                             }, onDelete = { showRemoteDeleteConfirmation = true })
                 }
+                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
             val hasDecision = pendingQuestion != null || activeApproval != null
@@ -9946,7 +9948,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
         }) {
             if (item != null) {
-                Text(item.question, style = LobsterTypography.NavigationTitle)
+                RemoteMarkdownNativeLeaf(item.question, tone = RemoteMarkdownTone.Primary)
                 Column {
                     item.options.forEachIndexed { index, option ->
                         if (index > 0) HorizontalDivider(thickness = .5.dp, color = modalBorderColor())

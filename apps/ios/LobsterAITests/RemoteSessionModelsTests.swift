@@ -6314,6 +6314,62 @@ final class RemoteSessionModelsTests: XCTestCase {
         XCTAssertEqual(replyTexts, ["Done! See 采购清单.xlsx."])
     }
 
+    func testCloudTurnDeliverablesKeepLatestSameNameFileAcrossAssetIDs() throws {
+        let json = """
+        {
+          "snapshotId":"s","snapshotSeq":"206",
+          "task":{"id":"t","version":"1","title":"Report","canContinue":true},
+          "messages":{"snapshotId":"s","snapshotSeq":"206","items":[
+            {"messageId":"m","runId":"r","firstSeq":"180","role":"assistant","text":"Done"}
+          ]},
+          "tools":{"snapshotId":"s","snapshotSeq":"206","items":[]},
+          "questions":{"snapshotId":"s","snapshotSeq":"206","items":[]},
+          "artifacts":{"snapshotId":"s","snapshotSeq":"206","items":[
+            {"runId":"r","firstSeq":"190","artifactId":"draft","assetId":"old","version":"1","fileName":"年度总结.docx","sizeBytes":"81920"},
+            {"runId":"r","firstSeq":"200","artifactId":"pdf","version":"1","fileName":"年度总结.pdf","sizeBytes":"81920"},
+            {"runId":"r","firstSeq":"205","artifactId":"final","assetId":"new","version":"1","fileName":"年度总结.docx","sizeBytes":"81920","messageId":"m"}
+          ]}
+        }
+        """
+        var snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data(json.utf8))
+        // Linking the newest file to an earlier message can put it before the draft.
+        for messageSeq in ["180", "206"] {
+            snapshot.messages.items[0].firstSeq = messageSeq
+            guard case .response(_, _, let sections, _) = snapshot.conversationEntries.last else {
+                return XCTFail("Expected assistant response")
+            }
+            let files = CloudTaskSnapshot.turnDeliverables(in: sections)
+            XCTAssertEqual(files.map(\.artifactVersionID), ["final/1", "pdf/1"])
+            XCTAssertEqual(files.first?.assetId, "new")
+            XCTAssertEqual(snapshot.artifacts.items.count, 3)
+            let shared = CloudWorkspace().shareRows(snapshot).flatMap(\.messages).flatMap(\.blocks)
+            XCTAssertEqual(shared.compactMap(\.assetId), ["new"])
+        }
+    }
+
+    func testCloudTurnDeliverablesHandleStandaloneFilesWithoutSequenceNumbers() throws {
+        let json = """
+        [
+          {"runId":"r","artifactId":"report","version":"10","fileName":"report.docx"},
+          {"runId":"r","artifactId":"report","version":"9","fileName":"report.docx"},
+          {"runId":"other","artifactId":"other","version":"1","fileName":"report.docx"},
+          {"runId":"r","artifactId":"a","version":"1","fileName":"notes.txt","createdAt":"2026-12-23T10:02:00Z"},
+          {"runId":"r","artifactId":"b","version":"1","fileName":"notes.txt","createdAt":"2026-12-23T10:01:00Z"},
+          {"runId":"r","artifactId":"latest","firstSeq":"205","fileName":"file.docx","version":"1"},
+          {"runId":"r","artifactId":"legacy","fileName":"file.docx","version":"1"},
+          {"runId":"r","artifactId":"c","version":"1"},
+          {"runId":"r","artifactId":"d","version":"1"},
+          {"runId":"r","artifactId":"d","version":"1"}
+        ]
+        """
+        let files = try JSONDecoder().decode([CloudTaskSnapshot.Item].self, from: Data(json.utf8))
+        let sections = files.map { CloudTaskSnapshot.ResponseSection.row(
+            .init(kind: .artifact, id: $0.artifactVersionID, item: $0)
+        ) }
+        let delivered = CloudTaskSnapshot.turnDeliverables(in: sections)
+        XCTAssertEqual(delivered.map(\.artifactVersionID), ["report/10", "other/1", "a/1", "latest/1", "c/1", "d/1"])
+    }
+
     func testRemoteArtifactDecodesOptionalLocalIdAndMessageIdAndMatchesPlaceholdersSafely() throws {
         let legacyJSON = """
         {

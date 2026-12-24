@@ -9,7 +9,7 @@ import type { ToolBlock } from './ToolCalls';
 export interface CloudShareFile {
   assetId?:string; artifactId?:string; messageId?:string; runId?:string; version:string; sha256:string;
   originalFileName?:string; previewMode?:string;
-  fileName?:string; mimeType?:string; sizeBytes?:string|number; firstSeq?:string;
+  fileName?:string; mimeType?:string; sizeBytes?:string|number; firstSeq?:string; createdAt?:string;
 }
 
 const downloadOnlyMode = 'downloadOnly';

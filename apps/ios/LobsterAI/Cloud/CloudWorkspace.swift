@@ -2355,26 +2355,53 @@ extension CloudTaskSnapshot {
         let visible: [ResponseSection]
     }
 
-    /// Collect every deliverable artifact generated anywhere in a response turn
-    /// (both message-linked `row.files` and standalone `.artifact` rows), deduplicated
-    /// by `artifactVersionID`, so intermediate tool artifacts are never buried inside
-    /// folded execution steps and always appear in the unified turn deliverable slot.
+    /// Show the latest output at the first position occupied by that filename in the run.
+    /// Rewriting a file can produce a new artifact ID, even within a single response.
     static func turnDeliverables(in sections: [ResponseSection]) -> [Item] {
+        struct FileKey: Hashable {
+            let runID: String
+            let name: String
+        }
         var seen = Set<String>()
+        var positions: [FileKey: Int] = [:]
         var result: [Item] = []
         for section in sections {
             guard case .row(let row) = section else { continue }
-            if row.kind == .artifact {
-                if seen.insert(row.item.artifactVersionID).inserted {
-                    result.append(row.item)
+            let files = row.kind == .artifact ? [row.item] : row.files
+            for file in files where seen.insert(file.artifactVersionID).inserted {
+                guard let runID = file.runId ?? row.item.runId, !runID.isEmpty,
+                      let name = file.resolvedFileName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    result.append(file)
+                    continue
                 }
-            } else {
-                for file in row.files where seen.insert(file.artifactVersionID).inserted {
+                let key = FileKey(runID: runID, name: name)
+                if let index = positions[key] {
+                    if shouldReplaceDeliverable(result[index], with: file) {
+                        result[index] = file
+                    }
+                } else {
+                    positions[key] = result.count
                     result.append(file)
                 }
             }
         }
         return result
+    }
+
+    private static func shouldReplaceDeliverable(_ current: Item, with candidate: Item) -> Bool {
+        // Message-linked files follow the message's position, which may precede an older output.
+        let seq = UInt64(candidate.firstSeq ?? "")
+        let priorSeq = UInt64(current.firstSeq ?? "")
+        if let seq, let priorSeq, seq != priorSeq { return seq > priorSeq }
+        if let id = candidate.artifactId, id == current.artifactId,
+           let version = UInt64(candidate.version ?? ""), let prior = UInt64(current.version ?? ""), version != prior {
+            return version > prior
+        }
+        // Loading older pages can append legacy files without sequence numbers.
+        if seq != priorSeq { return seq != nil }
+        let date = candidate.createdAt.flatMap(RemoteISO8601.date)
+        let prior = current.createdAt.flatMap(RemoteISO8601.date)
+        return (date ?? .distantPast) > (prior ?? .distantPast)
     }
 
     /// Progress and the answer may arrive as consecutive messages after the last
@@ -2870,8 +2897,10 @@ extension CloudWorkspace {
                 // at a tool. Neither case has a final reply to share.
                 guard run?.isTerminal != false, case .row = sections.last else { return [] }
                 let start = CloudTaskSnapshot.answerStartIndex(in: sections)
+                let visibleFiles = Set(CloudTaskSnapshot.turnDeliverables(in: sections).map(\.artifactVersionID))
                 return sections[start...].compactMap {
-                    guard case .row(let row) = $0 else { return nil }
+                    guard case .row(var row) = $0 else { return nil }
+                    row.files.removeAll { !visibleFiles.contains($0.artifactVersionID) }
                     return row
                 }
             }

@@ -5384,7 +5384,7 @@ private enum RemoteConversationEntry: Identifiable {
     }
 }
 
-private struct RemoteReadableText: View {
+struct RemoteReadableText: View {
     let source: String
     let markdown: Bool
     var foregroundColor = LobsterTheme.Colors.conversationText
@@ -5396,6 +5396,7 @@ private struct RemoteReadableText: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @ScaledMetric(relativeTo: .body) private var bodySize = LobsterTypography.body.pointSize
     @ScaledMetric(relativeTo: .body) private var secondarySize = LobsterTypography.secondaryBody.pointSize
+    @ScaledMetric(relativeTo: .body) private var captionSize = LobsterTypography.caption.pointSize
     @State private var baseCount = 0
     @State private var targetCount = 0
     @State private var anchorDate = Date()
@@ -5405,11 +5406,25 @@ private struct RemoteReadableText: View {
     @State private var applicationActive = UIApplication.shared.applicationState == .active
 
     private var activeSize: CGFloat {
-        typography == .secondaryBody ? secondarySize : bodySize
+        switch typography {
+        case .secondaryBody:
+            return secondarySize
+        case .caption:
+            return captionSize
+        default:
+            return bodySize
+        }
     }
 
     private var lineSpacing: CGFloat {
-        typography == .secondaryBody ? 4.5 : 5.5
+        switch typography {
+        case .secondaryBody:
+            return 4.5
+        case .caption:
+            return 2.5
+        default:
+            return 5.5
+        }
     }
 
     private var shouldSmoothReveal: Bool {
@@ -8547,14 +8562,10 @@ struct ConversationAdaptiveQuestionBody<Content: View>: View {
     var body: some View {
         if #available(iOS 16.0, *) {
             QuestionBodyHeightLimit(maxHeight: maxHeight) {
-                ViewThatFits(in: .vertical) {
+                ScrollView(.vertical, showsIndicators: true) {
                     content
                         .fixedSize(horizontal: false, vertical: true)
-                    ScrollView(.vertical, showsIndicators: true) {
-                        content
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.trailing, 2)
-                    }
+                        .padding(.trailing, 2)
                 }
             }
         } else {
@@ -8604,17 +8615,19 @@ private struct QuestionBodyHeightLimit: Layout {
                 .padding(.top, hasDescription ? 2 : 0)
         }
         VStack(alignment: .leading, spacing: 3) {
-            Text(label)
-                .lobsterFont(size: 16, weight: selected ? .medium : .regular)
-                .foregroundColor(LobsterTheme.Colors.primaryText)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
+            RemoteReadableText(
+                source: label,
+                markdown: true,
+                foregroundColor: LobsterTheme.Colors.primaryText,
+                typography: .body
+            )
             if let description, !description.isEmpty {
-                Text(description)
-                    .lobsterFont(.caption)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                RemoteReadableText(
+                    source: description,
+                    markdown: true,
+                    foregroundColor: LobsterTheme.Colors.secondaryText,
+                    typography: .caption
+                )
             }
         }
         Spacer(minLength: 0)

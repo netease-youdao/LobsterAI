@@ -151,15 +151,51 @@ private fun List<CloudTimelineRow>.answerStartIndex(): Int {
     return answer
 }
 
+private fun JSONObject.replacesCloudOutput(current: JSONObject): Boolean {
+    val seq = field("firstSeq")?.toULongOrNull()
+    val priorSeq = current.field("firstSeq")?.toULongOrNull()
+    if (seq != null && priorSeq != null && seq != priorSeq) return seq > priorSeq
+    if (field("artifactId") != null && field("artifactId") == current.field("artifactId")) {
+        val version = field("version")?.toULongOrNull()
+        val priorVersion = current.field("version")?.toULongOrNull()
+        if (version != null && priorVersion != null && version != priorVersion) return version > priorVersion
+    }
+    // Loading older pages can append legacy files without sequence numbers.
+    if (seq != priorSeq) return seq != null
+    fun JSONObject.created() = field("createdAt")?.let { runCatching { Instant.parse(it) }.getOrNull() }
+    return compareValues(created(), current.created()) > 0
+}
+
+// Rewrites can change artifact IDs. Resolve them before assigning files to messages or standalone rows.
+private fun JSONObject.timelineOutputs(assistants: Map<String, JSONObject>): List<JSONObject> {
+    val outputs = mutableListOf<JSONObject>()
+    val positions = mutableMapOf<Pair<String, String>, Int>()
+    for (file in optJSONObject("artifacts")?.cloudRows("items").orEmpty()) {
+        val run = file.field("runId") ?: assistants[file.field("messageId")]?.field("runId")
+        val name = file.cloudFileName()
+        if (run == null || name == null) {
+            outputs.add(file)
+            continue
+        }
+        val index = positions.getOrPut(run to name) { outputs.size }
+        if (index == outputs.size) outputs.add(file)
+        else if (file.replacesCloudOutput(outputs[index])) outputs[index] = file
+    }
+    return outputs
+}
+
 internal fun JSONObject.cloudTimeline(): List<CloudTimelineRow> {
-    val assistantIds = optJSONObject("messages")?.cloudRows("items").orEmpty()
-        .filter { it.field("role") == "assistant" }.mapNotNull { it.field("messageId") }.toSet()
-    val filesByMessage = optJSONObject("artifacts")?.cloudRows("items").orEmpty()
+    val assistants = optJSONObject("messages")?.cloudRows("items").orEmpty()
+        .filter { it.field("role") == "assistant" && it.field("messageId") != null }.associateBy { it.getString("messageId") }
+    val assistantIds = assistants.keys
+    val outputs = timelineOutputs(assistants)
+    val filesByMessage = outputs
         .filter { it.field("messageId") in assistantIds }.groupBy { it.field("messageId") }
     val rows = mutableListOf<CloudTimelineRow>()
     val unassigned = mutableListOf<CloudTimelineRow>()
     for ((section, id) in listOf("messages" to "messageId", "tools" to "toolCallId", "questions" to "questionId", "artifacts" to "artifactId")) {
-        optJSONObject(section)?.cloudRows("items")?.forEach { item ->
+        val items = if (section == "artifacts") outputs else optJSONObject(section)?.cloudRows("items").orEmpty()
+        items.forEach { item ->
             val key = item.field(id) ?: return@forEach
             if (section == "artifacts" && item.field("messageId") in assistantIds) return@forEach
             val files = if (section == "messages") filesByMessage[key].orEmpty() else emptyList()

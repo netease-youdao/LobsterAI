@@ -98,7 +98,7 @@ function detailFixture() {
     util:{generateRandomUUID:()=>String(++seq)},settingsRequest:()=>()=>command.promise,settingsConversation:{submitted(){},observe(){}},parseSend:JSON.parse,
     setTimeout,clearTimeout,SettingsRejected,inputAdvanced,inputRetryDelays,inputSendTimeout,ModelSelectionUnavailable:class extends Error {},
     commandErrorMessage:(_,reason)=>reason};
-  const methods=['submitText','releaseSubmittedFiles','desktopDisplayMessages','remoteTextEnabled','attachmentKey','submittedAttachmentIds','leaveTextSend',
+  const methods=['submitText','releaseSubmittedFiles','desktopDisplayMessages','submittedAttachmentIds','remoteTextEnabled','attachmentKey','leaveTextSend',
     'syncRejectedInput','retryInputSync','pauseInputSync','clearInputSync','resolveInputSync','refreshBeforeResend','cancelResend'];
   const view=runInNewContext(stripTypeScriptTypes('new class {\n'+methods.map(method).join('\n')+'\n}'),globals);
   const session={deviceId:'pc',id:'session',messages:[...previous]};

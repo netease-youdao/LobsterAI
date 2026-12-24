@@ -498,6 +498,7 @@ struct CloudTaskDetailView: View {
                                 }
                                 .padding(.horizontal, LobsterTheme.Spacing.large)
                                 .padding(.top, 6).padding(.bottom, 8)
+                                MobileTopBanner()
                             }
                         }
                     if let snapshot = cloud.snapshot, snapshot.task.id == task.id {
@@ -1644,10 +1645,12 @@ struct CloudTaskDetailView: View {
                     .foregroundColor(LobsterTheme.Colors.accent)
                 Spacer()
             }
-            Text(row.item.prompt ?? L10n.text("cloud.history.questions"))
-                .lobsterFont(.cardTitle)
-                .foregroundColor(LobsterTheme.Colors.titleText)
-                .fixedSize(horizontal: false, vertical: true)
+            RemoteReadableText(
+                source: row.item.prompt ?? L10n.text("cloud.history.questions"),
+                markdown: true,
+                foregroundColor: LobsterTheme.Colors.titleText,
+                typography: .body
+            )
             if snapshot.canAnswer(row.item) {
                 Button {
                     LobsterHaptics.play(.primaryAction)
@@ -2321,11 +2324,12 @@ private struct CloudAnswerView: View {
             VStack(alignment: .leading, spacing: 0) {
                 ConversationAdaptiveQuestionBody(maxHeight: maxBodyHeight) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(question.prompt ?? L10n.text("cloud.history.questions"))
-                            .lobsterFont(size: 17, weight: .semibold)
-                            .foregroundColor(LobsterTheme.Colors.titleText)
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
+                        RemoteReadableText(
+                            source: question.prompt ?? L10n.text("cloud.history.questions"),
+                            markdown: true,
+                            foregroundColor: LobsterTheme.Colors.titleText,
+                            typography: .body
+                        )
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if !options.isEmpty {
                             VStack(spacing: 0) {
