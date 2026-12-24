@@ -10367,7 +10367,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "present_share_sheet", "resource_source" to "download")
-        runCatching { startActivity(Intent.createChooser(send, t("分享文件"))) }
+        runCatching { startActivity(fileShareChooser(this, send, t("分享文件"), downloaded.exportName)) }
             .onSuccess { analytics.record("end", "presented") }.onFailure(analytics::failure)
             .onFailure { toast(t("无法分享此文件")) }
     }
