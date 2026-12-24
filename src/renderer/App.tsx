@@ -57,9 +57,9 @@ import {
 import CoworkNativeQuestionModal from './components/cowork/CoworkNativeQuestionModal';
 import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
 import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
-import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
 import { DailyCheckInCelebrationHost } from './components/DailyCheckInCelebration';
 import { DshEmbeddedPluginView } from './components/dsh/DshEmbeddedPluginView';
+import EngineSoftNoticeBar from './components/dsh/EngineSoftNoticeBar';
 import { getDshPluginPanelKey } from './components/dsh/pluginViewModel';
 import ExpertPlazaView from './components/experts/ExpertPlazaView';
 import FeedbackDialog from './components/feedback/FeedbackDialog';
@@ -2504,7 +2504,6 @@ const App: React.FC = () => {
               />
             ) : (
               <CoworkView
-                onRequestAppSettings={handleShowSettings}
                 onShowSkills={handleShowSkills}
                 onShowKits={handleShowKits}
                 isSidebarCollapsed={isSidebarCollapsed}
@@ -2528,8 +2527,7 @@ const App: React.FC = () => {
         )}
       </div>
 
-      <EngineFailureOverlay
-        onRequestAppSettings={handleShowSettings}
+      <EngineSoftNoticeBar
         suspended={showSettings || showFeedback || showUpdateModal || showUpdateInstallConfirm || isPermissionModalOpen || isAuthGateRestricted || isWhatsNewVisible}
       />
 
