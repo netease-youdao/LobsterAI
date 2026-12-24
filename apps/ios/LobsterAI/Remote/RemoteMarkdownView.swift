@@ -2339,6 +2339,8 @@ enum RemoteMarkdownRenderer {
             table { border-collapse: collapse; min-width: 100%; font-size: 0.875em; overflow-wrap: normal; word-break: normal; line-height: 1.48; background: var(--table-surface); }
             th, td { min-width: 5.5em; border: 1px solid var(--table-row-border); padding: 0.68em 0.88em; text-align: left; vertical-align: top; }
             th:first-child, td:first-child { min-width: 6.5em; }
+            /* Keep ten full-width glyphs after cell padding and borders. */
+            html:not(.table-reader) body:not(.share) th.prose-column { min-width: 12.25em; }
             table tr:first-child th, table tr:first-child td { border-top: 0; }
             table tbody tr:last-child td { border-bottom: 0; }
             table th:first-child, table td:first-child { border-left: 0; }
