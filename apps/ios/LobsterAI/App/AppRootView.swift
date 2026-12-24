@@ -281,6 +281,7 @@ struct AppRootView: View {
                     dailyCheckInStore: dailyCheckInStore,
                     profileDisplayName: profileViewModel.content.identity.displayName,
                     profileAvatarURL: profileViewModel.content.identity.avatarURL,
+                    profileTeam: profileViewModel.content.team?.identity,
                     openCredits: { openCreditsDetail() },
                     pinnedAgentIDs: currentPinnedAgentIDs,
                     selectedAgentSpaceID: resolvedDrawerTaskFilter.scopedAgent?.agentId,

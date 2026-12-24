@@ -6,6 +6,7 @@ import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {HistoryBaselineRequired} from '../entry/src/main/ets/model/RemoteHistory.ts';
 import {SettingsRejected} from '../entry/src/main/ets/model/AgentSettings.ts';
+import {personalProfilePath,teamProfilePath} from '../entry/src/main/ets/model/Workspace.ts';
 const code=['RemoteJsonRequest','AgentSettingsRequest','RemoteHistoryRequest','RemoteSessionReads'].map(file=>
   readFileSync(new URL('../entry/src/main/ets/model/'+file+'.ets',import.meta.url),'utf8')
     .replace(/^import .*?;$/gm,'').replace(/^export /gm,'')).join('\n');
@@ -14,7 +15,7 @@ function fixture(...responses){
  const conn={owner:'device',accountOwner:'owner',origin:'prod',headers:{Authorization:'Bearer first',
    'X-Remote-Device-Credential':'device.secret','X-Remote-Projection-Version':'5'}};
  const s={requests:[],now:0,closed:0,rotations:[],remoteInputConnection:conn,businessConnection:{owner:'owner',origin:'prod'},live:true};
- const api=runInNewContext(program,{SettingsRejected,RemoteCatalogRequestGate,SnapshotRateLimit,
+ const api=runInNewContext(program,{personalProfilePath,teamProfilePath,SettingsRejected,RemoteCatalogRequestGate,SnapshotRateLimit,
    systemDateTime:{getUptime:()=>s.now,TimeType:{STARTUP:1}},setTimeout:(fn,ms)=>{s.now+=ms;fn();},HistoryBaselineRequired,AppStorage:{get:k=>s[k]},
    accountService:{refreshBusinessAuthorization:async(owner,origin,rejected)=>{
      assert.deepEqual([owner,origin],['owner','prod']);

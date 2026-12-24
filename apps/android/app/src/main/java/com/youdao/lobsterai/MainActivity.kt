@@ -2072,8 +2072,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                     onAccount = { navigateFromDrawer {
                         profileReturnScreen = screen
                         usageReturnScreen = screen
-                        if (user != null) recordNavigation("usage", "drawer_account")
-                        screen = if (user == null) Screen.LOGIN_METHOD else Screen.PROFILE_USAGE
+                        val team = user?.enterpriseId != null
+                        if (user != null) recordNavigation(if (team) "profile" else "usage", "drawer_account")
+                        screen = when {
+                            user == null -> Screen.LOGIN_METHOD
+                            team -> Screen.PROFILE
+                            else -> Screen.PROFILE_USAGE
+                        }
                     } },
                     onSettings = { navigateFromDrawer {
                         profileReturnScreen = screen
