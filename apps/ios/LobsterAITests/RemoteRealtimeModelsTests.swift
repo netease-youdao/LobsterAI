@@ -1,6 +1,67 @@
 import XCTest
 
 final class RemoteRealtimeModelsTests: XCTestCase {
+    func testThumbnailQueueLimitsConcurrencyAndSharesPendingAndActiveRequests() {
+        let queue = RemoteThumbnailQueue<Int>()
+        var starts: [String] = []
+        var callbacks: [RemoteThumbnailQueue<Int>.Completion] = []
+        var results: [Int] = []
+        for key in ["a", "b", "c", "a", "c"] {
+            queue.enqueue(key: key, start: { finish in
+                starts.append(key)
+                callbacks.append(finish)
+            }, completion: { result in
+                if let value = try? result.get() { results.append(value) }
+            })
+        }
+        XCTAssertEqual(starts, ["a", "b"])
+        callbacks.removeFirst()(.success(1))
+        XCTAssertEqual(starts, ["a", "b", "c"])
+        callbacks.removeFirst()(.success(2))
+        callbacks.removeFirst()(.success(3))
+        XCTAssertEqual(results, [1, 1, 2, 3, 3])
+    }
+
+    func testThumbnailQueueRetriesTransientFailuresAndAllowsManualRetry() {
+        var timers: [(TimeInterval, () -> Void)] = []
+        let queue = RemoteThumbnailQueue<Int>(schedule: { timers.append(($0, $1)) })
+        var failures = 0
+        var attempts = 0
+        queue.enqueue(key: "image", start: { finish in
+            attempts += 1
+            finish(.failure(RemoteAPIError.server(status: attempts == 1 ? 429 : 500, code: -1, message: "", details: nil)))
+        }, completion: { _ in failures += 1 })
+        for delay in [1.0, 3.0, 5.0] {
+            XCTAssertEqual(timers.first?.0, delay)
+            guard !timers.isEmpty else { return }
+            timers.removeFirst().1()
+        }
+        XCTAssertEqual(attempts, 4)
+        XCTAssertEqual(failures, 1)
+        XCTAssertTrue(timers.isEmpty)
+        queue.enqueue(key: "image", start: { $0(.success(42)) }, completion: { XCTAssertEqual(try? $0.get(), 42) })
+    }
+
+    func testThumbnailQueueCancelsOldSessionAndDoesNotRetryMissingFiles() {
+        var timers: [() -> Void] = []
+        let queue = RemoteThumbnailQueue<Int>(schedule: { _, work in timers.append(work) })
+        var attempts = 0
+        queue.enqueue(key: "image", start: { finish in
+            attempts += 1
+            finish(.failure(RemoteAPIError.transport(URLError(.timedOut))))
+        }, completion: { _ in XCTFail("Stale result") })
+        XCTAssertEqual(timers.count, 1)
+        queue.cancel()
+        timers.popLast()?()
+        XCTAssertEqual(attempts, 1)
+        var finished = false
+        queue.enqueue(key: "image", start: {
+            $0(.failure(RemoteAPIError.server(status: 410, code: -1, message: "", details: nil)))
+        }, completion: { _ in finished = true })
+        XCTAssertTrue(finished)
+        XCTAssertTrue(timers.isEmpty)
+    }
+
     func testCatalogQueueBacksOffAllPagesAndHonorsServerDelay() {
         var time: TimeInterval = 0
         var timers: [(TimeInterval, () -> Void)] = []

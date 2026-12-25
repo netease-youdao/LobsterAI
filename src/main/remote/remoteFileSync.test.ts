@@ -2495,6 +2495,45 @@ describe('desktop file delivery stays scoped to the current turn', () => {
     expect(ledger.listForRun('s', 'run1', payloadHash(owner))).toEqual([]);
   });
 
+  it.skipIf(process.platform === 'win32').each([true, false])(
+    'rechecks an explicit HTML delivery after chmod (matching digest: %s)', async matchingDigest => {
+      const f = fixture(false, true, 'resume.html', 4194304, undefined, { phone: true, mobileSession: true });
+      f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; DELETE FROM library_artifact_sessions');
+      fs.unlinkSync(f.source);
+      await f.tick();
+      await f.prepareDelivery();
+      const bytes = Buffer.from('<!doctype html><title>Resume</title>');
+      fs.writeFileSync(f.source, bytes, { mode: 0o600 });
+      const stat = fs.statSync(f.source);
+      new RemoteDeliveryLedger(f.db).record({
+        receiptId: 'rec-html', sessionId: 's', runId: 'run1', callId: 'deliver-html',
+        ownerHash: payloadHash(owner), origin: LocalDispatchOrigin.Mobile, filePath: f.source,
+        fileIdentity: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
+        sizeBytes: bytes.length,
+        sha256: createHash('sha256').update(matchingDigest ? bytes : Buffer.alloc(bytes.length)).digest('hex'),
+        sourceKind: DeliveryReceiptSource.DeliverTool, syncEligibility: DeliverySyncEligibility.Eligible,
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      fs.chmodSync(f.source, 0o644);
+      expect(fs.statSync(f.source).ctimeMs).not.toBe(stat.ctimeMs);
+      f.store.transaction(() => {
+        f.db.prepare("UPDATE cowork_messages SET content='[Resume](./resume.html)',sequence=10 WHERE id='m1'").run();
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      f.store.updateRun('s', 'succeeded');
+      await f.tick(); await f.tick();
+      expect(f.uploads.size).toBe(matchingDigest ? 1 : 0);
+      const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
+      const card = message?.payload.message.blocks.find((block: { type: string }) => block.type === 'artifact');
+      if (matchingDigest) {
+        expect(f.bytes.get('asset1')).toEqual(bytes);
+        expect(card).toMatchObject({ availability: 'ready', mimeType: 'text/html', artifactVersion: '1' });
+      } else {
+        expect(card).toMatchObject({ availability: 'desktop_only', reason: RemoteFileReason.Source });
+      }
+    },
+  );
+
   it('does not auto-upload a needs_confirmation deliver_tool receipt even in a <=256 directory', async () => {
     const f = fixture(false, true, 'copy.pptx', 4194304, undefined, { phone: true, mobileSession: true });
     f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; DELETE FROM library_artifact_sessions');
