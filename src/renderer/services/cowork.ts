@@ -656,8 +656,14 @@ class CoworkService {
 
     const contextMaintenanceCleanup = cowork.onStreamContextMaintenance?.(event => {
       const { sessionId, active } = event;
-      console.log(`[CoworkService] received context maintenance ${active ? 'start' : 'end'} for session ${sessionId}.`);
       store.dispatch(setContextMaintenance(event));
+      const session = store.getState().cowork.currentSession;
+      const page = session?.id === sessionId
+        ? `loaded=${session.messages.length} total=${session.totalMessages} offset=${session.messagesOffset}`
+        : 'background';
+      this.logDiagnostic('debug',
+        `received context maintenance ${active ? 'start' : 'end'} for session ${sessionId} manual=${Boolean(event.manualRequest)} ${page}`,
+      );
     });
     if (contextMaintenanceCleanup) {
       this.streamListenerCleanups.push(contextMaintenanceCleanup);
