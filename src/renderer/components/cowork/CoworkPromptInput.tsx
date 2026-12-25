@@ -3,6 +3,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   ExclamationTriangleIcon,
+  InformationCircleIcon,
   PauseCircleIcon,
   PlayCircleIcon,
 } from '@heroicons/react/24/outline';
@@ -112,7 +113,7 @@ import {
 import { setMediaPreference } from '../../services/mediaPreferences';
 import { modelPresetName } from '../../services/modelPresets';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
-import { requiresNewTurn } from '../../services/queuedFollowUpSelection';
+import { activeTurnMessage, getNextTurnReason, hasUnsettledMedia } from '../../services/queuedFollowUpSelection';
 import { resolveLocalizedText, skillService } from '../../services/skill';
 import { getDraftAnalytics } from '../../services/usageAnalytics';
 import { useMediaPreferences } from '../../services/useMediaPreferences';
@@ -3786,14 +3787,18 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const queueSending = pendingSteers.some(item => item.delivery === CoworkSteerDelivery.Sending);
-  const handleSteerQueuedInput = (steer: CoworkPendingSteer) => {
-    if (!sessionId || remoteManaged || disabled || queueSending || modelChangePending) return;
-    if (isStreaming && (!canSteer || requiresNewTurn(steer))) return;
+  const runningTurn = isStreaming && currentSession?.id === sessionId && currentSession
+    ? activeTurnMessage(currentSession) : undefined;
+  const mediaPending = useMemo(() => Boolean(isStreaming && currentSession && (pendingSteers.length || rejectedSteers.length)
+    && hasUnsettledMedia(currentSession.messages)), [isStreaming, currentSession, pendingSteers.length, rejectedSteers.length]);
+  const handleSteerQueuedInput = (steer: CoworkPendingSteer, interruptTurnId?: string) => {
+    if (!sessionId || remoteManaged || disabled || submitDisabled || queueSending || modelChangePending) return;
+    if (isStreaming && !canSteer) return;
     if (steer.status === CoworkSteerStatus.Rejected && pendingSteers.length >= COWORK_STEER_QUEUE_LIMIT) {
       showToast(i18nService.t('coworkSteerQueueFull'));
       return;
     }
-    void coworkService.submitQueuedFollowUp(sessionId, steer.id).then(sent => {
+    void coworkService.submitQueuedFollowUp(sessionId, steer.id, interruptTurnId).then(sent => {
       const { currentSession, pendingSteers: queue, stopRequests } = store.getState().cowork;
       if (!sent && currentSession?.id === sessionId && currentSession.status === CoworkSessionStatusValue.Running
         && queue[sessionId]?.some(item => item.id === steer.id && !item.delivery)) {
@@ -3810,10 +3815,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   ) => {
     const isRejected = source === 'rejected';
     const sending = steer.delivery === CoworkSteerDelivery.Sending;
-    const needsNewTurn = isStreaming && requiresNewTurn(steer);
+    const nextTurnReason = isStreaming ? getNextTurnReason(steer, runningTurn) : undefined;
+    const interruptBlocked = !!nextTurnReason && (mediaPending || !runningTurn || !isRealSession);
+    const showSteerHint = !!nextTurnReason && !stopPhase && !sending;
     const actionLabel = i18nService.t(isRejected ? 'retry' : isStreaming ? 'coworkSteer' : 'coworkSteerSendNow');
-    const tooltip = i18nService.t(stopPhase ? 'coworkStopQueueHeld' : !isStreaming ? 'coworkSteerSendNow' : needsNewTurn ? 'coworkSteerNextTurn'
-      : canSteer ? 'coworkSteerTooltip' : 'coworkSteerBusy');
+    const tooltip = i18nService.t(stopPhase ? 'coworkStopQueueHeld' : !isStreaming ? 'coworkSteerSendNow'
+      : nextTurnReason && mediaPending ? 'coworkSteerMediaPending'
+      : interruptBlocked || !canSteer ? 'coworkSteerBusy' : nextTurnReason ?? 'coworkSteerTooltip');
     const statusLabel = i18nService.t(isRejected ? 'coworkSteerRejected' : sending ? 'coworkDeliverySending'
       : stopPhase ? 'coworkStopHeld' : 'coworkSteerQueued');
     const displayText = steer.text
@@ -3841,14 +3849,20 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         <span className={`shrink-0 font-medium ${isRejected ? 'text-warning' : 'text-foreground'}`}>
           {statusLabel}
         </span>
-        <span className="min-w-0 flex-1 truncate">
-          {displayText}
+        <span className="min-w-0 flex-1">
+          <span className={`block truncate ${showSteerHint && !isRejected ? 'text-foreground' : ''}`}>{displayText}</span>
+          {showSteerHint && (
+            <span className="mt-0.5 flex items-start gap-1 text-[length:max(11px,calc(var(--lobster-text-xs)-2px))] leading-4 text-secondary">
+              <InformationCircleIcon aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
+              <span className="min-w-0 break-words">{tooltip}</span>
+            </span>
+          )}
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <button
             type="button"
-            onClick={() => handleSteerQueuedInput(steer)}
-            disabled={!!stopPhase || remoteManaged || disabled || queueSending || modelChangePending || needsNewTurn || (isStreaming && !canSteer)}
+            onClick={() => handleSteerQueuedInput(steer, nextTurnReason ? runningTurn?.id : undefined)}
+            disabled={!!stopPhase || remoteManaged || disabled || submitDisabled || queueSending || modelChangePending || interruptBlocked || (isStreaming && !canSteer)}
             className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-secondary transition-colors hover:bg-surface hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
             title={tooltip}
             aria-label={actionLabel}
@@ -4380,7 +4394,8 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       {stopPhase && (
         <div role="status" className={`px-4 py-1.5 text-xs ${stopping ? 'text-secondary' : 'text-warning'}`}>
           {i18nService.t(stopping ? 'coworkStopRequested' : 'coworkStopAwaitingConfirmation')}
-          {steerPreviewItems.length > 0 && <span className="ml-1">{i18nService.t('coworkStopQueueHeld')}</span>}
+          {steerPreviewItems.length > 0 && <span className="ml-1">{i18nService.t(queueSending && stopping
+            ? 'coworkSteerAfterStop' : 'coworkStopQueueHeld')}</span>}
         </div>
       )}
       {attachmentPermissionError && (

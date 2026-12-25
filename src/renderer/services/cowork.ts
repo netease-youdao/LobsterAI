@@ -269,6 +269,7 @@ class CoworkService {
     getState: () => store.getState(),
     dispatch: store.dispatch,
     continueSession: options => this.continueSession(options),
+    stopSession: (sessionId, id) => this.stopSessionRuntime(sessionId, id),
     submitSteer: options => accountBoundRequest(() => {
       const cowork = window.electron?.cowork;
       if (!cowork?.submitSteer) throw new Error(i18nService.t('coworkSteerUnavailable'));
@@ -2016,21 +2017,24 @@ class CoworkService {
     return this.stopSessionRuntime(sessionId);
   }
 
-  async submitQueuedFollowUp(sessionId: string, steerId: string): Promise<boolean> {
-    return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId);
+  async submitQueuedFollowUp(sessionId: string, steerId: string, interruptTurnId?: string): Promise<boolean> {
+    return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId, interruptTurnId);
   }
 
-  private async stopSessionRuntime(sessionId: string): Promise<boolean> {
+  private async stopSessionRuntime(sessionId: string, requestId?: number): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
-    const id = this.queuedFollowUpCoordinator.handleStopRequested(sessionId);
+    const id = requestId ?? this.queuedFollowUpCoordinator.handleStopRequested(sessionId);
     if (id === undefined) return false;
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
     const result = await accountBoundRequest(() => cowork.stopSession(sessionId)).catch((error: unknown) => ({
       success: false, pending: false, error: String(error),
     }));
     if (!result.success || result.pending) {
+      // For an explicit direction change the coordinator also waits for the
+      // terminal stream event. That event may already have won the stop race.
+      if (requestId !== undefined && result.success) return true;
       this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id);
       if (!result.success) this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
       return false;
