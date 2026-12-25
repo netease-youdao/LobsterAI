@@ -1,4 +1,3 @@
-import { ArrowPathIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
@@ -80,13 +79,13 @@ import { ArtifactFileShareProvider } from '../artifacts/ArtifactFileShareControl
 import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
 import { DailyCheckInHeaderEntry } from '../DailyCheckInActivity';
+import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import HomeCreditsBadge from '../HomeCreditsBadge';
 import HomeShowcaseHub from '../homeShowcase/HomeShowcaseHub';
 import ComposeIcon from '../icons/ComposeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import { ModelAccessPromptKind, ModelAccessPromptModal } from '../ModelSelector';
 import PptDraftChip from '../pptCreation/PptDraftChip';
-import type { SettingsOpenOptions } from '../Settings';
 import HomeSkinEmblem from '../skin/HomeSkinEmblem';
 import SkinAmbientEffects from '../skin/SkinAmbientEffects';
 import SkinBackdrop, { SkinBackdropVariant } from '../skin/SkinBackdrop';
@@ -112,7 +111,6 @@ import {
   CoworkStartBlock,
   isOpenClawReadyForSession,
   resolveCoworkStartBlock,
-  shouldShowCoworkEngineNotice,
 } from './coworkStartRequest';
 import DelegatedRunDetailView from './DelegatedRunDetailView';
 import { resolveEffectiveNewSessionDshAgentPresetId } from './dshAgentPresetViewModel';
@@ -142,7 +140,6 @@ const logCoworkViewModel = (message: string, level: 'debug' | 'warn' = 'debug'):
 };
 
 export interface CoworkViewProps {
-  onRequestAppSettings?: (options?: SettingsOpenOptions) => void;
   onShowSkills?: () => void;
   onShowKits?: () => void;
   isSidebarCollapsed?: boolean;
@@ -155,7 +152,6 @@ export interface CoworkViewProps {
 }
 
 const CoworkView: React.FC<CoworkViewProps> = ({
-  onRequestAppSettings,
   onShowSkills,
   onShowKits,
   isSidebarCollapsed,
@@ -229,7 +225,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const [openClawStatus, setOpenClawStatus] = useState<OpenClawEngineStatus | null>(
     () => coworkService.getOpenClawEngineStatusSnapshot(),
   );
-  const [isRestartingGateway, setIsRestartingGateway] = useState(false);
+  const [engineDockNudgeTick, setEngineDockNudgeTick] = useState(0);
   // Shown when a session start is blocked because no usable model config exists;
   // guides the user to plan models instead of pushing them into custom-model settings.
   const [modelAccessPrompt, setModelAccessPrompt] = useState<ModelAccessPromptKind | null>(null);
@@ -359,36 +355,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     );
   }, [installedKits, marketplaceKits, skills]);
 
-  const resolveEngineStatusText = (status: OpenClawEngineStatus): string => {
-    switch (status.phase) {
-      case OpenClawEnginePhase.NotInstalled:
-        return i18nService.t('coworkOpenClawNotInstalledNotice');
-      case OpenClawEnginePhase.Installing:
-        return i18nService.t('coworkOpenClawInstalling');
-      case OpenClawEnginePhase.Ready:
-        return i18nService.t('coworkOpenClawReadyNotice');
-      case OpenClawEnginePhase.Starting:
-        return i18nService.t('coworkOpenClawStarting');
-      case OpenClawEnginePhase.Error:
-        return i18nService.t('coworkOpenClawError');
-      case OpenClawEnginePhase.Running:
-      default:
-        return i18nService.t('coworkOpenClawRunning');
-    }
-  };
-
-  const handleRestartGateway = async () => {
-    if (isRestartingGateway) return;
-    setIsRestartingGateway(true);
-    try {
-      await coworkService.restartOpenClawGateway();
-    } catch (error) {
-      console.error('[CoworkView] Failed to restart gateway:', error);
-    } finally {
-      setIsRestartingGateway(false);
-    }
-  };
-
   useEffect(() => {
     let cancelled = false;
     quickActionService.initialize();
@@ -477,6 +443,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       crossesBillingSide: homeStartModel.crossesBillingSide,
     });
     if (startBlock) {
+      if (startBlock === CoworkStartBlock.EngineNotReady && openClawStatus?.phase === OpenClawEnginePhase.Error) {
+        setEngineDockNudgeTick(tick => tick + 1);
+        return false;
+      }
       if (startBlock === CoworkStartBlock.EnterpriseQuota) {
         logCoworkViewModel(`blocked new session submission for enterprise quota reason ${blockingHomeQuotaReason}`);
       } else if (startBlock === CoworkStartBlock.ModelBillingSide) {
@@ -781,7 +751,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       // Stop immediately if user cancelled while startup request was in flight.
       if (isPendingStartCancelled() && startedSession) {
-        await coworkService.stopSession(startedSession.id);
+        await coworkService.stopSession(startedSession.id, startedSession);
         if (getPendingCancellationAction() === 'delete') {
           await coworkService.deleteSession(startedSession.id);
         }
@@ -827,6 +797,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     // Prevent duplicate submissions
     if (continuingSessions.current.has(currentSession.id)) return false;
     if (openClawStatus && !isOpenClawReadyForSession(openClawStatus)) {
+      if (openClawStatus.phase === OpenClawEnginePhase.Error) {
+        setEngineDockNudgeTick(tick => tick + 1);
+        return false;
+      }
       window.dispatchEvent(new CustomEvent('app:showToast', { detail: i18nService.t('coworkErrorEngineNotReady') }));
       return false;
     }
@@ -907,7 +881,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       pendingStartRef.current.cancelled = true;
       pendingStartRef.current.cancellationAction = 'stop';
     }
-    await coworkService.stopSession(currentSession.id);
+    await coworkService.stopSession(currentSession.id, currentSession);
   }, [currentSession]);
 
   const handleHomeCategorySelect = (entryId: HomeShowcasePrimaryEntryId | null) => {
@@ -1048,8 +1022,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     return <div className="flex-1 h-full flex flex-col bg-background" />;
   }
 
-  const shouldShowEngineNotice = shouldShowCoworkEngineNotice(openClawStatus);
-  const isEngineReady = openClawStatus === null || isOpenClawReadyForSession(openClawStatus);
+  const isEngineReady = openClawStatus === null
+    || isOpenClawReadyForSession(openClawStatus)
+    || openClawStatus.phase === OpenClawEnginePhase.Error;
 
   const homeHeader = (
     <div
@@ -1155,52 +1130,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     </div>
   );
 
-  // Cold start ('starting'), idle auto-start ('ready'), and active ('running')
-  // stay completely silent here (in-flight prompt waits surface inside the turn's
-  // ActivityIndicator), while blocking startup failures render globally via
-  // EngineFailureOverlay in App.tsx.
-  const engineStatusBanner = shouldShowEngineNotice && openClawStatus ? (
-    <div className="pointer-events-none absolute inset-x-0 top-14 z-30 flex justify-center px-4">
-      <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-amber-200 bg-surface p-4 shadow-lg animate-fade-in-down dark:border-amber-900/60">
-        <div className="flex items-start gap-3">
-          <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-amber-50 text-amber-600 dark:bg-amber-950/40 dark:text-amber-400">
-            <ExclamationTriangleIcon className="h-5 w-5" />
-          </span>
-          <div className="min-w-0 flex-1">
-            <div className="text-sm font-medium text-foreground">
-              {resolveEngineStatusText(openClawStatus)}
-              {typeof openClawStatus.progressPercent === 'number' && (
-                <span className="ml-1 font-normal text-secondary">
-                  ({Math.round(openClawStatus.progressPercent)}%)
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-        <div className="mt-3 flex items-center justify-between gap-3">
-          <button
-            type="button"
-            onClick={() => onRequestAppSettings?.({ initialTab: 'general' })}
-            className="text-xs text-secondary underline-offset-2 transition-colors hover:text-foreground hover:underline"
-          >
-            {i18nService.t('coworkOpenClawGoToSettingsInstall')}
-          </button>
-          <button
-            type="button"
-            onClick={handleRestartGateway}
-            disabled={isRestartingGateway}
-            className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-60 active:scale-[0.98]"
-          >
-            {isRestartingGateway && (
-              <ArrowPathIcon className="h-3.5 w-3.5 animate-spin" />
-            )}
-            {i18nService.t('coworkOpenClawRestartGateway')}
-          </button>
-        </div>
-      </div>
-    </div>
-  ) : null;
-
   const isAgentHome = !isDefaultAgentId(currentAgentId) && Boolean(currentAgent) && !selectedActionId;
 
   return (
@@ -1215,7 +1144,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
 
       {currentSession ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
-          {engineStatusBanner}
           <CoworkSessionDetail
             onManageSkills={() => onShowSkills?.()}
             onManageKits={() => onShowKits?.()}
@@ -1228,11 +1156,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
             minimizedPermission={minimizedPermission}
             onRestorePermission={onRestorePermission}
             onRespondToPermission={onRespondToPermission}
+            engineStatus={openClawStatus}
+            engineDockNudgeTick={engineDockNudgeTick}
           />
         </div>
       ) : activeDelegatedRun ? (
         <div className="relative z-10 flex-1 flex flex-col h-full">
-          {engineStatusBanner}
           <DelegatedRunDetailView
             run={activeDelegatedRun}
             isSidebarCollapsed={isSidebarCollapsed}
@@ -1246,9 +1175,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       ) : (
         <ArtifactFileShareProvider sessionId={homePanel.sessionId}>
           <div className="relative z-10 flex flex-1 flex-col h-full overflow-hidden">
-            {/* Engine status banner for non-blocking states */}
-            {engineStatusBanner}
-
             {/* Header */}
             {homeHeader}
 
@@ -1378,6 +1304,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                     </button>
                   )}
                   <div className={COWORK_DETAIL_CONTENT_CLASS}>
+                    <ComposerEngineDock
+                      compact={homePanel.isArtifactPanelExpanded}
+                      engineStatus={openClawStatus}
+                      nudgeTick={engineDockNudgeTick}
+                    />
                     <CoworkPromptInput
                       ref={promptInputRef}
                       onSubmit={handleStartSession}

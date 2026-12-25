@@ -450,7 +450,7 @@ struct AppRootView: View {
             openCreditsDetail(entry: "turn_usage", focusRecords: true)
         })
         .environment(\.openPurchasePage, openPurchasePageFromOffer)
-        .environment(\.mobilePromotion, MobilePromotionContext(top: promotions.top, canPreviewTrial: canPreviewTrial,
+        .environment(\.mobilePromotion, MobilePromotionContext(canPreviewTrial: canPreviewTrial,
                                                                open: openMobilePromotion,
                                                                close: promotions.dismiss))
         .task(id: promotionIdentity) {
@@ -856,7 +856,7 @@ struct AppRootView: View {
               !loginClient.isSessionExpired, !loginClient.isLoginInProgress, !loginClient.isAccountClosurePresented,
               appUpdate.version == nil || appUpdate.dismissed, cloud.sharingRequest == nil,
               protocolBlockAlert == nil, !isShowingManualDisconnectAlert,
-              navigation.destination == .home || navigation.showsConversation else { return nil }
+              navigation.destination == .home else { return nil }
         return promotions.sheet
     }
 
@@ -907,6 +907,7 @@ struct AppRootView: View {
                          openCredits: openCreditsFromHome,
                          openLogin: { loginClient.login { _ in } },
                          drawerBadgeState: homeDrawerBadgeState, scheduleAgent: $scheduleAgent)
+                    .environment(\.mobilePromotion.top, navigation.destination == .home ? promotions.top : nil)
                     .environment(\.scheduleCreation, { text in openSchedules(seed: text) })
                     .homeDailyCheckInFeedback(
                         isActive: navigation.destination == .home && !drawerContentActive && !isPresentingOverlay && !isShowingProfile,
@@ -2300,7 +2301,12 @@ private struct AppUpdateState {
     let revision = AppConfiguration.requestRevision
     var checked = false
     var version: String?
+    #if DEBUG
+    // Keep the Settings update entry without blocking the home screen or campaigns.
+    var dismissed = true
+    #else
     var dismissed = false
+    #endif
     var readyToPresent = false
 }
 

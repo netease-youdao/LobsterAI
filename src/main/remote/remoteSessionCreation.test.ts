@@ -1207,6 +1207,8 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
       client: () => null, evidence: new DshRemoteTurnEvidence(() => open!.store, () => null), settle: vi.fn() });
     expect(await before.request(id, 'original')).toBe(false);
     expect(open.remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+    const stopId = open.remote.get<{ stopId: string }>(`desktopStop:${id}`)?.stopId;
+    expect(stopId).toEqual(expect.stringMatching(/\S/));
     const source = open.store.getSession(id)!;
     expect(historyRecoveryToken(open.store, source, owner, 'epoch', true)).toBeUndefined();
     expect(historyRecoveryToken(open.store, source, owner, 'epoch', false)).toEqual(expect.any(String));
@@ -1228,7 +1230,8 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
     expect(callOps).not.toHaveBeenCalled();
     route = 'old'; after.recover();
     await vi.waitFor(() => expect(settle).toHaveBeenCalledExactlyOnceWith(id, 'original', 'succeeded'));
-    expect(callOps).toHaveBeenCalledExactlyOnceWith('cancelDesktopTurn', { sessionId: 'native', requestId: 'original' }, expect.anything(), expect.any(Function));
+    expect(callOps).toHaveBeenCalledExactlyOnceWith(DshOpsAction.CancelDesktopTurn,
+      { sessionId: 'native', requestId: 'original', stopId }, expect.anything(), expect.any(Function));
     expect(open.remote.get(`desktopStop:${id}`)).toBeNull();
   } finally {
     open?.bridge.stop();

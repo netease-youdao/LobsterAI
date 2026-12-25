@@ -496,6 +496,18 @@ test('startup closes an interrupted manual run of a disabled task without replay
   }
 });
 
+test('idle scheduler ticks skip ownership and payload reads for disabled and future tasks', async () => {
+  const db = createMemoryDb();
+  const scheduler = new LobsterScheduler({ db, now: () => 100_000 });
+  scheduler.createTask(recurringJob);
+  scheduler.createTask({ ...recurringJob, enabled: true });
+  const canAccess = vi.spyOn(scheduler as unknown as { canAccess(id: string): boolean }, 'canAccess');
+  const list = vi.spyOn(scheduler, 'listTasks');
+  expect(await scheduler.tick()).toEqual([]);
+  expect(list).not.toHaveBeenCalled();
+  expect(canAccess).not.toHaveBeenCalled();
+});
+
 test('overlapping ticks do not replay a job completed while another job was pending', async () => {
   let clock = 100_000;
   const completions = new Map<string, () => void>();

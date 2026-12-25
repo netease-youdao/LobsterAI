@@ -129,6 +129,19 @@ describe('CoworkTurnUsageService', () => {
     return () => consoleSpies.forEach(spy => spy.mockRestore());
   });
 
+  test('reads the message once before the request and checks the latest row before saving', async () => {
+    const harness = createHarness();
+    const pending = deferred<Response>();
+    harness.fetchWithAuth.mockReturnValueOnce(pending.promise);
+    const refresh = harness.service.refresh(SESSION_ID, MESSAGE_ID);
+    expect(harness.getStore).toHaveBeenCalledTimes(1);
+    harness.message = { ...harness.message, metadata: { ...harness.message.metadata, skillIds: ['new'] } };
+    pending.resolve(jsonResponse({ code: 0, data: summary(3) }));
+    await refresh;
+    expect(harness.getStore).toHaveBeenCalledTimes(2);
+    expect(harness.message.metadata).toMatchObject({ skillIds: ['new'], turnUsage: { requestCount: 3 } });
+  });
+
   test('a completion joining a manual refresh saves the rate without a second ledger call', async () => {
     const harness = createHarness();
     harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(3) }));

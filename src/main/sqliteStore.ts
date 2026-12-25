@@ -129,6 +129,7 @@ const openSqliteDatabase = (userDataPath: string, dbPath: string): Database.Data
 
 export class SqliteStore {
   private db: Database.Database;
+  private readValue?: Database.Statement;
   private dbPath: string;
   private emitter = new EventEmitter();
   private criticalEmitter = new EventEmitter();
@@ -1040,7 +1041,8 @@ export class SqliteStore {
   }
 
   get<T = unknown>(key: string): T | undefined {
-    const row = this.db.prepare('SELECT value FROM kv WHERE key = ?').get(key) as
+    this.readValue ??= this.db.prepare('SELECT value FROM kv WHERE key = ?');
+    const row = this.readValue.get(key) as
       | { value: string }
       | undefined;
     if (!row) return undefined;

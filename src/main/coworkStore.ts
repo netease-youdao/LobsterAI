@@ -972,6 +972,7 @@ export interface CreateCoworkSessionOptions {
 
 export class CoworkStore {
   private db: Database.Database;
+  private sessionExistsStmt?: Database.Statement;
   private readonly dshDeletions: LocalDshSessionDeletions;
   readonly remote: RemoteStore;
   readonly agentOwnership: AgentOwnerStore;
@@ -1327,7 +1328,8 @@ export class CoworkStore {
 
   /** Existence check for polling loops; getSession also loads a page of messages. */
   sessionExists(id: string): boolean {
-    return this.getOne<{ found: number }>('SELECT 1 AS found FROM cowork_sessions WHERE id = ?', [id]) !== undefined;
+    this.sessionExistsStmt ??= this.db.prepare('SELECT 1 AS found FROM cowork_sessions WHERE id = ?');
+    return this.sessionExistsStmt.get(id) !== undefined;
   }
 
   getSession(id: string, messageLimit = COWORK_MESSAGE_PAGE_SIZE): CoworkSession | null {

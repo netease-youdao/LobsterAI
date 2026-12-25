@@ -29,7 +29,6 @@ import os.log
     @State private var copiedSupportReference: String?
     @State private var selectedPlanID = ""
     @State private var hasAcceptedAgreement = false
-    @State private var previewRefundSelection: Bool?
     @State private var showingTrialUnavailable = false
     @State private var showingTrialConsent = false
     @State private var showTrialConsentHint = false
@@ -92,14 +91,13 @@ import os.log
         }
         .onChange(of: model.refundSession) { _ in
             hasAcceptedAgreement = false
-            previewRefundSelection = nil
             showingTrialConsent = false
             showingTrialUnavailable = false
         }
     }
 
     #if DEBUG && LOBSTER_REQUIRE_ACCOUNT_LOGIN
-    // Preview selections stay on this page. A refreshed offer requires a new checkout visit.
+    // A refreshed offer requires a new checkout visit.
     private var trialPreview: some View {
         GeometryReader { geometry in
             let compact = geometry.size.height < 740 || geometry.size.width < 370
@@ -127,7 +125,7 @@ import os.log
                         .buttonStyle(SubscriptionCheckoutButtonStyle())
                         .accessibilityIdentifier("trial.preview.check")
                         agreementRow(trialPage: true).padding(.top, 2)
-                        AppleRefundReviewView(model: model, trialPage: true, previewSelection: $previewRefundSelection)
+                        AppleRefundReviewView(model: model, trialPage: true, previewOnly: true)
                             .id(model.refundSession)
                             .padding(.leading, 12)
                     }
@@ -744,13 +742,13 @@ import os.log
         }
         if offer.employeeOffer != nil {
             return L10n.text("trial.campaign.employee_renewal", offer.displayPrice, offer.store.displayPrice,
-                             IAPDisplay.credits(offer.credits))
+                             offer.trialRenewalCredits)
         }
         return L10n.text("trial.footer.renewal", offer.store.displayPrice)
     }
 
     private func trialCampaignTerms(_ offer: IAPOffer) -> some View {
-        let credits = IAPDisplay.credits(offer.credits)
+        let credits = offer.trialRenewalCredits
         let renewal = offer.employeeRegularProduct != nil
             ? L10n.text("iap.employee.trial_recurring", offer.displayPrice, credits)
             : offer.employeeOffer != nil
@@ -794,7 +792,7 @@ import os.log
                 if offer.offersStandardTrial && model.startsTrial(offer) {
                     trialCampaignTerms(offer)
                 } else {
-                    let credits = IAPDisplay.credits(offer.credits)
+                    let credits = offer.trialRenewalCredits
                     if offer.grantUpgrade {
                         Text(L10n.text("iap.grant.trial_terms")).lobsterFont(.secondaryBody).foregroundColor(muted)
                     } else {
@@ -1022,12 +1020,15 @@ import os.log
         }
         if model.purchaseHistorySyncProductID == offer.id { return checkoutTitle }
         if showsTrialCampaign {
-            return L10n.text("trial.entry")
+            let action = L10n.text("trial.entry")
+            return canSubscribe ? checkoutActionLabel(action) : action
         }
-        let action = "\(checkoutTitle) · \(offer.displayPrice)\(billingPeriodText)"
-        return !model.updatingRefund && model.refundReview?.consentRevision == "0" ? L10n.text("iap.refund.agree_action", action) : action
+        return checkoutActionLabel("\(checkoutTitle) · \(offer.displayPrice)\(billingPeriodText)")
     }
 
+    private func checkoutActionLabel(_ action: String) -> String {
+        model.pendingRefundConsentRevision == nil ? action : L10n.text("iap.refund.agree_action", action)
+    }
     private var employeeTerms: String? {
         guard let plan = selectedOffer, plan.isEmployee, plan.purchasable, appleManagementNotice == nil,
               !checkoutChecksMembership, model.scheduledSource(for: plan.id) == nil else { return nil }
@@ -1051,7 +1052,7 @@ import os.log
         return L10n.text("iap.employee.terms", plan.displayPrice, plan.store.displayPrice)
     }
 
-    private func performCheckout() {
+    private func performCheckout(refundConsentRevision: String?) {
         guard canUseCheckoutAction else { return }
         LobsterHaptics.play(.primaryAction)
         if appleManagementNotice != nil {
@@ -1073,12 +1074,13 @@ import os.log
         if model.purchaseHistorySyncProductID == offer.id {
             model.synchronizeHistoryAndBuy(offer.id, trial: showsTrialCampaign)
         } else {
-            model.buy(offer.id, trial: showsTrialCampaign)
+            model.buy(offer.id, trial: showsTrialCampaign, refundConsentRevision: refundConsentRevision)
         }
     }
 
     private func checkoutBar(trialPage: Bool) -> some View {
         let buttonEnabled = canUseCheckoutAction || canReviewTrialConsent
+        let refundConsentRevision = model.pendingRefundConsentRevision
         return VStack(spacing: 0) {
             if let terms = employeeTerms {
                 Text(terms)
@@ -1131,7 +1133,7 @@ import os.log
                     showTrialConsentHint = false
                     showingTrialConsent = true
                 } else {
-                    performCheckout()
+                    performCheckout(refundConsentRevision: refundConsentRevision)
                 }
             } label: {
                 HStack(spacing: 8) {
@@ -1299,7 +1301,8 @@ import os.log
     }
 
     private var trialConsentDialog: some View {
-        GeometryReader { geometry in
+        let refundConsentRevision = model.pendingRefundConsentRevision
+        return GeometryReader { geometry in
             let region = LobsterDuoLayout.focusedRegion(in: geometry, enabled: duo)
             ZStack {
                 Color.black.opacity(0.6).ignoresSafeArea()
@@ -1328,7 +1331,7 @@ import os.log
                             }
                         agreementRow(trialPage: true, inDialog: true)
                         AppleRefundReviewView(model: model, trialPage: true,
-                                              previewSelection: previewOnly ? $previewRefundSelection : nil)
+                                              previewOnly: previewOnly)
                             .id(model.refundSession)
                         if showTrialConsentHint, let hint = missingTrialConsent {
                             Text(hint).lobsterFont(.caption).foregroundColor(ink)
@@ -1347,9 +1350,9 @@ import os.log
                             }
                             guard showingTrialConsent, canReviewTrialConsent, canSubscribe else { return }
                             showingTrialConsent = false
-                            performCheckout()
+                            performCheckout(refundConsentRevision: refundConsentRevision)
                         } label: {
-                            Text(L10n.text("trial.campaign.continue"))
+                            Text(checkoutActionLabel(L10n.text("trial.campaign.continue")))
                                 .lobsterFont(.buttonLabel)
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity, minHeight: 48)

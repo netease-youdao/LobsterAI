@@ -25,6 +25,7 @@ import { interruptedTurnClosers } from '@deepseek-ai/dsh-session';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import { attachSessionToWorkspace, createAgentWorkspaceSync } from './agent-workspace-sync.mjs';
+import { desktopCommands } from './desktop-commands.mjs';
 import { createMcpSseBridge } from './mcp-sse-bridge.mjs';
 import { reconcileMcpServers } from './mcp-sync-helpers.mjs';
 import { normalizeMcpToolFilter } from './mcp-tool-filter-helpers.mjs';
@@ -126,6 +127,7 @@ export function apply(ctx) {
   /** Serialize concurrent `syncMcpServers` RPC calls so map/disposal ops never race. */
   let mcpSyncTail = Promise.resolve();
   const modelWrites = new Set();
+  const stopping = new Map();
 
   const REMOVED_UNMOUNT_WAIT_MS = 5_000;
 
@@ -693,11 +695,26 @@ export function apply(ctx) {
             }
             return jsonResponse({ ok: true, result: { requested, status } });
           }
+          case 'desktopCommands': {
+            if (!payload?.command && !ctx.get('agents')?.get(payload?.sessionId)) return jsonResponse({ ok: true, result: [] });
+            const bound = state.sessionContexts.get(payload?.sessionId);
+            if (!bound?.coworkSessionId || bound.coworkSessionId !== payload.coworkSessionId) throw new Error('Desktop binding changed');
+            return jsonResponse({ ok: true, result: desktopCommands(ctx, payload) });
+          }
           case 'inspectDesktopTurn':
           case 'cancelDesktopTurn': {
             const cancel = action === 'cancelDesktopTurn';
             if (!payload?.confirmReturnedInput && !payload?.confirmChildren) {
-              return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, cancel, true) });
+              if (!payload?.stopId) return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, cancel, true) });
+              // An inspection cannot acknowledge a later request to actually cancel.
+              const key = JSON.stringify([action, payload.sessionId, payload.requestId, payload.stopId, payload.localSteerIds, payload.recoverCompletedCua]);
+              let work = stopping.get(key);
+              if (!work) {
+                work = remoteTurnOperation(ctx, payload, cancel, true).finally(() => stopping.delete(key));
+                stopping.set(key, work);
+              }
+              const result = await work;
+              return jsonResponse({ ok: true, result: { ...result, stopId: payload.stopId } });
             }
             const id = payload.sessionId;
             if (modelWrites.has(id)) return jsonResponse({ ok: true, result: { status: 'unknown' } });

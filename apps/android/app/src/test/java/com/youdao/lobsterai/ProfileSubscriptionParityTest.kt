@@ -77,4 +77,13 @@ class ProfileSubscriptionParityTest {
         assertNull(future.displayName(AppLanguage.ENGLISH))
         assertEquals("Professional", ProfileSubscription("active", "专业", " ").displayName(AppLanguage.ENGLISH))
     }
+
+    @Test fun employeeDiscountLabelMatchesIosCopy() {
+        val employee = ProfileSubscription("active", "标准", "Standard", "1", BigDecimal("0.70"))
+        assertEquals("员工7折", employee.employeeDiscountLabel(AppLanguage.SIMPLIFIED_CHINESE))
+        assertEquals("Staff save 30%", employee.employeeDiscountLabel(AppLanguage.ENGLISH))
+        assertNull(ProfileSubscription("active", "标准", "Standard", "1", null).employeeDiscountLabel(AppLanguage.SIMPLIFIED_CHINESE))
+        assertNull(ProfileSubscription("active", "标准", "Standard", "1", BigDecimal.ONE).employeeDiscountLabel(AppLanguage.SIMPLIFIED_CHINESE))
+        assertNull(ProfileSubscription("active", "标准", "Standard", "1", BigDecimal.ZERO).employeeDiscountLabel(AppLanguage.ENGLISH))
+    }
 }

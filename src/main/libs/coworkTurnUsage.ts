@@ -257,8 +257,9 @@ export class CoworkTurnUsageService {
     const hasAccess = this.deps.captureSessionAccess?.(sessionId) ?? (() => true);
     const isCurrent = () => hasAccess() && this.deps.getSessionKey?.() === owner;
     if (!isCurrent()) return Promise.resolve(null);
-    const trace = getCoworkLlmTrace(this.deps.getStore().getMessage(sessionId, messageId)?.metadata);
-    if (!trace) return Promise.resolve(null);
+    const message = this.deps.getStore().getMessage(sessionId, messageId);
+    const trace = getCoworkLlmTrace(message?.metadata);
+    if (!message || !trace) return Promise.resolve(null);
     const key = JSON.stringify([owner, sessionId, trace.traceId]);
     const existing = this.inFlight.get(key);
     if (existing?.isCurrent()) {
@@ -273,19 +274,20 @@ export class CoworkTurnUsageService {
     }
     const state = { promise: Promise.resolve<CoworkTurnUsage | null>(null), rerun: false, mode, isCurrent };
     state.promise = (async () => {
-      let result: CoworkTurnUsage | null;
-      do {
+      // The initial lookup and the start of settlement are synchronous. After
+      // awaiting a request, resolve replacements and check account access again.
+      let result = await this.runSettle(sessionId, message, state.mode, isCurrent);
+      while (state.rerun && isCurrent()) {
         state.rerun = false;
-        if (!isCurrent()) return null;
         // Explicit manual refresh may target a fork copy. Only recovery of a
         // replaced message needs the stricter origin lookup used by callbacks.
         const store = this.deps.getStore();
         const original = store.getMessage(sessionId, messageId);
         const target = getCoworkLlmTrace(original?.metadata)?.traceId === trace.traceId ? original
           : store.findUserMessageByTrace(trace.traceId, sessionId)?.message;
-        if (!target || !isCurrent()) return null;
-        result = await this.runSettle(sessionId, target.id, state.mode, isCurrent);
-      } while (state.rerun && isCurrent());
+        if (!target) return null;
+        result = await this.runSettle(sessionId, target, state.mode, isCurrent);
+      }
       return result;
     })().finally(() => {
       // An account change may already have replaced this request.
@@ -296,12 +298,12 @@ export class CoworkTurnUsageService {
   }
 
   private async runSettle(
-    sessionId: string, messageId: string, mode: SettleMode, isCurrent: () => boolean,
+    sessionId: string, message: CoworkMessage, mode: SettleMode, isCurrent: () => boolean,
   ): Promise<CoworkTurnUsage | null> {
     if (!isCurrent()) return null;
-    const message = this.deps.getStore().getMessage(sessionId, messageId);
-    const trace = getCoworkLlmTrace(message?.metadata);
-    if (!message || message.type !== 'user' || !trace) return null;
+    const messageId = message.id;
+    const trace = getCoworkLlmTrace(message.metadata);
+    if (message.type !== 'user' || !trace) return null;
 
     let previous = getCoworkTurnUsage(message.metadata);
     const stats = this.getTurnTraceStats(trace);
@@ -370,7 +372,7 @@ export class CoworkTurnUsageService {
         this.deps.emitTurnUsage({ sessionId, messageId: resultMessageId, turnUsage: usage });
       }
       await this.sleep(delay);
-      if (!isCurrent()) return null;
+      // fetchUsage checks access on entry, including after the retry delay.
       const refreshedFetch = await this.fetchUsage(trace, fetchObservation, mediaTaskIds, isCurrent);
       if (!isCurrent()) return null;
       latestFetch = refreshedFetch;
@@ -441,8 +443,7 @@ export class CoworkTurnUsageService {
     }
     const summaries: unknown[] = [];
     for (const [index, traceId] of getCoworkLlmTraceIds(trace).entries()) {
-      if (!isCurrent()) return { kind: UsageFetchOutcome.Error };
-      // Media costs are keyed by task, not trace; add them once.
+      // fetchTraceSummary rechecks access for each trace. Count media costs once.
       const summary = await this.fetchTraceSummary(traceId, trace.startedAt, index === 0 ? mediaTaskIds : [], isCurrent);
       if (!summary) return { kind: UsageFetchOutcome.Error };
       summaries.push(summary.data);

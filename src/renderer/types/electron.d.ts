@@ -146,12 +146,6 @@ import type {
 } from '../../shared/cowork/sideChat';
 import type { CoworkSteerRequest, CoworkSteerResponse, RecoveredSteer } from '../../shared/cowork/steer';
 import type {
-  DarklineExecuteRequest,
-  DarklineExecuteResponse,
-  DarklineWebViewerRequest,
-  DarklineWebViewerResponse,
-} from '../../shared/darkline/constants';
-import type {
   DataMigrationBackupResult,
   DataMigrationLastRestoreResponse,
   DataMigrationPickArchiveResult,
@@ -526,6 +520,7 @@ type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 interface OpenClawEngineStatus {
   profileRecovery?: import('../../shared/dshEngine/pluginRecovery').DshProfileRecoveryState;
+  channelsUnavailable?: boolean;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;
@@ -1318,7 +1313,10 @@ interface IElectronAPI {
       error?: string;
     }>;
     refreshTurnUsage?: (options: { sessionId: string; messageId: string }) => Promise<CoworkTurnUsage | null>;
-    stopSession: (sessionId: string) => Promise<{ success: boolean; pending?: boolean; error?: string }>;
+    stopSession: (sessionId: string, target?: import('../../shared/cowork/desktopStop').DesktopStopTarget) =>
+      Promise<{ success: boolean; pending?: boolean; stale?: boolean; error?: string }>;
+    desktopStopControl: (input: import('../../shared/cowork/desktopStop').DesktopStopControl) =>
+      Promise<import('../../shared/cowork/desktopStop').DesktopStopSnapshot>;
     deleteSession: (sessionId: string) => Promise<{ success: boolean; error?: string }>;
     deleteSessions: (sessionIds: string[]) => Promise<{ success: boolean; error?: string }>;
     setSessionPinned: (options: {
@@ -2030,10 +2028,6 @@ interface IElectronAPI {
     probeGitWorkspace: (request?: ProbeGitWorkspaceRequest) => Promise<ProbeGitWorkspaceResponse>;
     renameFile: (request: RenameArtifactFileRequest) => Promise<RenameArtifactFileResponse>;
     listWorkspaceDirectory: (request?: ListWorkspaceDirectoryRequest) => Promise<ListWorkspaceDirectoryResponse>;
-  };
-  darkline: {
-    execute: (request: DarklineExecuteRequest) => Promise<DarklineExecuteResponse>;
-    openWebViewer: (request?: DarklineWebViewerRequest) => Promise<DarklineWebViewerResponse>;
   };
   autoLaunch: {
     get: () => Promise<{ enabled: boolean }>;

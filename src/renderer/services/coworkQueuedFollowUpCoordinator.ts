@@ -28,6 +28,7 @@ import {
   CoworkPromptPayloadFailureCode,
   prepareCoworkPromptPayload,
 } from './coworkPromptPayload';
+import { displayedStopTarget } from './desktopStop';
 import { i18nService } from './i18n';
 import { activeTurnMessage, getNextTurnReason, hasUnsettledMedia, selectQueuedFollowUp } from './queuedFollowUpSelection';
 
@@ -144,14 +145,14 @@ export class CoworkQueuedFollowUpCoordinator {
     else this.cancelPendingClick(sessionId);
   }
 
-  handleStopRequested(sessionId: string): number | undefined {
-    return this.beginStop(sessionId);
+  handleStopRequested(sessionId: string, runId?: string): number | undefined {
+    return this.beginStop(sessionId, runId);
   }
 
-  private beginStop(sessionId: string, continuation?: QueuedFollowUpOperation): number | undefined {
+  private beginStop(sessionId: string, runId?: string, continuation?: QueuedFollowUpOperation): number | undefined {
     if (this.dependencies.getState().cowork.stopRequests[sessionId]?.phase === CoworkStopPhase.Requesting) return;
     const id = ++this.stopSequence;
-    this.dependencies.dispatch(beginStopRequest({ sessionId, id }));
+    this.dependencies.dispatch(beginStopRequest({ sessionId, id, runId }));
     // Also protect messages queued after the click but before the engine replies.
     this.pausedAfterStop.add(sessionId);
     if (!continuation) this.cancelPendingClick(sessionId);
@@ -201,7 +202,7 @@ export class CoworkQueuedFollowUpCoordinator {
     }
 
     // The stream transition can arrive before or after the IPC acknowledgement.
-    const id = this.beginStop(sessionId, operation);
+    const id = this.beginStop(sessionId, displayedStopTarget(currentSession).runId, operation);
     if (id === undefined) return false;
     const observed = new Promise<boolean>(resolve => { operation.waitingForStop = () => resolve(true); });
     const cancelled = new Promise<boolean>(resolve => { operation.cancelStopWait = () => resolve(false); });

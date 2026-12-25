@@ -88,6 +88,50 @@ test('an older request cannot cancel its successor even while the next turn is o
   expect(cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true });
 });
 
+test('live stop receipts are bound to the original request and turn, including after a lost response', async () => {
+  const events = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1)];
+  const cancel = vi.fn();
+  const agent = { session: { snapshotEvents: () => events, inheritedEventCount: 0 }, cancel };
+  const context = { get: (key: string) => key === 'agents' ? { get: () => agent } : undefined };
+  const target = { sessionId: 's', requestId: 'a', stopId: 'op' };
+  const inspect = (stop: boolean) => remoteTurnOperation(context, target, stop, true);
+  expect(await inspect(true)).toMatchObject({ stopId: 'op', cancelRequested: true, hasActiveRun: true });
+  expect(await inspect(false)).toMatchObject({ stopId: 'op', cancelRequested: true });
+  await inspect(true);
+  expect(cancel).toHaveBeenCalledOnce();
+  events.push(end(3, 1), inbox(4, [input('b')]), start(5, 2), inbox(6, [], 1));
+  expect(await inspect(true)).toMatchObject({ status: 'succeeded', hasActiveRun: true });
+  expect(cancel).toHaveBeenCalledOnce();
+});
+
+test.each(['bash', 'pwsh'])('%s foreground, promoted, detached and unrelated commands retain distinct ownership', async shell => {
+  const { foregroundCommands, desktopCommands } = await import(
+    pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/desktop-commands.mjs')).href
+  );
+  const jobs = ['fg', 'bg', 'other'].map((id, startedAt) => ({
+    id, startedAt, owner: id === 'other' ? 'another' : 's', kind: shell, status: 'running', label: id,
+  }));
+  const events = [start(0, 2), ...jobs.flatMap((job, i) => [
+    row(i * 2 + 1, 'tool/call', { name: shell, callId: job.id, arguments: JSON.stringify({
+      command: job.label, run_in_background: job.id === 'bg',
+    }) }),
+    row(i * 2 + 2, 'job/registered', { ...job, jobId: job.id, toolCall: { callId: job.id, rootCallId: job.id } }),
+  ])];
+  const agent = { session: { snapshotEvents: () => events, inheritedEventCount: 0 } };
+  const kill = vi.fn();
+  const context = { get: (key: string) => key === 'agents' ? { get: () => agent } : { list: () => jobs, kill } };
+  expect(foregroundCommands(context, 's', agent, 1, true)).toBe(0);
+  expect(foregroundCommands(context, 's', agent, 2, true)).toBe(1);
+  expect(kill.mock.calls.map(args => args[0])).toEqual(['fg']);
+  expect(desktopCommands(context, { sessionId: 's' })).toMatchObject([{ id: 'bg', startedAt: 1 }]);
+  expect(() => desktopCommands(context, { sessionId: 's', command: { id: 'bg', startedAt: 2 } })).toThrow();
+  desktopCommands(context, { sessionId: 's', command: { id: 'bg', startedAt: 1 } });
+  expect(kill.mock.calls.map(args => args[0])).toEqual(['fg', 'bg']);
+  jobs[0].kind = shell === 'pwsh' ? 'bash' : 'pwsh';
+  expect(foregroundCommands(context, 's', agent, 2, true)).toBe(0);
+  expect(kill).toHaveBeenCalledTimes(2);
+});
+
 test('a replayed inherited identity and a batch of different users inputs cannot authorize cancellation', () => {
   const replay = [inbox(0, [input('a')]), row(1, 'agent/inbox/spliced',
     { target: 'next-turn', start: 0, removedCount: 1, inserted: [], outcome: 'canceled' }),

@@ -544,6 +544,21 @@ export function ensureElectronNodeShim(electronPath: string, npmBinDir?: string)
     coworkLog('INFO', 'resolveNodeShim', `Shim directory: ${shimDir}, electronPath: ${electronPath}, npmBinDir: ${npmBinDir || '(none)'}`);
 
     // --- node shim ---
+    // The Helper has Node's argv layout, but also advertises versions.electron.
+    // yargs would otherwise keep argv[1] as a command: concurrently then
+    // recursively launches its own CLI. Scope this to shimmed Node processes.
+    writeFileSync(join(shimDir, 'node-argv.cjs'), [
+      "if (process.versions.electron && process.env.ELECTRON_RUN_AS_NODE === '1') {",
+      '  process.defaultApp = true;',
+      // electron/cli.js spawns the GUI executable with its own environment.
+      // Preserve Node mode for every other CLI, including forked Node workers.
+      "  const entry = process.argv[1]?.replaceAll('\\\\', '/');",
+      "  if (entry?.endsWith('/electron/cli.js') || entry?.endsWith('/.bin/electron')) {",
+      '    delete process.env.ELECTRON_RUN_AS_NODE;',
+      '  }',
+      '}',
+      '',
+    ].join('\n'), 'utf8');
     // Shell script (macOS/Linux/Windows git-bash)
     const nodeSh = join(shimDir, 'node');
     const nodeShContent = [
@@ -552,7 +567,7 @@ export function ensureElectronNodeShim(electronPath: string, npmBinDir?: string)
       '  echo "LOBSTERAI_ELECTRON_PATH is not set" >&2',
       '  exit 127',
       'fi',
-      'exec env ELECTRON_RUN_AS_NODE=1 "${LOBSTERAI_ELECTRON_PATH}" "$@"',
+      'exec env ELECTRON_RUN_AS_NODE=1 "${LOBSTERAI_ELECTRON_PATH}" --require "${BASH_SOURCE[0]%/*}/node-argv.cjs" "$@"',
       '',
     ].join('\n');
 
@@ -573,8 +588,9 @@ export function ensureElectronNodeShim(electronPath: string, npmBinDir?: string)
         '  echo LOBSTERAI_ELECTRON_PATH is not set 1>&2',
         '  exit /b 127',
         ')',
+        'setlocal',
         'set ELECTRON_RUN_AS_NODE=1',
-        '"%LOBSTERAI_ELECTRON_PATH%" %*',
+        '"%LOBSTERAI_ELECTRON_PATH%" --require "%~dp0node-argv.cjs" %*',
         '',
       ].join('\r\n');
       writeFileSync(nodeCmd, nodeCmdContent, 'utf8');

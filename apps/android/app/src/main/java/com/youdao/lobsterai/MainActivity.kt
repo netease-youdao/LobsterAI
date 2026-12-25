@@ -1622,6 +1622,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         CompositionLocalProvider(
             LocalSessionListDeletionActions provides deletionActions,
+            LocalHomeBannerAllowed provides (screen == Screen.HOME),
             LocalOpenTurnUsage provides {
                 if (user?.enterpriseId != null) {
                     profileReturnScreen = screen
@@ -1794,7 +1795,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 Screen.DEVICES -> RemoteDevicesScreen(openDrawer)
                                 Screen.SESSIONS -> if (historyCloud && workspace != null) CloudHistory() else RemoteSessionsScreen()
                                 Screen.CLOUD_DETAIL -> androidx.compose.runtime.key(workspace, workspace?.taskId) {
-                                    CloudDetail(openDrawer, drawerState.isOpen, promotions)
+                                    CloudDetail(openDrawer, drawerState.isOpen)
                                 }
                                 Screen.TASK_SEARCH -> {
                                     val owner = user?.userId
@@ -1813,7 +1814,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         })
                                 }
-                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen, promotions)
+                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen)
                             }
                             }
                             if (screen == Screen.PROFILE_PURCHASE) {
@@ -2319,6 +2320,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         val (desktopAgent, agentGroups) = homeActiveAgent(device)
         val requestAgentPicker = remember(user?.ownerId, device?.id) { mutableStateOf(false) }
         val customAgent = desktopAgent.takeIf { !inCloud && !it.isMain }
+        val showsRecommendations = !keyboardVisible && !scheduleTagged && customAgent == null
         NavigationGlassScaffold(
             constrainReadingWidth = true,
             containerColor = if (isLobsterInDarkTheme()) LobsterColors.DarkCanvas else LobsterColors.Canvas,
@@ -2350,7 +2352,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         DrawerMenuIcon(t("打开菜单"), badge = badge)
                     }
                 }
-                    if (!keyboardVisible) MobileTopBanner(promotions) { openPromotion(promotions, it) }
+                    if (showsRecommendations) MobileTopBanner(promotions) { openPromotion(promotions, it) }
                     if (!awaitingCloudInitialTarget && availability?.placeholder != null) {
                         val cloud = workspace?.canSelectCloud == true
                         val other = remoteSnapshot?.items.orEmpty().any { it.id != device?.id && it.availableForHomeTask }
@@ -2371,7 +2373,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             bottomBar = { Composer(requestAgentPicker, onEditingChanged = { editing = it }) },
         ) { padding ->
             HomeWorkspaceLayout(modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
-                navigationInset = padding.calculateTopPadding(), showsRecommendations = !keyboardVisible && !scheduleTagged,
+                navigationInset = padding.calculateTopPadding(), showsRecommendations = showsRecommendations,
                 headline = t("我能为你做什么？"), isActive = isActive,
                 customAgent = customAgent,
                 restrictionMessage = agentGroups.firstOrNull { it.id == desktopAgent.id }?.restriction?.message,
@@ -4695,7 +4697,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
+    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean) {
         val ws = workspace ?: return
         val id = ws.taskId ?: return
         val scope = rememberCoroutineScope()
@@ -5012,7 +5014,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                         if (menu) ConversationMenu(ws.deletionVersion != null && !cloudSubmitting, { menu = false },
                             onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
                 }
-                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
             Column {
@@ -7491,7 +7492,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
+    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean) {
         val session = selectedSession ?: return
         conversationShareRequest?.takeIf { it.session.id == session.id }?.let { request ->
             ConversationShareScreen(request,
@@ -8059,7 +8060,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                                                     }
                             }, onDelete = { showRemoteDeleteConfirmation = true })
                 }
-                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
             val hasDecision = pendingQuestion != null || activeApproval != null

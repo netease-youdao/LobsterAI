@@ -52,7 +52,7 @@ const unwrap = <T>(result: OfficeResult<T>): T => {
   if (!result.success) throw new Error(result.code);
   return result.value;
 };
-const hash = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
+const hash = (value: Uint8Array | string) => createHash('sha256').update(value).digest('hex');
 
 describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
   const { extension } = kit.format;
@@ -64,7 +64,7 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
   const newStore = () => new OfficeFileStore(kit.format, drafts());
   const write = (bytes: Uint8Array, revision: number, baseVersion = opened.version) => ({ sessionId: opened.sessionId, bytes, baseVersion, revision });
   beforeEach(async () => {
-    directory = await fs.mkdtemp(path.join(os.tmpdir(), 'lobster-office-test-'));
+    directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'lobster-office-test-')));
     filePath = path.join(directory, `报告${extension}`);
     await fs.writeFile(filePath, await kit.variant('原始内容'));
     store = newStore();
@@ -99,17 +99,62 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
     expect((await fs.readdir(directory)).sort()).toEqual([`alias${extension}`, `报告${extension}`].sort());
   });
 
-  test('atomic save keeps the mode and retries idempotently', async () => {
+  test('atomic save keeps the mode, retains the original once and retries idempotently', async () => {
     await fs.chmod(filePath, 0o640);
     const bytes = await kit.variant('已保存的编辑');
     unwrap(await store.checkpoint(1, write(bytes, 1)));
     const receipt = unwrap(await store.save(1, write(bytes, 1)));
     expect(receipt.version).toBe(hash(bytes));
+    expect(receipt.originalCopyPath).toBe(path.join(drafts(), 'originals', `${hash(filePath)}${extension}`));
+    expect(hash(await fs.readFile(receipt.originalCopyPath!))).toBe(opened.version);
     expect(await fs.readFile(filePath)).toEqual(Buffer.from(bytes));
-    expect((await fs.stat(filePath)).mode & 0o777).toBe(0o640);
-    expect(unwrap(await store.save(1, write(bytes, 1))).version).toBe(hash(bytes));
-    expect(await fs.readdir(drafts())).toEqual([]);
+    if (process.platform !== 'win32') expect((await fs.stat(filePath)).mode & 0o777).toBe(0o640);
+    expect(unwrap(await store.save(1, write(bytes, 1)))).toEqual(receipt);
+    expect(await fs.readdir(drafts())).toEqual(['originals']);
     expect((await fs.readdir(directory)).some(name => name.endsWith('.tmp'))).toBe(false);
+  });
+
+  test('updates the original copy when a new editing session starts from the saved file', async () => {
+    const firstEdit = await kit.variant('第一轮编辑');
+    const firstReceipt = unwrap(await store.save(1, write(firstEdit, 1)));
+    expect(hash(await fs.readFile(firstReceipt.originalCopyPath!))).toBe(opened.version);
+
+    store.release(1, opened.sessionId);
+    const nextStore = newStore();
+    const nextOpened = unwrap(await nextStore.open(2, filePath));
+    const secondEdit = await kit.variant('第二轮编辑');
+    const secondReceipt = unwrap(await nextStore.save(2, {
+      sessionId: nextOpened.sessionId, bytes: secondEdit, baseVersion: nextOpened.version, revision: 1,
+    }));
+    expect(hash(await fs.readFile(secondReceipt.originalCopyPath!))).toBe(hash(firstEdit));
+  });
+
+  test('blocks source replacement when the original backup cannot be committed', async () => {
+    const original = await fs.readFile(filePath);
+    const edited = await kit.variant('备份失败时不覆盖');
+    const originalCopyPath = path.join(drafts(), 'originals', `${hash(filePath)}${extension}`);
+    const realRename = fs.rename;
+    vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === originalCopyPath) throw Object.assign(new Error('backup unavailable'), { code: 'EIO', syscall: 'rename' });
+      return realRename(from, to);
+    });
+    try {
+      expect(await store.save(1, write(edited, 1))).toEqual({ success: false, code: OfficeFileError.Io });
+      expect(await fs.readFile(filePath)).toEqual(original);
+    } finally {
+      vi.mocked(fs.rename).mockRestore();
+    }
+  });
+
+  test('blocks later replacements when the retained original is removed', async () => {
+    const firstEdit = await kit.variant('第一轮编辑');
+    const firstReceipt = unwrap(await store.save(1, write(firstEdit, 1)));
+    await fs.unlink(firstReceipt.originalCopyPath!);
+    const secondEdit = await kit.variant('第二轮编辑');
+    expect(await store.save(1, {
+      sessionId: opened.sessionId, bytes: secondEdit, baseVersion: hash(firstEdit), revision: 2,
+    })).toEqual({ success: false, code: OfficeFileError.Io });
+    expect(await fs.readFile(filePath)).toEqual(Buffer.from(firstEdit));
   });
 
   test('external edits win a conflict and unsaved bytes survive a new process', async () => {
@@ -131,7 +176,7 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
     const b = await kit.variant('第二版');
     const [first, second] = await Promise.all([store.save(1, write(a, 1)), store.save(1, write(b, 2))]);
     unwrap(first);
-    expect(second).toEqual({ success: false, code: OfficeFileError.Conflict });
+    expect(second).toMatchObject({ success: false, code: OfficeFileError.Conflict });
     expect(await fs.readFile(filePath)).toEqual(Buffer.from(a));
     expect(await store.checkpoint(1, write(a, 1))).toEqual({ success: false, code: OfficeFileError.Conflict });
     expect(Buffer.from(unwrap(await newStore().open(3, filePath)).recovery!.bytes)).toEqual(Buffer.from(b));
@@ -145,6 +190,9 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
   });
 
   test('handles cannot cross renderers or survive owner release', async () => {
+    const edit = write(await kit.variant('已保存的编辑'), 1);
+    expect(unwrap(await store.save(1, edit)).originalCopyPath).toBeDefined();
+    expect(await store.save(2, edit)).toEqual({ success: false, code: OfficeFileError.Forbidden });
     expect(await store.read(2, opened.sessionId)).toEqual({ success: false, code: OfficeFileError.Forbidden });
     store.releaseOwner(1);
     expect(await store.read(1, opened.sessionId)).toEqual({ success: false, code: OfficeFileError.Forbidden });
@@ -244,7 +292,11 @@ describe('Excel file store against Windows file locks', () => {
   test('a file Excel or WPS holds open is reported in use, keeps the recovery copy and saves once released', async () => {
     holdOpen();
     const { bytes, result } = await save('我的编辑');
-    expect(result).toEqual({ success: false, code: OfficeFileError.InUse });
+    expect(result).toMatchObject({ success: false, code: OfficeFileError.InUse });
+    if (!result.success) {
+      expect(result.originalCopyPath).toBe(path.join(drafts(), 'originals', `${hash(filePath)}.xlsx`));
+      expect(hash(await fs.readFile(result.originalCopyPath!))).toBe(opened.version);
+    }
     expect(hash(await fs.readFile(filePath))).toBe(opened.version);
     expect((await fs.readdir(directory)).filter(name => name.endsWith('.tmp'))).toEqual([]);
     expect(Buffer.from(unwrap(await new OfficeFileStore(kit.format, drafts()).open(2, filePath)).recovery!.bytes)).toEqual(Buffer.from(bytes));
@@ -263,7 +315,7 @@ describe('Excel file store against Windows file locks', () => {
   test('a replacement Windows keeps refusing is reported in use and writes nothing', async () => {
     refuseReplacement();
     const { result } = await save('无法写入');
-    expect(result).toEqual({ success: false, code: OfficeFileError.InUse });
+    expect(result).toMatchObject({ success: false, code: OfficeFileError.InUse });
     expect(hash(await fs.readFile(filePath))).toBe(opened.version);
     expect((await fs.readdir(directory)).filter(name => name.endsWith('.tmp'))).toEqual([]);
   });
@@ -281,7 +333,7 @@ describe('Excel file store against Windows file locks', () => {
       return realRename(from, to);
     });
     const { result } = await save('我的编辑');
-    expect(result).toEqual({ success: false, code: OfficeFileError.Conflict });
+    expect(result).toMatchObject({ success: false, code: OfficeFileError.Conflict });
     expect(await fs.readFile(filePath)).toEqual(Buffer.from(external));
   });
 
@@ -295,6 +347,6 @@ describe('Excel file store against Windows file locks', () => {
   test('on other platforms the same refusal is an I/O failure', async () => {
     Object.defineProperty(process, 'platform', { value: 'darwin' });
     refuseReplacement();
-    expect((await save('其他平台')).result).toEqual({ success: false, code: OfficeFileError.Io });
+    expect((await save('其他平台')).result).toMatchObject({ success: false, code: OfficeFileError.Io });
   });
 });

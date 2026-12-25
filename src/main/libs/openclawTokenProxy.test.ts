@@ -19,10 +19,13 @@ import { net } from 'electron';
 
 import { formatLlmTraceparent, NATIVE_RUN_LLM_TRACE_PROXY_PATH } from '../../shared/cowork/llmTurnUsage';
 import { clearLlmUsageContexts, configureLlmUsageContextResolver, getLlmUsageHeaders, LlmUsageHeader, registerLlmUsageContext } from './llmUsageContext';
+import { ModelNetworkRecovery, ModelNetworkRecoveryTimeout } from './modelNetworkRecovery';
 import { claimNativeRunTurnUsage } from './nativeRunTurnUsage';
 import {
   __openClawTokenProxyTestUtils,
+  configureModelGateway,
   consumeRecentOpenClawTokenProxyQuotaError,
+  dispatchModelGatewayRequest,
   getOpenClawTokenProxyTraceStats,
   type ProxyRequestObservation,
   startOpenClawTokenProxy,
@@ -30,6 +33,45 @@ import {
 } from './openclawTokenProxy';
 
 const testUtils = __openClawTokenProxyTestUtils;
+
+test('a recovery timeout is a local network failure and never reaches the model', async () => {
+  vi.mocked(net.fetch).mockReset();
+  const networkRecovery = new ModelNetworkRecovery(() => false);
+  vi.spyOn(networkRecovery, 'waitUntilReady').mockRejectedValueOnce(new ModelNetworkRecoveryTimeout());
+  configureModelGateway({
+    getAuthTokens: () => ({ accessToken: 'access', refreshToken: 'refresh' }),
+    refreshToken: vi.fn(), getServerBaseUrl: () => 'https://server.example', getClientVersion: () => 'test',
+    networkRecovery,
+  });
+  try {
+    const response = await dispatchModelGatewayRequest('/v1/chat/completions', { method: 'POST', body: '{}' });
+    expect(response.headers.get('x-lobsterai-proxy-error')).toBe('upstream_network_error');
+    expect(await response.json()).toMatchObject({ error: { code: 'network_recovery_timeout' } });
+    expect(net.fetch).not.toHaveBeenCalled();
+  } finally {
+    stopOpenClawTokenProxy();
+  }
+});
+
+test.each(['lobsterai-server', 'github-copilot'])('does not send a delayed %s request after an account switch', async provider => {
+  vi.mocked(net.fetch).mockReset();
+  const networkRecovery = new ModelNetworkRecovery(() => true);
+  let owner = 'user-a';
+  vi.spyOn(networkRecovery, 'waitUntilReady').mockImplementationOnce(async () => { owner = 'user-b'; });
+  configureModelGateway({
+    getAuthTokens: () => ({ accessToken: 'access', refreshToken: 'refresh' }),
+    refreshToken: vi.fn(), getServerBaseUrl: () => 'https://server.example', getClientVersion: () => 'test',
+    getSessionKey: () => owner, networkRecovery,
+    resolveOAuthProviderUpstream: () => ({ baseUrl: 'https://oauth.example', headers: {} }),
+  });
+  try {
+    const response = await dispatchModelGatewayRequest('/v1/' + provider + '/chat/completions', { method: 'POST', body: '{}' });
+    expect(response.status).toBe(409);
+    expect(net.fetch).not.toHaveBeenCalled();
+  } finally {
+    stopOpenClawTokenProxy();
+  }
+});
 
 test.each([undefined, 'live-instance', 'stale-instance'])('observation leaves authentication/forwarding unchanged for marker=%s', async marker => {
   vi.mocked(net.fetch).mockReset();
@@ -713,6 +755,32 @@ test('node stream: upstream read error aborts the proxied response instead of en
 
   expect(res.destroy).toHaveBeenCalledTimes(1);
   expect(res.end).not.toHaveBeenCalled();
+});
+
+test('a suspended SSE stream notifies recovery without replaying the request', async () => {
+  const networkRecovery = new ModelNetworkRecovery(() => true);
+  const observed = vi.spyOn(networkRecovery, 'observeError');
+  vi.mocked(net.fetch).mockReset();
+  configureModelGateway({
+    getAuthTokens: () => null,
+    refreshToken: vi.fn(), getServerBaseUrl: () => 'https://server.example', getClientVersion: () => 'test',
+    networkRecovery,
+  });
+  try {
+    const upstream = new PassThrough();
+    const res = createMockProxyResponse();
+    testUtils.pipeStreamingResponseWithQuotaScan(upstream, asServerResponse(res));
+    upstream.write('data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\n');
+    await flushStreamEvents();
+    upstream.destroy(new Error('net::ERR_NETWORK_IO_SUSPENDED'));
+    await flushStreamEvents();
+    expect(observed).toHaveBeenCalledWith('ERR_NETWORK_IO_SUSPENDED');
+    expect(res.destroy).toHaveBeenCalledOnce();
+    expect(res.end).not.toHaveBeenCalled();
+    expect(net.fetch).not.toHaveBeenCalled();
+  } finally {
+    stopOpenClawTokenProxy();
+  }
 });
 
 test('node stream: upstream SSE error payload still passes through and ends cleanly', async () => {

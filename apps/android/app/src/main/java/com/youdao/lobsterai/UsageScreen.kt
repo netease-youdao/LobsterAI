@@ -158,7 +158,7 @@ internal fun UsageScreen(api: UsageApi, name: String, language: AppLanguage, mod
                         if (UsageSection.BALANCE in state.errors) UsageError(state, UsageSection.BALANCE, language, onLogin)
                         else UsageSkeletonRows(listOf(116, 92))
                     } else {
-                        val credits = balance.credits
+                        val credits = balance.availableCredits
                         val visibleCredits = if (creditsOpen) credits else credits.take(3)
                         visibleCredits.forEachIndexed { index, credit ->
                             Row(Modifier.fillMaxWidth().heightIn(min = 60.dp), verticalAlignment = Alignment.CenterVertically) {

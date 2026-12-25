@@ -20,7 +20,6 @@ import ClockIcon from '../icons/ClockIcon';
 import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import ListChecksIcon from '../icons/ListChecksIcon';
-import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import TrashIcon from '../icons/TrashIcon';
 import AgentTaskDeleteDialog from './AgentTaskDeleteDialog';
@@ -36,6 +35,7 @@ import {
   getScheduledTaskDisplayTitle,
   hasLegacyScheduledTaskTitle,
 } from './scheduledTaskSession';
+import { SidebarRunningIcon } from './SidebarRunningIcon';
 import type { TaskHoverCardAnchor } from './taskHoverCard';
 import { formatAgentTaskRelativeTime } from './time';
 import type { AgentSidebarTaskNode } from './types';
@@ -729,7 +729,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
                       title={indicatorLabel}
                       aria-label={indicatorLabel}
                     >
-                      <LoadingIcon className="h-3 w-3 animate-spin text-secondary" aria-hidden="true" />
+                      <SidebarRunningIcon />
                     </span>
                   )}
                   {task.indicator === AgentSidebarIndicator.CompletedUnread && (

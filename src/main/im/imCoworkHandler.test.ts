@@ -100,8 +100,29 @@ function createRelayFixture() {
     },
   });
 
-  return { runtime, coworkStore, handler, relayedReplies, sessionId };
+  return { runtime, coworkStore, imStore, handler, relayedReplies, sessionId };
 }
+
+test('desktop deltas skip IM lookups without caching a negative mapping', async () => {
+  const { runtime, imStore, handler, relayedReplies } = createRelayFixture();
+  const lookup = vi.spyOn(imStore, 'getSessionMappingByCoworkSessionId');
+  const id = 'new-session';
+  try {
+    for (let i = 0; i < 160; i++) runtime.emit('messageUpdate', id, 'answer', String(i));
+    expect(lookup).not.toHaveBeenCalled();
+    imStore.createSessionMapping('default:user-42', 'dingtalk', id);
+    runtime.emit('message', id, { id: 'input', type: 'system', content: '⏰ 提醒：测试', timestamp: Date.now(), metadata: {} });
+    runtime.emit('message', id, { id: 'answer', type: 'assistant', content: 'draft', timestamp: Date.now(), metadata: {} });
+    lookup.mockClear();
+    runtime.emit('messageUpdate', id, 'answer', 'final');
+    expect(lookup).not.toHaveBeenCalled();
+    runtime.emit('complete', id, null);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(relayedReplies).toEqual([{ platform: 'dingtalk', conversationId: 'default:user-42', text: 'final' }]);
+  } finally {
+    handler.destroy();
+  }
+});
 
 test('async reminder turns on channel-synced sessions are tracked lazily and relay back', async () => {
   const { runtime, handler, relayedReplies, sessionId } = createRelayFixture();

@@ -35,6 +35,7 @@ import type { EnterpriseAuthSessionSnapshot } from '../enterpriseAccount/members
 import { createLlmSpanId, createLlmTraceId } from './llmTrace';
 import { clearLlmUsageContexts, getLlmUsageContext, getLlmUsageHeaders, LlmUsageHeader } from './llmUsageContext';
 import { listenOnLoopback } from './loopbackListen';
+import { type ModelNetworkRecovery, ModelNetworkRecoveryTimeout } from './modelNetworkRecovery';
 import {
   clearNativeRunTurnUsage,
   type NativeRunLlmTraceReport,
@@ -66,6 +67,8 @@ const GEMINI_FALLBACK_THOUGHT_SIGNATURE = 'skip_thought_signature_validator';
 const MAX_TRACE_STATS_ENTRIES = 500;
 const PROXY_UPSTREAM_ERROR_MESSAGE = 'Token proxy upstream error';
 const PROXY_UPSTREAM_NETWORK_ERROR_TYPE = 'upstream_network_error';
+// Reserved for the local IPC transport. Never accept this marker from an upstream.
+const PROXY_ERROR_HEADER = 'x-lobsterai-proxy-error';
 // Electron net.fetch rejects with Chromium's net error name, e.g. "net::ERR_HTTP2_PING_FAILED".
 const CHROMIUM_NET_ERROR_PATTERN = /\bnet::(ERR_[A-Z0-9_]+)\b/;
 // Chat-style model requests whose prompt prefix is compared for cache diagnostics.
@@ -99,6 +102,7 @@ let tokenRefresher: (
 let serverBaseUrlGetter: (() => string) | null = null;
 let accountContextHeadersGetter: (() => Record<string, string>) | null = null;
 let sessionKeyGetter: (() => string | null) | null = null;
+let networkRecovery: ModelNetworkRecovery | undefined;
 let clientVersionGetter: (() => string) | null = null;
 let enterpriseAuthSessionSnapshotGetter: (() => EnterpriseAuthSessionSnapshot | null) | null = null;
 let enterpriseMembershipRevokedHandler: (
@@ -150,6 +154,7 @@ export type OpenClawTokenProxyConfig = {
   getServerBaseUrl: () => string;
   getAccountContextHeaders?: () => Record<string, string>;
   getSessionKey?: () => string | null;
+  networkRecovery?: ModelNetworkRecovery;
   onRequestFinished?: (origin: { traceId: string; sessionId: string; owner: string }) => void;
   /** Lightweight notification whenever a LobsterAI server request finishes for the active account. */
   onServerRequestFinished?: (info: { owner: string; completed: boolean; status: number | null }) => void;
@@ -237,6 +242,7 @@ function applyGatewayConfig(config: OpenClawTokenProxyConfig): void {
   serverBaseUrlGetter = config.getServerBaseUrl;
   accountContextHeadersGetter = config.getAccountContextHeaders ?? null;
   sessionKeyGetter = config.getSessionKey ?? null;
+  networkRecovery = config.networkRecovery;
   requestFinishedHandler = config.onRequestFinished;
   serverRequestFinishedHandler = config.onServerRequestFinished;
   requestObserver = config.observeRequest;
@@ -306,6 +312,7 @@ export function stopOpenClawTokenProxy(): void {
   serverBaseUrlGetter = null;
   accountContextHeadersGetter = null;
   sessionKeyGetter = null;
+  networkRecovery = undefined;
   requestFinishedHandler = undefined;
   serverRequestFinishedHandler = undefined;
   requestObserver = undefined;
@@ -969,6 +976,17 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     if (!res.writableFinished) upstreamController.abort();
   });
 
+  let requestTrace: ProxyRequestTrace | undefined;
+  const requestSessionKey = sessionKeyGetter?.() ?? null;
+  const waitForDispatch = async (): Promise<boolean> => {
+    await networkRecovery?.waitUntilReady(signal);
+    signal.throwIfAborted();
+    if (gatewayConfigured && isProxySessionKeyCurrent(requestSessionKey, sessionKeyGetter)) return true;
+    writeAuthSessionChanged(res);
+    finishProxyRequest(requestTrace, ProxyRequestOutcome.AuthSessionChanged);
+    return false;
+  };
+
   // Handle provider-scoped proxy routes `/v1/<providerId>/*` used by DSH's
   // in-memory provider bridge and Quick Answer one-shot calls. LobsterAI Plan
   // aliases (`lobster`, `lobsterai`, `lobsterai-server`, `youdao`) rewrite to
@@ -1015,22 +1033,26 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
               body: body.length > 0 ? new Uint8Array(body) : undefined,
             });
           };
+          if (!await waitForDispatch()) return;
           let response = await sendOAuthUpstream(upstream);
           if ((response.status === 401 || response.status === 403) && upstream.refreshOnAuthFailure) {
+            let refreshed: ResolvedOAuthUpstreamTarget | null = null;
             try {
-              const refreshed = await upstream.refreshOnAuthFailure();
-              if (refreshed && !signal.aborted) {
-                void response.body?.cancel().catch(() => {});
-                response = await sendOAuthUpstream(refreshed);
-              }
+              refreshed = await upstream.refreshOnAuthFailure();
             } catch (refreshError) {
               console.warn('[OpenClawTokenProxy] OAuth token refresh retry failed:', refreshError);
+            }
+            if (signal.aborted) return;
+            if (refreshed) {
+              void response.body?.cancel().catch(() => {});
+              if (!await waitForDispatch()) return;
+              response = await sendOAuthUpstream(refreshed);
             }
           }
           const resHeaders: Record<string, string> = {};
           response.headers.forEach((value, key) => {
             const lower = key.toLowerCase();
-            if (lower !== 'content-encoding' && lower !== 'transfer-encoding' && lower !== 'content-length') {
+            if (lower !== PROXY_ERROR_HEADER && lower !== 'content-encoding' && lower !== 'transfer-encoding' && lower !== 'content-length') {
               resHeaders[key] = value;
             }
           });
@@ -1058,12 +1080,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         } catch (error) {
           if (signal.aborted) return;
           console.warn('[OpenClawTokenProxy] OAuth upstream request failed', proxyNetworkLogCode(error));
-          if (!res.headersSent) {
-            res.writeHead(502, { 'Content-Type': 'application/json' });
-            res.end(buildUpstreamRequestFailureBody(error));
-          } else if (!res.destroyed && !res.writableEnded) {
-            res.destroy();
-          }
+          writeUpstreamRequestFailure(res, error);
         }
         return;
       }
@@ -1081,11 +1098,9 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
   }
 
-  let requestTrace: ProxyRequestTrace | undefined;
   try {
     const tokens = tokenGetter?.();
     const serverBaseUrl = serverBaseUrlGetter?.();
-    const requestSessionKey = sessionKeyGetter?.() ?? null;
     const requestEnterpriseSession = enterpriseAuthSessionSnapshotGetter?.() ?? null;
     const inspectionContext = requestEnterpriseSession && enterpriseMembershipRevokedHandler
       ? {
@@ -1152,6 +1167,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     const upstreamUrl = `${serverBaseUrl}${upstreamPath}`;
 
     const clientVersion = clientVersionGetter?.() ?? '';
+    if (!await waitForDispatch()) return;
     let result = await forwardRequest(
       upstreamUrl,
       req.method || 'POST',
@@ -1173,6 +1189,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     if (shouldRefreshLobsterAIToken(result.status) && tokenRefresher) {
       const latestAccessToken = tokenGetter?.()?.accessToken;
       if (latestAccessToken && latestAccessToken !== tokens.accessToken) {
+        if (!await waitForDispatch()) return;
         result = await forwardRequest(
           upstreamUrl,
           req.method || 'POST',
@@ -1205,6 +1222,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
         return;
       }
       if (refreshResult.accessToken) {
+        if (!await waitForDispatch()) return;
         const retryResult = await forwardRequest(
           upstreamUrl,
           req.method || 'POST',
@@ -1240,17 +1258,35 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     }
     console.error('[OpenClawTokenProxy] request handling error', proxyNetworkLogCode(err));
     finishProxyRequest(requestTrace, ProxyRequestOutcome.ProxyError);
-    if (!res.headersSent) {
-      res.writeHead(502, { 'Content-Type': 'application/json' });
-      res.end(buildUpstreamRequestFailureBody(err));
-    }
+    writeUpstreamRequestFailure(res, err);
   }
 }
 
+function proxyNetworkErrorCode(error: unknown): string | undefined {
+  if (error instanceof ModelNetworkRecoveryTimeout) return error.code;
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  return CHROMIUM_NET_ERROR_PATTERN.exec(message)?.[1];
+}
+
 function proxyNetworkLogCode(error: unknown): string {
-  const code = error instanceof Error ? CHROMIUM_NET_ERROR_PATTERN.exec(error.message)?.[1] : undefined;
-  return code && /^ERR_(?:CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_REFUSED|NAME_NOT_RESOLVED|TIMED_OUT|HTTP2_PING_FAILED|NETWORK_CHANGED|INTERNET_DISCONNECTED)$/.test(code)
+  if (error instanceof ModelNetworkRecoveryTimeout) return error.code;
+  const code = proxyNetworkErrorCode(error);
+  return code && /^ERR_(?:CONNECTION_RESET|CONNECTION_CLOSED|CONNECTION_REFUSED|NAME_NOT_RESOLVED|TIMED_OUT|HTTP2_PING_FAILED|NETWORK_CHANGED|INTERNET_DISCONNECTED|NETWORK_IO_SUSPENDED)$/.test(code)
     ? code : 'other';
+}
+
+function writeUpstreamRequestFailure(res: http.ServerResponse, error: unknown): void {
+  const networkError = proxyNetworkErrorCode(error);
+  networkRecovery?.observeError(networkError);
+  if (res.headersSent) {
+    abortProxyResponse(res);
+    return;
+  }
+  res.writeHead(502, {
+    'Content-Type': 'application/json',
+    ...(networkError ? { [PROXY_ERROR_HEADER]: PROXY_UPSTREAM_NETWORK_ERROR_TYPE } : {}),
+  });
+  res.end(buildUpstreamRequestFailureBody(error));
 }
 
 /**
@@ -1259,14 +1295,15 @@ function proxyNetworkLogCode(error: unknown): string {
  * broken connection apart from an error returned by the server.
  */
 function buildUpstreamRequestFailureBody(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error ?? '');
-  const netErrorName = CHROMIUM_NET_ERROR_PATTERN.exec(message)?.[1];
+  const netErrorName = proxyNetworkErrorCode(error);
   if (!netErrorName) {
     return JSON.stringify({ error: PROXY_UPSTREAM_ERROR_MESSAGE });
   }
   return JSON.stringify({
     error: {
-      message: `LobsterAI proxy upstream request failed: net::${netErrorName}`,
+      message: error instanceof ModelNetworkRecoveryTimeout
+        ? error.message
+        : `LobsterAI proxy upstream request failed: net::${netErrorName}`,
       type: PROXY_UPSTREAM_NETWORK_ERROR_TYPE,
       code: netErrorName,
     },
@@ -1908,7 +1945,7 @@ async function forwardRequest(
 
   const responseHeaders: Record<string, string> = {};
   resp.headers.forEach((value, key) => {
-    responseHeaders[key] = value;
+    if (key.toLowerCase() !== PROXY_ERROR_HEADER) responseHeaders[key] = value;
   });
 
   if (isStream && resp.body) {
@@ -2177,6 +2214,7 @@ function abortProxyResponseAfterReadError(
   error: unknown,
   scanState?: ProxySSEStreamScanState,
 ): void {
+  networkRecovery?.observeError(proxyNetworkErrorCode(error));
   if (scanState) {
     scanState.upstreamSettled = true;
     if (scanState.downstreamCancellationRequested) {

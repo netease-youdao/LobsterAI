@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { EXIT_PLAN_MODE_TOOL_NAME } from '../../../shared/cowork/constants';
+import { ToolOutcome } from '../../../shared/cowork/toolOutcome';
 import mediaGeneratingAnimation from '../../assets/lottie/media-generating.json';
 import { i18nService } from '../../services/i18n';
 import { selectIsStreaming } from '../../store/selectors/coworkSelectors';
@@ -48,6 +49,7 @@ import {
   truncatePreview,
 } from './messageDisplayUtils';
 import ProposedPlanBlock from './ProposedPlanBlock';
+import { activityToolOutcome } from './toolOutcome';
 
 // ── ToolCallGroup ────────────────────────────────────────────────────────────
 
@@ -85,6 +87,7 @@ const ToolCallGroup: React.FC<{
   variant?: 'timeline' | ActivityEntryVariant;
   /** Whether the row reads as the step running right now; defaults to the step still running. */
   isLive?: boolean;
+  awaitingStop?: boolean;
   /** Opening a file-change summary also reveals its file details. */
   defaultExpanded?: boolean;
 }> = ({
@@ -96,6 +99,7 @@ const ToolCallGroup: React.FC<{
   footer,
   variant = 'timeline',
   isLive,
+  awaitingStop = false,
   defaultExpanded = false,
 }) => {
   const { toolUse, toolResult } = group;
@@ -138,7 +142,10 @@ const ToolCallGroup: React.FC<{
   const hasToolResultText = isExpanded
     ? hasExpandedToolResultText
     : Boolean(collapsedToolResult?.hasText);
-  const isToolError = Boolean(toolResult?.metadata?.isError || toolResult?.metadata?.error);
+  const stepItem: ConsolidatedItem = { type: 'tool_group', group };
+  const outcome = activityToolOutcome(stepItem);
+  const isToolError = outcome === ToolOutcome.Failed || outcome === ToolOutcome.Interrupted;
+  const nonSuccess = outcome !== ToolOutcome.Succeeded;
   const showNoDetailError = isToolError && !hasToolResultText;
   const toolResultFallback = showNoDetailError ? i18nService.t('coworkToolNoErrorDetail') : '';
   const displayToolResult = hasExpandedToolResultText ? toolResultDisplay : toolResultFallback;
@@ -163,13 +170,14 @@ const ToolCallGroup: React.FC<{
     [rawToolName, toolInput],
   );
   const isEditWithDiff = diffDataList !== null && diffDataList.length > 0;
-  const stepItem: ConsolidatedItem = { type: 'tool_group', group };
   const stepKind = getActivityStepKind(stepItem);
   const isFileChange = stepKind === ActivityStepKind.Edit;
   const fileContent = isFileChange && typeof toolInput?.content === 'string' ? toolInput.content : null;
   // A step is live until its result is final: a streaming result keeps the
   // pulse and shows the latest output line instead of a line count.
-  const isRunning = isSessionStreaming && !isToolGroupSettled(group);
+  const unsettled = !isToolGroupSettled(group);
+  const stopping = awaitingStop && unsettled;
+  const isRunning = !stopping && isSessionStreaming && unsettled;
   const liveDetail = isRunning ? getActivityLiveDetail({ type: 'tool_group', group }) : null;
   const fileDetailDisclosure = isFileChange && (
     <ActivityDetailDisclosure isExpanded={isExpanded} />
@@ -201,7 +209,7 @@ const ToolCallGroup: React.FC<{
     setIsExpanded(nextExpanded);
   };
 
-  const renderMediaRunningIndicators = (containerClass: string) => mediaTaskPresentation ? null : (
+  const renderMediaRunningIndicators = (containerClass: string) => mediaTaskPresentation || stopping ? null : (
     <>
       {isMediaGenerateRunning(group) && isSessionStreaming && (() => {
         const streamingInfo = parseMediaStreamingInfo(group);
@@ -288,7 +296,7 @@ const ToolCallGroup: React.FC<{
                     {displayToolResult}
                   </div>
                 )}
-                {!toolResult && (
+                {!toolResult && !stopping && (
                   <div className="text-muted mt-1.5 italic">
                     {i18nService.t('coworkToolRunning')}
                     {isRunning && <ToolRunningElapsed startTimestamp={toolUse.timestamp} />}
@@ -298,7 +306,7 @@ const ToolCallGroup: React.FC<{
             </div>
           ) : activityPlan ? (
             <ActivityPlanDetail plan={activityPlan} mapDisplayText={mapDisplayText} />
-          ) : isFileChange && isToolError ? (
+          ) : isFileChange && nonSuccess && !unsettled ? (
             <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-code text-red-500">
               {displayToolResult}
             </pre>
@@ -391,16 +399,18 @@ const ToolCallGroup: React.FC<{
   }
 
   if (variant === ActivityEntryVariant.Row) {
-    const isRowLive = isLive ?? isRunning;
+    const isRowLive = !stopping && (isLive ?? isRunning);
     const rowLiveDetail = isRowLive && !isExpanded ? getActivityLiveDetail(stepItem) : null;
     // Terminal output and diffs carry their own frame; anything else gets one
     // so it does not float loose under the step line.
-    const hasOwnFrame = isBashTool || (!isToolError && (isEditWithDiff || fileContent !== null));
+    const hasOwnFrame = isBashTool || (!nonSuccess && (isEditWithDiff || fileContent !== null));
     return (
       <div>
         <ActivityStepLine
           kind={stepKind}
-          label={getMediaCallLabel(isRowLive) ?? mapText(isRowLive ? getActivityCurrentActionText(stepItem) : getActivityStepDoneLabel(stepItem))}
+          label={stopping ? i18nService.t('coworkStopStepDetails')
+            : !isRowLive && nonSuccess ? mapText(getActivityStepDoneLabel(stepItem))
+              : getMediaCallLabel(isRowLive) ?? mapText(isRowLive ? getActivityCurrentActionText(stepItem) : getActivityStepDoneLabel(stepItem))}
           isLive={isRowLive}
           hasError={isToolError}
           isExpanded={isExpanded}
@@ -451,7 +461,7 @@ const ToolCallGroup: React.FC<{
         <div className="flex-1 min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <span className={`text-sm font-medium text-secondary ${isRunning ? 'shimmer-text' : ''}`}>
-              {isFileChange
+              {stopping ? i18nService.t('coworkStopStepDetails') : isFileChange || (!isRunning && nonSuccess)
                 ? mapText(isRunning ? getActivityCurrentActionText(stepItem) : getActivityStepDoneLabel(stepItem))
                 : getMediaCallLabel(isRunning) ?? toolName}
             </span>

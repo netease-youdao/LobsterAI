@@ -17,8 +17,23 @@ internal fun validatedAvatarUrl(raw: String?): String? =
 
 internal data class ProfileCredentials(val sessionCookie: String, val loginCookie: String)
 
-internal data class ProfileSubscription(val status: String, val name: String?, val nameEn: String?, val planId: String? = null) {
+internal data class ProfileSubscription(
+    val status: String,
+    val name: String?,
+    val nameEn: String?,
+    val planId: String? = null,
+    val employeeSubscriptionRate: BigDecimal? = null,
+) {
     val isTrial: Boolean get() = status == "free" || status == "expired" || status == "cancelled"
+    fun employeeDiscountLabel(language: AppLanguage): String? {
+        val rate = employeeSubscriptionRate?.takeIf { it > BigDecimal.ZERO && it < BigDecimal.ONE } ?: return null
+        return if (language == AppLanguage.ENGLISH) {
+            val off = BigDecimal.ONE.subtract(rate).movePointRight(2).stripTrailingZeros().toPlainString()
+            "Staff save $off%"
+        } else {
+            "员工${rate.movePointRight(1).stripTrailingZeros().toPlainString()}折"
+        }
+    }
     fun displayName(language: AppLanguage): String? {
         if (status != "active") return null
         val localized = if (language == AppLanguage.ENGLISH) nameEn else name
@@ -170,7 +185,14 @@ internal class HttpProfileService(
         val status = data.optString("subscriptionStatus").takeIf(String::isNotBlank)
             ?: throw ProfileHttpException(200, "Subscription response has no status")
         fun text(key: String): String? = if (data.isNull(key)) null else data.optString(key).trim().take(120).takeIf(String::isNotBlank)
-        val subscription = ProfileSubscription(status, text("planName"), text("planNameEn"), text("planId"))
+        val employeeRate = data.optJSONObject("employeeDiscount")
+            ?.takeIf { it.optBoolean("enabled") }
+            ?.takeUnless { it.isNull("subscriptionRate") }
+            ?.opt("subscriptionRate")
+            ?.toString()
+            ?.toBigDecimalOrNull()
+            ?.takeIf { it > BigDecimal.ZERO && it < BigDecimal.ONE }
+        val subscription = ProfileSubscription(status, text("planName"), text("planNameEn"), text("planId"), employeeRate)
         android.util.Log.i("LobsterProfile", "Subscription loaded status=${JSONObject.quote(status)} " +
             "planName=${subscription.name?.let(JSONObject::quote) ?: "null"} " +
             "planNameEn=${subscription.nameEn?.let(JSONObject::quote) ?: "null"}")

@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { DSH_HOST_BUNDLE_NAME, DshOpsAction } from '../../../shared/dshEngine/hostConstants';
+import {
+  DSH_CHANNELS_BUNDLE_NAME, DSH_CHANNELS_ROUTE_PATH, DSH_HOST_BUNDLE_NAME, DshChannelsAction, DshOpsAction,
+} from '../../../shared/dshEngine/hostConstants';
 import { OpenClawEngineErrorCode } from '../../../shared/openclawEngine/constants';
 import { isSocketBufferError } from '../loopbackSelfTest';
 import { DshExtensionBootError } from './dshProfileRecovery';
@@ -16,51 +18,50 @@ export class DshStartupError extends Error {
 
 export class DshProfileLinkLostError extends DshStartupError {}
 
-// Both directories are shipped in the same application build. Never load a
-// replacement from the profile or an earlier installation.
-export function selectHostBundle(primary: string, recovery?: string, preferRecovery = false): string {
-  const first = preferRecovery && recovery ? recovery : primary;
-  const second = first === primary ? recovery : primary;
+export async function checkChannelsHealth(client: DshTypertClient): Promise<boolean> {
   try {
-    checkHostBundle(first);
-    return first;
+    const response = await client.postAuthenticatedRoute(
+      DSH_CHANNELS_ROUTE_PATH, JSON.stringify({ action: DshChannelsAction.ListStatus }), AbortSignal.timeout(6_000),
+    );
+    const data = JSON.parse(response.body);
+    if (response.status === 200 && data?.ok === true && Array.isArray(data.result?.statuses)) return true;
+    console.warn('[DshStartup] Invalid channels status response', { status: response.status });
   } catch (error) {
-    if (!second) throw error;
-    checkHostBundle(second);
-    console.warn('[DshStartup] Using alternate packaged host bundle');
-    return second;
+    console.warn('[DshStartup] Channels status unavailable', { reason: (error as Error)?.name });
   }
+  return false;
 }
 
 // Check installation files before attempting profile recovery. A junction can
 // still point at the right directory after its contents have disappeared.
-export function checkHostBundle(dir: string, installation?: string): void {
+export function checkBundle(dir: string, name: string, installation?: string): void {
   const source = installation ? 'profile' : 'installation';
   let file = 'package.json';
   try {
     if (installation) {
       file = 'link';
       if (path.relative(fs.realpathSync.native(dir), fs.realpathSync.native(installation)) !== '') {
-        throw new Error('Unexpected host bundle link target');
+        throw new Error('Unexpected bundle link target');
       }
       file = 'package.json';
     }
     const manifest = JSON.parse(fs.readFileSync(path.join(dir, file), 'utf8'));
     const patches = manifest?.dsh?.bundle?.patch;
-    if (manifest?.name !== DSH_HOST_BUNDLE_NAME || !Array.isArray(patches) || !patches.includes('./cordis.patch.yml')) {
-      throw new Error('Invalid host bundle manifest');
+    if (manifest?.name !== name || !Array.isArray(patches) || !patches.includes('./cordis.patch.yml')) {
+      throw new Error('Invalid bundle manifest');
     }
-    for (file of ['cordis.patch.yml', 'plugins/ops-rpc.mjs']) {
+    const entry = name === DSH_CHANNELS_BUNDLE_NAME ? 'plugins/channels-service.mjs' : 'plugins/ops-rpc.mjs';
+    for (file of ['cordis.patch.yml', entry]) {
       const target = path.join(dir, file);
       const stat = fs.statSync(target);
-      if (!stat.isFile() || !stat.size) throw new Error(`Invalid host bundle file: ${file}`);
+      if (!stat.isFile() || !stat.size) throw new Error(`Invalid bundle file: ${file}`);
       fs.accessSync(target, fs.constants.R_OK);
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code ?? 'invalid';
-    console.warn('[DshStartup] Host bundle check failed', { source, file, code });
+    console.warn('[DshStartup] Bundle check failed', { name, source, file, code });
     throw new DshStartupError(OpenClawEngineErrorCode.RuntimeFilesMissing,
-      `${DSH_HOST_BUNDLE_NAME} (${source}/${file}: ${code})`, error);
+      `${name} (${source}/${file}: ${code})`, error);
   }
 }
 
@@ -77,7 +78,7 @@ export async function checkHostHealth(client: DshTypertClient, installation: str
       health = await client.callOps<HostHealth>(DshOpsAction.Health);
     } catch (error) {
       if (error instanceof Error && /\bHTTP 404\b/.test(error.message)) {
-        checkHostBundle(installation);
+        checkBundle(installation, DSH_HOST_BUNDLE_NAME);
         // The link existed during preflight. A package operation may have
         // removed it before the child resolved its profile dependencies.
         try {
@@ -88,7 +89,7 @@ export async function checkHostHealth(client: DshTypertClient, installation: str
               'Host bundle link disappeared during startup', error);
           }
         }
-        checkHostBundle(profileBundle, installation);
+        checkBundle(profileBundle, DSH_HOST_BUNDLE_NAME, installation);
         console.warn('[DshStartup] Health returned HTTP 404 with readable host files and matching profile link');
         throw new DshStartupError(OpenClawEngineErrorCode.RuntimeFilesMissing, 'DSH host ops unavailable (HTTP 404)', error);
       }

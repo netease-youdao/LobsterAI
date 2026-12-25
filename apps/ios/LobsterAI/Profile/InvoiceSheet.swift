@@ -93,9 +93,7 @@ struct InvoiceFormSheet: View {
 
             VStack(alignment: .leading, spacing: 16) {
                 choice("billing.headerType", flag: $draft.enterprise, keys: ("billing.personal", "billing.enterprise"))
-                if draft.enterprise {
-                    choice("billing.invoiceType", flag: $draft.special, keys: ("billing.ordinary", "billing.special"))
-                } else {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         Text(L10n.text("billing.invoiceType")).lobsterFont(.emphasis)
                         Spacer(minLength: 0)
@@ -106,6 +104,10 @@ struct InvoiceFormSheet: View {
                     .frame(minHeight: 44)
                     .overlay(alignment: .bottom) { Divider() }
                     .accessibilityElement(children: .combine)
+                    Text(L10n.text("billing.specialInvoiceHint"))
+                        .lobsterFont(.caption)
+                        .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 field("billing.header", hint: draft.enterprise ? "billing.companyHint" : "billing.nameHint",
                       text: $draft.name, id: .name)
@@ -137,7 +139,6 @@ struct InvoiceFormSheet: View {
         }
         .onChange(of: draft.enterprise) { enterprise in
             if !enterprise {
-                draft.special = false
                 draft.tax = ""
                 errors[.tax] = nil
                 if focus == .tax { focus = nil }
@@ -145,7 +146,6 @@ struct InvoiceFormSheet: View {
             if errors[.name] != nil { errors[.name] = draft.validationMessage(for: .name) }
             notice = nil
         }
-        .onChange(of: draft.special) { _ in notice = nil }
     }
 
     private func dismissKeyboard() { focus = nil }

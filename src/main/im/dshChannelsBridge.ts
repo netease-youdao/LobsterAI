@@ -130,7 +130,7 @@ export class DshChannelsBridge {
   }
 
   isReady(): boolean {
-    return this.hostManager.isReady();
+    return this.hostManager.isReady() && !this.hostManager.getStatus?.()?.channelsUnavailable;
   }
 
   private canWaitForHost(): boolean {
@@ -176,6 +176,7 @@ export class DshChannelsBridge {
     if (!this.hostManager.isReady()) {
       throw new Error('DSH host is not ready for IM channels operation');
     }
+    if (this.hostManager.getStatus?.()?.channelsUnavailable) throw new Error(t('dshChannelsUnavailable'));
     const client = this.hostManager.getClient();
     const body = JSON.stringify({ action, payload });
     const res = !this.hasCustomRequester && typeof client.postAuthenticatedRoute === 'function'

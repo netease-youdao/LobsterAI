@@ -1,5 +1,9 @@
 import { UsageFailureCode } from '../../../shared/analytics/usage';
-import { record } from './dshSubagentHistory';
+import { ToolOutcome } from '../../../shared/cowork/toolOutcome';
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' ? value as Record<string, unknown> : {};
+}
 
 // The native tool/result event carries HarnessError.info alongside the model-facing message.
 const failureCodes = new Map<string, UsageFailureCode>([
@@ -27,9 +31,13 @@ export function dshToolResultMetadata(data: Record<string, unknown>) {
     : Number.isInteger(meta.lobsterBashExitCode) ? { exitCode: meta.lobsterBashExitCode } : undefined;
   const nativeCode = record(data.error).code;
   const toolFailureCode = typeof nativeCode === 'string' ? failureCodes.get(nativeCode) : undefined;
+  const toolOutcome = nativeCode === 'TOOL_OUTCOME_UNKNOWN' ? ToolOutcome.Interrupted
+    : nativeCode === 'TOOL_NOT_STARTED' ? ToolOutcome.NotStarted
+      : toolFailureCode === UsageFailureCode.Cancelled ? ToolOutcome.Cancelled : undefined;
   return {
     isFinal: true,
-    isError: Boolean(host.isError || record(data.message).isError || data.isError),
+    ...(toolOutcome ? { toolOutcome } : {}),
+    isError: Boolean(toolOutcome || host.isError || record(data.message).isError || data.isError),
     ...(toolFailureCode ? { toolFailureCode } : {}),
     ...(details ? { toolResultDetails: details } : {}),
   };

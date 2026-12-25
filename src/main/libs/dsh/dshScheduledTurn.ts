@@ -359,10 +359,9 @@ export async function executeDshScheduledTask(
     task.delivery.mode === DeliveryMode.Announce
     && task.delivery.channel
     && task.delivery.to
-    && deps.channelsBundleDir
-    && deps.channelsBridge
   ) {
     try {
+      if (!deps.channelsBundleDir || !deps.channelsBridge) throw new Error(t('dshChannelsUnavailable'));
       const platform = PlatformRegistry.platformOfChannel(task.delivery.channel) ?? task.delivery.channel;
       if (!canUseAutomationSource(store, imAutomationSourceId(platform, task.delivery.accountId))) throw new Error('Delivery channel belongs to another account');
       const text = summary || `[${task.name}] Completed.`;

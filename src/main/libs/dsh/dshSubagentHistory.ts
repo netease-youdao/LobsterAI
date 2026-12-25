@@ -1,4 +1,5 @@
 import type { CoworkMessage } from '../../coworkStore';
+import { dshToolResultMetadata } from './dshRemoteResultMetadata';
 import { dshResultCallId, publicDshEventData } from './dshSettingsToolPrivacy';
 import type { DshSessionAddress, DshTypertClient } from './dshTypertClient';
 
@@ -70,7 +71,7 @@ export function readDshJournalMessage(runId: string, event: Record<string, unkno
     case DshChildEvent.ToolResult:
       return { id, timestamp, type: 'tool_result', content, metadata: {
         toolUseId: String(dshResultCallId(data) ?? ''),
-        isError: message.isError === true || data.isError === true,
+        ...dshToolResultMetadata(data),
       } };
     default:
       return;
