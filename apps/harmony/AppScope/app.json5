@@ -3,8 +3,8 @@
     "bundleName": "com.example.lobsterai",
     "vendor": "LobsterAI",
     "configuration": "$profile:configuration",
-    "versionCode": 9,
-    "versionName": "1.0.2",
+    "versionCode": 10,
+    "versionName": "1.0.3",
     "icon": "$media:launcher_icon",
     "label": "$string:app_name"
   }
