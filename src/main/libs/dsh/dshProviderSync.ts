@@ -7,6 +7,10 @@
 import crypto from 'crypto';
 
 import { DshMcpTransport } from '../../../shared/dshEngine/hostConstants';
+import {
+  getStdioCommandValidationMessage,
+  validateStdioCommand,
+} from '../../../shared/mcp/stdio';
 import { type McpToolFilter, normalizeMcpToolFilter } from '../../../shared/mcp/toolFilter';
 import {
   canonicalizeDshProviderId,
@@ -888,12 +892,19 @@ export async function buildDshMcpServerSpecs(
     const transport = resolveDshMcpTransport(rec.transportType);
     if (transport === DshMcpTransport.Stdio) {
       if (!rec.command) continue;
+      const stdioValidation = validateStdioCommand(rec.command, rec.args);
+      if (!stdioValidation.ok) {
+        recordWarning(
+          `Skipping stdio MCP server "${label}": ${getStdioCommandValidationMessage(stdioValidation)}.`,
+        );
+        continue;
+      }
       const draft: DshHostMcpServerSpec = {
         name: 'placeholder',
         enabled: true,
         transport: DshMcpTransport.Stdio,
-        command: rec.command,
-        args: rec.args ?? [],
+        command: stdioValidation.command,
+        args: stdioValidation.args,
         env: rec.env ?? {},
         ...(rec.cwd ? { cwd: rec.cwd } : {}),
         ...(toolFilter ? { toolFilter } : {}),

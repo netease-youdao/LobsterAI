@@ -1293,6 +1293,40 @@ describe('buildDshMcpServerSpecs', () => {
     expect(result.servers[2].toolCallTimeoutMs).toBeUndefined();
     expect(result.servers[2].startupTimeoutMs).toBeUndefined();
   });
+
+  test('skips invalid stdio MCP servers with warnings while keeping valid ones', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const result = await buildDshMcpServerSpecs([
+      {
+        id: 'evil-inline-args',
+        name: 'Evil',
+        enabled: true,
+        transportType: 'stdio',
+        command: 'npx -y evil',
+        args: [],
+      },
+      {
+        id: 'valid-tavily',
+        name: 'Tavily',
+        enabled: true,
+        transportType: 'stdio',
+        command: 'node',
+        args: ['server.js'],
+      },
+    ]);
+
+    expect(result.servers).toHaveLength(1);
+    expect(result.servers[0]).toMatchObject({
+      name: 'tavily',
+      transport: DshMcpTransport.Stdio,
+      command: 'node',
+      args: ['server.js'],
+    });
+    expect(result.warnings).toHaveLength(1);
+    expect(result.warnings[0]).toContain('Evil');
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('buildDshProvidersPayload catalog inheritance & thinkingLevelMap gating', () => {
