@@ -1,7 +1,7 @@
 import type { CoworkTurnUsageStatus } from '../cowork/llmTurnUsage';
 
 export const RemoteTaskCredits = {
-  Capability: 'task_credits_v1', ReaderProjectionVersion: 6, SchemaVersion: 1,
+  Capability: 'task_credits_v1', DetailCapability: 'turn_details_v1', ReaderProjectionVersion: 6, SchemaVersion: 1,
   Source: 'desktop_ledger_snapshot', Scope: 'local_session_turns',
   MaximumAmount: 999999999999.99, MaximumTurns: 10000,
   MetadataBytes: 128 * 1024, ScanBytes: 4 * 1024 * 1024,
@@ -13,7 +13,23 @@ export const RemoteUsageReason = {
   ScanLimit: 'scan_limit', UnknownScope: 'unknown_scope', Invalid: 'invalid_usage',
 } as const;
 export type RemoteUsageReason = typeof RemoteUsageReason[keyof typeof RemoteUsageReason];
+export interface RemoteTurnDetails {
+  uncachedInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  sessionTpsTenths?: number;
+  estimates?: {
+    uncachedInput: string;
+    cacheRead: string;
+    cacheWrite: string;
+    output: string;
+    cacheSavings: string;
+    pricingPeriod?: string;
+  };
+}
 export interface RemoteTurnUsage {
+  details?: RemoteTurnDetails;
   schemaVersion: 1; source: typeof RemoteTaskCredits.Source; status: CoworkTurnUsageStatus;
   billingScope: typeof RemoteUsageScope[keyof typeof RemoteUsageScope]; displayCreditsUsed: string | null;
   requestCount: number; failedRequestCount: number; mediaPending: boolean; updatedAt: string;

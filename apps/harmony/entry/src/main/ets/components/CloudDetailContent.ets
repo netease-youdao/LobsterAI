@@ -974,7 +974,10 @@ export struct CloudDetailContent {
     const rows = this.spaceTimeline(entries);
     amounts.forEach((amount,id) => {
       const index = rows.findIndex(row => row.key === hosts.get(id));
-      if (index>=0) rows[index].credits = amount;
+      if (index>=0) {
+        rows[index].credits = amount;
+        rows[index].details = this.usages.get(id)?.details;
+      }
     });
     for (let i=0;i<rows.length;i++) {
       const row = rows[i], m = row.message;
@@ -1392,7 +1395,7 @@ export struct CloudDetailContent {
           .width(32).height(48).padding(0).backgroundColor(Color.Transparent).accessibilityText(this.tr('分享'))
           .onClick(() => { playTapFeedback(); this.showShare(row.message!.messageId); })
       }
-      if (row.credits || row.modelLabel) { CloudReplyDetails({model:row.modelLabel || '',credits:row.credits || ''}) }
+      if (row.credits || row.modelLabel) { CloudReplyDetails({model:row.modelLabel || '',credits:row.credits || '',details:row.details}) }
     }.width('100%').padding({top:2})
   }
   @Builder
@@ -1506,7 +1509,7 @@ export struct CloudDetailContent {
               if (before.height !== after.height) this.followLayout(!this.tail.canAnimate(Number(after.height) - Number(before.height)));
             })
           }
-        },(row:ActivityRow) => JSON.stringify([row.key,row.rowTop,row.rowBottom,row.activityTool,row.inlineNotice,row.message?.attachments?.map(f=>f.id),row.continuationHint,row.files,row.shareable,row.replyFooter,row.modelLabel,row.credits,row.noticeRun,row.question,row.header,row.open,row.revision,row.active,row.message?.revision,row.message?.assets,row.message?.contentRef?.url,row.message?.contentRef?.sha256,row.tool?.revision,(row.tool || row.earlier) ? this.detail.run?.status : '',row.earlier?.map(r => [r.key,r.tool?.revision,r.revision])]))
+        },(row:ActivityRow) => JSON.stringify([row.key,row.rowTop,row.rowBottom,row.activityTool,row.inlineNotice,row.message?.attachments?.map(f=>f.id),row.continuationHint,row.files,row.shareable,row.replyFooter,row.modelLabel,row.credits,row.details,row.noticeRun,row.question,row.header,row.open,row.revision,row.active,row.message?.revision,row.message?.assets,row.message?.contentRef?.url,row.message?.contentRef?.sha256,row.tool?.revision,(row.tool || row.earlier) ? this.detail.run?.status : '',row.earlier?.map(r => [r.key,r.tool?.revision,r.revision])]))
         if (this.snapshotReady && this.failed) {
           ListItem() { this.inlineRetry(this.readFailureMessage(),'cloud-history-page-retry',!this.busy,() => this.load(this.retryOlder)) }
             .padding({top:ConversationMessageSpacing.defaultTop,bottom:ConversationMessageSpacing.defaultBottom})

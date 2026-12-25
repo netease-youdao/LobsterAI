@@ -9279,7 +9279,130 @@ struct ConversationAssistantFooter<Actions: View>: View {
     }
 }
 
+private struct TurnUsageActionKey: EnvironmentKey {
+    static let defaultValue: () -> Void = {}
+}
+
+extension EnvironmentValues {
+    var openTurnUsage: () -> Void {
+        get { self[TurnUsageActionKey.self] }
+        set { self[TurnUsageActionKey.self] = newValue }
+    }
+}
+
+@available(iOS 16.4, *)
+private struct TurnUsageCard: View {
+    let model: String?
+    let credits: TurnCreditsDisplay
+    let details: TurnTokenDetails
+    let openUsage: () -> Void
+    @State private var copied = false
+
+    private var displayModel: String? {
+        guard let model, let start = model.lastIndex(where: { $0 == "（" || $0 == "(" }),
+              model.hasSuffix("）") || model.hasSuffix(")") else { return model }
+        return String(model[model.index(after: start)...].dropLast())
+    }
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }
+        }
+        .frame(idealWidth: 286, maxWidth: 286)
+        .lobsterPresentationSurface()
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L10n.text("conversation.tokens.title"))
+                Spacer()
+                if let period = details.periodLabel {
+                    HStack(spacing: 4) {
+                        LobsterIcon(.usageClock, size: 12)
+                        Text(period).font(.system(size: 11))
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.09), in: Capsule())
+                }
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(verbatim: credits.formattedFooterValue)
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundColor(LobsterTheme.Colors.primaryText)
+                if credits.displayCreditsUsed != nil { Text(L10n.text("conversation.footer.credits")) }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("credits.turn")
+            Color(red: 0.075, green: 0.75, blue: 0.506).frame(height: 1.5)
+            HStack(spacing: 6) {
+                Circle().fill(Color.green).frame(width: 6, height: 6)
+                Text(L10n.text("conversation.tokens.chat"))
+                Spacer()
+                Text(verbatim: credits.formattedFooterValue)
+            }
+            .foregroundColor(LobsterTheme.Colors.primaryText)
+            .fontWeight(.medium)
+            if let displayModel {
+                Text(verbatim: displayModel).padding(.leading, 12)
+                    .accessibilityIdentifier("conversation.assistant.meta.model")
+            }
+            VStack(spacing: 5) {
+                ForEach(details.tokenRows(compact: true)) { row in
+                    HStack(spacing: 5) {
+                        Text(verbatim: row.title + " " + row.value)
+                        Spacer(minLength: 0)
+                        if let amount = row.credits { Text(verbatim: amount) }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .padding(.leading, 9)
+            .overlay(alignment: .leading) { Rectangle().fill(Color.secondary.opacity(0.15)).frame(width: 1) }
+            .padding(.leading, 12)
+            .accessibilityIdentifier("conversation.assistant.meta.tokens")
+            if let speed = details.speedLabel {
+                Text(verbatim: L10n.text("conversation.tokens.speed") + " " + speed)
+            }
+            if let amount = details.savings {
+                HStack(spacing: 6) {
+                    LobsterIcon(.usageInfo, size: 14)
+                    Text(L10n.text("conversation.tokens.saved", amount))
+                }
+            }
+            Divider()
+            HStack {
+                Button {
+                    let rows = details.rows.map { [$0.title, $0.value, $0.credits].compactMap { $0 }.joined(separator: "  ") }
+                    UIPasteboard.general.string = ([model, credits.formattedFooterValue + " " + L10n.text("conversation.footer.credits")].compactMap { $0 } + rows).joined(separator: "\n")
+                    copied = true
+                } label: {
+                    HStack(spacing: 6) {
+                        LobsterIcon(.copy, size: 14)
+                        Text(copied ? L10n.source("已复制") : L10n.text("cloud.error.copyDiagnostics"))
+                    }.frame(minHeight: 32)
+                }
+                Spacer()
+                Button(action: openUsage) {
+                    HStack(spacing: 5) {
+                        Text(L10n.source("用量明细"))
+                        LobsterIcon(.usageExternal, size: 12)
+                    }.foregroundColor(.blue).frame(minHeight: 32)
+                }.accessibilityIdentifier("conversation.usage.open")
+            }
+            .buttonStyle(.plain)
+        }
+        .lobsterFont(.caption)
+        .monospacedDigit()
+        .foregroundColor(LobsterTheme.Colors.secondaryText)
+        .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 5)
+
+    }
+}
+
 private struct ConversationAssistantMetaButton: View {
+    @Environment(\.openTurnUsage) private var openUsage
     let modelName: String?
     let credits: TurnCreditsDisplay?
     @State private var showsDetails = false
@@ -9303,9 +9426,18 @@ private struct ConversationAssistantMetaButton: View {
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.text("conversation.footer.more"))
             .accessibilityIdentifier("conversation.assistant.more")
-            .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
-                popoverContent
-                    .presentationCompactAdaptation(.popover)
+            .popover(isPresented: $showsDetails) {
+                Group {
+                    if let credits, let details = credits.details {
+                        TurnUsageCard(model: modelName, credits: credits, details: details) {
+                            showsDetails = false
+                            openUsage()
+                        }
+                    } else {
+                        popoverContent
+                    }
+                }
+                .presentationCompactAdaptation(.popover)
             }
         } else {
             Menu {
@@ -9325,6 +9457,12 @@ private struct ConversationAssistantMetaButton: View {
                         } icon: {
                             Image(systemName: "circle.grid.2x1")
                         }
+                    }
+                    ForEach(credits.details?.rows ?? []) { row in
+                        Text(verbatim: [row.title, row.value, row.credits].compactMap { $0 }.joined(separator: " · "))
+                    }
+                    if credits.details != nil {
+                        Button(L10n.source("用量明细"), action: openUsage)
                     }
                 }
             } label: {

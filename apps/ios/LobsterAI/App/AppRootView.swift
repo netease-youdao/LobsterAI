@@ -446,6 +446,9 @@ struct AppRootView: View {
             Toast(text: message, duration: 2).show()
             UIAccessibility.post(notification: .announcement, argument: message)
         }
+        .environment(\.openTurnUsage, {
+            openCreditsDetail(entry: "turn_usage", focusRecords: true)
+        })
         .environment(\.openPurchasePage, openPurchasePageFromOffer)
         .environment(\.mobilePromotion, MobilePromotionContext(top: promotions.top, canPreviewTrial: canPreviewTrial,
                                                                open: openMobilePromotion,
@@ -1622,7 +1625,7 @@ struct AppRootView: View {
 
     /// Drawer account row: jump straight to Credits & Usage. Back returns to the page the
     /// user came from; Settings stays reachable through the footer gear.
-    private func openCreditsDetail(entry: String = "drawer_account") {
+    private func openCreditsDetail(entry: String = "drawer_account", focusRecords: Bool = false) {
         guard let user = loginClient.currentUser else {
             handleAccountAction()
             return
@@ -1631,7 +1634,7 @@ struct AppRootView: View {
         closeDrawer()
         AppAnalytics.record(.navigation, [.page: "usage", .entry: entry])
         profileViewModel.loadIfNeeded(for: user)
-        profileEntry = user.enterpriseID == nil ? .credits : .settings
+        profileEntry = user.enterpriseID == nil ? (focusRecords ? .usageRecords : .credits) : .settings
         isShowingProfile = true
     }
 

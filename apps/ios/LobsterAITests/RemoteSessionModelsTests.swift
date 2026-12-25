@@ -3,6 +3,22 @@ import QuickLook
 import XCTest
 
 final class RemoteSessionModelsTests: XCTestCase {
+    func testTurnTokenDetailsSurviveCacheAndMalformedDetailKeepsCredits() throws {
+        let details = #"{"uncachedInputTokens":177,"cacheReadTokens":13800,"cacheWriteTokens":0,"outputTokens":108,"sessionTpsTenths":1030,"estimates":{"uncachedInput":"0.02","cacheRead":"0.03","cacheWrite":"0.00","output":"0.04","cacheSavings":"1.35","pricingPeriod":"off_peak"}}"#
+        let remote = #"{"schemaVersion":1,"source":"desktop_ledger_snapshot","status":"settled","billingScope":"personal","displayCreditsUsed":"0.09","requestCount":1,"failedRequestCount":0,"mediaPending":false,"updatedAt":"2026-11-06T00:00:00Z","details":\#(details)}"#
+        let decoded = try JSONDecoder().decode(RemoteTurnUsage.self, from: Data(remote.utf8))
+        let cached = try JSONDecoder().decode(RemoteTurnUsage.self, from: JSONEncoder().encode(decoded))
+        XCTAssertEqual(cached.validated?.display.details?.total, 14085)
+        XCTAssertEqual(cached.display.details?.rows.last?.value, "103 tok/s")
+        let cloud = #"{"schemaVersion":1,"source":"cloud_ledger","status":"settled","billingScope":"personal","displayCreditsUsed":"0.09","details":\#(details)}"#
+        let valid = try JSONDecoder().decode(CloudTurnUsage.self, from: Data(cloud.utf8))
+        XCTAssertEqual(valid.display(runIsTerminal: true)?.details?.estimates?.cacheSavings, "1.35")
+        let bad = cloud.replacingOccurrences(of: "13800", with: "-1")
+        let fallback = try JSONDecoder().decode(CloudTurnUsage.self, from: Data(bad.utf8))
+        XCTAssertNil(fallback.details)
+        XCTAssertEqual(fallback.validated?.displayCreditsUsed, "0.09")
+    }
+
     func testDesktopPermissionIsOptionalAndUnambiguous() {
         for preset in RemotePermissionPreset.allCases {
             XCTAssertEqual(RemotePermissionPreset.desktopDefault(["session.create", "permission.default.\(preset.rawValue)"]), preset)
