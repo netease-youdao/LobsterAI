@@ -637,6 +637,41 @@ describe('configService provider migrations', () => {
     });
   });
 
+  test('applies the Minimax v2 MiniMax M4 migration once', async () => {
+    const storedConfig: AppConfig = {
+      ...defaultConfig,
+      providerModelMigrationVersions: {
+        [ProviderName.Minimax]: 1,
+      },
+      providers: {
+        ...defaultConfig.providers,
+        [ProviderName.Minimax]: {
+          ...defaultConfig.providers![ProviderName.Minimax],
+          enabled: true,
+          apiKey: 'test-key',
+          models: defaultConfig.providers![ProviderName.Minimax].models?.filter(
+            model => model.id !== 'MiniMax-M4',
+          ),
+        },
+      },
+    };
+    const { configService, storeData } = await loadConfigServiceWithStoredConfig(storedConfig);
+
+    await configService.init();
+
+    const savedConfig = storeData[CONFIG_KEYS.APP_CONFIG] as AppConfig;
+    expect(savedConfig.providers?.[ProviderName.Minimax].models?.[0]).toEqual({
+      id: 'MiniMax-M4',
+      name: 'MiniMax M4',
+      supportsImage: true,
+      supportsVideo: true,
+      supportsThinking: true,
+      contextWindow: 1_000_000,
+      maxTokens: 262_144,
+    });
+    expect(savedConfig.providerModelMigrationVersions?.[ProviderName.Minimax]).toBe(2);
+  });
+
   test('applies the Moonshot v2 Kimi K3 migration once', async () => {
     const storedConfig: AppConfig = {
       ...defaultConfig,
@@ -1359,7 +1394,7 @@ describe('configService builtin default model refresh', () => {
         [ProviderName.DeepSeek]: 1,
         [ProviderName.Moonshot]: 2,
         [ProviderName.Zhipu]: 1,
-        [ProviderName.Minimax]: 1,
+        [ProviderName.Minimax]: 2,
         [ProviderName.Xiaomi]: 1,
       },
       providers: {
