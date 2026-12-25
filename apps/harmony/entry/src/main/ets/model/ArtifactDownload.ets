@@ -1,4 +1,5 @@
 import { analytics } from './AppAnalytics';
+import { ArtifactHttpError } from './ThumbnailQueue';
 import { CloudReadFailure } from './CloudFailure';
 import { CloudDownloadServerError } from './CloudDownload';
 import { protectCacheFile } from './ProfileCache';
@@ -65,6 +66,9 @@ export function httpFileSource(file: OriginalVersion, url: string, sessionHeader
         maxRedirects: 0, maxLimit: chunkSize, usingCache: false, connectTimeout: 20000, readTimeout: 30000 });
       if (file.cloudContent && status === 401) throw new CloudReadFailure(status);
       if (file.cloudContent && status >= 500 && status <= 599) throw new CloudDownloadServerError(status);
+      if (!file.cloudContent && !file.inputMessage && status >= 400) {
+        throw new ArtifactHttpError(status,status === 403 ? 'access revoked' : 'Invalid original response');
+      }
       if (status === 403) { throw new Error('access revoked'); }
       if (count !== bytes.length || status !== (ranged ? 206 : 200) || !h['etag'] || (file.cloudContent && h['etag'] !== '"' + file.sha256 + '"') || h['x-content-type-options']?.toLowerCase() !== 'nosniff' ||
         h['content-type']?.split(';')[0].toLowerCase() !== file.mime.toLowerCase() ||

@@ -713,7 +713,10 @@ final class RemoteSessionsViewModel: ObservableObject {
     private var artifactNextCursor: String?
     private var artifactSnapshotRevision: String?
     private var artifactRequestGeneration = 0
-    private var fileReadGeneration = 0
+    private let thumbnailQueue = RemoteThumbnailQueue<UIImage>()
+    private var fileReadGeneration = 0 {
+        didSet { thumbnailQueue.cancel() }
+    }
     private var artifactListInFlight = false
     private var hydratedArtifactPolicyGeneration: Int?
     private var hydratedUnmatchedArtifactKeys = Set<String>()
@@ -1299,6 +1302,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         readTracker.cancelReadUpload()
         service.sessionReadsEnabled = false
         service.invalidate()
+        thumbnailQueue.cancel()
         metadataRequestEpoch &+= 1
         inFlightInputCapabilitiesDeviceIds = []
         inFlightModelCatalogDeviceIds = []
@@ -1366,6 +1370,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         readTracker.cancelReadUpload()
         service.sessionReadsEnabled = false
         service.invalidate()
+        thumbnailQueue.cancel()
         metadataRequestEpoch &+= 1
         inFlightInputCapabilitiesDeviceIds = []
         inFlightModelCatalogDeviceIds = []
@@ -3426,6 +3431,38 @@ final class RemoteSessionsViewModel: ObservableObject {
         guard !areSnapshotDependentReadsSuspended,
               let session = detail?.session, let cursor = artifactNextCursor else { return }
         loadArtifactPage(session: session, cursor: cursor, replacing: false, retryingStale: false)
+    }
+
+    func thumbnailKey(sessionId: String, artifactId: String, version: String) -> String {
+        [context?.scope.namespaceKey ?? "", sessionId, artifactId, version].joined(separator: "|")
+    }
+
+    func loadThumbnail(
+        key: String, sessionId: String, block: RemoteContentBlock, promoted: RemoteArtifact?,
+        completion: @escaping (Result<UIImage, Error>) -> Void
+    ) {
+        thumbnailQueue.enqueue(key: key, start: { [weak self] finish in
+            guard let self else { return }
+            let decode: (Result<RemoteDownloadedArtifact, Error>) -> Void = { result in
+                switch result {
+                case .failure(let error): finish(.failure(error))
+                case .success(let file):
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let image = (try? Data(contentsOf: file.url, options: .mappedIfSafe))
+                            .flatMap { Self.previewImage(data: $0) }
+                        DispatchQueue.main.async {
+                            if let image { finish(.success(image)) }
+                            else { finish(.failure(RemoteArtifactFileError.invalidResponse)) }
+                        }
+                    }
+                }
+            }
+            if let promoted {
+                self.openArtifact(promoted, purpose: .content, completion: decode)
+            } else {
+                self.openArtifact(block, sessionId: sessionId, latest: false, completion: decode)
+            }
+        }, completion: completion)
     }
 
     func artifactState(artifactId: String, version: String) -> RemoteArtifactTransferState? {
@@ -8390,10 +8427,17 @@ final class RemoteSessionsViewModel: ObservableObject {
                    log: AppLog.remote, type: .info)
             return
         }
-        os_log("Remote realtime restored; rebuilding active session", log: AppLog.remote, type: .info)
+        // A socket reconnect alone does not invalidate the loaded history window.
+        // Reconcile a settled live detail like a routine poll, including resubscription.
+        let preserveWindow = detailSynchronizationState == .ready
+            && !isShowingCachedData && !isShowingPartialData && !areSnapshotDependentReadsSuspended
+            && cache.storageEpoch == store.conversationCacheEpoch
+            && cache.lastAppliedSeq == cache.session.latestSeq
+            && RemoteDetailRefreshPolicy.interval(run: cache.session.run, messages: cache.messages,
+                awaitingProjection: optimisticCreate?.sessionId == cache.session.sessionId) == nil
         rebuildSnapshot(
             sessionId: cache.session.sessionId, generation: detailGeneration,
-            invalidatingDependentReads: true
+            invalidatingDependentReads: !preserveWindow, silent: preserveWindow
         )
     }
 

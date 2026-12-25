@@ -750,6 +750,10 @@ struct ConversationDeliverableItem: Identifiable, Equatable {
     let canOpen: Bool
     let transferState: RemoteArtifactTransferState?
     var isDownloadOnly = false
+    var thumbnailKey: String?
+    var imageUnavailable = false
+
+    var imageKey: String { thumbnailKey ?? id }
 
     var descriptor: ConversationArtifactDescriptor {
         ConversationArtifactDescriptor.describe(fileName: fileName, mimeType: mimeType)
@@ -1007,12 +1011,14 @@ final class ConversationInlineImageCache {
     }
 }
 
+typealias ConversationThumbnailLoader = (ConversationDeliverableItem, @escaping (Result<UIImage, Error>) -> Void) -> Void
+
 /// Inline rounded image gallery mirroring desktop `InlineImageGallery.tsx`:
 /// lone images preserve aspect ratio up to 280pt; multiple images form a 2-column grid
 /// capped at 4 tiles with a `+N` expansion tile.
 struct ConversationInlineImageGallery: View {
     let items: [ConversationDeliverableItem]
-    let loadThumbnail: (ConversationDeliverableItem, @escaping (UIImage?) -> Void) -> Void
+    let loadThumbnail: ConversationThumbnailLoader
     let onOpen: (ConversationDeliverableItem) -> Void
     var onExport: ((ConversationDeliverableItem) -> Void)? = nil
 
@@ -1065,12 +1071,13 @@ private struct ConversationInlineImageTile: View {
     let item: ConversationDeliverableItem
     let isSingle: Bool
     let hiddenOverlayCount: Int
-    let loadThumbnail: (ConversationDeliverableItem, @escaping (UIImage?) -> Void) -> Void
+    let loadThumbnail: ConversationThumbnailLoader
     let onTap: () -> Void
     let onExport: (() -> Void)?
 
     @State private var image: UIImage?
-    @State private var loadFailed = false
+    private enum Phase { case loading, retry, unavailable }
+    @State private var phase = Phase.loading
     @State private var requestedID: String?
     @State private var isPressed = false
 
@@ -1092,11 +1099,12 @@ private struct ConversationInlineImageTile: View {
     }
 
     var body: some View {
-        let cached = image ?? ConversationInlineImageCache.shared.image(forKey: item.id)
+        let cached = requestedID == item.imageKey ? image : ConversationInlineImageCache.shared.image(forKey: item.imageKey)
+        let unavailable = item.imageUnavailable || phase == .unavailable
         let shape = RoundedRectangle(cornerRadius: tileCornerRadius, style: .continuous)
 
         Group {
-            if let loaded = cached {
+            if !unavailable, let loaded = cached {
                 let tileButton = Button {
                     LobsterHaptics.play(.primaryAction)
                     onTap()
@@ -1157,51 +1165,77 @@ private struct ConversationInlineImageTile: View {
                     tileButton
                         .buttonStyle(LobsterScalePressStyle(scale: 0.98))
                 }
-            } else if loadFailed {
-                ConversationDeliverableCard(
-                    item: item,
-                    variant: .primary,
-                    onOpen: onTap,
-                    onExport: onExport
-                )
             } else {
                 Button {
                     LobsterHaptics.play(.primaryAction)
-                    onTap()
+                    if hiddenOverlayCount > 0 {
+                        onTap()
+                    } else if phase == .retry {
+                        requestedID = nil
+                        requestThumbnailIfNeeded()
+                    }
                 } label: {
                     shape.fill(LobsterTheme.Colors.secondarySurface)
                         .aspectRatio(isSingle ? 260.0 / 176.0 : 1, contentMode: .fit)
                         .frame(maxWidth: isSingle ? 260 : .infinity)
-                        .overlay(LobsterActivityIndicator(size: 18))
+                        .overlay {
+                            if hiddenOverlayCount > 0 {
+                                Text(verbatim: "+\(hiddenOverlayCount)").lobsterFont(size: 20, weight: .semibold)
+                            } else if unavailable || phase == .retry {
+                                VStack(spacing: 8) {
+                                    Image(systemName: unavailable ? "photo" : "arrow.clockwise")
+                                        .font(.system(size: 22, weight: .medium))
+                                    Text(unavailable ? L10n.text("artifact.status.missing") : L10n.source("加载失败，点击重试"))
+                                        .lobsterFont(size: 13)
+                                        .multilineTextAlignment(.center)
+                                }
+                                .foregroundColor(.secondary)
+                                .padding(8)
+                            } else {
+                                LobsterActivityIndicator(size: 18)
+                            }
+                        }
                         .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
                 }
                 .buttonStyle(PlainButtonStyle())
+                .disabled(hiddenOverlayCount == 0 && (unavailable || phase != .retry))
+                .accessibilityIdentifier("artifact.thumbnail.\(unavailable ? "unavailable" : phase == .retry ? "retry" : "loading")")
             }
         }
         .onAppear { requestThumbnailIfNeeded() }
-        .onChange(of: item.id) { _ in
-            image = ConversationInlineImageCache.shared.image(forKey: item.id)
-            loadFailed = false
-            requestedID = nil
-            requestThumbnailIfNeeded()
+        .onChange(of: item.imageKey) { _ in resetThumbnail() }
+        .onChange(of: item.imageUnavailable) { _ in resetThumbnail() }
+        .onChange(of: item.transferState) { state in
+            if case .ready = state, phase == .retry { resetThumbnail() }
         }
     }
 
+    private func resetThumbnail() {
+        requestedID = nil
+        image = nil
+        phase = .loading
+        requestThumbnailIfNeeded()
+    }
+
     private func requestThumbnailIfNeeded() {
-        if let cached = ConversationInlineImageCache.shared.image(forKey: item.id) {
+        let key = item.imageKey
+        guard !item.imageUnavailable, requestedID != key else { return }
+        requestedID = key
+        phase = .loading
+        if let cached = ConversationInlineImageCache.shared.image(forKey: key) {
             image = cached
             return
         }
-        guard requestedID != item.id else { return }
-        requestedID = item.id
-        let targetID = item.id
-        loadThumbnail(item) { loaded in
-            guard requestedID == targetID else { return }
-            if let loaded {
-                ConversationInlineImageCache.shared.store(loaded, forKey: targetID)
+        loadThumbnail(item) { result in
+            guard requestedID == key else { return }
+            switch result {
+            case .success(let loaded):
+                ConversationInlineImageCache.shared.store(loaded, forKey: key)
                 image = loaded
-            } else {
-                loadFailed = true
+            case .failure(RemoteAPIError.server(let status, _, _, _)) where status == 404 || status == 410:
+                phase = .unavailable
+            case .failure:
+                phase = .retry
             }
         }
     }
@@ -1215,7 +1249,7 @@ struct ConversationDeliverablesSection: View {
     var exportingID: String? = nil
     let onOpen: (ConversationDeliverableItem) -> Void
     var onExport: ((ConversationDeliverableItem) -> Void)? = nil
-    var loadImageThumbnail: ((ConversationDeliverableItem, @escaping (UIImage?) -> Void) -> Void)? = nil
+    var loadImageThumbnail: ConversationThumbnailLoader? = nil
 
     @State private var primaryExpanded = false
     @State private var processExpanded = false
@@ -1229,7 +1263,8 @@ struct ConversationDeliverablesSection: View {
             mimeType: \.mimeType,
             sizeBytes: \.sizeBytes,
             isReadyForInlineImage: { item in
-                loadImageThumbnail != nil && item.canOpen && !item.isDownloadOnly && item.availability == .ready
+                loadImageThumbnail != nil && !item.isDownloadOnly
+                    && (item.imageUnavailable || (item.canOpen && item.availability == .ready))
             }
         )
     }
