@@ -133,11 +133,16 @@ describe('CoworkQueuedFollowUpCoordinator', () => {
 
   test.each([true, false])('waits for both stop signals, idle arrives first = %s', async idleFirst => {
     const h = interruptHarness();
+    h.dispatch(addMessage({
+      sessionId: 'session-a',
+      message: { type: 'assistant', id: 'response', timestamp: 2, content: 'running', metadata: { remoteRunId: 'run-a' } },
+    }));
     if (idleFirst) h.stopSession.mockImplementation(async () => { h.idle(); return true; });
     const sent = h.click();
     expect(await h.click()).toBe(false);
     if (!idleFirst) {
       await vi.waitFor(() => expect(h.stopSession).toHaveBeenCalledTimes(1));
+      expect(h.getCoworkState().stopRequests['session-a'].runId).toBe('run-a');
       expect(h.continueSession).not.toHaveBeenCalled();
       h.idle();
     }
