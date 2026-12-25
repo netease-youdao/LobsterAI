@@ -3884,10 +3884,14 @@ struct Index {
     return conn && !this.loginRequired ? JSON.stringify([conn.origin,conn.owner]) : '';
   }
 
+  private showsHomeRecommendations():boolean {
+    return !this.keyboardVisible && !this.editing && !this.customHeader();
+  }
+
   private refreshVisibleGift():void {
     const owner = this.homeGiftOwner();
     if (this.pageVisible && this.inForeground && (this.drawerOpen || (!this.currentId && !this.homeCloud.length &&
-      !this.editing && !this.customHeader() &&
+      this.showsHomeRecommendations() &&
       !this.homeGiftDismissals.includes(owner)))) this.refreshGift();
   }
   @State awardCredits:string = '';
@@ -4129,7 +4133,8 @@ struct Index {
     Column() {
       if (!this.currentId) {
         this.homeNavigation()
-        HomePromotions({active:this.canPromptForUpdate() && !this.keyboardVisible && !this.outgoingTurn})
+        HomePromotions({active:this.canPromptForUpdate() && !this.keyboardVisible && !this.outgoingTurn,
+          showBanner:this.showsHomeRecommendations()})
       }
       if (!this.currentId && this.desktopLock() && this.desktopState()) {
         HomeDesktopStatusBanner({status:this.desktopState()!,cloud:!!this.locationAccess,
@@ -4196,7 +4201,7 @@ struct Index {
             Text(this.tr('我能为你做什么？')).id('home-greeting').fontFamily('HomeHeading').fontSize(27).fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.ink')).lineHeight('34fp').letterSpacing(-0.3).textAlign(TextAlign.Center)
           }
-          if (!this.editing && !this.customHeader()) {
+          if (this.showsHomeRecommendations()) {
             Column({space:12}) {
               GridRow({ columns: { xs: largeCaseText(this.caseFontScale) ? 1 : 2, sm: largeCaseText(this.caseFontScale) ? 1 : 4 }, breakpoints: { value: ['680vp'], reference: BreakpointsReference.ComponentSize }, gutter: 12 }) {
                 ForEach(capabilities, (item: HomeCapability, index: number) => {
