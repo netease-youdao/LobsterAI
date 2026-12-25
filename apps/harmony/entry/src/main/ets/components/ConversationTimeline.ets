@@ -10,6 +10,7 @@ import { DesktopRunNotice } from './DesktopRunNotice';
 import { SessionReadFrame } from '../model/SessionReadFrame';
 import { LoadedBlock } from '../model/SessionUnread';
 import { ConversationMessageSpacing } from '../model/ConversationMessageSpacing';
+import { TurnTokens } from '../model/TurnTokens';
 import { CloudReplyDetails } from './CloudReplyDetails';
 import { desktopReplyCredits, stoppedMessage, stoppedTurnFooter, StoppedTurnFooter } from '../model/DesktopTurnCredits';
 import { insertModelChanges, ModelChange } from '../model/SessionModelSelection';
@@ -353,13 +354,16 @@ export struct ConversationTimeline {
     this.cached = this.messages.length > 0;
     this.project();
   }
+  @State private replyDetails:Map<string,TurnTokens> = new Map();
   @State private replyCredits:Map<string,string> = new Map();
   @State private stoppedFooter?:StoppedTurnFooter = undefined;
   private project():void {
     this.refreshActivity();
     this.fileMessages = resolveReplyArtifacts(this.messages,this.manifests);
     this.sharePolicyChanged();
-    this.replyCredits = this.creditsEnabled ? desktopReplyCredits(this.messages) : new Map<string,string>();
+    const details = new Map<string,TurnTokens>();
+    this.replyCredits = this.creditsEnabled ? desktopReplyCredits(this.messages, details) : new Map<string,string>();
+    this.replyDetails = details;
     const displayed = this.fileMessages.map(m => stoppedMessage(displayMessageBlocks(m,this.values),this.stoppedRun));
     this.rows = insertModelChanges(timelineParts(displayed,this.tools,this.expandedProcesses,
       (source:string) => interfaceText(source,this.appLanguage),this.desktopRun,this.appLanguage,!!this.runState.notice),this.messages,this.modelChanges);
@@ -586,7 +590,7 @@ export struct ConversationTimeline {
     return replyCopyText(displayMessageBlocks(message,this.values));
   }
   @Builder
-  footer(message: ConversationMessage, timestamp:string, model:string, credits:string, gap:number, bottom:number) {
+  footer(message: ConversationMessage, timestamp:string, model:string, credits:string, gap:number, bottom:number, details?:TurnTokens) {
     Row() {
       if (replyTime(timestamp)) {
         Text(replyTime(timestamp)).fontSize(12.5).lineHeight('17fp').fontFeature('"tnum" 1')
@@ -606,7 +610,7 @@ export struct ConversationTimeline {
           .accessibilityText(interfaceText('分享',this.appLanguage)).onClick(() => { playTapFeedback(); this.chooseShare(message.messageId); })
       }
       if (model || credits) {
-        CloudReplyDetails({model:model,credits:credits})
+        CloudReplyDetails({model:model,credits:credits,details:credits ? details || this.replyDetails.get(message.messageId) : undefined})
       }
     }.width('100%').padding({top:2+gap,bottom:bottom})
   }
@@ -849,7 +853,7 @@ export struct ConversationTimeline {
             }
             if (this.stoppedFooter && !this.stoppedFooter.extra && this.rows[index].footerSource === this.stoppedFooter.source) {
               this.footer(this.messages[this.stoppedFooter.source],this.stoppedFooter.timestamp || '',this.stoppedFooter.model,
-                this.creditsEnabled ? this.stoppedFooter.credits : '',this.partInsets(index).beforeFooter,0)
+                this.creditsEnabled ? this.stoppedFooter.credits : '',this.partInsets(index).beforeFooter,0,this.stoppedFooter.details)
             } else if (this.rows[index].footerSource !== undefined) {
               this.footer(this.messages[this.rows[index].footerSource!],this.messages[this.rows[index].footerSource!].createdAt || '',
                 this.messages[this.rows[index].footerSource!].inputModel?.displayName?.trim() || '',
@@ -859,7 +863,7 @@ export struct ConversationTimeline {
             .padding({top:this.partInsets(index).top,bottom:this.partInsets(index).bottom})
           if (this.stoppedFooter?.extra && this.rows[index].key === this.stoppedFooter.after) {
             this.footer(this.messages[this.stoppedFooter.source],this.stoppedFooter.timestamp || '',this.stoppedFooter.model,
-              this.creditsEnabled ? this.stoppedFooter.credits : '',0,ConversationMessageSpacing.noticeVertical)
+              this.creditsEnabled ? this.stoppedFooter.credits : '',0,ConversationMessageSpacing.noticeVertical,this.stoppedFooter.details)
           }
         }, (part: TimelinePart,index:number) => this.sessionId + '/' + index + '/' + part.source + '/' + part.key)
         if (this.stopPhase) {

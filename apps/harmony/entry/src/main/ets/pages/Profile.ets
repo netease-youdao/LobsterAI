@@ -42,7 +42,7 @@ const REPOSITORY_URL = 'https://github.com/netease-youdao/LobsterAI';
 const LICENSE_URL = REPOSITORY_URL + '/blob/main/LICENSE';
 const FORK_URL = REPOSITORY_URL + '/fork';
 const MANUAL_CLOSURE_URL:string = 'https://shared.ydstatic.com/dict/market/cancel_dict_account/index.html';
-interface ProfileParams { account?: string; showAbout?:boolean; showUsage?:boolean; policyFile?: string; feedbackPolicy?: boolean }
+interface ProfileParams { account?: string; showAbout?:boolean; showUsage?:boolean; focusRecords?:boolean; policyFile?: string; feedbackPolicy?: boolean }
 interface PolicyDocument { title:string; file:string; url?:string }
 const policies: PolicyDocument[] = [
   {title:'服务协议',file:'service_agreement.html'},
@@ -737,7 +737,7 @@ struct Profile {
             if (this.progress < 100) { Progress({value:this.progress,total:100}).width('100%').height(4) }
           }.width('100%').layoutWeight(1).padding({bottom:1}).backgroundColor($r('app.color.profile_canvas'))
         } else if (this.page === '关于LobsterAI') { this.about() }
-        else if (this.page === '积分与用量') { ProfileUsage({initialBalance:this.balance,pageVisible:this.pageVisible,
+        else if (this.page === '积分与用量') { ProfileUsage({focusRecords:(router.getParams() as ProfileParams)?.focusRecords === true,initialBalance:this.balance,pageVisible:this.pageVisible,
           onDialogVisible:(visible:boolean) => { this.dialogOpen = visible; },
           showTrial:!!this.trial && freePlan(this.plan),onTrial:() => this.startTrial(),
           canUpgrade:freePlan(this.plan) && !this.trial,

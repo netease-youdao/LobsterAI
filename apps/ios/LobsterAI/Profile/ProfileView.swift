@@ -10,11 +10,12 @@ import os.log
 enum ProfileEntry: Equatable {
     case settings
     case credits
+    case usageRecords
 
     fileprivate var rootPage: ProfilePage {
         switch self {
         case .settings: return .mine
-        case .credits: return .usage
+        case .credits, .usageRecords: return .usage
         }
     }
 }
@@ -243,6 +244,7 @@ struct ProfileView: View {
                         user: user,
                         loginClient: loginClient,
                         initialBalanceText: viewModel.content.creditsBalance,
+                        focusRecords: entry == .usageRecords,
                         isFreeUser: isFreeUser,
                         showsTrial: showsTrial,
                         onUpgrade: { navigate(to: .purchase) }
