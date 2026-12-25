@@ -74,15 +74,3 @@ export function resolveCustomMediaModelBadge(
     count: entries.length,
   };
 }
-
-/**
- * Returns true when either image or video has been explicitly customized away
- * from System Default (either a specific model or disabled).
- */
-export function hasNonDefaultMediaPreference(selection: MediaSelection | undefined): boolean {
-  if (!selection) return false;
-  return [MediaType.Image, MediaType.Video].some((type) => {
-    const preference = resolveMediaTypeChoice(selection, type).preference;
-    return preference === MediaPreferenceMode.Selected || preference === MediaPreferenceMode.Off;
-  });
-}
