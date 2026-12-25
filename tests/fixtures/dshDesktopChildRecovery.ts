@@ -64,4 +64,22 @@ function fixture(rows = stopped, live = false, childRows = child) {
   return { ctx, events, childEvents, header, agent, parent, agents, append, flush, splice, handle, childHandle, confirm, observe };
 }
 
+// The first child settled in turn 1. A sibling created in turn 2 wakes it
+// without a send_message call in the parent's own journal.
+export function siblingReplyFixture() {
+  const firstEnd = { ...notice, id: 'first-end' };
+  const siblingId = 'sibling';
+  const siblingCatalog = row(catalog.type, { ...catalog.data, childId: siblingId, name: siblingId });
+  const siblingEnd = { ...notice, id: 'sibling-end', source: { ...notice.source, senderSessionId: siblingId } };
+  const f = fixture([
+    start(1), catalog, queue([firstEnd]), queue([], 1), user(firstEnd), end(1),
+    ...prefix, siblingCatalog, queue([siblingEnd, relay, notice], 0, 'next-step'), queue([], 3, 'next-step'),
+    user(siblingEnd), user(relay), user(notice), stepEnd, end(2),
+  ], true);
+  const { agent: sibling } = fixture();
+  sibling.session.header.id = siblingId;
+  f.agents.set(siblingId, sibling);
+  return { ...f, sibling };
+}
+
 export { abort, catalog, child, delayed, end, fixture, input, notice, params, prefix, queue, relay, remoteTurnOperation, row, sessionId, stamp, start, stopped, target, task, user };
