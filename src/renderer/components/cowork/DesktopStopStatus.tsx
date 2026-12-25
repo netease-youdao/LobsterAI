@@ -16,10 +16,11 @@ import type { CoworkSession } from '../../types/cowork';
 
 const actionClass = 'text-primary hover:underline focus-visible:underline';
 
-export function DesktopStopStatus({ session, input, hasQueue }: {
+export function DesktopStopStatus({ session, input, hasQueue, sendingQueuedInput }: {
   session: CoworkSession;
   input: React.RefObject<HTMLTextAreaElement | null>;
   hasQueue: boolean;
+  sendingQueuedInput?: boolean;
 }) {
   const sessionId = session.id;
   const { runId, userMessageId } = displayedStopTarget(session);
@@ -149,7 +150,8 @@ export function DesktopStopStatus({ session, input, hasQueue }: {
             {i18nService.t(uncertain ? 'coworkStopDetails' : 'coworkStopExpand')} {expanded ? '⌃' : '›'}
           </button>
         )}
-        {hasQueue && <span className="text-xs text-muted">{i18nService.t('coworkStopQueueHeld')}</span>}
+        {hasQueue && <span className="text-xs text-muted">{i18nService.t(sendingQueuedInput && request?.phase === CoworkStopPhase.Requesting
+          ? 'coworkSteerAfterStop' : 'coworkStopQueueHeld')}</span>}
       </div>
       {expanded && details && (
         <div className="mt-2 space-y-2 text-xs">
