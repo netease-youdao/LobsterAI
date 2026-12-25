@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { foregroundCommands } from './desktop-commands.mjs';
 import { completedLegacyCuaTurn, CUA_ACTIVITY, isCuaNotice, isPtcResetNotice, PTC_MODE } from './cua-activity.mjs';
-import { confirmDesktopChildren } from './desktop-child-recovery.mjs';
+import { CHILD_RETURN_REASON, confirmDesktopChildren } from './desktop-child-recovery.mjs';
 import { INTERRUPTED_TURN, isInterruptedTurnNotice } from './interrupted-turn-context.mjs';
 import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mjs';
 import { confirmReturnedDesktopInput, flushDesktopInput, hasUnflushedDesktopInput } from './returned-desktop-input.mjs';
@@ -19,8 +19,7 @@ export const REMOTE_TURN_UNKNOWN_REASON = {
   JournalInvalid: 'journal_invalid',
   SubagentActivationAmbiguous: 'subagent_activation_ambiguous',
   NotAccepted: 'not_accepted',
-  ForeignInput: 'foreign_input',
-  AmbiguousChildren: 'ambiguous_children',
+  ...CHILD_RETURN_REASON,
   SharedTurnUnowned: 'shared_turn_unowned',
   UnrecognizedEndReason: 'unrecognized_end_reason',
   ColdRunning: 'cold_running',

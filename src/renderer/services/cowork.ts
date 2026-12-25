@@ -1596,6 +1596,7 @@ class CoworkService {
         }
       }
       if (result.recoveryRequired) {
+        this.logDiagnostic('debug', `Follow-up blocked pending recovery session=${options.sessionId}`);
         void this.refreshSessionRecoveryTokens(options.sessionId);
       }
       // Show a user-visible error message in the session
@@ -2262,11 +2263,19 @@ class CoworkService {
   async refreshSessionRecoveryTokens(sessionId: string, awaitRecovery = false): Promise<void> {
     const cowork = window.electron?.cowork;
     if (!cowork?.getSession) return;
+    const startedAt = awaitRecovery ? Date.now() : 0;
+    if (awaitRecovery) this.logDiagnostic('debug', `Recovery recheck requested session=${sessionId}`);
     try {
       const result = await accountBoundRequest(() => awaitRecovery
         ? cowork.getSession(sessionId, { awaitRecovery: true }) : cowork.getSession(sessionId));
-      if (!result.success || !result.session) return;
-      if (store.getState().cowork.currentSession?.id !== sessionId) return;
+      const current = store.getState().cowork.currentSession?.id === sessionId;
+      if (awaitRecovery) {
+        const loaded = result.success && !!result.session;
+        this.logDiagnostic(loaded ? 'debug' : 'warn',
+          `Recovery recheck finished session=${sessionId} loaded=${loaded} current=${current} `
+          + `historyRecoveryAvailable=${!!result.session?.historyRecoveryToken} elapsedMs=${Date.now() - startedAt}`);
+      }
+      if (!result.success || !result.session || !current) return;
       store.dispatch(updateCurrentSessionRecoveryTokens({
         sessionId,
         readOnlyHistory: result.session.readOnlyHistory,
@@ -2274,8 +2283,8 @@ class CoworkService {
         legacyContinuationToken: result.session.legacyContinuationToken,
         historyRecoveryToken: result.session.historyRecoveryToken,
       }));
-    } catch (error) {
-      console.debug('[CoworkService] Failed to refresh session recovery tokens:', error);
+    } catch {
+      this.logDiagnostic('debug', `Recovery refresh failed session=${sessionId} manual=${awaitRecovery}`);
     }
   }
 
@@ -2295,11 +2304,15 @@ class CoworkService {
   }
 
   async createFromHistory(id: string, token: string): Promise<void> {
+    const startedAt = Date.now();
+    this.logDiagnostic('debug', `History recovery requested session=${id}`);
     try {
       const result = await accountBoundRequest(() => window.electron.cowork.createFromHistory(id, token));
       if (!result.success || !result.session) throw new Error(result.error || i18nService.t('coworkForkFailed'));
       store.dispatch(addSession(result.session));
+      this.logDiagnostic('debug', `History recovery opened session=${id} target=${result.session.id} elapsedMs=${Date.now() - startedAt}`);
     } catch (error) {
+      this.logDiagnostic('warn', `History recovery failed session=${id} elapsedMs=${Date.now() - startedAt}`);
       if (store.getState().cowork.currentSession?.id === id) {
         void this.refreshSessionRecoveryTokens(id);
       }
