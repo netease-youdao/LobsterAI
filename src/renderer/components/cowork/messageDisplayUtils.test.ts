@@ -7,6 +7,7 @@ import {
   MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
+import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import { CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
 import { MODEL_SERVER_ERROR } from '../../../shared/cowork/modelGateway';
 import { ModelPresetId, modelPresetModelId } from '../../../shared/modelPresets/constants';
@@ -212,6 +213,39 @@ test('elapsed duration formats seconds, minutes, and hours', () => {
 
 const buildTurn = (messages: CoworkMessage[]) =>
   buildConversationTurns(buildDisplayItems(messages))[0];
+
+test('legacy DSH pruning copies neither add steps nor extend earlier turns as pages load', () => {
+  const metadata = { toolUseId: 'read-id', isFinal: true, seq: 2 };
+  const head = '🦞'.repeat(4096);
+  const tail = 'b'.repeat(1024);
+  const history: CoworkMessage[] = [
+    { id: 'user', type: 'user', content: 'read', timestamp: 1 },
+    { id: 'call', type: 'tool_use', content: 'read', timestamp: 2, metadata: { toolUseId: 'read-id' } },
+    { id: 'result', type: 'tool_result', content: head + 'x'.repeat(5000) + tail, timestamp: 3, metadata },
+    { id: 'answer', type: 'assistant', content: 'done', timestamp: 68001 },
+  ];
+  const prompt: CoworkMessage = { id: 'next', type: 'user', content: 'continue', timestamp: 9600000 };
+  const copy: CoworkMessage = {
+    id: 'copy', type: 'tool_result', content: head + '\n\n[... tool result middle pruned ...]\n\n' + tail,
+    timestamp: 9600010, metadata: { ...metadata, seq: 100 },
+  };
+  for (const page of [[], history.slice(2), history]) {
+    const turns = buildConversationTurns(buildDisplayItems([...page, prompt, copy]));
+    expect(turns[turns.length - 1].assistantItems).toEqual([]);
+    if (page.length) expect(getTurnEndTimestamp(turns[0])).toBe(68001);
+  }
+  const externalCopy = { ...copy, metadata: { toolUseId: 'read-id', seq: 100, externalSource: CoworkSessionSource.DshExternal } };
+  expect(getTurnEndTimestamp(buildTurn([...history, prompt, externalCopy]))).toBe(68001);
+  const late = { ...copy, content: 'real late result' };
+  const unrelated = { ...copy, content: copy.content.replace('🦞', 'A') };
+  expect(getTurnEndTimestamp(buildTurn([...history, prompt, unrelated]))).toBe(unrelated.timestamp);
+  expect(buildTurn([prompt, { ...copy, metadata: { toolUseId: 'read-id' } }]).assistantItems).toHaveLength(1);
+  expect(getTurnEndTimestamp(buildTurn([...history.slice(0, 2), prompt, copy]))).toBe(copy.timestamp);
+  expect(getTurnEndTimestamp(buildTurn([...history.slice(0, 2), prompt, late]))).toBe(late.timestamp);
+  expect(buildTurn([prompt, late]).assistantItems).toEqual([{ type: 'tool_result', message: late }]);
+  expect(getTurnEndTimestamp(buildTurn([...history, prompt, late]))).toBe(late.timestamp);
+  expect(getTurnEndTimestamp(buildTurn([...history, copy]))).toBe(copy.timestamp);
+});
 
 test('pending tool call counts as self-indicating activity', () => {
   const turn = buildTurn([{

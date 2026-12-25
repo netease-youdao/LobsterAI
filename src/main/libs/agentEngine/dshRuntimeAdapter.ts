@@ -157,7 +157,7 @@ import { dshSessionTitle } from '../dsh/dshSessionTitle';
 import { publicDshEventData } from '../dsh/dshSettingsToolPrivacy';
 import type { DshSideChatManager } from '../dsh/dshSideChatManager';
 import { DshStreamUpdateThrottler } from '../dsh/dshStreamUpdateThrottler';
-import { DshChildEvent, record } from '../dsh/dshSubagentHistory';
+import { DshChildEvent, isDshTranscriptAppend, record } from '../dsh/dshSubagentHistory';
 import type { DshSubagentSessions } from '../dsh/dshSubagentSessions';
 import { admitDshPrompt, DshAdmissionUnconfirmedError, followDshTurn, isDshTransportError, untilAborted } from '../dsh/dshTurnRecovery';
 import {
@@ -446,6 +446,7 @@ interface ActiveTurnState {
   modelReconnect?: ModelReconnectState;
   modelRequestStartedAt?: number;
   autoCompactionOutcome: TurnAutoCompactionOutcome;
+  skippedToolReplacements: number;
   autoCompactionError: string | null;
   /** Earliest durable seq where this turn's prompt entered DSH (`agent/inbox/spliced`). */
   inboxSplicedSeq: number | null;
@@ -4863,6 +4864,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       provider: params.provider,
       model: params.model,
       autoCompactionOutcome: TurnAutoCompactionOutcome.None,
+      skippedToolReplacements: 0,
       autoCompactionError: null,
       inboxSplicedSeq: null,
       inboxItemPending: false,
@@ -5469,6 +5471,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.externalSessionSync?.recordCommittedSeq(turn.dshSessionId, ev.seq);
       }
       const evType = typeof ev.type === 'string' ? ev.type : '';
+      // Advance the journal cursor above, but keep model-only copies out of turn state.
+      if (evType === DshChildEvent.ToolResult && !isDshTranscriptAppend(ev)) {
+        turn.skippedToolReplacements += 1;
+        return false;
+      }
       const data = publicDshEventData(evType, ev.data, turn.privateSettingsCalls);
       const eventTurnNumber = typeof data.turn === 'number' ? data.turn : null;
 
@@ -5513,7 +5520,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
       if (evType === DshChildEvent.User) {
         const source = record(data.source);
-        if (source.kind === 'user' && (ev.surfaceOp === undefined || ev.surfaceOp === 'append')) {
+        if (source.kind === 'user' && isDshTranscriptAppend(ev)) {
           turn.steers.consume(source.rpcId);
         }
         if (source.kind === 'goal') {
@@ -5537,7 +5544,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
         const isUserAppendedMessage =
           source.kind === 'user'
-          && (ev.surfaceOp === undefined || ev.surfaceOp === 'append')
+          && isDshTranscriptAppend(ev)
           && (!turn.requestId || typeof source.rpcId !== 'string' || source.rpcId === turn.requestId);
         if (
           isUserAppendedMessage
@@ -5678,7 +5685,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         return false;
       }
 
-      if (evType === 'tool/result') {
+      if (evType === DshChildEvent.ToolResult) {
         if (
           turn.ignoreStaleAbortedTurnEnd
           && eventTurnNumber !== null
@@ -5897,6 +5904,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
 
       if (evType === 'turn/end') {
+        if (turn.skippedToolReplacements > 0) {
+          console.debug(`[DshRuntime] Skipped tool result replacements session=${coworkSessionId} count=${turn.skippedToolReplacements} endSeq=${ev.seq}`);
+          turn.skippedToolReplacements = 0;
+        }
         const turnError = extractTurnEndError(data.reason);
         if (turnError) {
           turn.ignoreStaleAbortedTurnEnd = false;

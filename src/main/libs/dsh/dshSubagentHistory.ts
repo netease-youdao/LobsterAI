@@ -13,6 +13,12 @@ export const DshChildEvent = {
   Activation: 'activation',
 } as const;
 
+// DSH also journals model-only replacements of earlier messages during compaction.
+// Older event streams omit the surface operation on ordinary messages.
+export function isDshTranscriptAppend(event: Record<string, unknown>): boolean {
+  return event.surfaceOp === undefined || event.surfaceOp === 'append';
+}
+
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown> : {};
@@ -37,6 +43,7 @@ function toolInput(value: unknown): Record<string, unknown> {
 }
 
 export function readDshJournalMessage(runId: string, event: Record<string, unknown>): CoworkMessage | undefined {
+  if (event.type === DshChildEvent.ToolResult && !isDshTranscriptAppend(event)) return;
   const data = record(event.data);
   const message = record(data.message);
   const id = `${runId}/${event.seq}`;
