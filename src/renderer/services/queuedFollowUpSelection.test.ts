@@ -96,6 +96,27 @@ describe('steer eligibility', () => {
     } }])).toBe(false);
   });
 
+  test('older media results use their tool call and respect a later update on the original message', () => {
+    const tool: CoworkMessage = { type: 'tool_use', id: 'poll', timestamp: 1, content: '',
+      metadata: { toolName: 'lobsterai_video_generate', toolUseId: 'poll' } };
+    const result: CoworkMessage = { type: 'tool_result', id: 'result', timestamp: 2, content: '',
+      metadata: { toolUseId: 'poll', toolResultDetails: { taskId: '12', status: MediaTaskStatus.Processing } } };
+    const completed: CoworkMessage = { ...tool, id: 'original', metadata: {
+      mediaStatusDetails: { taskId: 12, status: MediaTaskStatus.Succeeded },
+    } };
+    expect(hasUnsettledMedia([tool, result])).toBe(true);
+    expect(hasUnsettledMedia([completed, tool, result])).toBe(false);
+    expect(hasUnsettledMedia([completed, tool, { ...result, metadata: { ...result.metadata,
+      toolResultDetails: { taskId: '123', status: MediaTaskStatus.Processing },
+    } }])).toBe(true);
+  });
+
+  test('legacy sessions without a model snapshot do not trigger a stop', () => {
+    const turn: CoworkMessage = { type: 'user', id: 'old', content: 'old', timestamp: 1 };
+    expect(getNextTurnReason({ ...item, mediaSelection: image }, turn)).toBeUndefined();
+    expect(hasUnsettledMedia([turn])).toBe(false);
+  });
+
   test('automatic continuation skips inputs being sent or already admitted', () => {
     const next = makePendingSteer('c');
     expect(selectQueuedFollowUp([

@@ -3787,10 +3787,19 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const queueSending = pendingSteers.some(item => item.delivery === CoworkSteerDelivery.Sending);
-  const runningTurn = isStreaming && currentSession?.id === sessionId && currentSession
-    ? activeTurnMessage(currentSession) : undefined;
-  const mediaPending = useMemo(() => Boolean(isStreaming && currentSession && (pendingSteers.length || rejectedSteers.length)
-    && hasUnsettledMedia(currentSession.messages)), [isStreaming, currentSession, pendingSteers.length, rejectedSteers.length]);
+  const steerPreviewItems = useMemo(() => [
+    ...pendingSteers.filter(steer => steer.delivery !== CoworkSteerDelivery.Waiting)
+      .map(steer => ({ steer, source: 'pending' as const })),
+    ...rejectedSteers.map(steer => ({ steer, source: 'rejected' as const })),
+  ], [pendingSteers, rejectedSteers]);
+  const runningTurn = useMemo(() => (
+    isStreaming && steerPreviewItems.length && currentSession && currentSession.id === sessionId
+      ? activeTurnMessage(currentSession) : undefined
+  ), [isStreaming, steerPreviewItems.length, currentSession, sessionId]);
+  // Text steers never stop the turn, so don't scan the transcript for media on every chunk.
+  const mediaPending = useMemo(() => Boolean(runningTurn && currentSession
+    && steerPreviewItems.some(({ steer }) => getNextTurnReason(steer, runningTurn))
+    && hasUnsettledMedia(currentSession.messages)), [runningTurn, currentSession, steerPreviewItems]);
   const handleSteerQueuedInput = (steer: CoworkPendingSteer, interruptTurnId?: string) => {
     if (!sessionId || remoteManaged || disabled || submitDisabled || queueSending || modelChangePending) return;
     if (isStreaming && !canSteer) return;
@@ -3798,12 +3807,17 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       showToast(i18nService.t('coworkSteerQueueFull'));
       return;
     }
+    logCoworkSteer('debug', `queued input clicked; session=${sessionId}; id=${steer.id}; `
+      + `streaming=${isStreaming}; interruptTurn=${interruptTurnId ?? ''}.`);
     void coworkService.submitQueuedFollowUp(sessionId, steer.id, interruptTurnId).then(sent => {
       const { currentSession, pendingSteers: queue, stopRequests } = store.getState().cowork;
       if (!sent && currentSession?.id === sessionId && currentSession.status === CoworkSessionStatusValue.Running
         && queue[sessionId]?.some(item => item.id === steer.id && !item.delivery)) {
         showToast(i18nService.t(stopRequests[sessionId] ? 'coworkStopQueueHeld' : 'coworkSteerBusy'));
       }
+    }).catch(error => {
+      logCoworkSteer('error', `queued input failed; session=${sessionId}; id=${steer.id}.`, error);
+      if (store.getState().cowork.currentSession?.id === sessionId) showToast(i18nService.t('coworkSteerRejected'));
     });
   };
 
@@ -3895,11 +3909,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     );
   };
 
-  const steerPreviewItems = [
-    ...pendingSteers.filter(steer => steer.delivery !== CoworkSteerDelivery.Waiting)
-      .map(steer => ({ steer, source: 'pending' as const })),
-    ...rejectedSteers.map(steer => ({ steer, source: 'rejected' as const })),
-  ];
   const externalSteerPreviewClass = `${isCompact ? 'mx-3' : 'mx-5'} max-h-[156px] overflow-y-auto rounded-t-2xl rounded-b-none border border-b-0 border-border bg-surface-raised/60`;
   const steerPreviewNode = steerPreviewItems.length > 0 ? (
     <div className={shouldUseExternalSteerPreview ? externalSteerPreviewClass : `${isCompact ? 'px-3 pt-2' : 'px-4 pt-3'}`}>

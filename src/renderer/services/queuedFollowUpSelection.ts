@@ -1,5 +1,5 @@
 import type { CoworkPendingSteer } from '../../shared/cowork/steer';
-import { TERMINAL_MEDIA_TASK_STATUSES } from '../../shared/media/constants';
+import { MediaProtocol, TERMINAL_MEDIA_TASK_STATUSES } from '../../shared/media/constants';
 import { MediaPreferenceMode, type MediaSelection, MediaSelectionMode, MediaType } from '../../shared/media/defaultPolicy';
 import { isMediaGenerationToolName } from '../components/cowork/mediaTaskPresentation';
 import { resolveMediaTypeChoice } from '../components/cowork/mediaTypeChoice';
@@ -26,24 +26,34 @@ export function activeTurnMessage(session: Pick<CoworkSession, 'messages' | 'mes
 // A desktop stop does not establish cancellation of a remote generation.
 export function hasUnsettledMedia(messages: readonly CoworkMessage[]): boolean {
   const settled = new Set<string>();
-  const finishedCalls = new Set<string>();
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const { type, metadata } = messages[index];
+  const pending = new Set<string>();
+  const mediaCalls = new Set<string>();
+  const unfinishedCalls = new Set<string>();
+  for (const { id, type, metadata } of messages) {
     if (!metadata) continue;
     const callId = metadata.toolUseId;
-    const result = metadata.toolResultDetails as Record<string, unknown> | undefined;
-    const live = metadata.mediaStatusDetails as Record<string, unknown> | undefined;
-    const details = live ?? result;
-    const mediaTool = isMediaGenerationToolName(metadata.toolName ?? '');
-    if (type === 'tool_result' && callId && (!metadata.isStreaming || metadata.isFinal)) finishedCalls.add(callId);
-    if (details?.taskId && (live || mediaTool || details.mediaType || details.protocolVersion)) {
-      const task = String(details.taskId);
-      if (TERMINAL_MEDIA_TASK_STATUSES.has(String(details.status))) settled.add(task);
-      else if (!settled.has(task)) return true;
+    const mediaTool = typeof metadata.toolName === 'string' && isMediaGenerationToolName(metadata.toolName);
+    if (mediaTool && type === 'tool_use') {
+      mediaCalls.add(callId || id);
+      if (!metadata.mediaStatusDetails) unfinishedCalls.add(callId || id);
     }
-    if (mediaTool && type === 'tool_use' && !details?.taskId && (!callId || !finishedCalls.has(callId))) return true;
+    if (type === 'tool_result' && callId && (!metadata.isStreaming || metadata.isFinal)) {
+      unfinishedCalls.delete(callId);
+    }
+    const details = (metadata.mediaStatusDetails ?? metadata.toolResultDetails) as Record<string, unknown> | undefined;
+    if (details?.taskId == null) continue;
+    const task = String(details.taskId);
+    // A background completion can update the original tool before a stale poll
+    // in the transcript. Older results only carry the call ID and task ID.
+    if (TERMINAL_MEDIA_TASK_STATUSES.has(String(details.status))) {
+      settled.add(task);
+      pending.delete(task);
+    } else if (!settled.has(task) && (metadata.mediaStatusDetails || mediaTool || details.mediaType
+      || details.protocolVersion === MediaProtocol.Durable || (callId && mediaCalls.has(callId)))) {
+      pending.add(task);
+    }
   }
-  return false;
+  return !!(pending.size || unfinishedCalls.size);
 }
 
 export function getNextTurnReason(item: CoworkPendingSteer, turn?: CoworkMessage): NextTurnReason | undefined {
