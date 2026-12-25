@@ -188,6 +188,48 @@ describe('CoworkQueuedFollowUpCoordinator', () => {
     }));
   });
 
+  test('a lost stop reply releases the queue and ignores a late response', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = interruptHarness();
+      let reply!: (ok: boolean) => void;
+      h.stopSession.mockImplementation(() => new Promise(resolve => { reply = resolve; }));
+      const sent = h.click();
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(await sent).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(h.getCoworkState().stopRequests['session-a'].phase).toBe(CoworkStopPhase.Unconfirmed);
+      expect(h.getCoworkState().pendingSteers['session-a'][1].delivery).toBeUndefined();
+      h.idle();
+      reply(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.continueSession).not.toHaveBeenCalled();
+      expect(await h.click()).toBe(true);
+      expect(h.continueSession).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('clearing the session cancels an outstanding stop wait immediately', async () => {
+    const h = interruptHarness();
+    h.stopSession.mockImplementation(() => new Promise(() => {}));
+    const sent = h.click();
+    await vi.waitFor(() => expect(h.stopSession).toHaveBeenCalledTimes(1));
+    h.coordinator.clearSession('session-a');
+    expect(await sent).toBe(false);
+    expect(h.continueSession).not.toHaveBeenCalled();
+  });
+
+  test('a thrown stop error preserves the selected message and allows retry', async () => {
+    const h = interruptHarness();
+    h.stopSession.mockRejectedValueOnce(new Error('disconnected'));
+    expect(await h.click()).toBe(false);
+    expect(h.getCoworkState().stopRequests['session-a'].phase).toBe(CoworkStopPhase.Unconfirmed);
+    expect(h.getCoworkState().pendingSteers['session-a'][1].delivery).toBeUndefined();
+    expect(h.continueSession).not.toHaveBeenCalled();
+  });
+
   test('a successor turn or changed account prevents stale continuation', async () => {
     const h = interruptHarness();
     h.stopSession.mockImplementation(async () => {

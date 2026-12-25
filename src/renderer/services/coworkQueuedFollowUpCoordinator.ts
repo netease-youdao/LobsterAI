@@ -32,6 +32,10 @@ import { displayedStopTarget } from './desktopStop';
 import { i18nService } from './i18n';
 import { activeTurnMessage, getNextTurnReason, hasUnsettledMedia, selectQueuedFollowUp } from './queuedFollowUpSelection';
 
+// Allow the runtime's 5s cancellation check to settle before giving up on IPC.
+const STOP_REPLY_TIMEOUT_MS = 8000;
+const STOP_EVENT_TIMEOUT_MS = 3000;
+
 export const CoworkQueuedFollowUpTrigger = {
   Completed: 'completed',
   Click: 'click',
@@ -55,6 +59,7 @@ interface QueuedFollowUpOperation {
   steering: boolean;
   completed: boolean;
   waitingForStop?: () => void;
+  cancelStopWait?: () => void;
 }
 
 export const isQueuedSteerAccountCurrent = (
@@ -117,14 +122,15 @@ export class CoworkQueuedFollowUpCoordinator {
 
   handleSessionError(sessionId: string): void {
     this.cancelPendingClick(sessionId);
-    this.handleSessionIdle(sessionId);
+    this.clearWaitingSteers(sessionId);
+    this.startingQueuedTurnSessionIds.delete(sessionId);
   }
 
   // A lost or late admission response can leave the old click in the FIFO.
   // The durable draft now owns it. Do not touch unrelated queued messages.
   handleRecoveredSteers(sessionId: string, ids: string[]): void {
     const active = this.inFlightBySessionId.get(sessionId);
-    if (active?.steering && ids.includes(active.steerId)) active.cancelled = true;
+    if (active?.steering && ids.includes(active.steerId)) this.cancelPendingClick(sessionId);
     for (const steerId of ids) {
       this.dependencies.dispatch(removePendingSteer({ sessionId, steerId }));
       this.dependencies.dispatch(removeRejectedSteer({ sessionId, steerId }));
@@ -163,13 +169,12 @@ export class CoworkQueuedFollowUpCoordinator {
     const active = this.inFlightBySessionId.get(sessionId);
     if (active) {
       active.cancelled = true;
-      active.waitingForStop?.();
+      active.cancelStopWait?.();
     }
   }
 
   clearSession(sessionId: string): void {
-    this.cancelPendingClick(sessionId);
-    this.handleSessionIdle(sessionId);
+    this.handleSessionError(sessionId);
     this.pausedAfterStop.delete(sessionId);
     this.inFlightBySessionId.delete(sessionId);
   }
@@ -185,30 +190,49 @@ export class CoworkQueuedFollowUpCoordinator {
   }
 
   private async stopForContinuation(sessionId: string, turnId: string, operation: QueuedFollowUpOperation): Promise<boolean> {
-    const { currentSession, stopRequests, compactingSessionIds, pendingPermissions } = this.dependencies.getState().cowork;
+    const { currentSession, stopRequests, compactingSessionIds, contextMaintenanceSessionIds, pendingPermissions } =
+      this.dependencies.getState().cowork;
+    const trace = `session=${sessionId}; id=${operation.steerId}; turn=${turnId}`;
     if (currentSession?.id !== sessionId || currentSession.status !== CoworkSessionStatusValue.Running
       || activeTurnMessage(currentSession)?.id !== turnId || stopRequests[sessionId]
-      || compactingSessionIds.includes(sessionId) || pendingPermissions.some(item => item.sessionId === sessionId)
-      || hasUnsettledMedia(currentSession.messages)) return false;
+      || compactingSessionIds.includes(sessionId) || contextMaintenanceSessionIds.includes(sessionId)
+      || pendingPermissions.some(item => item.sessionId === sessionId) || hasUnsettledMedia(currentSession.messages)) {
+      this.dependencies.log('debug', `stop skipped after rechecking turn and permissions; ${trace}.`);
+      return false;
+    }
 
     // The stream transition can arrive before or after the IPC acknowledgement.
-    const observed = new Promise<void>(resolve => { operation.waitingForStop = resolve; });
     const id = this.beginStop(sessionId, displayedStopTarget(currentSession).runId, operation);
     if (id === undefined) return false;
+    const observed = new Promise<boolean>(resolve => { operation.waitingForStop = () => resolve(true); });
+    const cancelled = new Promise<boolean>(resolve => { operation.cancelStopWait = () => resolve(false); });
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const waitFor = (signal: Promise<boolean>, timeout: number) => {
+      clearTimeout(timer);
+      const expired = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeout); });
+      return Promise.race([signal, cancelled, expired]);
+    };
     try {
-      const confirmed = await this.dependencies.stopSession(sessionId, id);
-      if (!confirmed || operation.cancelled) return false;
-      await Promise.race([observed, new Promise<void>(resolve => { timer = setTimeout(resolve, 3000); })]);
+      const accepted = await waitFor(this.dependencies.stopSession(sessionId, id), STOP_REPLY_TIMEOUT_MS);
+      const stopped = accepted && await waitFor(observed, STOP_EVENT_TIMEOUT_MS);
       const state = this.dependencies.getState().cowork;
-      if (state.stopRequests[sessionId]?.id === id) this.handleStopUnconfirmed(sessionId, id);
       const session = state.currentSession;
-      return !operation.cancelled && session?.id === sessionId && !state.stopRequests[sessionId]
+      const ready = stopped && !operation.cancelled && session?.id === sessionId && !state.stopRequests[sessionId]
         && activeTurnMessage(session)?.id === turnId && !hasUnsettledMedia(session.messages)
         && (session.status === CoworkSessionStatusValue.Idle || session.status === CoworkSessionStatusValue.Completed);
+      this.dependencies.log(ready || operation.cancelled ? 'debug' : 'warn',
+        `stop for queued input; ${trace}; request=${id}; accepted=${accepted}; observed=${stopped}; ready=${ready}.`);
+      return ready;
+    } catch (error) {
+      this.dependencies.log('warn', `stop failed; queued input retained; ${trace}; request=${id}.`, error);
+      return false;
     } finally {
       clearTimeout(timer);
       operation.waitingForStop = undefined;
+      operation.cancelStopWait = undefined;
+      if (this.dependencies.getState().cowork.stopRequests[sessionId]?.phase === CoworkStopPhase.Requesting) {
+        this.handleStopUnconfirmed(sessionId, id);
+      }
     }
   }
 
@@ -255,10 +279,13 @@ export class CoworkQueuedFollowUpCoordinator {
     const steering = trigger === CoworkQueuedFollowUpTrigger.Click
       && this.getSessionStatus(sessionId) === CoworkSessionStatusValue.Running;
     const session = state.cowork.currentSession;
-    const turn = session?.id === sessionId ? activeTurnMessage(session) : undefined;
-    const interrupt = steering && !!getNextTurnReason(queuedSteer, turn);
+    const turn = steering && session?.id === sessionId ? activeTurnMessage(session) : undefined;
+    const interrupt = steering && getNextTurnReason(queuedSteer, turn);
     if (queuedSteer.delivery || (steering && this.pausedAfterStop.has(sessionId))) return false;
-    if (interrupt && (!interruptTurnId || turn?.id !== interruptTurnId)) return false;
+    if ((interrupt && !interruptTurnId) || (steering && interruptTurnId && turn?.id !== interruptTurnId)) {
+      this.dependencies.log('debug', `ignored stale direction change; session=${sessionId}; id=${queuedSteer.id}.`);
+      return false;
+    }
     if (trigger === CoworkQueuedFollowUpTrigger.Click) this.pausedAfterStop.delete(sessionId);
     const steerId = queuedSteer.id;
     const operation: QueuedFollowUpOperation = { steerId, cancelled: false, steering, completed: false };
@@ -267,7 +294,7 @@ export class CoworkQueuedFollowUpCoordinator {
     this.dependencies.log(
       'debug',
       `preparing queued follow-up; session=${sessionId}; id=${queuedSteer.id}; `
-      + `trigger=${trigger}; attachments=${queuedSteer.attachments?.length ?? 0}.`,
+      + `trigger=${trigger}; steering=${steering}; restart=${interrupt || false}; attachments=${queuedSteer.attachments?.length ?? 0}.`,
     );
 
     try {
@@ -284,7 +311,7 @@ export class CoworkQueuedFollowUpCoordinator {
               this.dependencies.log(
                 'warn',
                 `could not rehydrate queued image attachment; `
-                + `session=${sessionId}; id=${queuedSteer.id}; path=${path}.`,
+                + `session=${sessionId}; id=${queuedSteer.id}.`,
               );
             }
             return result;
@@ -292,8 +319,7 @@ export class CoworkQueuedFollowUpCoordinator {
             this.dependencies.log(
               'warn',
               `queued image attachment rehydration failed; `
-              + `session=${sessionId}; id=${queuedSteer.id}; path=${path}.`,
-              error,
+              + `session=${sessionId}; id=${queuedSteer.id}.`,
             );
             throw error;
           }
@@ -364,6 +390,8 @@ export class CoworkQueuedFollowUpCoordinator {
         const result = await this.dependencies.submitSteer({
           ...content, sessionId, clientSteerId: steerId, text: finalPrompt, activeOnly: true,
         });
+        this.dependencies.log('debug', `steer reply; session=${sessionId}; id=${steerId}; `
+          + `status=${result.status}; reason=${result.reason ?? ''}; awaitingStep=${!!result.awaitingStep}.`);
         if (!this.isQueuedSteerCurrent(queuedSteer)) {
           this.removeQueuedSteerIfUnchanged(queuedSteer);
           return false;
