@@ -125,7 +125,7 @@ export class AvailabilityIdle {
   skip(context: AvailabilityContext, store: RemoteStore, ledger: RemoteAvailabilityStore, turn: AvailabilityTurn): boolean {
     try {
       const key = JSON.stringify([context.scope, context.routeEpoch, context.generation, context.supported,
-        context.taskCreditsSupported, context.replyModelLabelSupported, context.historySupported,
+        context.taskCreditsSupported, context.turnDetailsSupported, context.replyModelLabelSupported, context.historySupported,
         context.controlDeletionSupported, context.publicationResolutionSupported, context.recoveryCapabilities,
         stamp(store.db), stamp(ledger.db)]);
       const previous = this.previous;
@@ -156,7 +156,7 @@ export class AvailabilityIdle {
   tail(context: AvailabilityContext, store: RemoteStore, state: AvailabilitySession): string | null {
     if (!historyDiscoveryPaused(context)) return null;
     const revision = JSON.stringify([state.scope, state.sessionId, state.writerGeneration, state.controlEpoch,
-      context.taskCreditsSupported, context.replyModelLabelSupported, context.publicationResolutionSupported,
+      context.taskCreditsSupported, context.turnDetailsSupported, context.replyModelLabelSupported, context.publicationResolutionSupported,
       store.projectionRevision(state.localId), state.controlRevision]);
     const known = this.tails.get(state.localId);
     const remaining = known ? known.until - Date.now() : 0;

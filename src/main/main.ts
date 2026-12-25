@@ -3804,8 +3804,9 @@ const bindCoworkRuntimeForwarder = (): void => {
     });
   });
 
-  runtime.on('contextUsageUpdate', (sessionId: string, usage: unknown) => {
+  runtime.on('contextUsageUpdate', (sessionId: string, usage) => {
     if (!canViewCoworkSession(sessionId)) return;
+    coworkTurnUsageService?.observeSessionStats(sessionId, usage.sessionStats);
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;

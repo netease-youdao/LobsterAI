@@ -1,6 +1,8 @@
+import type { TurnTokens } from './TurnTokens';
 import type { ActivityRow } from './CloudActivity';
 
 export interface CloudUsage {
+  details?:TurnTokens;
   schemaVersion:number; source:string; billingScope:string; status:string; displayCreditsUsed?:string|null;
 }
 export function validUsage(raw?:CloudUsage):boolean {

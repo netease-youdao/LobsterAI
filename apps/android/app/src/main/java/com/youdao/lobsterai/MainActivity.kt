@@ -322,6 +322,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         override fun component1(): Screen = value
         override fun component2(): (Screen) -> Unit = { value = it }
     }
+    private var focusUsageRecords = false
     private var usageReturnScreen = Screen.PROFILE
     private var profileReturnScreen = Screen.HOME
     private var remoteHistoryVisited = false
@@ -1622,6 +1623,16 @@ class MainActivity : AdaptiveOrientationActivity() {
         CompositionLocalProvider(
             LocalSessionListDeletionActions provides deletionActions,
             LocalHomeBannerAllowed provides (screen == Screen.HOME),
+            LocalOpenTurnUsage provides {
+                if (user?.enterpriseId != null) {
+                    profileReturnScreen = screen
+                    screen = Screen.PROFILE
+                } else {
+                    usageReturnScreen = screen
+                    focusUsageRecords = true
+                    requireLogin(Screen.PROFILE_USAGE)
+                }
+            },
         ) {
         AppRevealDrawer(
             state = drawerState,
@@ -6181,6 +6192,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
             }) { modifier ->
             UsageScreen(page.api, account.maskedDisplayName, languageStore.language, modifier, activityOnly = activityOnly,
+                focusRecords = focusUsageRecords, onRecordsFocused = { focusUsageRecords = false },
                 state = page, onBalanceChanged = { value ->
                     if (profileOwnerId == account.userId) profileContent = profileContent?.copy(creditsBalance = value)
                 },

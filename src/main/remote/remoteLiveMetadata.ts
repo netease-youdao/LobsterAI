@@ -69,10 +69,10 @@ function displaySource(value: unknown): Record<string, unknown> {
 }
 function normalizeCoreMetadata(source: Record<string, unknown>,
   mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode],
-  message?: Pick<Message, 'type' | 'content'>, taskCreditsSupported = false): Record<string, any> {
+  message?: Pick<Message, 'type' | 'content'>, taskCreditsSupported = false, turnDetailsSupported = false): Record<string, any> {
   const metadata: Record<string, any> = {};
   if (taskCreditsSupported && mode === RemoteLiveMetadataMode.Message && message?.type === 'user') {
-    const usage = remoteTurnUsage(source);
+    const usage = remoteTurnUsage(source, turnDetailsSupported);
     if (usage) metadata.turnUsage = usage;
   }
   for (const key of runIdentities) {
@@ -143,7 +143,7 @@ function finalizeNormalizedMetadata(source: Record<string, unknown>, metadata: R
 /** Raw JSON is read only by the isolated worker; methods retain at most one bounded source object until encoding finishes. */
 export function normalizeLiveMetadata(raw: string | null, rawBytes: number | null,
   mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode] = RemoteLiveMetadataMode.Message,
-  message?: Pick<Message, 'type' | 'content'>, annotationLanguage?: LanguageType, taskCreditsSupported = false): NormalizedLiveMetadata {
+  message?: Pick<Message, 'type' | 'content'>, annotationLanguage?: LanguageType, taskCreditsSupported = false, turnDetailsSupported = false): NormalizedLiveMetadata {
   const bytes = rawBytes ?? 0;
   if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > RemoteLiveEncodingLimits.RawMetadataBytes)
     fail(RemoteLiveEncodingError.RawMetadataBudget);
@@ -152,13 +152,13 @@ export function normalizeLiveMetadata(raw: string | null, rawBytes: number | nul
   let source: unknown;
   try { source = JSON.parse(raw || '{}'); } catch { return fail(RemoteLiveEncodingError.MetadataInvalid); }
   if (!record(source)) return fail(RemoteLiveEncodingError.MetadataInvalid);
-  const metadata = normalizeCoreMetadata(source, mode, message, taskCreditsSupported);
+  const metadata = normalizeCoreMetadata(source, mode, message, taskCreditsSupported, turnDetailsSupported);
   return finalizeNormalizedMetadata(source, metadata, mode, message, annotationLanguage, false);
 }
 /** Normalize bounded scalar fields extracted via SQLite JSON1 when raw metadata exceeds 256 KiB but stays within the 16 MiB hard cap. */
 export function normalizeBoundedScalarMetadata(source: Record<string, unknown>,
   mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode] = RemoteLiveMetadataMode.Message,
-  options?: { message?: Pick<Message, 'type' | 'content'>; annotationLanguage?: LanguageType; taskCreditsSupported?: boolean; publicFieldsOmitted?: boolean }): NormalizedLiveMetadata {
-  const metadata = normalizeCoreMetadata(source, mode, options?.message, options?.taskCreditsSupported);
+  options?: { message?: Pick<Message, 'type' | 'content'>; annotationLanguage?: LanguageType; taskCreditsSupported?: boolean; turnDetailsSupported?: boolean; publicFieldsOmitted?: boolean }): NormalizedLiveMetadata {
+  const metadata = normalizeCoreMetadata(source, mode, options?.message, options?.taskCreditsSupported, options?.turnDetailsSupported);
   return finalizeNormalizedMetadata(source, metadata, mode, options?.message, options?.annotationLanguage, Boolean(options?.publicFieldsOmitted));
 }

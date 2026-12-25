@@ -1,9 +1,11 @@
+import type { TurnTokens } from './TurnTokens';
 import { stepSummary, transientStep } from './ActivitySteps.ts';
 import type { CloudTimelineItem,CloudTool,RunNotice } from './CloudTasks';
 import { visibleText } from './Conversation.ts';
 import { activityIconName } from './ToolCalls.ts';
 
 export interface ActivityRow extends CloudTimelineItem {
+  details?:TurnTokens;
   processMessage?:boolean;
   sectionKey?:string;
   sectionKind?:string;
