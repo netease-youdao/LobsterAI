@@ -272,6 +272,7 @@ class CoworkService {
     getState: () => store.getState(),
     dispatch: store.dispatch,
     continueSession: options => this.continueSession(options),
+    stopSession: (sessionId, id) => this.stopSessionRuntime(sessionId, undefined, id),
     submitSteer: options => accountBoundRequest(() => {
       const cowork = window.electron?.cowork;
       if (!cowork?.submitSteer) throw new Error(i18nService.t('coworkSteerUnavailable'));
@@ -2027,20 +2028,20 @@ class CoworkService {
     return this.stopSessionRuntime(sessionId, displayed);
   }
 
-  async submitQueuedFollowUp(sessionId: string, steerId: string): Promise<boolean> {
-    return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId);
+  async submitQueuedFollowUp(sessionId: string, steerId: string, interruptTurnId?: string): Promise<boolean> {
+    return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId, interruptTurnId);
   }
 
-  private async stopSessionRuntime(sessionId: string, displayed?: CoworkSession): Promise<boolean> {
+  private async stopSessionRuntime(sessionId: string, displayed?: CoworkSession, requestId?: number): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
     const state = store.getState().cowork;
     const existing = state.stopRequests[sessionId];
-    if (existing && !existing.failed) return false;
+    if (requestId !== undefined ? existing?.id !== requestId : existing && !existing.failed) return false;
     const session = displayed ?? state.currentSession;
     const target = displayedStopTarget(session?.id === sessionId ? session : undefined);
-    const id = this.queuedFollowUpCoordinator.handleStopRequested(sessionId, target.runId);
+    const id = requestId ?? this.queuedFollowUpCoordinator.handleStopRequested(sessionId, target.runId);
     if (id === undefined) return false;
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
     const timer = setTimeout(() => this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id), DesktopStopTiming.Details);
@@ -2052,6 +2053,8 @@ class CoworkService {
       return false;
     }
     if (!result.success || result.pending) {
+      // A direction change also waits for the terminal event, which can precede this reply.
+      if (requestId !== undefined && result.success) return true;
       if (!result.success) store.dispatch(endStopRequest({ sessionId, id, failed: true }));
       this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id);
       if (!result.success) this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);

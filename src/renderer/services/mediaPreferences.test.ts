@@ -5,6 +5,7 @@ import {
   vi,
 } from 'vitest';
 
+import { type CoworkSessionStatus, CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import {
   MediaPreferenceMode,
   type MediaPreferenceResult,
@@ -13,13 +14,17 @@ import {
   MediaType,
 } from '../../shared/media/defaultPolicy';
 import type { AppDispatch } from '../store';
+import { i18nService } from './i18n';
 import { refreshMediaPreferences, toggleMediaModelSelection } from './mediaPreferences';
 
 const mocked = vi.hoisted(() => ({
   state: {
     auth: { ownerAccountKey: 'account-a', accountGeneration: 1 },
     agent: { currentAgentId: 'main' },
-    cowork: { mediaSelection: {} as Record<string, MediaSelection> },
+    cowork: {
+      currentSession: null as { id: string; status: CoworkSessionStatus } | null,
+      mediaSelection: {} as Record<string, MediaSelection>,
+    },
   },
   getPreferences: vi.fn(),
   setPreference: vi.fn(),
@@ -45,9 +50,30 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocked.state.auth = { ownerAccountKey: 'account-a', accountGeneration: 1 };
   mocked.state.cowork.mediaSelection = {};
-  vi.stubGlobal('window', { electron: { media: {
+  mocked.state.cowork.currentSession = null;
+  vi.stubGlobal('window', { dispatchEvent: vi.fn(), electron: { media: {
     getPreferences: mocked.getPreferences, setPreference: mocked.setPreference,
   } } });
+});
+
+test('only a saved preference in the active running session shows a next-turn notice', async () => {
+  const sessionScope = { ...scope, draftKey: 'chat' };
+  mocked.state.cowork.currentSession = { id: 'chat', status: CoworkSessionStatusValue.Running };
+  const change = () => toggleMediaModelSelection(dispatch, sessionScope, undefined, MediaType.Image,
+    { modelId: 'mine', displayName: 'Mine' });
+  const saved = result({ mode: MediaSelectionMode.Image, modelId: 'mine' });
+  mocked.getPreferences.mockResolvedValue(saved);
+  await refreshMediaPreferences(dispatch, sessionScope);
+  mocked.setPreference.mockResolvedValueOnce({ success: false }).mockResolvedValue(saved);
+  await change();
+  expect(window.dispatchEvent).not.toHaveBeenCalled();
+  await change();
+  expect(window.dispatchEvent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    detail: i18nService.t('coworkSteerMediaChange'),
+  }));
+  mocked.state.cowork.currentSession.status = CoworkSessionStatusValue.Completed;
+  await change();
+  expect(window.dispatchEvent).toHaveBeenCalledTimes(1);
 });
 
 test('a stale refresh cannot overwrite a model clicked while it was loading', async () => {

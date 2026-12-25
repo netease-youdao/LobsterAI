@@ -28,8 +28,9 @@ import {
   CoworkPromptPayloadFailureCode,
   prepareCoworkPromptPayload,
 } from './coworkPromptPayload';
+import { displayedStopTarget } from './desktopStop';
 import { i18nService } from './i18n';
-import { requiresNewTurn, selectQueuedFollowUp } from './queuedFollowUpSelection';
+import { activeTurnMessage, getNextTurnReason, hasUnsettledMedia, selectQueuedFollowUp } from './queuedFollowUpSelection';
 
 export const CoworkQueuedFollowUpTrigger = {
   Completed: 'completed',
@@ -43,6 +44,7 @@ interface CoworkQueuedFollowUpCoordinatorDependencies {
   dispatch: AppDispatch;
   continueSession: (options: CoworkContinueOptions) => Promise<boolean>;
   submitSteer: (options: CoworkSteerRequest) => Promise<CoworkSteerResponse>;
+  stopSession: (sessionId: string, requestId: number) => Promise<boolean>;
   log: (level: 'debug' | 'warn' | 'error', message: string, error?: unknown) => void;
   preparePromptPayload?: typeof prepareCoworkPromptPayload;
 }
@@ -52,6 +54,7 @@ interface QueuedFollowUpOperation {
   cancelled: boolean;
   steering: boolean;
   completed: boolean;
+  waitingForStop?: () => void;
 }
 
 export const isQueuedSteerAccountCurrent = (
@@ -71,7 +74,10 @@ export class CoworkQueuedFollowUpCoordinator {
   constructor(private readonly dependencies: CoworkQueuedFollowUpCoordinatorDependencies) {}
 
   handleSessionRunning(sessionId: string, newTurn = false): void {
-    if (newTurn) this.pausedAfterStop.delete(sessionId);
+    if (newTurn) {
+      this.pausedAfterStop.delete(sessionId);
+      if (this.inFlightBySessionId.get(sessionId)?.waitingForStop) this.cancelPendingClick(sessionId);
+    }
     if (!this.startingQueuedTurnSessionIds.delete(sessionId)) return;
     this.dependencies.log(
       'debug',
@@ -90,6 +96,7 @@ export class CoworkQueuedFollowUpCoordinator {
 
   handleSessionCompleted(sessionId: string): void {
     this.clearWaitingSteers(sessionId);
+    this.inFlightBySessionId.get(sessionId)?.waitingForStop?.();
     // Stop may settle as natural completion. Late chunks and duplicate completions
     // from that turn must not start a queued follow-up.
     if (this.pausedAfterStop.has(sessionId)) return;
@@ -109,6 +116,7 @@ export class CoworkQueuedFollowUpCoordinator {
   }
 
   handleSessionError(sessionId: string): void {
+    this.cancelPendingClick(sessionId);
     this.handleSessionIdle(sessionId);
   }
 
@@ -126,16 +134,22 @@ export class CoworkQueuedFollowUpCoordinator {
   handleSessionIdle(sessionId: string): void {
     this.clearWaitingSteers(sessionId);
     this.startingQueuedTurnSessionIds.delete(sessionId);
-    this.cancelPendingClick(sessionId);
+    const active = this.inFlightBySessionId.get(sessionId);
+    if (active?.waitingForStop) active.waitingForStop();
+    else this.cancelPendingClick(sessionId);
   }
 
   handleStopRequested(sessionId: string, runId?: string): number | undefined {
+    return this.beginStop(sessionId, runId);
+  }
+
+  private beginStop(sessionId: string, runId?: string, continuation?: QueuedFollowUpOperation): number | undefined {
     if (this.dependencies.getState().cowork.stopRequests[sessionId]?.phase === CoworkStopPhase.Requesting) return;
     const id = ++this.stopSequence;
     this.dependencies.dispatch(beginStopRequest({ sessionId, id, runId }));
     // Also protect messages queued after the click but before the engine replies.
     this.pausedAfterStop.add(sessionId);
-    this.cancelPendingClick(sessionId);
+    if (!continuation) this.cancelPendingClick(sessionId);
     return id;
   }
 
@@ -147,29 +161,62 @@ export class CoworkQueuedFollowUpCoordinator {
 
   private cancelPendingClick(sessionId: string): void {
     const active = this.inFlightBySessionId.get(sessionId);
-    if (active) active.cancelled = true;
+    if (active) {
+      active.cancelled = true;
+      active.waitingForStop?.();
+    }
   }
 
   clearSession(sessionId: string): void {
+    this.cancelPendingClick(sessionId);
     this.handleSessionIdle(sessionId);
     this.pausedAfterStop.delete(sessionId);
     this.inFlightBySessionId.delete(sessionId);
   }
 
-  submitSelected(sessionId: string, steerId: string): Promise<boolean> {
+  submitSelected(sessionId: string, steerId: string, interruptTurnId?: string): Promise<boolean> {
     if (this.dependencies.getState().cowork.stopRequests[sessionId]) return Promise.resolve(false);
     const rejected = this.dependencies.getState().cowork.rejectedSteers[sessionId]?.find(item => item.id === steerId);
     if (rejected) {
       if (this.inFlightBySessionId.has(sessionId) || !this.isQueuedSteerCurrent(rejected)) return Promise.resolve(false);
       this.dependencies.dispatch(updateSteerStatus({ sessionId, steerId, status: CoworkSteerStatus.Pending }));
     }
-    return this.submit(sessionId, steerId, CoworkQueuedFollowUpTrigger.Click);
+    return this.submit(sessionId, steerId, CoworkQueuedFollowUpTrigger.Click, interruptTurnId);
+  }
+
+  private async stopForContinuation(sessionId: string, turnId: string, operation: QueuedFollowUpOperation): Promise<boolean> {
+    const { currentSession, stopRequests, compactingSessionIds, pendingPermissions } = this.dependencies.getState().cowork;
+    if (currentSession?.id !== sessionId || currentSession.status !== CoworkSessionStatusValue.Running
+      || activeTurnMessage(currentSession)?.id !== turnId || stopRequests[sessionId]
+      || compactingSessionIds.includes(sessionId) || pendingPermissions.some(item => item.sessionId === sessionId)
+      || hasUnsettledMedia(currentSession.messages)) return false;
+
+    // The stream transition can arrive before or after the IPC acknowledgement.
+    const observed = new Promise<void>(resolve => { operation.waitingForStop = resolve; });
+    const id = this.beginStop(sessionId, displayedStopTarget(currentSession).runId, operation);
+    if (id === undefined) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const confirmed = await this.dependencies.stopSession(sessionId, id);
+      if (!confirmed || operation.cancelled) return false;
+      await Promise.race([observed, new Promise<void>(resolve => { timer = setTimeout(resolve, 3000); })]);
+      const state = this.dependencies.getState().cowork;
+      if (state.stopRequests[sessionId]?.id === id) this.handleStopUnconfirmed(sessionId, id);
+      const session = state.currentSession;
+      return !operation.cancelled && session?.id === sessionId && !state.stopRequests[sessionId]
+        && activeTurnMessage(session)?.id === turnId && !hasUnsettledMedia(session.messages)
+        && (session.status === CoworkSessionStatusValue.Idle || session.status === CoworkSessionStatusValue.Completed);
+    } finally {
+      clearTimeout(timer);
+      operation.waitingForStop = undefined;
+    }
   }
 
   private async submit(
     sessionId: string,
     requestedSteerId: string | undefined,
     trigger: CoworkQueuedFollowUpTrigger,
+    interruptTurnId?: string,
   ): Promise<boolean> {
     if (this.inFlightBySessionId.has(sessionId)) {
       this.dependencies.log(
@@ -207,7 +254,11 @@ export class CoworkQueuedFollowUpCoordinator {
 
     const steering = trigger === CoworkQueuedFollowUpTrigger.Click
       && this.getSessionStatus(sessionId) === CoworkSessionStatusValue.Running;
-    if (queuedSteer.delivery || (steering && (this.pausedAfterStop.has(sessionId) || requiresNewTurn(queuedSteer)))) return false;
+    const session = state.cowork.currentSession;
+    const turn = session?.id === sessionId ? activeTurnMessage(session) : undefined;
+    const interrupt = steering && !!getNextTurnReason(queuedSteer, turn);
+    if (queuedSteer.delivery || (steering && this.pausedAfterStop.has(sessionId))) return false;
+    if (interrupt && (!interruptTurnId || turn?.id !== interruptTurnId)) return false;
     if (trigger === CoworkQueuedFollowUpTrigger.Click) this.pausedAfterStop.delete(sessionId);
     const steerId = queuedSteer.id;
     const operation: QueuedFollowUpOperation = { steerId, cancelled: false, steering, completed: false };
@@ -300,6 +351,13 @@ export class CoworkQueuedFollowUpCoordinator {
         selectedTextSnippets: input.selectedTextSnippets,
         browserAnnotations: queuedSteer.browserAnnotations,
       };
+      if (interrupt && interruptTurnId && !operation.completed) {
+        if (!await this.stopForContinuation(sessionId, interruptTurnId, operation)) return false;
+        if (!this.isQueuedSteerCurrent(queuedSteer) || operation.cancelled
+          || !selectQueuedFollowUp(this.dependencies.getState().cowork.pendingSteers[sessionId] ?? [], steerId)) return false;
+        operation.steering = false;
+        this.pausedAfterStop.delete(sessionId);
+      }
       if (operation.steering && !operation.completed) {
         // A media reference changes the bound media context and needs ordinary submission.
         if (mediaReferences?.length) return false;
