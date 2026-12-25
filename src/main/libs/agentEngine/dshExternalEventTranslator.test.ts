@@ -126,6 +126,15 @@ describe('dshExternalEventTranslator', () => {
     });
   });
 
+  test('advances past pruned history without creating another external result', () => {
+    const event = {
+      seq: 12, type: DshDurableEventType.ToolResult, data: { callId: 'old', content: 'result' },
+      surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 }, sourceEventSeqs: [2],
+    };
+    expect(translateDshDurableEvent('s', event)).toEqual({ kind: 'ignore', seq: 12 });
+    expect(translateDshDurableEvent('s', { ...event, surfaceOp: 'append' }).kind).toBe('messages');
+  });
+
   test('translates tool/call, tool/result, session/title, and turn/end events', () => {
     const callRes = translateDshDurableEvent('sess-c', {
       seq: 10,

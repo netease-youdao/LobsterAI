@@ -11,6 +11,7 @@ import {
   isModelStreamInterruptedError,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
+import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import { type CoworkTurnUsage, type CoworkTurnUsageAnchor, CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
 import { getGatewayErrorCode, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
 import { isDshSubagentSpawn, SubagentToolName } from '../../../shared/cowork/subagent';
@@ -890,10 +891,46 @@ export const getTurnActivityFingerprint = (turn: ConversationTurn): string => {
 
 // ── Build pipeline ───────────────────────────────────────────────────────────
 
+// Older desktop builds saved DSH's model-only replacements without surfaceOp.
+// Match the historical pruner's exact Unicode head/marker/tail even when the
+// original call is on an unloaded page. A pending call can still finish late.
+const legacyPruneMarker = '\n\n[... tool result middle pruned ...]\n\n';
+const legacyHeadChars = 4096;
+const legacyTailChars = 1024;
+
+function hasPrunedLength(text: string, chars: number): boolean {
+  // Only count code points when UTF-16 surrogate pairs can affect the length.
+  if (text.length === chars) return !/[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text);
+  if (text.length < chars || text.length > 2 * chars) return false;
+  let count = 0;
+  for (let i = 0; i < text.length; count++) {
+    i += text.codePointAt(i)! > 0xffff ? 2 : 1;
+  }
+  return count === chars;
+}
+
+function isLegacyPrunedCopy(message: CoworkMessage, group: ToolGroupItem | undefined): boolean {
+  const meta = message.metadata;
+  if (!meta?.toolUseId || !Number.isSafeInteger(meta.seq)) return false;
+  if (meta.isFinal !== true && meta.externalSource !== CoworkSessionSource.DshExternal) return false;
+  if (group && !isToolGroupSettled(group)) return false;
+
+  const text = message.content;
+  if (text.length > 2 * (legacyHeadChars + legacyTailChars) + legacyPruneMarker.length) return false;
+  const marker = text.indexOf(legacyPruneMarker, legacyHeadChars);
+  if (marker < 0) return false;
+  const head = text.slice(0, marker);
+  const tail = text.slice(marker + legacyPruneMarker.length);
+  if (!hasPrunedLength(head, legacyHeadChars) || !hasPrunedLength(tail, legacyTailChars)) return false;
+  const original = group?.toolResult?.content;
+  return original === undefined || (original.startsWith(head) && original.endsWith(tail));
+}
+
 export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
   const items: DisplayItem[] = [];
   const groupsByToolUseId = new Map<string, ToolGroupItem>();
   let pendingAdjacentGroup: ToolGroupItem | null = null;
+  let beforeFirstCall = false;
 
   for (const message of messages) {
     if (isSilentAssistantMessage(message)) {
@@ -903,7 +940,9 @@ export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
       continue;
     }
 
+    if (message.type === 'user') beforeFirstCall = true;
     if (message.type === 'tool_use') {
+      beforeFirstCall = false;
       const group: ToolGroupItem = { type: 'tool_group', toolUse: message };
       items.push(group);
 
@@ -918,12 +957,11 @@ export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
     if (message.type === 'tool_result') {
       let matched = false;
       const toolUseId = message.metadata?.toolUseId;
-      if (typeof toolUseId === 'string' && groupsByToolUseId.has(toolUseId)) {
-        const group = groupsByToolUseId.get(toolUseId);
-        if (group) {
-          group.toolResult = message;
-          matched = true;
-        }
+      const group = typeof toolUseId === 'string' ? groupsByToolUseId.get(toolUseId) : undefined;
+      if (beforeFirstCall && isLegacyPrunedCopy(message, group)) continue;
+      if (group) {
+        group.toolResult = message;
+        matched = true;
       } else if (pendingAdjacentGroup && !pendingAdjacentGroup.toolResult) {
         pendingAdjacentGroup.toolResult = message;
         matched = true;

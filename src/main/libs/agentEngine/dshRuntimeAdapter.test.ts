@@ -52,6 +52,7 @@ import { CoworkMessageVersionStore } from '../coworkMessageVersionStore';
 import { inLocalGoalCommand } from '../dsh/dshGoalPrompt';
 import { DshHostStoppingError } from '../dsh/dshHostManager';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
+import { DshChildEvent } from '../dsh/dshSubagentHistory';
 import {
   DshRemoteError,
   type DshSessionControlFrame,
@@ -286,6 +287,39 @@ describe('dshRuntimeAdapter helpers', () => {
 });
 
 describe('DshRuntimeAdapter', () => {
+  test('skips pruned history on follow while persisting and emitting a fresh tool result', async () => {
+    const { store, messages } = createInMemoryStore({
+      id: 'prune', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native',
+    });
+    const client = {
+      promptSession: async () => ({ accepted: true }),
+      onWaterfall: () => () => {},
+      followSession: async function* () {
+        yield { type: 'event', event: {
+          type: DshChildEvent.ToolResult, seq: 10, surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 },
+          sourceEventSeqs: [2], data: { callId: 'old', content: 'pruned' },
+        } };
+        yield { type: 'event', event: {
+          type: DshChildEvent.ToolCall, seq: 11, data: { callId: 'live', name: 'read' },
+        } };
+        yield { type: 'event', event: {
+          type: DshChildEvent.ToolResult, seq: 12, surfaceOp: 'append', data: { callId: 'live', content: 'original' },
+        } };
+        yield { type: 'event', event: { type: 'turn/end', seq: 13, data: { reason: { kind: 'completed' } } } };
+      },
+    } as unknown as DshTypertClient;
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: async () => {}, isReady: () => true, getClient: () => client, bindSessionContext: async () => ({}),
+      deleteSessionFiles: async () => ({}),
+    } });
+    const emitted: CoworkMessage[] = [];
+    adapter.on('message', (_id, message) => emitted.push(message));
+    await adapter.continueSession('prune', 'continue');
+    for (const rows of [messages, emitted]) {
+      expect(rows.filter(row => row.type === 'tool_result').map(row => row.content)).toEqual(['original']);
+    }
+  });
+
   test('prepares and stores a desktop follow-up while discovery runs, then activates DSH once the baseline is ready', async () => {
     const { store, messages } = createInMemoryStore({ id: 'existing', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
     const promptSession = vi.fn(async () => ({ accepted: true }));
