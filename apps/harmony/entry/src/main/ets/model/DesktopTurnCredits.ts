@@ -1,4 +1,3 @@
-import type { TurnTokens } from './TurnTokens';
 import { compareRevision } from './ArtifactHistory.ts';
 import type { ConversationMessage } from './Conversation';
 import type { Desktop } from './DesktopCatalog';
@@ -6,6 +5,7 @@ import { readable } from './DesktopCatalog.ts';
 import { negotiateProjection } from './RemoteProjection.ts';
 import type { TimelinePart } from './ToolCalls';
 import { replyCopyText } from './ToolCalls.ts';
+import type { TurnTokens } from './TurnTokens';
 
 export interface DesktopTurnUsage {
   details?:TurnTokens;

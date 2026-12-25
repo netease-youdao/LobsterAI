@@ -1,5 +1,5 @@
-import type { TurnTokens } from './TurnTokens';
 import type { ActivityRow } from './CloudActivity';
+import type { TurnTokens } from './TurnTokens';
 
 export interface CloudUsage {
   details?:TurnTokens;
