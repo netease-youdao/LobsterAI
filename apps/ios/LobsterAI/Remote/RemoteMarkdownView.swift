@@ -474,6 +474,7 @@ private struct RemoteMarkdownWebView: UIViewRepresentable {
             } ?? true
             // Corrections/replacements are authoritative; never replay an old answer.
             animate = !reduceMotion
+                && (!startsWithSnapshot || isStreaming)
                 && (isStreaming || wasStreaming || wantsInitialReveal || !revealSettled)
                 && isContinuation
             if animate {
@@ -1122,6 +1123,9 @@ private enum RemoteTableExport {
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             RemoteTableExport.cleanup(prepared)
             onFinish()
+            if !urls.isEmpty {
+                Toast(text: L10n.text("artifact.preview.savedToFiles"), duration: 1.8).show()
+            }
         }
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
@@ -1243,8 +1247,12 @@ private enum RemoteTableExport {
             return
         }
         let sheet = UIActivityViewController(activityItems: [prepared.fileURL], applicationActivities: nil)
-        sheet.completionWithItemsHandler = { _, _, _, _ in
+        sheet.completionWithItemsHandler = { _, completed, _, error in
             cleanup(prepared)
+            guard completed, error == nil else { return }
+            DispatchQueue.main.async {
+                Toast(text: L10n.text("share.operationSuccess"), duration: 1.8).show()
+            }
         }
         if let popover = sheet.popoverPresentationController {
             popover.sourceView = sourceView
@@ -2152,7 +2160,7 @@ enum RemoteMarkdownRenderer {
         )
         let disclosures = RemoteMarkdownDisclosureProcessor.protect(links.markdown)
         let extracted = RemoteMarkdownTableProcessor.extract(from: disclosures.markdown)
-        var body = try Down(markdownString: extracted.markdown).toHTML(.safe)
+        var body = try markdownHTML(extracted.markdown)
         for (index, table) in extracted.tables.enumerated() {
             let token = RemoteMarkdownTableProcessor.token(index)
             let tableHTML = try html(for: table)
@@ -2331,6 +2339,8 @@ enum RemoteMarkdownRenderer {
             table { border-collapse: collapse; min-width: 100%; font-size: 0.875em; overflow-wrap: normal; word-break: normal; line-height: 1.48; background: var(--table-surface); }
             th, td { min-width: 5.5em; border: 1px solid var(--table-row-border); padding: 0.68em 0.88em; text-align: left; vertical-align: top; }
             th:first-child, td:first-child { min-width: 6.5em; }
+            /* Keep ten full-width glyphs after cell padding and borders. */
+            html:not(.table-reader) body:not(.share) th.prose-column { min-width: 12.25em; }
             table tr:first-child th, table tr:first-child td { border-top: 0; }
             table tbody tr:last-child td { border-bottom: 0; }
             table th:first-child, table td:first-child { border-left: 0; }
@@ -2433,9 +2443,12 @@ enum RemoteMarkdownRenderer {
         return "<table><thead><tr>\(header)</tr></thead><tbody>\(rows)</tbody></table>"
     }
 
+    private static func markdownHTML(_ markdown: String) throws -> String {
+        try RemoteMarkdownQuotedStrong.render(markdown) { try Down(markdownString: $0).toHTML(.safe) }
+    }
+
     private static func inlineHTML(_ markdown: String) throws -> String {
-        let html = try Down(markdownString: markdown).toHTML(.safe)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let html = try markdownHTML(markdown).trimmingCharacters(in: .whitespacesAndNewlines)
         guard html.hasPrefix("<p>"), html.hasSuffix("</p>") else { return html }
         return String(html.dropFirst(3).dropLast(4))
     }

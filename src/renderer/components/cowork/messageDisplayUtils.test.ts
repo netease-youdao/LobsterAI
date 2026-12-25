@@ -7,8 +7,11 @@ import {
   MODEL_STREAM_INTERRUPTED_ERROR_METADATA_KEY,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
+import { UsageFailureCode } from '../../../shared/analytics/usage';
+import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import { CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
 import { MODEL_SERVER_ERROR } from '../../../shared/cowork/modelGateway';
+import { ToolOutcome } from '../../../shared/cowork/toolOutcome';
 import { ModelPresetId, modelPresetModelId } from '../../../shared/modelPresets/constants';
 import type { CoworkMessage } from '../../types/cowork';
 import { ActivityStepKind } from './constants';
@@ -212,6 +215,39 @@ test('elapsed duration formats seconds, minutes, and hours', () => {
 
 const buildTurn = (messages: CoworkMessage[]) =>
   buildConversationTurns(buildDisplayItems(messages))[0];
+
+test('legacy DSH pruning copies neither add steps nor extend earlier turns as pages load', () => {
+  const metadata = { toolUseId: 'read-id', isFinal: true, seq: 2 };
+  const head = '🦞'.repeat(4096);
+  const tail = 'b'.repeat(1024);
+  const history: CoworkMessage[] = [
+    { id: 'user', type: 'user', content: 'read', timestamp: 1 },
+    { id: 'call', type: 'tool_use', content: 'read', timestamp: 2, metadata: { toolUseId: 'read-id' } },
+    { id: 'result', type: 'tool_result', content: head + 'x'.repeat(5000) + tail, timestamp: 3, metadata },
+    { id: 'answer', type: 'assistant', content: 'done', timestamp: 68001 },
+  ];
+  const prompt: CoworkMessage = { id: 'next', type: 'user', content: 'continue', timestamp: 9600000 };
+  const copy: CoworkMessage = {
+    id: 'copy', type: 'tool_result', content: head + '\n\n[... tool result middle pruned ...]\n\n' + tail,
+    timestamp: 9600010, metadata: { ...metadata, seq: 100 },
+  };
+  for (const page of [[], history.slice(2), history]) {
+    const turns = buildConversationTurns(buildDisplayItems([...page, prompt, copy]));
+    expect(turns[turns.length - 1].assistantItems).toEqual([]);
+    if (page.length) expect(getTurnEndTimestamp(turns[0])).toBe(68001);
+  }
+  const externalCopy = { ...copy, metadata: { toolUseId: 'read-id', seq: 100, externalSource: CoworkSessionSource.DshExternal } };
+  expect(getTurnEndTimestamp(buildTurn([...history, prompt, externalCopy]))).toBe(68001);
+  const late = { ...copy, content: 'real late result' };
+  const unrelated = { ...copy, content: copy.content.replace('🦞', 'A') };
+  expect(getTurnEndTimestamp(buildTurn([...history, prompt, unrelated]))).toBe(unrelated.timestamp);
+  expect(buildTurn([prompt, { ...copy, metadata: { toolUseId: 'read-id' } }]).assistantItems).toHaveLength(1);
+  expect(getTurnEndTimestamp(buildTurn([...history.slice(0, 2), prompt, copy]))).toBe(copy.timestamp);
+  expect(getTurnEndTimestamp(buildTurn([...history.slice(0, 2), prompt, late]))).toBe(late.timestamp);
+  expect(buildTurn([prompt, late]).assistantItems).toEqual([{ type: 'tool_result', message: late }]);
+  expect(getTurnEndTimestamp(buildTurn([...history, prompt, late]))).toBe(late.timestamp);
+  expect(getTurnEndTimestamp(buildTurn([...history, copy]))).toBe(copy.timestamp);
+});
 
 test('pending tool call counts as self-indicating activity', () => {
   const turn = buildTurn([{
@@ -766,16 +802,16 @@ test('thinking first-line summary strips signatures, bold markers, and heading p
 test('activity header label summarizes commands, reads, and edits in natural language', () => {
   expect(getActivityGroupHeaderLabel([
     activityThinkingItem('think-1'),
-    activityToolItem('tool-1', 'Bash'),
-    activityToolItem('tool-2', 'exec'),
-    activityToolItem('tool-3', 'Bash'),
-    activityToolItem('tool-4', 'read_file'),
-    activityToolItem('tool-5', 'Read'),
+    activityToolItem('tool-1', 'Bash', { result: 1 }),
+    activityToolItem('tool-2', 'exec', { result: 1 }),
+    activityToolItem('tool-3', 'Bash', { result: 1 }),
+    activityToolItem('tool-4', 'read_file', { result: 1 }),
+    activityToolItem('tool-5', 'Read', { result: 1 }),
   ])).toBe('运行了 3 个命令、读取了 2 个文件');
 
   expect(getActivityGroupHeaderLabel([
     activityToolItem('tool-1', 'Edit', { result: 1 }),
-    activityToolItem('tool-2', 'web_fetch'),
+    activityToolItem('tool-2', 'web_fetch', { result: 1 }),
   ])).toBe('进行了 1 次编辑、调用了 1 次工具');
 
   // Thinking-only groups fall back to a dedicated label.
@@ -787,16 +823,16 @@ test('activity header label summarizes commands, reads, and edits in natural lan
   // Single-step groups show the concrete action as a past-tense phrase; a
   // shell step shows the model's plain-language summary, never the command.
   expect(getActivityGroupHeaderLabel([
-    activityToolItem('tool-1', 'exec', undefined, { command: 'npm test -- cowork', description: '运行单元测试' }),
+    activityToolItem('tool-1', 'exec', { result: 1 }, { command: 'npm test -- cowork', description: '运行单元测试' }),
   ])).toBe('运行单元测试');
   expect(getActivityGroupHeaderLabel([
-    activityToolItem('tool-1', 'Bash', undefined, { command: 'npm test -- cowork' }),
+    activityToolItem('tool-1', 'Bash', { result: 1 }, { command: 'npm test -- cowork' }),
   ])).toBe('运行了命令');
   expect(getActivityGroupHeaderLabel([
-    activityToolItem('tool-1', 'read_file', undefined, { file_path: '/repo/src/App.tsx' }),
+    activityToolItem('tool-1', 'read_file', { result: 1 }, { file_path: '/repo/src/App.tsx' }),
   ])).toBe('读取了 App.tsx');
   expect(getActivityGroupHeaderLabel([
-    activityToolItem('tool-1', 'tavily__tavily_search', undefined, { query: 'youdao' }),
+    activityToolItem('tool-1', 'tavily__tavily_search', { result: 1 }, { query: 'youdao' }),
   ])).toBe('搜索了「youdao」');
   expect(getActivityGroupHeaderLabel([activityToolItem('tool-1', 'write', { result: 1 })])).toBe('已写入文件');
 });
@@ -840,11 +876,11 @@ test('file errors carried in the error field are failures, and final streaming r
 test('a folded run with one real step names that step, not a count', () => {
   expect(getActivityGroupHeaderLabel([
     activityThinkingItem('think-1'),
-    activityToolItem('tool-1', 'tavily__tavily_search', undefined, { query: 'GPT-6' }),
+    activityToolItem('tool-1', 'tavily__tavily_search', { result: 1 }, { query: 'GPT-6' }),
   ])).toBe('搜索了「GPT-6」');
   expect(getActivityGroupHeaderLabel([
     activityThinkingItem('think-1'),
-    activityToolItem('tool-1', 'read', undefined, { file_path: '/skills/pptx/SKILL.md' }),
+    activityToolItem('tool-1', 'read', { result: 1 }, { file_path: '/skills/pptx/SKILL.md' }),
     activityThinkingItem('think-2'),
   ])).toBe('读取了 SKILL.md');
 });
@@ -1117,7 +1153,8 @@ test('status line phrase follows the running step', () => {
   expect(getActivityLiveStatusText(runningToolItem('web_search', { query: 'tencent 2025' }))).toBe('正在搜索网页');
   expect(getActivityLiveStatusText(runningToolItem('todowrite', { todos: [] }))).toBe('正在更新任务清单');
   expect(getActivityLiveStatusText(runningToolItem('ask_user', { question: 'which?' }))).toBe('正在准备提问');
-  expect(getActivityLiveStatusText(runningToolItem('some_plugin_tool', {}))).toBe('正在调用工具');
+  expect(getActivityLiveStatusText(runningToolItem('read_image', {}))).toBe('正在查看图片');
+  expect(getActivityLiveStatusText(runningToolItem('some_plugin_tool', {}))).toBe('正在处理');
   expect(getActivityLiveStatusText({
     type: 'assistant',
     message: { id: 'a', type: 'assistant', content: 'partial reply', timestamp: 0, metadata: { isStreaming: true } },
@@ -1524,4 +1561,37 @@ test('SessionReset system message renders as its own standalone divider turn', (
   expect(getVisibleAssistantItems(turns[1].assistantItems)).toEqual([
     { type: 'system', message: resetMessage },
   ]);
+});
+
+test('only successful image reads have a completed label in the row and folded activity', () => {
+  const item = activityToolItem('img', 'read_image', { result: 2 }, { file_path: '/private/shot.png' });
+  if (item.type !== 'tool_group' || !item.group.toolResult) throw new Error('missing fixture result');
+  const result = item.group.toolResult;
+  expect(getActivityStepDoneLabel(item)).toBe('查看了图片 shot.png');
+  result.metadata = { isError: true, toolOutcome: ToolOutcome.Interrupted };
+  expect(getActivityGroupHeaderLabel([item])).toBe('图片读取中断，结果未知');
+  result.metadata = { isError: true, toolFailureCode: UsageFailureCode.Cancelled };
+  expect(getActivityStepDoneLabel(item)).toBe('已停止查看图片');
+  result.metadata = { isError: true, toolOutcome: ToolOutcome.NotStarted };
+  expect(getActivityStepDoneLabel(item)).toBe('未开始读取图片');
+  result.metadata = { isError: true };
+  expect(getActivityStepDoneLabel(item)).toBe('图片读取失败');
+  result.content = 'The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown.';
+  result.metadata = { isError: true, seq: 978, isFinal: true };
+  expect(getActivityStepDoneLabel(item)).toBe('图片读取中断，结果未知');
+  result.metadata.isError = false;
+  expect(getActivityStepDoneLabel(item)).toBe('查看了图片 shot.png');
+  result.metadata = { isStreaming: true };
+  expect(getActivityStepDoneLabel(item)).toBe('图片读取尚无结果');
+});
+
+test('a mixed activity summary counts only actual successes and keeps uncertain tools separate', () => {
+  const shell = activityToolItem('cmd', 'Bash', { result: 1 }, { description: 'build' });
+  const edit = activityToolItem('change', 'edit', { result: 1 }, { path: 'draft.md' });
+  if (shell.type !== 'tool_group' || !shell.group.toolResult || edit.type !== 'tool_group' || !edit.group.toolResult) throw new Error('fixture');
+  shell.group.toolResult.metadata = { toolResultDetails: { exitCode: 2 } };
+  edit.group.toolResult.metadata = { isError: true, toolOutcome: ToolOutcome.Interrupted };
+  expect(getActivityStepDoneLabel(shell)).toBe('Bash 执行失败');
+  expect(getActivityGroupHeaderLabel([activityToolItem('ok', 'read', { result: 1 }), shell, edit, activityToolItem('pending', 'read')]))
+    .toBe('读取了 1 个文件、1 步失败、1 步中断，结果未知、1 步尚无结果');
 });

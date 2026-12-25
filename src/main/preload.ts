@@ -240,6 +240,7 @@ import {
   type ProviderConnectionTestRequest,
   ProviderModelDiscoveryIpcChannel,
   type ProviderModelDiscoveryRequest,
+  type ProviderModelMetadataLookupRequest,
 } from '../shared/providers/modelDiscovery';
 import type { ModelThinkingLevel } from '../shared/providers/modelThinking';
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../shared/remote/connections';
@@ -668,6 +669,8 @@ contextBridge.exposeInMainWorld('electron', {
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) =>
       ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.Discover, request),
+    lookupModelMetadata: (request: ProviderModelMetadataLookupRequest) =>
+      ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.LookupModelMetadata, request),
     testConnection: (request: ProviderConnectionTestRequest) =>
       ipcRenderer.invoke(ProviderModelDiscoveryIpcChannel.TestConnection, request),
   },
@@ -1082,13 +1085,15 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.invoke(CoworkIpcChannel.HydrateSessionModes, options),
     refreshTurnUsage: (options: { sessionId: string; messageId: string }): Promise<CoworkTurnUsage | null> =>
       ipcRenderer.invoke(CoworkIpcChannel.RefreshTurnUsage, options),
-    stopSession: (sessionId: string) =>
-      ipcRenderer.invoke(CoworkIpcChannel.StopSession, sessionId),
+    stopSession: (sessionId: string, target?: import('../shared/cowork/desktopStop').DesktopStopTarget) =>
+      ipcRenderer.invoke(CoworkIpcChannel.StopSession, sessionId, target),
+    desktopStopControl: (input: import('../shared/cowork/desktopStop').DesktopStopControl) =>
+      ipcRenderer.invoke(CoworkIpcChannel.DesktopStopControl, input),
     deleteSession: (sessionId: string) => ipcRenderer.invoke(CoworkIpcChannel.DeleteSession, sessionId),
     deleteSessions: (sessionIds: string[]) =>
       ipcRenderer.invoke(CoworkIpcChannel.DeleteSessions, sessionIds),
     setSessionPinned: (options: { sessionId: string; pinned: boolean }) =>
-      ipcRenderer.invoke('cowork:session:pin', options),
+      ipcRenderer.invoke(CoworkIpcChannel.PinSession, options),
     reorderPinnedSessions: (options: { sessionIds: string[] }) =>
       ipcRenderer.invoke(CoworkIpcChannel.ReorderPinnedSessions, options),
     renameSession: (options: { sessionId: string; title: string }) =>
@@ -1103,6 +1108,7 @@ contextBridge.exposeInMainWorld('electron', {
       return () => ipcRenderer.removeListener(CoworkIpcChannel.RecoveredSteersChanged, handler);
     },
     createFromHistory: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.CreateFromHistory, id, token),
+    restoreReadOnlySession: (id: string, token: string) => ipcRenderer.invoke(CoworkIpcChannel.RestoreReadOnlySession, id, token),
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;

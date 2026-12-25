@@ -1,4 +1,5 @@
 import type { CoworkMessage } from '../../coworkStore';
+import { dshToolResultMetadata } from './dshRemoteResultMetadata';
 import { dshResultCallId, publicDshEventData } from './dshSettingsToolPrivacy';
 import type { DshSessionAddress, DshTypertClient } from './dshTypertClient';
 
@@ -12,6 +13,12 @@ export const DshChildEvent = {
   Settled: 'subagent-settled',
   Activation: 'activation',
 } as const;
+
+// DSH also journals model-only replacements of earlier messages during compaction.
+// Older event streams omit the surface operation on ordinary messages.
+export function isDshTranscriptAppend(event: Record<string, unknown>): boolean {
+  return event.surfaceOp === undefined || event.surfaceOp === 'append';
+}
 
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -37,6 +44,7 @@ function toolInput(value: unknown): Record<string, unknown> {
 }
 
 export function readDshJournalMessage(runId: string, event: Record<string, unknown>): CoworkMessage | undefined {
+  if (event.type === DshChildEvent.ToolResult && !isDshTranscriptAppend(event)) return;
   const data = record(event.data);
   const message = record(data.message);
   const id = `${runId}/${event.seq}`;
@@ -63,7 +71,7 @@ export function readDshJournalMessage(runId: string, event: Record<string, unkno
     case DshChildEvent.ToolResult:
       return { id, timestamp, type: 'tool_result', content, metadata: {
         toolUseId: String(dshResultCallId(data) ?? ''),
-        isError: message.isError === true || data.isError === true,
+        ...dshToolResultMetadata(data),
       } };
     default:
       return;

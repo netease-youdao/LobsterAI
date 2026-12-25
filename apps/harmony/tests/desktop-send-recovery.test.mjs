@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { stripTypeScriptTypes } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { SettingsRejected } from '../entry/src/main/ets/model/AgentSettings.ts';
-import { confirmedDraftIds,parseSend,canContinue,canCreate,commandErrorMessage } from '../entry/src/main/ets/model/RemoteContinue.ts';
+import { InputVersionConflict,inputVersionCode,inputVersionReason,submittedInput,confirmedDraftIds,parseSend,canContinue,canCreate,commandErrorMessage } from '../entry/src/main/ets/model/RemoteContinue.ts';
 import { recoverDesktopSend,UnsentCommand } from '../entry/src/main/ets/model/DesktopSendRecovery.ts';
 import { DesktopOutgoingTurn } from '../entry/src/main/ets/model/DesktopOutgoingTurn.ts';
 
@@ -192,7 +192,7 @@ function screen(t,home=false,initial=false) {
     grant:{status:'active',permissions:['sessions:control','sessions:read']},capabilities:['session.create','session.continue']};
   const transport={conn,now:0,lookup:()=>{throw missing();},duringCaps:()=>{},beforePost:()=>{},reply:()=>receipt};
   const globals={analytics,
-    AppStorage:{get:()=>transport.conn},canContinue,canCreate,settingsConversation:{submitted(){},observe(){}},confirmedDraftIds,parseSend,SettingsRejected,commandErrorMessage,
+    AppStorage:{get:()=>transport.conn},canContinue,canCreate,settingsConversation:{submitted(){},observe(){}},InputVersionConflict,inputVersionCode,inputVersionReason,submittedInput,confirmedDraftIds,parseSend,SettingsRejected,commandErrorMessage,
     DesktopOutgoingTurn,prepareText:async()=>({...saved}),util:{generateRandomUUID:()=>'local-id'},
     UnsentCommand,recoverDesktopSend,clearTimeout(){},setTimeout(fn,ms){transport.now+=ms;fn();},
     systemDateTime:{getUptime:()=>transport.now,TimeType:{STARTUP:1}},
@@ -219,6 +219,7 @@ function screen(t,home=false,initial=false) {
     historyScope:scope,sendEpoch:2,currentId:saved.session,selectedDesktop:'pc',cloudLocation:false,homeCloud:[],
     liveControl:{session:'s',device:'pc',run:'old',version:'10',inputVersion:'3',status:'succeeded'},
     attachments:[],draft:saved.draft,findDesktop:()=>device,draftDatabase:()=>journal,tr:x=>x,
+    cancelDraftSave(){},replaceDraft(value){this.draft=value},writeDraft(id,value){journal.write(this.draftOwner,id,value)},
     remoteTextEnabled:()=>true,homeRemoteEnabled:()=>true,current:()=>undefined,draftOwner:'owner',detailChanges:{notices:[]},
     queueTextCheck:ms=>waiting.push(ms),getUIContext:()=>({getPromptAction:()=>({showToast:({message})=>toasts.push(message)})}),
     openCreated:(_,session)=>opened.push(session)});
@@ -256,6 +257,23 @@ test('submitText checks and persists before resending byte-identical command bod
     assert.equal(waiting.length,home?0:1);
     assert.deepEqual(toasts,[]);
     assert.equal(view.sendingText,false);
+  }
+});
+
+test('a delayed applied receipt keeps identical new text and an active attachment picker',async t=>{
+  for (const retype of [false,true]) {
+    const {view,transport,saved}=screen(t,false,true);
+    view.editorGeneration=0;
+    view.scheduleLive=()=>{};
+    await view.submitText(false);
+    assert.equal(view.draft,'');
+    const generation=view.editorGeneration;
+    if (retype) view.draft=saved.draft;
+    transport.lookup=()=>JSON.stringify({...JSON.parse(receipt),status:'applied',runId:'old'});
+    await view.submitText(true);
+    assert.equal(view.pendingText,undefined);
+    assert.equal(view.draft,retype?saved.draft:'');
+    assert.equal(view.editorGeneration,generation);
   }
 });
 
@@ -379,7 +397,7 @@ test('switching desktops or opening cloud disarms stale timers and returning che
   });
   Object.assign(view,{historyScope:scope,currentId:'',homeCloud:[],cloudLocation:false,inForeground:true,
     selectedDesktop:'pc',sendEpoch:1,pageVisible:true,draftDatabase:()=>journal,restoreOutgoing(){},
-    cancelLive(){},clearSnapshotRetry(){},submitText:(check,auto)=>calls.push([check,auto,view.pendingText?.id])});
+    cancelLive(){},clearSnapshotRetry(){},clearInputSync(){},submitText:(check,auto)=>calls.push([check,auto,view.pendingText?.id])});
   view.recoverHome();
   assert.equal(timers[0].delay,250);
   view.selectedDesktop='other';

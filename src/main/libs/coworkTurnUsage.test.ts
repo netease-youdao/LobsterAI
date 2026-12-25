@@ -129,6 +129,57 @@ describe('CoworkTurnUsageService', () => {
     return () => consoleSpies.forEach(spy => spy.mockRestore());
   });
 
+  test('reads the message once before the request and checks the latest row before saving', async () => {
+    const harness = createHarness();
+    const pending = deferred<Response>();
+    harness.fetchWithAuth.mockReturnValueOnce(pending.promise);
+    const refresh = harness.service.refresh(SESSION_ID, MESSAGE_ID);
+    expect(harness.getStore).toHaveBeenCalledTimes(1);
+    harness.message = { ...harness.message, metadata: { ...harness.message.metadata, skillIds: ['new'] } };
+    pending.resolve(jsonResponse({ code: 0, data: summary(3) }));
+    await refresh;
+    expect(harness.getStore).toHaveBeenCalledTimes(2);
+    expect(harness.message.metadata).toMatchObject({ skillIds: ['new'], turnUsage: { requestCount: 3 } });
+  });
+
+  test('a completion joining a manual refresh saves the rate without a second ledger call', async () => {
+    const harness = createHarness();
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(3) }));
+    const refresh = harness.service.refresh(SESSION_ID, MESSAGE_ID);
+    harness.service.observeSessionStats(SESSION_ID, { turns: 1, steps: 1, llmMs: 1_200, toolMs: 0,
+      ttftMs: 200, ttftSteps: 1, decodeMs: 1_000, decodeTokens: 8 });
+    await Promise.all([refresh, harness.service.settleLatestTurn(SESSION_ID)]);
+    expect(harness.fetchWithAuth).toHaveBeenCalledTimes(1);
+    expect(harness.message.metadata?.turnUsage?.sessionTpsTenths).toBe(80);
+  });
+
+  test('a changed account cannot contribute a previous account’s speed sample', async () => {
+    let epoch = 1;
+    const harness = createHarness({ captureSessionAccess: () => {
+      const captured = epoch;
+      return () => epoch === captured;
+    } });
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(3) }));
+    harness.service.observeSessionStats(SESSION_ID, { turns: 1, steps: 1, llmMs: 1_200, toolMs: 0,
+      ttftMs: 200, ttftSteps: 1, decodeMs: 1_000, decodeTokens: 8 });
+    epoch++;
+    await harness.service.settleLatestTurn(SESSION_ID);
+    expect(harness.message.metadata?.turnUsage?.sessionTpsTenths).toBeUndefined();
+  });
+
+  test('retains the session decode rate at completion across later ledger refreshes', async () => {
+    const harness = createHarness();
+    harness.fetchWithAuth.mockImplementation(async () => jsonResponse({ code: 0, data: summary(3) }));
+    const stats = { turns: 3, steps: 6, llmMs: 12_000, toolMs: 8_000, ttftMs: 2_000, ttftSteps: 6,
+      decodeMs: 1_000, decodeTokens: 103 };
+    harness.service.observeSessionStats(SESSION_ID, stats);
+    await harness.service.settleLatestTurn(SESSION_ID);
+    expect(harness.message.metadata?.turnUsage?.sessionTpsTenths).toBe(1_030);
+    harness.service.observeSessionStats(SESSION_ID, { ...stats, decodeTokens: 246 });
+    await harness.service.refresh(SESSION_ID, MESSAGE_ID);
+    expect(harness.message.metadata?.turnUsage?.sessionTpsTenths).toBe(1_030);
+  });
+
   test('settles a finished turn from the server ledger and keeps existing metadata', async () => {
     const harness = createHarness();
     harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(3) }));

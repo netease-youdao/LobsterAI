@@ -157,6 +157,7 @@ enum AppAnalytics {
 #if !REMOTE_UNIT_TESTS
 private final class AnalyticsRuntime {
     static let shared = AnalyticsRuntime()
+    private let appleAds = AppleAdsAttribution()
     private var identity = AnalyticsIdentityState()
     private var started = false
     private var foreground = true
@@ -205,6 +206,7 @@ private final class AnalyticsRuntime {
         let changed = collection.update(enabled: true, environmentRevision: AppConfiguration.requestRevision)
         if started {
             selectUser(user)
+            if changed && foreground { appleAds.foreground() }
             if changed || activeSince == nil { activeSince = foreground ? ProcessInfo.processInfo.systemUptime : nil }
             reporter.configure(enabled: true, revision: revision, active: foreground)
             return
@@ -213,6 +215,7 @@ private final class AnalyticsRuntime {
         identity.select(owner: user.map(RemoteAuthService.ownerKey))
         reporter.configure(enabled: true, revision: revision, active: foreground)
         activeSince = foreground ? ProcessInfo.processInfo.systemUptime : nil
+        if foreground { appleAds.foreground() }
         AppAnalytics.record(.appStarted)
         DiagnosticLog.record("analytics_started schema=1 channel=\(channel)")
         let center = NotificationCenter.default
@@ -225,6 +228,7 @@ private final class AnalyticsRuntime {
     func selectUser(_ user: LoginUser?) {
         let owner = user.map(RemoteAuthService.ownerKey)
         guard owner != identity.owner else { return }
+        appleAds.reset(background: false)
         identity.select(owner: owner)
         cancelAccountRead()
     }
@@ -260,14 +264,17 @@ private final class AnalyticsRuntime {
             if let since = activeSince {
                 AppAnalytics.record(.lifecycle, [.operation: "background", .durationMS: String(Int(max(0, ProcessInfo.processInfo.systemUptime - since) * 1_000))])
             }
+            appleAds.reset(background: true)
             activeSince = nil; foreground = false
             // Revoke callbacks as well as cancelling transport: a queued profile response
             // must not start the subscription lookup after entering the background.
             cancelAccountRead(resetThrottle: false)
         case UIApplication.willEnterForegroundNotification:
             foreground = true; activeSince = ProcessInfo.processInfo.systemUptime
+            if permitted && !changingEnvironment { appleAds.foreground() }
             AppAnalytics.record(.lifecycle, [.operation: "foreground"])
         case AppConfiguration.environmentWillChange:
+            appleAds.reset(background: true)
             changingEnvironment = true
             cancelAccountRead()
             identity.select(owner: identity.owner, force: true)
@@ -278,7 +285,8 @@ private final class AnalyticsRuntime {
         let changed = collection.update(enabled: permitted && !changingEnvironment,
                                         environmentRevision: AppConfiguration.requestRevision)
         if name == UserDefaults.didChangeNotification && !changed { return }
-        if !permitted { cancelAccountRead(); identity.select(owner: nil, force: true); activeSince = nil }
+        if changed && permitted && !changingEnvironment && foreground { appleAds.foreground() }
+        if !permitted { appleAds.reset(background: true, discardPending: true); cancelAccountRead(); identity.select(owner: nil, force: true); activeSince = nil }
         reporter.configure(enabled: collection.enabled, revision: revision, active: foreground)
     }
     func invalidateSubscription() {
@@ -295,6 +303,7 @@ private final class AnalyticsRuntime {
     // Piggybacks a token already obtained by business code. Never refreshes login or retries business requests.
     func authorized(owner: String, token: String) {
         guard started, foreground, permitted, collection.enabled, identity.owner == owner, !token.isEmpty else { return }
+        appleAds.authorize(owner: owner, token: token)
         if let requestedAt, Date().timeIntervalSince(requestedAt) < 300 { return }
         requestedAt = Date(); accountTasks.removeAll()
         let stamp = identity.generation, requestID = UUID(), revision = self.revision

@@ -7,12 +7,25 @@ import { createCompanionWindow, dismissCompanionPanelOnBlur, onCompanionWindowRe
 
 const { windowOptions, windowInstances } = vi.hoisted(() => ({
   windowOptions: [] as BrowserWindowConstructorOptions[],
-  windowInstances: [] as Array<{ setBounds: ReturnType<typeof vi.fn> }>,
+  windowInstances: [] as Array<{
+    excludedFromShownWindowsMenu: boolean;
+    listeners: Map<string, Array<(...args: unknown[]) => void>>;
+    on: ReturnType<typeof vi.fn>;
+    setBounds: ReturnType<typeof vi.fn>;
+  }>,
 }));
 
 vi.mock('electron', () => ({
   BrowserWindow: class {
+    excludedFromShownWindowsMenu = false;
+    listeners = new Map<string, Array<(...args: unknown[]) => void>>();
     webContents = { setWindowOpenHandler: vi.fn(), on: vi.fn() };
+    on = vi.fn((event: string, listener: (...args: unknown[]) => void) => {
+      const existing = this.listeners.get(event) ?? [];
+      existing.push(listener);
+      this.listeners.set(event, existing);
+      return this;
+    });
     setMenu = vi.fn();
     setBounds = vi.fn();
     setAlwaysOnTop = vi.fn();
@@ -240,11 +253,23 @@ describe('companion window creation', () => {
     expect(create(DesktopCompanionSurface.Mascot).webPreferences?.backgroundThrottling).toBeUndefined();
   });
 
-  test('on macOS every surface, task cards included, is a panel so it stays above full-screen apps', () => {
+  test('on macOS every surface is a panel excluded from Dock, Window menu, and Mission Control', () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     Object.defineProperty(process, 'platform', { value: 'darwin' });
     try {
-      for (const surface of Object.values(DesktopCompanionSurface)) expect(create(surface).type).toBe('panel');
+      for (const surface of Object.values(DesktopCompanionSurface)) {
+        const opts = create(surface);
+        const instance = windowInstances[0];
+        expect(opts.type).toBe('panel');
+        expect(opts.hiddenInMissionControl).toBe(true);
+        expect(opts.title).toBe('');
+        expect(instance.excludedFromShownWindowsMenu).toBe(true);
+        const titleListeners = instance.listeners.get('page-title-updated') ?? [];
+        expect(titleListeners).toHaveLength(1);
+        const preventDefault = vi.fn();
+        titleListeners[0]({ preventDefault });
+        expect(preventDefault).toHaveBeenCalledOnce();
+      }
     } finally {
       Object.defineProperty(process, 'platform', platform);
     }
@@ -255,7 +280,11 @@ describe('companion window creation', () => {
     Object.defineProperty(process, 'platform', { value: 'win32' });
     try {
       const bounds = { x: 2500, y: 700, width: 60, height: 60 };
-      create(DesktopCompanionSurface.Mascot, bounds);
+      const mascotOptions = create(DesktopCompanionSurface.Mascot, bounds);
+      expect(mascotOptions.title).toBe(env.title);
+      expect(mascotOptions.hiddenInMissionControl).toBeUndefined();
+      expect(windowInstances[0].excludedFromShownWindowsMenu).toBe(false);
+      expect(windowInstances[0].listeners.get('page-title-updated')).toBeUndefined();
       expect(windowInstances[0].setBounds).toHaveBeenCalledWith(bounds);
       create(DesktopCompanionSurface.Screenshot, bounds);
       expect(windowInstances[0].setBounds).toHaveBeenCalledWith(bounds);

@@ -4,7 +4,7 @@ import { payloadHash } from '../../remote/canonical';
 import type { RemoteAgentSettingsProtocol, SettingsConversationAccess } from '../../remote/remoteAgentSettingsProtocol';
 import type { AgentSettingsService } from '../agentSettings/service';
 import { type AgentSettingsContext, AgentSettingsPhase, type AgentSettingsProposal, type AgentSettingsSection } from '../agentSettings/types';
-import type { AgentSettingsToolRequest, DecisionToolResponse } from '../mcpBridgeServer';
+import type { AgentSettingsToolRequest, DecisionToolResponse } from '../hostBridgeTypes';
 import { type SettingsApprovalIntent,settingsChangePreview } from './approval';
 import type { AgentSettingsRuntimeBridge, SettingsConversationSource } from './runtime';
 

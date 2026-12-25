@@ -129,6 +129,28 @@ test('resolves no level when the server withdraws request-options support', () =
   })).toBe('');
 });
 
+test('remembers and resolves thinking levels for custom models with verified thinkingLevelMap', () => {
+  installLocalStorage();
+  const customReasoningModel = {
+    id: 'anthropic/claude-sonnet-4-6',
+    providerKey: 'custom_0',
+    isServerModel: false,
+    thinkingLevelMap: { off: null, low: 'low', high: 'high', max: 'max' },
+    thinkingConfig: {
+      options: [
+        { level: ModelThinkingLevel.Low, openclawLevel: OpenClawThinkingLevel.Low },
+        { level: ModelThinkingLevel.High, openclawLevel: OpenClawThinkingLevel.High },
+        { level: ModelThinkingLevel.Max, openclawLevel: OpenClawThinkingLevel.XHigh },
+      ],
+      defaultLevel: ModelThinkingLevel.High,
+    },
+  };
+
+  expect(resolveThinkingLevelForModel(customReasoningModel)).toBe(ModelThinkingLevel.High);
+  rememberModelThinkingLevel('custom_0::anthropic/claude-sonnet-4-6', ModelThinkingLevel.Max);
+  expect(resolveThinkingLevelForModel(customReasoningModel)).toBe(ModelThinkingLevel.Max);
+});
+
 test('stays inert outside a browser window', () => {
   rememberModelThinkingLevel(PRO_KEY, ModelThinkingLevel.Max);
 

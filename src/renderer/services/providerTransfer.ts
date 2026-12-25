@@ -1,4 +1,11 @@
-import { ApiFormat, getDefaultOpenAIApiMode, OpenAIApiMode, ProviderAuthType, resolveProviderOpenAIApiMode } from '../../shared/providers';
+import {
+  ApiFormat,
+  getDefaultOpenAIApiMode,
+  OpenAIApiMode,
+  ProviderAuthType,
+  resolveProviderOpenAIApiMode,
+  sanitizeModelThinkingLevelMap,
+} from '../../shared/providers';
 import {
   getEffectiveApiFormat,
   type Model,
@@ -37,7 +44,7 @@ export type ParsedProvidersImport =
 const MODEL_FLAGS = ['supportsImage', 'supportsVideo', 'supportsThinking'] as const;
 const MODEL_NUMBERS = ['contextWindow', 'maxTokens'] as const;
 const MODEL_CAPABILITY_OVERRIDE_KEYS = ['image', 'thinking'] as const;
-const MODEL_FIELDS = ['id', 'name', ...MODEL_FLAGS, ...MODEL_NUMBERS, 'customParams', 'capabilityOverrides'];
+const MODEL_FIELDS = ['id', 'name', ...MODEL_FLAGS, ...MODEL_NUMBERS, 'thinkingLevelMap', 'customParams', 'capabilityOverrides'];
 const PROVIDER_FIELDS = ['enabled', 'apiKey', 'baseUrl', 'apiFormat', 'openaiApiMode', 'codingPlanEnabled', 'models', 'displayName'];
 const knownProviders = new Set<string>(providerKeys);
 
@@ -58,6 +65,12 @@ const validateModels = (value: unknown, includeSecrets: boolean, strict: boolean
         requireTransfer(typeof model[field] === 'number' && Number.isFinite(model[field]) && model[field] > 0);
         result[field] = model[field];
       }
+    }
+    if (model.thinkingLevelMap !== undefined) {
+      requireTransfer(isTransferRecord(model.thinkingLevelMap));
+      const sanitized = sanitizeModelThinkingLevelMap(model.thinkingLevelMap);
+      requireTransfer(sanitized !== undefined && Object.keys(sanitized).length === Object.keys(model.thinkingLevelMap).length);
+      result.thinkingLevelMap = sanitized;
     }
     if (model.customParams !== undefined) {
       requireTransfer(includeSecrets && isTransferRecord(model.customParams));
@@ -175,6 +188,7 @@ export const buildProvidersExport = async (
         supportsImage: resolveModelSupportsImageForProvider(key, model),
         supportsVideo: model.supportsVideo,
         supportsThinking: model.supportsThinking,
+        ...(model.supportsThinking && model.thinkingLevelMap ? { thinkingLevelMap: model.thinkingLevelMap } : {}),
         contextWindow: model.contextWindow,
         maxTokens: model.maxTokens,
         // Written only when set, for the same strict-schema reason as openaiApiMode.

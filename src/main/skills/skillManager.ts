@@ -17,6 +17,7 @@ import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { cpRecursiveSync } from '../fsCompat';
 import { t } from '../i18n';
 import { getElectronNodeRuntimePath } from '../libs/coworkUtil';
+import { withReadOnlyGitKeychain } from '../libs/macGitKeychain';
 import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
 import { mergeReports,scanMultipleSkillDirs } from '../libs/skillSecurity/skillSecurityScanner';
@@ -756,7 +757,10 @@ const resolveWindowsGitExecutable = (): string | null => {
   return null;
 };
 
-const resolveGitCommand = (): { command: string; env?: NodeJS.ProcessEnv } => {
+const resolveGitCommand = async (): Promise<{ command: string; env?: NodeJS.ProcessEnv }> => {
+  if (process.platform === 'darwin') {
+    return { command: 'git', env: await withReadOnlyGitKeychain(process.env) };
+  }
   if (process.platform !== 'win32') {
     return { command: 'git' };
   }
@@ -2174,7 +2178,7 @@ export class SkillManager {
             cloneArgs.push('--branch', normalized.ref);
           }
           cloneArgs.push(normalized.repoUrl, clonePath);
-          const gitRuntime = resolveGitCommand();
+          const gitRuntime = await resolveGitCommand();
           try {
             await runCommand(gitRuntime.command, cloneArgs, { env: gitRuntime.env });
           } catch (error) {
@@ -2372,7 +2376,7 @@ export class SkillManager {
           const cloneArgs = ['clone', '--depth', '1'];
           if (normalized.ref) cloneArgs.push('--branch', normalized.ref);
           cloneArgs.push(normalized.repoUrl, clonePath);
-          const gitRuntime = resolveGitCommand();
+          const gitRuntime = await resolveGitCommand();
           await runCommand(gitRuntime.command, cloneArgs, { env: gitRuntime.env });
         }
 

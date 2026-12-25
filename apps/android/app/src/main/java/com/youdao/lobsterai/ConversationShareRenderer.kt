@@ -44,9 +44,7 @@ internal object ConversationShareFiles {
         }
     }
     fun share(context: Context, file: File) {
-        val save = Intent(context, ConversationShareSaveActivity::class.java).apply { data = intent(context,file).getParcelableExtra(Intent.EXTRA_STREAM) }
-        val labeled = android.content.pm.LabeledIntent(save, context.packageName, shareText("保存图片", "Save image"), android.R.drawable.ic_menu_save)
-        context.startActivity(Intent.createChooser(intent(context, file), null).putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(labeled)))
+        context.startActivity(fileShareChooser(context, intent(context, file), null))
     }
 }
 
@@ -191,8 +189,10 @@ internal class ConversationShareRenderer(private val context: Context, private v
             check(web.shareEvaluate("window.innerWidth") == "540") { "layout" }
             val revision = state.getInt("revision")
             progress(2)
-            bitmap = Bitmap.createBitmap(geometry.pixelWidth, geometry.pixelHeight, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap!!); canvas.drawColor(android.graphics.Color.WHITE)
+            val target = Bitmap.createBitmap(geometry.pixelWidth, geometry.pixelHeight, Bitmap.Config.ARGB_8888)
+            bitmap = target
+            val canvas = Canvas(target)
+            canvas.drawColor(android.graphics.Color.WHITE)
             for (strip in geometry.strips) {
                 ensureActive()
                 check(host.isAttachedToWindow && host.windowVisibility == View.VISIBLE) { "inactive" }
@@ -203,23 +203,28 @@ internal class ConversationShareRenderer(private val context: Context, private v
                     result
                 }
                 check(!positioned.optBoolean("error") && positioned.getInt("revision") == revision && positioned.getInt("height") == geometry.height) { "changed" }
-                withTimeout(5000) { suspendCancellableCoroutine<Unit> { continuation ->
-                    web.postVisualStateCallback(strip.first.toLong(), object : WebView.VisualStateCallback() {
-                        override fun onComplete(requestId: Long) { if (continuation.isActive) continuation.resume(Unit) }
-                    })
-                } }
-                val current = checkNotNull(decodeState(web.shareEvaluate("JSON.stringify(conversationShare.state())")))
-                check(current.optBoolean("ready") && current.getInt("revision") == revision && current.getInt("height") == geometry.height) { "changed" }
-                canvas.save()
-                canvas.clipRect(0, strip.first * geometry.scale, geometry.pixelWidth, (strip.last+1) * geometry.scale)
-                canvas.translate(0f, strip.first * geometry.scale.toFloat())
-                canvas.scale(geometry.scale / 2f, geometry.scale / 2f)
-                web.draw(canvas)
-                canvas.restore()
+                var attempts = 0
+                while (true) {
+                    awaitFrame(web, strip.first, revision, geometry.height)
+                    ensureActive()
+                    check(host.isAttachedToWindow && host.windowVisibility == View.VISIBLE) { "inactive" }
+                    canvas.save()
+                    canvas.clipRect(0, strip.first * geometry.scale, geometry.pixelWidth, (strip.last+1) * geometry.scale)
+                    canvas.translate(0f, strip.first * geometry.scale.toFloat())
+                    canvas.scale(geometry.scale / 2f, geometry.scale / 2f)
+                    web.draw(canvas)
+                    canvas.restore()
+                    // Only the first strip has guaranteed content. The last may be entirely padding.
+                    if (strip.first != 0 || headerPainted(target, geometry.scale)) break
+                    check(++attempts < 3) { "rendering" }
+                    target.eraseColor(android.graphics.Color.WHITE)
+                    web.invalidate()
+                    delay(50)
+                }
             }
             withContext(Dispatchers.IO) {
                 StorageFileMaintenance.protect(output)
-                output.outputStream().use { check(bitmap!!.compress(Bitmap.CompressFormat.PNG,100,it)) }
+                output.outputStream().use { check(target.compress(Bitmap.CompressFormat.PNG,100,it)) }
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                 BitmapFactory.decodeFile(output.path, bounds)
                 check(bounds.outWidth == geometry.pixelWidth && bounds.outHeight == geometry.pixelHeight) { "image" }
@@ -233,6 +238,29 @@ internal class ConversationShareRenderer(private val context: Context, private v
             bitmap?.recycle(); host.removeView(web); web.stopLoading(); web.destroy(); host.keepScreenOn = wasKeepingScreenOn
         }
     }
+    private suspend fun awaitFrame(web: WebView, top: Int, revision: Int, height: Int) {
+        withTimeout(5000) {
+            suspendCancellableCoroutine<Unit> { continuation ->
+                web.postVisualStateCallback(top.toLong(), object : WebView.VisualStateCallback() {
+                    override fun onComplete(requestId: Long) {
+                        if (continuation.isActive) continuation.resume(Unit)
+                    }
+                })
+            }
+        }
+        val current = checkNotNull(decodeState(web.shareEvaluate("JSON.stringify(conversationShare.state())")))
+        check(current.optBoolean("ready") && current.getInt("revision") == revision &&
+            current.getInt("height") == height) { "changed" }
+    }
+
+    private fun headerPainted(bitmap: Bitmap, scale: Int): Boolean {
+        val width = 240 * scale
+        val height = minOf(bitmap.height, 80 * scale)
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        return hasShareHeader(pixels)
+    }
+
     private fun decodeState(value: String): JSONObject? {
         if (value == "null" || value == "\"null\"") return null
         return runCatching { JSONObject(org.json.JSONTokener(value).nextValue() as String) }.getOrNull()

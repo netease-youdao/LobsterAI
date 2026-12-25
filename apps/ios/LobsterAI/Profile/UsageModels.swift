@@ -3,6 +3,12 @@ import Foundation
 struct UsageBalance: Decodable {
     let totalCreditsRemaining: Decimal
     let creditItems: [Credit]
+
+    // A trial can have a zero-balance subscription alongside its spendable campaign credits.
+    var availableCreditItems: [Credit] {
+        creditItems.filter { $0.creditsRemaining > 0 }
+    }
+
     struct Credit: Decodable {
         let type: String
         let label: String

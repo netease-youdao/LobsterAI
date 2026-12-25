@@ -21,6 +21,7 @@ import {
   type ProviderConfig,
   providerRequiresApiKey,
   resolveApiFormatOption,
+  resolveModelEditorCapabilityOverrides,
   shouldShowApiFormatSelector,
   shouldUseOpenAIResponsesForProvider,
 } from './modelProviderUtils';
@@ -279,4 +280,31 @@ test('formatCompactTokenCount formats common token sizes concisely', () => {
 test('getDefaultActiveProvider picks the first visible provider for the active locale', () => {
   expect(getDefaultActiveProvider('zh')).toBe(ProviderName.DeepSeek);
   expect(getDefaultActiveProvider('en')).toBe(ProviderName.OpenAI);
+});
+
+test('resolveModelEditorCapabilityOverrides avoids locking untouched default false toggles on new models', () => {
+  expect(resolveModelEditorCapabilityOverrides({
+    provider: 'custom_0',
+    modelId: 'claude-sonnet-4-6',
+    selected: { supportsImage: false, supportsThinking: false },
+    touched: { image: false, thinking: false },
+    isEditing: false,
+  })).toBeUndefined();
+
+  expect(resolveModelEditorCapabilityOverrides({
+    provider: 'custom_0',
+    modelId: 'claude-sonnet-4-6',
+    selected: { supportsImage: false, supportsThinking: true },
+    touched: { image: true, thinking: false },
+    isEditing: false,
+  })).toEqual({ image: false });
+
+  expect(resolveModelEditorCapabilityOverrides({
+    provider: 'custom_0',
+    modelId: 'claude-sonnet-4-6',
+    selected: { supportsImage: false, supportsThinking: false },
+    touched: { image: false, thinking: false },
+    isEditing: true,
+    existingOverrides: { image: false },
+  })).toEqual({ image: false });
 });

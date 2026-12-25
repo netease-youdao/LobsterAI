@@ -1,5 +1,5 @@
 import SwiftUI
-#if canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
+#if LOBSTER_LOGIN_WELCOME_HEADER && canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
 import LobsterNativeLogin
 #endif
 
@@ -60,8 +60,10 @@ struct TeamLoginOverlay: View {
     }
 
     @ViewBuilder private var welcome: some View {
-        #if canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
+        #if LOBSTER_LOGIN_WELCOME_HEADER && canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
         LoginWelcomeHeader()
+            .allowsHitTesting(false)
+            .clipped()
         #else
         VStack(spacing: 14) {
             Image("LaunchLogo").resizable().scaledToFit().frame(width: 68, height: 68)
@@ -74,8 +76,8 @@ struct TeamLoginOverlay: View {
     }
 
     @ViewBuilder private var backdrop: some View {
-        #if canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
-        LoginWelcomeBackground()
+        #if LOBSTER_LOGIN_WELCOME_HEADER && canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
+        LoginWelcomeBackground().allowsHitTesting(false)
         #else
         LobsterTheme.Colors.groupedCanvas
         #endif
@@ -223,7 +225,7 @@ struct TeamLoginOverlay: View {
     }
 }
 
-#if canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
+#if LOBSTER_LOGIN_WELCOME_HEADER && canImport(LobsterNativeLogin) && !REMOTE_UNIT_TESTS
 private struct LoginWelcomeBackground: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView { LoginWelcomeHeaderView.makeBackground() }
     func updateUIView(_ view: UIView, context: Context) {}

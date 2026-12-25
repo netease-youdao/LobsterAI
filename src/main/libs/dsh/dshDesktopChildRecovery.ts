@@ -10,8 +10,10 @@ export function isIdleChildCandidate(evidence: {
   accepted?: boolean; turn?: number | null; hasActiveRun?: boolean; unknownReason?: string; foreignSourceKinds?: string[];
 }): boolean {
   return evidence.accepted === true && Number.isSafeInteger(evidence.turn) && evidence.hasActiveRun === false
-    && evidence.unknownReason === DshRemoteTurnUnknownReason.ForeignInput
-    && !!evidence.foreignSourceKinds?.length && evidence.foreignSourceKinds.every(kind => childSources.has(kind));
+    && (evidence.unknownReason === DshRemoteTurnUnknownReason.ForeignInput
+      || evidence.unknownReason === DshRemoteTurnUnknownReason.AmbiguousChildren)
+    && Array.isArray(evidence.foreignSourceKinds) && evidence.foreignSourceKinds.length > 0
+    && evidence.foreignSourceKinds.every(kind => childSources.has(kind));
 }
 
 // A quit can leave a second stop marker alongside the desktop intent.

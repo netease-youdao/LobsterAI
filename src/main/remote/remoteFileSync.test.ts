@@ -250,6 +250,55 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
     wake: async () => { sync.wake(); await sync.settled(); },
     jobs: () => store.entries<any>('fileOutput:').map(row => row.value) };
 }
+describe('Word PDF companions', () => {
+  it.each([true, false])('retains the original when the server accepts a PDF: %s', async accepts => {
+    const f = fixture(false, false, 'report.docx');
+    const original = Buffer.from('Word fixture');
+    const pdf = documentPreviewOnly.documentRasterPdf([]);
+    fs.writeFileSync(f.source, original);
+    const companion = path.join(folder(), 'preview.pdf');
+    fs.writeFileSync(companion, pdf);
+    const capture = vi.spyOn(documentPreviewOnly, 'captureDocumentPreviewOnly').mockImplementation((_name, _snapshot, context) => {
+      expect(context.complexOnly).toBe(true);
+      return captureRemoteFileSnapshot(companion, context.cacheRoot, context.owner, pdf.length, context.assert);
+    });
+    let rejected = false;
+    f.hook(route => {
+      if (route.startsWith('/file-policy')) return ok({ ...policy, artifactPreview: {
+        version: '1', compatiblePreview: true,
+        types: [{ previewKind: 'document', extensions: ['docx', 'pdf'], maxFileBytes: '31457280' }],
+      } });
+      if (!accepts && !rejected && route === '/artifacts/remote/versions') {
+        rejected = true;
+        return new Response(JSON.stringify({ code: 'FILE_TYPE_NOT_ALLOWED' }), { status: 415 });
+      }
+    });
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    await f.tick();
+    now += 2100;
+    await f.tick();
+    await f.tick();
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(f.bytes.get('asset1')).toEqual(original);
+    expect(f.uploads.get('asset1')).toMatchObject({ published: true, fileName: 'report.docx' });
+    if (accepts) {
+      expect(f.bytes.get('asset1-preview')).toEqual(pdf);
+      expect(f.jobs()[0].references.m1.latest.compatiblePreview).toMatchObject({ mimeType: 'application/pdf' });
+      capture.mockResolvedValue(undefined);
+      f.store.updateRun('s', 'succeeded');
+      await f.tick();
+      f.nextRun(2, original.toString());
+      f.store.updateRun('s', 'succeeded');
+      await f.tick();
+      expect(f.jobs()[0].references.m2.latest.compatiblePreview).toMatchObject({ mimeType: 'application/pdf' });
+      expect(f.uploads.size).toBe(1);
+    } else {
+      expect(f.uploads.get('asset1')).not.toHaveProperty('compatiblePreview');
+    }
+  });
+});
+
 describe('video artifact uploads', () => {
   // One 16x16 frame per container. The MP4/MOV samples use MPEG-4 Part 2 and the WebM sample uses VP8.
   const clips = Buffer.from(unzlibSync(Buffer.from(
@@ -2445,6 +2494,45 @@ describe('desktop file delivery stays scoped to the current turn', () => {
     expect(f.bytes.get('asset1')).toEqual(bytes);
     expect(ledger.listForRun('s', 'run1', payloadHash(owner))).toEqual([]);
   });
+
+  it.skipIf(process.platform === 'win32').each([true, false])(
+    'rechecks an explicit HTML delivery after chmod (matching digest: %s)', async matchingDigest => {
+      const f = fixture(false, true, 'resume.html', 4194304, undefined, { phone: true, mobileSession: true });
+      f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; DELETE FROM library_artifact_sessions');
+      fs.unlinkSync(f.source);
+      await f.tick();
+      await f.prepareDelivery();
+      const bytes = Buffer.from('<!doctype html><title>Resume</title>');
+      fs.writeFileSync(f.source, bytes, { mode: 0o600 });
+      const stat = fs.statSync(f.source);
+      new RemoteDeliveryLedger(f.db).record({
+        receiptId: 'rec-html', sessionId: 's', runId: 'run1', callId: 'deliver-html',
+        ownerHash: payloadHash(owner), origin: LocalDispatchOrigin.Mobile, filePath: f.source,
+        fileIdentity: `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`,
+        sizeBytes: bytes.length,
+        sha256: createHash('sha256').update(matchingDigest ? bytes : Buffer.alloc(bytes.length)).digest('hex'),
+        sourceKind: DeliveryReceiptSource.DeliverTool, syncEligibility: DeliverySyncEligibility.Eligible,
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      fs.chmodSync(f.source, 0o644);
+      expect(fs.statSync(f.source).ctimeMs).not.toBe(stat.ctimeMs);
+      f.store.transaction(() => {
+        f.db.prepare("UPDATE cowork_messages SET content='[Resume](./resume.html)',sequence=10 WHERE id='m1'").run();
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      f.store.updateRun('s', 'succeeded');
+      await f.tick(); await f.tick();
+      expect(f.uploads.size).toBe(matchingDigest ? 1 : 0);
+      const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
+      const card = message?.payload.message.blocks.find((block: { type: string }) => block.type === 'artifact');
+      if (matchingDigest) {
+        expect(f.bytes.get('asset1')).toEqual(bytes);
+        expect(card).toMatchObject({ availability: 'ready', mimeType: 'text/html', artifactVersion: '1' });
+      } else {
+        expect(card).toMatchObject({ availability: 'desktop_only', reason: RemoteFileReason.Source });
+      }
+    },
+  );
 
   it('does not auto-upload a needs_confirmation deliver_tool receipt even in a <=256 directory', async () => {
     const f = fixture(false, true, 'copy.pptx', 4194304, undefined, { phone: true, mobileSession: true });

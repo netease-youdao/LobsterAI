@@ -382,8 +382,9 @@ struct RemotePendingCommand: Equatable {
 }
 
 enum RemoteRunControlResolver {
-    static func canRequestStop(status: String) -> Bool {
+    static func canRequestStop(status: String, hasExpiredQuestion: Bool = false) -> Bool {
         ["queued", "running", "reconciling"].contains(status)
+            || (status == "waiting_local" && hasExpiredQuestion)
     }
 
     static func stopBlocksRetry(commandStatus: RemoteLocalCommandStatus, runStatus: String) -> Bool {

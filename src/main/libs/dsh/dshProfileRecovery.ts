@@ -7,10 +7,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseDocument } from 'yaml';
 
 import { DshProfileRecoveryState as State } from '../../../shared/dshEngine/pluginRecovery';
+import { isSocketBufferError } from '../loopbackSelfTest';
 import {
   assertProfileDirectory, type FileImage, ProfileFile, profileFileStat, readProfileFile, sameProfileImage,
   withProfileWriterLocks, writeProfileFile,
 } from './dshProfileFiles';
+import { isWorkspaceRegistryStorageFailure } from './dshWorkspaceIndexRecovery';
 
 // Keep this allowlist separate from plugin version rollback. No credentials,
 // session storage, installed code or paths supplied by a snapshot are restored.
@@ -34,7 +36,7 @@ export async function findProfileBackupDirectory(profile: string): Promise<strin
       if (!(await fs.promises.lstat(folder)).isDirectory()) return;
     }
     const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    if (entries.some(entry => entry.isFile() && /^(manifest|home|profile)-\d+-[a-f0-9-]+\.bak$/.test(entry.name))) return dir;
+    if (entries.some(entry => entry.isFile() && /^(?:(?:manifest|home|profile)-\d+-[a-f0-9-]+\.bak|workspace-\d+-[a-f0-9-]+\.json\.bak)$/.test(entry.name))) return dir;
   } catch {
     // Missing or inaccessible backup storage must not hide the repair controls.
   }
@@ -252,8 +254,12 @@ export class DshExtensionBootError extends Error {}
 export class ExtensionBootDiagnostics {
   private failed = false;
   private protectedFailure = false;
+  socketBufferFailure = false;
+  workspaceStorageFailure = false;
 
   observe(line: string): void {
+    if (isSocketBufferError(line)) this.socketBufferFailure = true;
+    if (isWorkspaceRegistryStorageFailure(line)) this.workspaceStorageFailure = true;
     if (/credentials-local:|\.credentials\.yaml|host-authentication-token:|browser-session credential|\b(?:ENOSPC|EADDRINUSE|EACCES|EROFS|EPERM|SQLITE_CORRUPT|SQLITE_IOERR)\b/i.test(line)) {
       this.protectedFailure = true;
     }
@@ -264,6 +270,6 @@ export class ExtensionBootDiagnostics {
   }
 
   get canFallback(): boolean {
-    return this.failed && !this.protectedFailure;
+    return this.failed && !this.protectedFailure && !this.socketBufferFailure;
   }
 }

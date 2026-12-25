@@ -5,7 +5,7 @@ import {
   type RemoteConnectionsSnapshot,
   type RemoteDeviceConnection,
 } from '../../shared/remote/connections';
-import { REMOTE_DEVICE_RETIRED_CODE, type RemoteSettingsApi, type RemoteSettingsState } from '../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, type RemoteSettingsApi, type RemoteSettingsState,RemoteSyncErrorMessage } from '../../shared/remote/constants';
 import { type RemoteSettingsService,remoteSettingsService } from './remoteSettings';
 
 type ConnectionAction = typeof ConnectionAction[keyof typeof ConnectionAction];
@@ -38,6 +38,7 @@ export class RemoteDeviceConnectionsService {
   private enabled = false;
   private foreground = true;
   private consecutiveFailures = 0;
+  private recoveryRequired = false;
   private inFlight: Promise<void> | null = null;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private unsubscribeSettings: (() => void) | undefined;
@@ -99,6 +100,7 @@ export class RemoteDeviceConnectionsService {
       return;
     }
     this.consecutiveFailures = 0;
+    this.recoveryRequired = false;
     this.identity = identity;
     this.enabled = enabled;
     this.generation++;
@@ -120,7 +122,7 @@ export class RemoteDeviceConnectionsService {
 
   private schedule(): void {
     clearTimeout(this.timer);
-    if (!this.enabled || !this.listeners.size) return;
+    if (!this.enabled || !this.listeners.size || this.recoveryRequired) return;
     const background = !this.foreground || (typeof document !== 'undefined' && document.visibilityState === 'hidden');
     // Recover transient read failures promptly, then return to the normal bounded polling rate.
     const foregroundDelay = this.consecutiveFailures ? Math.min(15000, 3000 * 2 ** (this.consecutiveFailures - 1)) : 15000;
@@ -149,8 +151,12 @@ export class RemoteDeviceConnectionsService {
             this.updateOperation(operation.deviceId, { ...operation, result, unconfirmed: false });
           } catch { /* Retain the original request ID for a later read or explicit retry. */ }
         }
-      } catch {
+      } catch (error) {
         if (generation === this.generation) {
+          if (error instanceof Error && error.message.includes(RemoteSyncErrorMessage.ArchiveDamaged)) {
+            this.recoveryRequired = true;
+            clearTimeout(this.timer);
+          }
           this.consecutiveFailures = Math.min(this.consecutiveFailures + 1, 4);
           this.update({ error: 'remoteConnectionsUnavailable' });
         }

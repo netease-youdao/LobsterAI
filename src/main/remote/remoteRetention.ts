@@ -1,8 +1,22 @@
 import { createHash } from 'crypto';
 
+import { RemoteSyncErrorCode } from '../../shared/remote/constants';
 import { RemoteRetention } from '../../shared/remote/retention';
 
-export class RemoteSyncStateError extends Error {}
+type RemoteSyncErrorCodeValue = typeof RemoteSyncErrorCode[keyof typeof RemoteSyncErrorCode];
+export class RemoteSyncStateError extends Error {
+  readonly code?: RemoteSyncErrorCodeValue;
+  readonly reason?: string;
+  constructor(message: string, code?: RemoteSyncErrorCodeValue, reason?: string) {
+    super(message);
+    this.name = 'RemoteSyncStateError';
+    this.code = code;
+    this.reason = reason;
+  }
+}
+
+export const isRemoteSyncArchiveDamagedError = (error: unknown): error is RemoteSyncStateError =>
+  error instanceof RemoteSyncStateError && error.code === RemoteSyncErrorCode.ArchiveDamaged;
 
 /** SQLite source positions use safe integers; the wire always uses canonical decimals. */
 export function retentionSequence(value: unknown): bigint {

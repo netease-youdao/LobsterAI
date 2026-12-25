@@ -5,6 +5,7 @@ import {stripTypeScriptTypes} from 'node:module';
 import {join} from 'node:path';
 import test from 'node:test';
 import {createContext,runInContext} from 'node:vm';
+import {pricedPlans} from '../../entry/src/main/ets/model/PurchasePlans.ts';
 
 const root=join(process.env.LOBSTER_HARMONY_BUILD ?? '.','entry/build/default/cache/default/default@CompileArkTS/esmodule/debug/entry/src/main/ets');
 const programs=['components/ProfileRetryAction','pages/PurchasePlans','components/ProfileUsage','pages/Billing']
@@ -25,7 +26,7 @@ function render(){
   }
   const widget=name=>new Proxy({}, {get:(_,key)=>v=>{painted[name+'.'+key]=v;}});
   const context=createContext({
-    ViewPU:View,ActivityIndicator:class {initialRender(){painted.spinner=true;}},SynchedPropertySimpleOneWayPU:Property,registerNamedRoute(){},iconTint:x=>x,
+    pricedPlans,ViewPU:View,ActivityIndicator:class {initialRender(){painted.spinner=true;}},SynchedPropertySimpleOneWayPU:Property,registerNamedRoute(){},iconTint:x=>x,
     Color:{Transparent:'transparent'},ButtonType:{},FlexAlign:{},HorizontalAlign:{},TextAlign:{},
     usageExpired:'expired',billingLoginExpired:'expired',signInFromProfile:async page=>{painted.login=page;},
     ...Object.fromEntries(['Button','Image','Text','Row','Column','If'].map(name=>[name,widget(name)]))
@@ -105,4 +106,30 @@ test('invoice recovery uses themed verification and refresh actions, clears focu
       assert.equal(painted['Button.enabled'],false);
     }
   }
+});
+
+test('late conversion eligibility keeps the displayed tier and checkout id in sync',()=>{
+  const {make}=render();
+  const legacy={id:'1',code:'standard',tier:'standard',amount:69};
+  const replacement={id:'2',code:'standard_v2',tier:'standard',amount:99};
+  const advanced={id:'3',code:'advanced',tier:'advanced',amount:199};
+  const methods=['updatePrices','tiers','options','chosen','accountPrice','canRecheck','checkoutEnabled'];
+  const page=make('PurchasePlans',methods,{catalog:[legacy,replacement,advanced],plans:[],
+    preferred:new Map(),currentId:'1',selected:''});
+  page.updatePrices();
+  assert.equal(page.selected,'3');
+  assert.equal(page.checkoutEnabled(),false);
+  page.availability={choices:[{id:'1',convertLegacy:true,monthlyFen:6900}]};
+  page.updatePrices();
+  assert.equal(page.selected,'1');
+  assert.equal(page.checkoutEnabled(),true);
+  assert.equal(page.tiers()[0].id,page.selected);
+  page.preferred.set('standard','2');
+  page.selected='2';
+  page.updatePrices();
+  assert.equal(page.selected,'2');
+  assert.equal(page.tiers()[0].id,page.selected);
+  page.availability=undefined;
+  page.updatePrices();
+  assert.equal(page.chosen().code,'standard_v2');
 });

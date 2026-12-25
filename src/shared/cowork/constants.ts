@@ -150,6 +150,7 @@ export const CoworkIpcChannel = {
   RecoverMessageEdit: 'cowork:message:recoverEdit',
   SwitchMessageVersion: 'cowork:message:switchVersion',
   ListSessions: 'cowork:session:list',
+  PinSession: 'cowork:session:pin',
   GenerateSessionTitle: 'cowork:session:generateTitle',
   RenameSession: 'cowork:session:rename',
   PermissionRespond: 'cowork:permission:respond',
@@ -177,9 +178,11 @@ export const CoworkIpcChannel = {
   DeleteRecoveredSteer: 'cowork:recoveredSteers:delete',
   RecoveredSteersChanged: 'cowork:recoveredSteers:changed',
   CreateFromHistory: 'cowork:session:createFromHistory',
+  RestoreReadOnlySession: 'cowork:session:restoreReadOnly',
   DeleteSession: 'cowork:session:delete',
   DeleteSessions: 'cowork:session:deleteBatch',
   StopSession: 'cowork:session:stop',
+  DesktopStopControl: 'cowork:session:stop-control',
   SubTaskHistory: 'cowork:subTask:history',
   SubagentList: 'cowork:subagent:list',
   SubagentListByAgent: 'cowork:subagent:listByAgent',
@@ -230,6 +233,7 @@ export type CoworkIpcChannel = typeof CoworkIpcChannel[keyof typeof CoworkIpcCha
 export interface CoworkSessionsChangedPayload {
   sessionIds: string[];
   deletedSessionIds?: string[];
+  historyReset?: boolean;
 }
 
 export const SubagentRunStatusValue = {

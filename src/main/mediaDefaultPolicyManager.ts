@@ -40,16 +40,15 @@ export class MediaDefaultPolicyManager {
   private read(owner: string): MediaPreferences {
     const key = mediaPreferenceKey(owner);
     const stored = this.deps.get(key);
+    if (stored != null) return migrateMediaPreferences(stored, undefined);
     const scopedLegacy = this.deps.get(`${MediaDefaultsProtocol.LegacyKey}:${owner}`);
-    const legacy = stored == null && scopedLegacy == null ? this.deps.get(MediaDefaultsProtocol.LegacyKey) : scopedLegacy;
+    const legacy = scopedLegacy ?? this.deps.get(MediaDefaultsProtocol.LegacyKey);
     const preferences = migrateMediaPreferences(stored, legacy);
-    if (stored == null) {
-      this.deps.set(key, preferences);
-      if (scopedLegacy == null && legacy != null) {
-        // Preserve an old-client mirror before consuming the unscoped legacy value.
-        this.deps.set(`${MediaDefaultsProtocol.LegacyKey}:${owner}`, legacy);
-        this.deps.remove(MediaDefaultsProtocol.LegacyKey);
-      }
+    this.deps.set(key, preferences);
+    if (scopedLegacy == null && legacy != null) {
+      // Preserve an old-client mirror before consuming the unscoped legacy value.
+      this.deps.set(`${MediaDefaultsProtocol.LegacyKey}:${owner}`, legacy);
+      this.deps.remove(MediaDefaultsProtocol.LegacyKey);
     }
     return preferences;
   }

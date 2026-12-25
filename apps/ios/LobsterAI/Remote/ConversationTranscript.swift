@@ -495,6 +495,28 @@ struct ConversationDesktopQuote: View {
     }
 }
 
+struct ConversationAttachmentRows<Item, Content: View>: View {
+    let groups: [ArraySlice<Item>]
+    @ViewBuilder let content: (Item) -> Content
+
+    var body: some View {
+        ForEach(groups, id: \.startIndex) { group in
+            if group.count > 1 {
+                let count = ConversationAttachmentLayout.columns(for: group.count)
+                let columns = Array(repeating: GridItem(.flexible(), spacing: 6), count: count)
+                LazyVGrid(columns: columns, spacing: 6) {
+                    ForEach(group.indices, id: \.self) { index in
+                        content(group[index])
+                    }
+                }
+                .frame(maxWidth: 260)
+            } else if let item = group.first {
+                content(item)
+            }
+        }
+    }
+}
+
 struct ConversationUserBubble<Content: View>: View {
     let onCopy: (() -> Void)?
     @ViewBuilder let content: () -> Content
@@ -727,6 +749,11 @@ struct ConversationDeliverableItem: Identifiable, Equatable {
     let statusText: String?
     let canOpen: Bool
     let transferState: RemoteArtifactTransferState?
+    var isDownloadOnly = false
+    var thumbnailKey: String?
+    var imageUnavailable = false
+
+    var imageKey: String { thumbnailKey ?? id }
 
     var descriptor: ConversationArtifactDescriptor {
         ConversationArtifactDescriptor.describe(fileName: fileName, mimeType: mimeType)
@@ -984,12 +1011,14 @@ final class ConversationInlineImageCache {
     }
 }
 
+typealias ConversationThumbnailLoader = (ConversationDeliverableItem, @escaping (Result<UIImage, Error>) -> Void) -> Void
+
 /// Inline rounded image gallery mirroring desktop `InlineImageGallery.tsx`:
 /// lone images preserve aspect ratio up to 280pt; multiple images form a 2-column grid
 /// capped at 4 tiles with a `+N` expansion tile.
 struct ConversationInlineImageGallery: View {
     let items: [ConversationDeliverableItem]
-    let loadThumbnail: (ConversationDeliverableItem, @escaping (UIImage?) -> Void) -> Void
+    let loadThumbnail: ConversationThumbnailLoader
     let onOpen: (ConversationDeliverableItem) -> Void
     var onExport: ((ConversationDeliverableItem) -> Void)? = nil
 
@@ -1042,12 +1071,13 @@ private struct ConversationInlineImageTile: View {
     let item: ConversationDeliverableItem
     let isSingle: Bool
     let hiddenOverlayCount: Int
-    let loadThumbnail: (ConversationDeliverableItem, @escaping (UIImage?) -> Void) -> Void
+    let loadThumbnail: ConversationThumbnailLoader
     let onTap: () -> Void
     let onExport: (() -> Void)?
 
     @State private var image: UIImage?
-    @State private var loadFailed = false
+    private enum Phase { case loading, retry, unavailable }
+    @State private var phase = Phase.loading
     @State private var requestedID: String?
     @State private var isPressed = false
 
@@ -1069,11 +1099,12 @@ private struct ConversationInlineImageTile: View {
     }
 
     var body: some View {
-        let cached = image ?? ConversationInlineImageCache.shared.image(forKey: item.id)
+        let cached = requestedID == item.imageKey ? image : ConversationInlineImageCache.shared.image(forKey: item.imageKey)
+        let unavailable = item.imageUnavailable || phase == .unavailable
         let shape = RoundedRectangle(cornerRadius: tileCornerRadius, style: .continuous)
 
         Group {
-            if let loaded = cached {
+            if !unavailable, let loaded = cached {
                 let tileButton = Button {
                     LobsterHaptics.play(.primaryAction)
                     onTap()
@@ -1134,54 +1165,77 @@ private struct ConversationInlineImageTile: View {
                     tileButton
                         .buttonStyle(LobsterScalePressStyle(scale: 0.98))
                 }
-            } else if loadFailed {
-                ConversationDeliverableCard(
-                    item: item,
-                    variant: .primary,
-                    onOpen: onTap,
-                    onExport: onExport
-                )
             } else {
                 Button {
                     LobsterHaptics.play(.primaryAction)
-                    onTap()
-                } label: {
-                    ZStack {
-                        shape.fill(LobsterTheme.Colors.secondarySurface)
-                        LobsterActivityIndicator(size: 18)
+                    if hiddenOverlayCount > 0 {
+                        onTap()
+                    } else if phase == .retry {
+                        requestedID = nil
+                        requestThumbnailIfNeeded()
                     }
-                    .frame(maxWidth: isSingle ? 260 : .infinity)
-                    .frame(height: isSingle ? 176 : nil)
-                    .aspectRatio(isSingle ? nil : 1, contentMode: .fit)
-                    .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+                } label: {
+                    shape.fill(LobsterTheme.Colors.secondarySurface)
+                        .aspectRatio(isSingle ? 260.0 / 176.0 : 1, contentMode: .fit)
+                        .frame(maxWidth: isSingle ? 260 : .infinity)
+                        .overlay {
+                            if hiddenOverlayCount > 0 {
+                                Text(verbatim: "+\(hiddenOverlayCount)").lobsterFont(size: 20, weight: .semibold)
+                            } else if unavailable || phase == .retry {
+                                VStack(spacing: 8) {
+                                    Image(systemName: unavailable ? "photo" : "arrow.clockwise")
+                                        .font(.system(size: 22, weight: .medium))
+                                    Text(unavailable ? L10n.text("artifact.status.missing") : L10n.source("加载失败，点击重试"))
+                                        .lobsterFont(size: 13)
+                                        .multilineTextAlignment(.center)
+                                }
+                                .foregroundColor(.secondary)
+                                .padding(8)
+                            } else {
+                                LobsterActivityIndicator(size: 18)
+                            }
+                        }
+                        .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
                 }
                 .buttonStyle(PlainButtonStyle())
+                .disabled(hiddenOverlayCount == 0 && (unavailable || phase != .retry))
+                .accessibilityIdentifier("artifact.thumbnail.\(unavailable ? "unavailable" : phase == .retry ? "retry" : "loading")")
             }
         }
         .onAppear { requestThumbnailIfNeeded() }
-        .onChange(of: item.id) { _ in
-            image = ConversationInlineImageCache.shared.image(forKey: item.id)
-            loadFailed = false
-            requestedID = nil
-            requestThumbnailIfNeeded()
+        .onChange(of: item.imageKey) { _ in resetThumbnail() }
+        .onChange(of: item.imageUnavailable) { _ in resetThumbnail() }
+        .onChange(of: item.transferState) { state in
+            if case .ready = state, phase == .retry { resetThumbnail() }
         }
     }
 
+    private func resetThumbnail() {
+        requestedID = nil
+        image = nil
+        phase = .loading
+        requestThumbnailIfNeeded()
+    }
+
     private func requestThumbnailIfNeeded() {
-        if let cached = ConversationInlineImageCache.shared.image(forKey: item.id) {
+        let key = item.imageKey
+        guard !item.imageUnavailable, requestedID != key else { return }
+        requestedID = key
+        phase = .loading
+        if let cached = ConversationInlineImageCache.shared.image(forKey: key) {
             image = cached
             return
         }
-        guard requestedID != item.id else { return }
-        requestedID = item.id
-        let targetID = item.id
-        loadThumbnail(item) { loaded in
-            guard requestedID == targetID else { return }
-            if let loaded {
-                ConversationInlineImageCache.shared.store(loaded, forKey: targetID)
+        loadThumbnail(item) { result in
+            guard requestedID == key else { return }
+            switch result {
+            case .success(let loaded):
+                ConversationInlineImageCache.shared.store(loaded, forKey: key)
                 image = loaded
-            } else {
-                loadFailed = true
+            case .failure(RemoteAPIError.server(let status, _, _, _)) where status == 404 || status == 410:
+                phase = .unavailable
+            case .failure:
+                phase = .retry
             }
         }
     }
@@ -1195,7 +1249,7 @@ struct ConversationDeliverablesSection: View {
     var exportingID: String? = nil
     let onOpen: (ConversationDeliverableItem) -> Void
     var onExport: ((ConversationDeliverableItem) -> Void)? = nil
-    var loadImageThumbnail: ((ConversationDeliverableItem, @escaping (UIImage?) -> Void) -> Void)? = nil
+    var loadImageThumbnail: ConversationThumbnailLoader? = nil
 
     @State private var primaryExpanded = false
     @State private var processExpanded = false
@@ -1209,7 +1263,8 @@ struct ConversationDeliverablesSection: View {
             mimeType: \.mimeType,
             sizeBytes: \.sizeBytes,
             isReadyForInlineImage: { item in
-                loadImageThumbnail != nil && item.canOpen && item.availability == .ready
+                loadImageThumbnail != nil && !item.isDownloadOnly
+                    && (item.imageUnavailable || (item.canOpen && item.availability == .ready))
             }
         )
     }
@@ -1320,82 +1375,6 @@ struct ConversationDeliverablesSection: View {
 
 // MARK: - Unified In-App Artifact Preview Router (Phase 2)
 
-struct ConversationArtifactPreviewItem: Identifiable, Equatable {
-    let id = UUID()
-    let url: URL
-    let name: String
-    let mimeType: String?
-    let sizeBytes: Int64?
-
-    var videoHistoryKey: String?
-    var previewKind: String?
-    var isPreviewOnly = false
-    var representationName: String?
-    var loadOriginal: ((@escaping (Result<URL, Error>) -> Void) -> Void)?
-
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
-
-    init(file: RemoteDownloadedArtifact) {
-        let copy = file.loadOriginal == nil ? nil : file.version.compatibleVersion
-        self.init(url: file.url, name: file.name, mimeType: copy?.mimeType ?? file.version.mimeType,
-                  sizeBytes: copy?.validatedSize ?? file.version.validatedSize)
-        representationName = copy?.fileName
-        previewKind = file.version.previewKind
-        isPreviewOnly = file.version.isPreviewOnly
-        loadOriginal = file.loadOriginal
-    }
-
-    func prepareExport(_ completion: @escaping (Result<ConversationPreparedArtifactExport, Error>) -> Void) {
-        let fileName = isPreviewOnly ? ConversationArtifactFileExporter.previewCopyName(name) : name
-        let prepare: (URL) -> Void = { ConversationArtifactFileExporter.prepare(url: $0, name: fileName, completion: completion) }
-        if let loadOriginal {
-            loadOriginal { result in
-                switch result {
-                case .success(let original): prepare(original)
-                case .failure(let error): completion(.failure(error))
-                }
-            }
-        } else {
-            prepare(url)
-        }
-    }
-
-    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil, videoHistoryKey: String? = nil) {
-        self.videoHistoryKey = videoHistoryKey
-        self.url = url
-        self.name = name
-        self.mimeType = mimeType
-        self.sizeBytes = sizeBytes
-    }
-
-    var descriptor: ConversationArtifactDescriptor {
-        ConversationArtifactDescriptor.describe(fileName: representationName ?? name, mimeType: mimeType, previewKind: previewKind)
-    }
-
-    var resolvedFileSize: Int64? {
-        if let sizeBytes, sizeBytes > 0 { return sizeBytes }
-        if let value = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, value > 0 {
-            return Int64(value)
-        }
-        return nil
-    }
-}
-
-struct ConversationArtifactActivityView: UIViewControllerRepresentable {
-    let url: URL
-    let done: () -> Void
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        controller.completionWithItemsHandler = { _, _, _, _ in
-            DispatchQueue.main.async(execute: done)
-        }
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
-}
-
 struct ConversationArtifactDocumentPicker: UIViewControllerRepresentable {
     let url: URL
     let onDone: (Bool) -> Void
@@ -1447,7 +1426,7 @@ struct ConversationArtifactPreviewPush: View {
 }
 
 /// Unified full-screen artifact preview page shared by Cloud and Desktop-Remote modes.
-/// Routes Markdown, Code/Text, HTML, Images, Office/PDF (QuickLook), and unsupported
+/// Routes Markdown, Code/Text, HTML, Images, Office/PDF, and unsupported
 /// binary archives to the best mobile reader or direct export sheet.
 struct ConversationArtifactPreviewPage: View {
     let item: ConversationArtifactPreviewItem
@@ -1456,9 +1435,13 @@ struct ConversationArtifactPreviewPage: View {
     @State private var checkedURL: URL?
     @State private var verified: WrappedVideoFile?
 
+    private var needsVideoCheck: Bool {
+        !item.isDownloadOnly && item.representationName == nil && WrappedVideoFile.candidate(item.name) != nil
+    }
+
     var body: some View {
         Group {
-            if WrappedVideoFile.candidate(item.name) == nil || item.representationName != nil {
+            if !needsVideoCheck {
                 ConversationArtifactReader(item: item, back: back).id(item.url)
             } else if checkedURL == item.url {
                 ConversationArtifactReader(item: resolvedItem, back: back).id(item.url)
@@ -1468,7 +1451,7 @@ struct ConversationArtifactPreviewPage: View {
             }
         }
         .task(id: item.url) {
-            guard WrappedVideoFile.candidate(item.name) != nil, item.representationName == nil else { return }
+            guard needsVideoCheck else { return }
             let file = await WrappedVideoFile.resolve(item.url, name: item.name)
             guard !Task.isCancelled else { return }
             verified = file
@@ -1494,7 +1477,7 @@ private struct ConversationArtifactReader: View {
 
     @State private var showsSource = false
     @State private var spreadsheetFailed = false
-    @State private var presentationFailed = false
+    @State private var officeFailed = false
     @State private var textPage: TextPreviewPage?
     @State private var pageIndex = 0
     @State private var textLoadFailed = false
@@ -1562,7 +1545,7 @@ private struct ConversationArtifactReader: View {
                 shareExportDirectory = nil
             }
         }) { prepared in
-            ConversationArtifactActivityView(url: prepared.url, done: { shareExport = nil })
+            FileShareSheet(item: prepared.url) { shareExport = nil }
                 .onAppear { AppAnalytics.record(.file, [.operation: "open_share_sheet", .resourceSource: "preview"]) }
         }
         .sheet(item: $filesExport, onDismiss: {
@@ -1685,10 +1668,12 @@ private struct ConversationArtifactReader: View {
                 ArtifactVideoReader(url: item.url) { unsupportedExportView }
             } else if spreadsheet == .csv && showsSource {
                 textPreview
+            } else if !officeFailed, descriptor.iconStyle == .pdf, item.url.isFileURL {
+                ArtifactPDFPreview(url: item.url) { officeFailed = true }
+            } else if !officeFailed, let format = OfficePreview.Format(url: item.url, fileExtension: descriptor.fileExtension) {
+                OfficePreview(url: item.url, format: format) { officeFailed = true }
             } else if let spreadsheet, !spreadsheetFailed {
                 SpreadsheetPreview(url: item.url, format: spreadsheet) { spreadsheetFailed = true }
-            } else if !presentationFailed, PPTXPreview.supports(item.url, fileExtension: descriptor.fileExtension) {
-                PPTXPreview(url: item.url) { presentationFailed = true }
             } else if QLPreviewController.canPreview(item.url as NSURL) {
                 RemoteQuickLookPreview(url: item.url, title: item.name)
             } else {

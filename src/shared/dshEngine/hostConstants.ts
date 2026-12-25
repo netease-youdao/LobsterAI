@@ -58,6 +58,17 @@ export const DSH_DELEGATE_MAX_DEPTH = 4;
 export const DSH_BRIDGE_SUBAGENT_BINDING_PATH = '/dsh-bridge/subagent-binding';
 export const DSH_BRIDGE_WEB_SEARCH_PATH = '/dsh-bridge/web-search';
 export const DSH_BRIDGE_DELIVERY_WITNESS_PATH = '/dsh-bridge/delivery-witness';
+export const DSH_BRIDGE_ASK_USER_PATH = '/dsh-bridge/ask-user';
+
+export const LOBSTER_HOST_IPC_HOSTNAME = 'lobsterai.ipc' as const;
+export const LOBSTER_HOST_IPC_ORIGIN = `http://${LOBSTER_HOST_IPC_HOSTNAME}` as const;
+
+export const DshHostIpcRoutePrefix = {
+  Llm: '/llm',
+  DshBridge: '/dsh-bridge',
+} as const;
+export type DshHostIpcRoutePrefix = typeof DshHostIpcRoutePrefix[keyof typeof DshHostIpcRoutePrefix];
+export const LOBSTER_HOST_IPC_LLM_BASE_URL = `${LOBSTER_HOST_IPC_ORIGIN}${DshHostIpcRoutePrefix.Llm}` as const;
 
 export const RetainedImPlatform = {
   Feishu: 'feishu',
@@ -114,6 +125,8 @@ export type DshHostPhase = typeof DshHostPhase[keyof typeof DshHostPhase];
 export const DshHostBundleEnvVar = {
   BridgeUrl: 'LOBSTERAI_DSH_BRIDGE_URL',
   BridgeSecret: 'LOBSTERAI_DSH_BRIDGE_SECRET',
+  HostIpcSocket: 'LOBSTERAI_HOST_IPC_SOCKET',
+  HostIpcSecret: 'LOBSTERAI_HOST_IPC_SECRET',
   ProxyUrl: 'LOBSTERAI_DSH_PROXY_URL',
   WorkspacesDir: 'LOBSTERAI_WORKSPACES_DIR',
   SkillsDir: 'LOBSTERAI_SKILLS_DIR',
@@ -133,6 +146,7 @@ export const DshOpsAction = {
   Health: 'health',
   SyncProviders: 'syncProviders',
   ListCatalogModels: 'listCatalogModels',
+  ResolveCatalogModels: 'resolveCatalogModels',
   TestProviderConnection: 'testProviderConnection',
   SyncMcpServers: 'syncMcpServers',
   SyncSkillsPolicy: 'syncSkillsPolicy',
@@ -149,6 +163,7 @@ export const DshOpsAction = {
   RecoverDesktopSteers: 'recoverDesktopSteers',
   CancelRemoteTurn: 'cancelRemoteTurn',
   CancelDesktopTurn: 'cancelDesktopTurn',
+  DesktopCommands: 'desktopCommands',
   CancelBoundDesktopTurn: 'cancelBoundDesktopTurn',
   InspectBoundDesktopTurn: 'inspectBoundDesktopTurn',
   InspectDesktopTurn: 'inspectDesktopTurn',

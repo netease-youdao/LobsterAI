@@ -281,6 +281,7 @@ struct AppRootView: View {
                     dailyCheckInStore: dailyCheckInStore,
                     profileDisplayName: profileViewModel.content.identity.displayName,
                     profileAvatarURL: profileViewModel.content.identity.avatarURL,
+                    profileTeam: profileViewModel.content.team?.identity,
                     openCredits: { openCreditsDetail() },
                     pinnedAgentIDs: currentPinnedAgentIDs,
                     selectedAgentSpaceID: resolvedDrawerTaskFilter.scopedAgent?.agentId,
@@ -445,8 +446,11 @@ struct AppRootView: View {
             Toast(text: message, duration: 2).show()
             UIAccessibility.post(notification: .announcement, argument: message)
         }
+        .environment(\.openTurnUsage, {
+            openCreditsDetail(entry: "turn_usage", focusRecords: true)
+        })
         .environment(\.openPurchasePage, openPurchasePageFromOffer)
-        .environment(\.mobilePromotion, MobilePromotionContext(top: promotions.top, canPreviewTrial: canPreviewTrial,
+        .environment(\.mobilePromotion, MobilePromotionContext(canPreviewTrial: canPreviewTrial,
                                                                open: openMobilePromotion,
                                                                close: promotions.dismiss))
         .task(id: promotionIdentity) {
@@ -467,8 +471,8 @@ struct AppRootView: View {
             // A successful first turn can enter its detail directly from Home.
             if visible && !navigation.showsConversation && cloud.openedTask != nil {
                 navigation.select(.conversation(.drawer))
-            } else if !visible && cloud.openedTask == nil && navigation.showsConversation {
-                navigation.conversationClosed()
+            } else if !visible && cloud.openedTask == nil {
+                navigation.cloudDetailClosed(hasDesktopSession: routedSession != nil)
             }
         }
         .onChange(of: cloud.openedTask?.id) { id in
@@ -852,7 +856,7 @@ struct AppRootView: View {
               !loginClient.isSessionExpired, !loginClient.isLoginInProgress, !loginClient.isAccountClosurePresented,
               appUpdate.version == nil || appUpdate.dismissed, cloud.sharingRequest == nil,
               protocolBlockAlert == nil, !isShowingManualDisconnectAlert,
-              navigation.destination == .home || navigation.showsConversation else { return nil }
+              navigation.destination == .home else { return nil }
         return promotions.sheet
     }
 
@@ -903,6 +907,7 @@ struct AppRootView: View {
                          openCredits: openCreditsFromHome,
                          openLogin: { loginClient.login { _ in } },
                          drawerBadgeState: homeDrawerBadgeState, scheduleAgent: $scheduleAgent)
+                    .environment(\.mobilePromotion.top, navigation.destination == .home ? promotions.top : nil)
                     .environment(\.scheduleCreation, { text in openSchedules(seed: text) })
                     .homeDailyCheckInFeedback(
                         isActive: navigation.destination == .home && !drawerContentActive && !isPresentingOverlay && !isShowingProfile,
@@ -1621,7 +1626,7 @@ struct AppRootView: View {
 
     /// Drawer account row: jump straight to Credits & Usage. Back returns to the page the
     /// user came from; Settings stays reachable through the footer gear.
-    private func openCreditsDetail(entry: String = "drawer_account") {
+    private func openCreditsDetail(entry: String = "drawer_account", focusRecords: Bool = false) {
         guard let user = loginClient.currentUser else {
             handleAccountAction()
             return
@@ -1630,7 +1635,7 @@ struct AppRootView: View {
         closeDrawer()
         AppAnalytics.record(.navigation, [.page: "usage", .entry: entry])
         profileViewModel.loadIfNeeded(for: user)
-        profileEntry = user.enterpriseID == nil ? .credits : .settings
+        profileEntry = user.enterpriseID == nil ? (focusRecords ? .usageRecords : .credits) : .settings
         isShowingProfile = true
     }
 
@@ -2296,7 +2301,12 @@ private struct AppUpdateState {
     let revision = AppConfiguration.requestRevision
     var checked = false
     var version: String?
+    #if DEBUG
+    // Keep the Settings update entry without blocking the home screen or campaigns.
+    var dismissed = true
+    #else
     var dismissed = false
+    #endif
     var readyToPresent = false
 }
 
@@ -2437,6 +2447,11 @@ struct InstallationConsentRootView: View {
                         .accessibilityIdentifier("consent.decline")
                         Button {
                             accepted = true
+                            #if !REMOTE_UNIT_TESTS
+                            // Existing installs already past consent must not become new installs on upgrade.
+                            UserDefaults.standard.set(Int64(Date().timeIntervalSince1970 * 1000),
+                                                      forKey: AppleAdsAttribution.firstOpenKey)
+                            #endif
                             (UIApplication.shared.delegate as? AppDelegate)?.startConsentedServices()
                         } label: {
                             Text(L10n.text("consent.accept"))

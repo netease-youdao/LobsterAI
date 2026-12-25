@@ -20,6 +20,14 @@
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
     <queries>
         <package android:name="com.heytap.openid" />
+        <!-- OAID providers queried only after consent. -->
+        <provider android:authorities="com.vivo.vms.IdProvider" />
+        <package android:name="com.huawei.hwid" />
+        <package android:name="com.huawei.hms" />
+        <package android:name="com.hihonor.id" />
+        <intent>
+            <action android:name="com.uodis.opendevice.OPENIDS_SERVICE" />
+        </intent>
         <package android:name="com.hihonor.android.launcher" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
@@ -47,6 +55,7 @@
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/file_paths" />
         </provider>
+        <receiver android:name=".ShareCopyReceiver" android:exported="false" />
         <activity android:name=".ConversationShareSaveActivity" android:exported="false"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboardHidden|keyboard" android:theme="@style/LobsterTheme" />
         <activity android:name=".RemoteFilePreviewActivity" android:exported="false"

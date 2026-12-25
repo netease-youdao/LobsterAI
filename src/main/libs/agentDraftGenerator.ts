@@ -16,6 +16,7 @@ import {
   parsePolishedDraftOutput,
 } from '../../shared/agent';
 import { extractApiErrorSnippet } from './coworkModelApi';
+import { createModelGatewayFetch } from './modelAuthProxy';
 import {
   buildOneShotHttpRequest,
   type OneShotPresetResolver,
@@ -175,7 +176,7 @@ export async function generateAgentDraft(
       lowLatency: true,
     });
 
-    const response = await (deps.fetch ?? fetch)(url, { ...init, signal: controller.signal });
+    const response = await (deps.fetch ?? createModelGatewayFetch(fetch))(url, { ...init, signal: controller.signal });
     controller.signal.throwIfAborted();
 
     if (!response.ok || !response.body) {

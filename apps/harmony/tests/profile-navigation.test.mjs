@@ -95,8 +95,8 @@ for(const [child,section,action] of [['ProfileHelp','帮助与反馈','showLinkE
       page(){this.show();}
       hide(){if (layers.includes(this)) layers.splice(layers.indexOf(this),1);}
     }
-    const profile=handlers('pages/Profile',['onPageShow','onPageHide','refreshProfileBars'],{$r:k=>k});
-    Object.assign(profile,{page:section,plan:{},bars:new SystemBarLayer(),ctx(){},rememberSection(){},resetGesture(){}});
+    const profile=handlers('pages/Profile',['onPageShow','onPageHide','refreshProfileBars'],{clearTimeout,$r:k=>k});
+    Object.assign(profile,{page:section,refreshTrial(){},plan:{},bars:new SystemBarLayer(),ctx(){},rememberSection(){},resetGesture(){}});
     const view=handlers('components/'+child,[action],{SystemBarLayer,$r:k=>k,DialogAlignment:{},NoticeDialog:params=>params,
       CustomDialogController:class {
         constructor(options){this.options=options;}

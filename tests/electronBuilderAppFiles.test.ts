@@ -52,6 +52,27 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('keeps both bundle sources inside app.asar and excludes development tests', async () => {
+  const root = tempDir();
+  const out = path.join(root, 'resources');
+  const source = 'dsh-bundles';
+  const files = ['lobsterai-host/plugins/ops-rpc.mjs', 'lobsterai-channels/plugins/channels-service.mjs'];
+  const excluded = 'lobsterai-host/plugins/ops-rpc.test.mjs';
+  for (const file of [...files, excluded]) write(root, path.join(source, file));
+  const matchers = getFileMatchers(builderConfig, 'files', out, {
+    defaultSrc: root,
+    globalOutDir: out,
+    customBuildOptions: {},
+    macroExpander: (value: string) => value,
+  });
+  const copies = matchers.filter((matcher: { from: string }) => path.relative(root, matcher.from) === source);
+  expect(copies).toHaveLength(1);
+  expect(builderConfig.extraResources.some((entry: { from?: string }) => entry.from?.startsWith(source))).toBe(false);
+  await copyFiles(copies);
+  for (const file of files) expect(fs.readFileSync(path.join(out, source, file), 'utf8')).toBe('fixture');
+  expect(fs.existsSync(path.join(out, source, excluded))).toBe(false);
+});
+
 test('app files ship the bundles without source maps or the tsc output tree', async () => {
   const root = tempDir();
   const shipped = [

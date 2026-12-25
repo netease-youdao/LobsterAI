@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteTaskCreditsTest {
+    @Test fun optionalTokensStayAttachedToTheBilledTurn() {
+        val details = JSONObject().put("uncachedInputTokens", 177).put("cacheReadTokens", 13800)
+            .put("cacheWriteTokens", 0).put("outputTokens", 108)
+        val item = turn().put("details", details)
+        assertEquals(14085L, RemoteTaskCredits.turn(item)?.display?.details?.total)
+        item.put("source", "cloud_ledger")
+        assertEquals(14085L, RemoteTaskCredits.cloudTurn(item)?.display(true)?.details?.total)
+        details.put("outputTokens", -1)
+        assertNull(RemoteTaskCredits.cloudTurn(item)?.details)
+        assertEquals("11.53", RemoteTaskCredits.cloudTurn(item)?.displayCreditsUsed)
+    }
+
     private fun turn() = JSONObject("""{"schemaVersion":1,"source":"desktop_ledger_snapshot","status":"settled","billingScope":"personal","displayCreditsUsed":"11.53","requestCount":2,"failedRequestCount":0,"mediaPending":false,"updatedAt":"2026-11-05T06:44:00Z"}""")
     private fun task(version: String) = JSONObject("""{"schemaVersion":1,"source":"desktop_ledger_snapshot","sourceVersion":"$version","scope":"local_session_turns","coverage":"complete","totals":[{"billingScope":"personal","displayCreditsUsed":"11.53"}],"totalTurnCount":1,"knownTurnCount":1,"pendingTurnCount":0,"unavailableTurnCount":0,"updatedAt":"2026-11-05T06:44:00Z","reasons":[]}""")
     @Test fun malformedFeesAreIgnoredWithoutThrowing() {

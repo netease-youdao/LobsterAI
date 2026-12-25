@@ -28,7 +28,14 @@ import {
 import type { LibrarySessionRef } from '../shared/library/types';
 import { isCliConnectorId } from '../shared/mcp/cliConnector';
 import { NetworkStatus } from '../shared/network/constants';
-import { ProviderName, ProviderRegistry } from '../shared/providers';
+import {
+  buildThinkingConfigFromLevelMap,
+  type ModelThinkingConfig,
+  type ModelThinkingLevelMap,
+  ProviderName,
+  ProviderRegistry,
+  sanitizeModelThinkingLevelMap,
+} from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
 import {
   DEFAULT_SIDEBAR_TASK_FILTER,
@@ -50,9 +57,9 @@ import {
 import CoworkNativeQuestionModal from './components/cowork/CoworkNativeQuestionModal';
 import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
 import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
-import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
 import { DailyCheckInCelebrationHost } from './components/DailyCheckInCelebration';
 import { DshEmbeddedPluginView } from './components/dsh/DshEmbeddedPluginView';
+import EngineSoftNoticeBar from './components/dsh/EngineSoftNoticeBar';
 import { getDshPluginPanelKey } from './components/dsh/pluginViewModel';
 import ExpertPlazaView from './components/experts/ExpertPlazaView';
 import FeedbackDialog from './components/feedback/FeedbackDialog';
@@ -1511,6 +1518,8 @@ const App: React.FC = () => {
         openClawProviderId?: string;
         supportsImage?: boolean;
         supportsThinking?: boolean;
+        thinkingLevelMap?: ModelThinkingLevelMap;
+        thinkingConfig?: ModelThinkingConfig;
         contextWindow?: number;
         maxTokens?: number;
       }[] = [];
@@ -1520,6 +1529,12 @@ const App: React.FC = () => {
           const providerHost = extractProviderHost(providerConfig.oauthBaseUrl || providerConfig.baseUrl);
           const unnamedCustomProvider = isUnnamedCustomProvider(providerName, providerConfig);
           providerConfig.models.forEach((model) => {
+            const thinkingLevelMap = model.supportsThinking
+              ? sanitizeModelThinkingLevelMap(model.thinkingLevelMap)
+              : undefined;
+            const thinkingConfig = thinkingLevelMap
+              ? buildThinkingConfigFromLevelMap(thinkingLevelMap)
+              : undefined;
             allModels.push({
               id: model.id,
               name: model.name,
@@ -1530,6 +1545,8 @@ const App: React.FC = () => {
               openClawProviderId,
               supportsImage: model.supportsImage ?? false,
               ...(model.supportsThinking !== undefined ? { supportsThinking: model.supportsThinking } : {}),
+              ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+              ...(thinkingConfig ? { thinkingConfig } : {}),
               ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
               ...(model.maxTokens !== undefined ? { maxTokens: model.maxTokens } : {}),
             });
@@ -2487,7 +2504,6 @@ const App: React.FC = () => {
               />
             ) : (
               <CoworkView
-                onRequestAppSettings={handleShowSettings}
                 onShowSkills={handleShowSkills}
                 onShowKits={handleShowKits}
                 isSidebarCollapsed={isSidebarCollapsed}
@@ -2511,8 +2527,7 @@ const App: React.FC = () => {
         )}
       </div>
 
-      <EngineFailureOverlay
-        onRequestAppSettings={handleShowSettings}
+      <EngineSoftNoticeBar
         suspended={showSettings || showFeedback || showUpdateModal || showUpdateInstallConfirm || isPermissionModalOpen || isAuthGateRestricted || isWhatsNewVisible}
       />
 

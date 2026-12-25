@@ -219,6 +219,7 @@ export interface CoworkMessage {
 // Cowork session
 export interface CoworkSession {
   readOnlyHistory?: boolean;
+  readOnlyRestoreToken?: string;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
@@ -340,6 +341,7 @@ export type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 export interface OpenClawEngineStatus {
   profileRecovery?: DshProfileRecoveryState;
+  channelsUnavailable?: boolean;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;
@@ -441,6 +443,7 @@ export interface CoworkSessionSummary {
   forkMode?: CoworkForkMode;
   forkGitBranch?: string | null;
   goal?: CoworkGoal | null;
+  readOnlyHistory?: boolean;
   createdAt: number;
   updatedAt: number;
 }

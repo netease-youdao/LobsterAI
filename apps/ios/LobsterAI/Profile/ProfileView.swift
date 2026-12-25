@@ -10,11 +10,12 @@ import os.log
 enum ProfileEntry: Equatable {
     case settings
     case credits
+    case usageRecords
 
     fileprivate var rootPage: ProfilePage {
         switch self {
         case .settings: return .mine
-        case .credits: return .usage
+        case .credits, .usageRecords: return .usage
         }
     }
 }
@@ -243,6 +244,7 @@ struct ProfileView: View {
                         user: user,
                         loginClient: loginClient,
                         initialBalanceText: viewModel.content.creditsBalance,
+                        focusRecords: entry == .usageRecords,
                         isFreeUser: isFreeUser,
                         showsTrial: showsTrial,
                         onUpgrade: { navigate(to: .purchase) }
@@ -570,6 +572,9 @@ struct ProfileView: View {
     /// Unified, understated account + membership + credits card (no prominent placeholder avatar).
     private var accountPlanCard: some View {
         profileCard {
+            if showsTrial {
+                TrialEntryButton(placement: .settings)
+            }
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 5) {
                     HStack(spacing: 8) {
@@ -661,9 +666,6 @@ struct ProfileView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(HomeRecentTaskButtonStyle())
-            if showsTrial {
-                TrialEntryButton(placement: .settings)
-            }
         }
     }
 

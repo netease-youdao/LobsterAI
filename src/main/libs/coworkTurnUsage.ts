@@ -10,7 +10,7 @@ import {
   mergeLlmTraceUsageSummaries,
 } from '../../shared/cowork/llmTurnUsage';
 import type { CoworkMessage, CoworkMessageMetadata } from '../coworkStore';
-import type { CoworkStoppedTurn } from './agentEngine/types';
+import type { CoworkSessionStats, CoworkStoppedTurn } from './agentEngine/types';
 import type { NativeRunTurnUsage } from './nativeRunTurnUsage';
 
 type TurnUsageStore = {
@@ -78,6 +78,7 @@ const SUMMARY_REQUEST_TIMEOUT_MS = 15_000;
 const STOPPED_TURN_RETRY_DELAYS_MS = [PARTIAL_RETRY_DELAY_MS, 3_000, 5_000];
 /** Conversation tail searched for replies that follow the user message being bound. */
 const BIND_REPLY_CHECK_LIMIT = 40;
+const MAX_SPEED_SAMPLES = 256;
 
 type SettleMode = {
   /** Turn just finished: show a pending state and retry once if the ledger lags. */
@@ -85,6 +86,7 @@ type SettleMode = {
   /** A newly finished request invalidates even an already running summary fetch. */
   afterRequest?: boolean;
   afterStop?: boolean;
+  sessionTpsTenths?: number;
 };
 
 const UsageFetchOutcome = {
@@ -111,7 +113,19 @@ export class CoworkTurnUsageService {
     isCurrent: () => boolean;
   }>();
 
+  private readonly speeds = new Map<string, { at: number; tenths: number; hasAccess?: () => boolean }>();
+
   constructor(private readonly deps: CoworkTurnUsageServiceDeps) {}
+
+  observeSessionStats(sessionId: string, stats: CoworkSessionStats | undefined): void {
+    if (!stats || !(stats.decodeMs > 0 && stats.decodeTokens > 0)) return;
+    const speed = stats.decodeTokens / (stats.decodeMs / 1_000);
+    const tenths = speed >= 10 ? Math.round(speed) * 10 : Math.round(speed * 10);
+    if (!Number.isSafeInteger(tenths) || tenths <= 0 || tenths > 2_147_483_647) return;
+    this.speeds.delete(sessionId);
+    this.speeds.set(sessionId, { at: Date.now(), tenths, hasAccess: this.deps.captureSessionAccess?.(sessionId) });
+    if (this.speeds.size > MAX_SPEED_SAMPLES) this.speeds.delete(this.speeds.keys().next().value!);
+  }
 
   /** Runs when a turn completes or fails; turns without package-model requests are skipped. */
   async settleLatestTurn(sessionId: string, nativeRuns?: NativeTurnRuns): Promise<void> {
@@ -146,6 +160,15 @@ export class CoworkTurnUsageService {
         `[TurnUsage] skipped session ${sessionId}: trace ${trace.traceId} made no billable LobsterAI model requests.`,
       );
       return;
+    }
+    const sample = this.speeds.get(sessionId);
+    if (sample && sample.at >= trace.startedAt && sample.hasAccess?.() !== false) {
+      // A late stop for an earlier turn must not consume the next turn's rate.
+      const latest = mode.afterStop ? this.deps.getStore().getLatestUserMessage(sessionId) : message;
+      if (getCoworkLlmTrace(latest?.metadata)?.traceId === trace.traceId) {
+        mode.sessionTpsTenths = sample.tenths;
+        this.speeds.delete(sessionId);
+      }
     }
     await this.settle(sessionId, message.id, mode);
   }
@@ -234,11 +257,15 @@ export class CoworkTurnUsageService {
     const hasAccess = this.deps.captureSessionAccess?.(sessionId) ?? (() => true);
     const isCurrent = () => hasAccess() && this.deps.getSessionKey?.() === owner;
     if (!isCurrent()) return Promise.resolve(null);
-    const trace = getCoworkLlmTrace(this.deps.getStore().getMessage(sessionId, messageId)?.metadata);
-    if (!trace) return Promise.resolve(null);
+    const message = this.deps.getStore().getMessage(sessionId, messageId);
+    const trace = getCoworkLlmTrace(message?.metadata);
+    if (!message || !trace) return Promise.resolve(null);
     const key = JSON.stringify([owner, sessionId, trace.traceId]);
     const existing = this.inFlight.get(key);
     if (existing?.isCurrent()) {
+      // The completion event can join an outstanding ledger read. Share the
+      // rate with that read without scheduling another network request.
+      if (mode.sessionTpsTenths) existing.mode.sessionTpsTenths = mode.sessionTpsTenths;
       if (mode.afterRequest || mode.afterStop) {
         existing.rerun = true;
         existing.mode = { ...existing.mode, ...mode };
@@ -247,19 +274,20 @@ export class CoworkTurnUsageService {
     }
     const state = { promise: Promise.resolve<CoworkTurnUsage | null>(null), rerun: false, mode, isCurrent };
     state.promise = (async () => {
-      let result: CoworkTurnUsage | null;
-      do {
+      // The initial lookup and the start of settlement are synchronous. After
+      // awaiting a request, resolve replacements and check account access again.
+      let result = await this.runSettle(sessionId, message, state.mode, isCurrent);
+      while (state.rerun && isCurrent()) {
         state.rerun = false;
-        if (!isCurrent()) return null;
         // Explicit manual refresh may target a fork copy. Only recovery of a
         // replaced message needs the stricter origin lookup used by callbacks.
         const store = this.deps.getStore();
         const original = store.getMessage(sessionId, messageId);
         const target = getCoworkLlmTrace(original?.metadata)?.traceId === trace.traceId ? original
           : store.findUserMessageByTrace(trace.traceId, sessionId)?.message;
-        if (!target || !isCurrent()) return null;
-        result = await this.runSettle(sessionId, target.id, state.mode, isCurrent);
-      } while (state.rerun && isCurrent());
+        if (!target) return null;
+        result = await this.runSettle(sessionId, target, state.mode, isCurrent);
+      }
       return result;
     })().finally(() => {
       // An account change may already have replaced this request.
@@ -270,12 +298,12 @@ export class CoworkTurnUsageService {
   }
 
   private async runSettle(
-    sessionId: string, messageId: string, mode: SettleMode, isCurrent: () => boolean,
+    sessionId: string, message: CoworkMessage, mode: SettleMode, isCurrent: () => boolean,
   ): Promise<CoworkTurnUsage | null> {
     if (!isCurrent()) return null;
-    const message = this.deps.getStore().getMessage(sessionId, messageId);
-    const trace = getCoworkLlmTrace(message?.metadata);
-    if (!message || message.type !== 'user' || !trace) return null;
+    const messageId = message.id;
+    const trace = getCoworkLlmTrace(message.metadata);
+    if (message.type !== 'user' || !trace) return null;
 
     let previous = getCoworkTurnUsage(message.metadata);
     const stats = this.getTurnTraceStats(trace);
@@ -312,6 +340,7 @@ export class CoworkTurnUsageService {
     }
     if (mode.afterTurn && !previous && !isZeroCompletionNonStop) {
       const pending = this.buildEmptyUsage(trace, CoworkTurnUsageStatus.Pending, observation);
+      if (mode.sessionTpsTenths) pending.sessionTpsTenths = mode.sessionTpsTenths;
       this.persist(sessionId, messageId, pending);
       this.deps.emitTurnUsage({
         sessionId,
@@ -343,7 +372,7 @@ export class CoworkTurnUsageService {
         this.deps.emitTurnUsage({ sessionId, messageId: resultMessageId, turnUsage: usage });
       }
       await this.sleep(delay);
-      if (!isCurrent()) return null;
+      // fetchUsage checks access on entry, including after the retry delay.
       const refreshedFetch = await this.fetchUsage(trace, fetchObservation, mediaTaskIds, isCurrent);
       if (!isCurrent()) return null;
       latestFetch = refreshedFetch;
@@ -381,15 +410,17 @@ export class CoworkTurnUsageService {
       );
       return null;
     }
-    const result = usage
+    const summary = usage
       ?? (hasPreviousSummary ? previous : this.buildEmptyUsage(trace, CoworkTurnUsageStatus.Failed, observation));
     if (!isCurrent()) return null;
+    const sessionTpsTenths = previous?.sessionTpsTenths ?? mode.sessionTpsTenths;
+    const result = sessionTpsTenths ? { ...summary, sessionTpsTenths } : summary;
     const resultMessageId = this.persist(sessionId, messageId, result);
     if (!resultMessageId || !isCurrent()) return null;
     this.deps.emitTurnUsage({ sessionId, messageId: resultMessageId, turnUsage: result });
     const logLine = `[TurnUsage] session ${sessionId} message ${resultMessageId} trace ${trace.traceId}:`
       + ` status=${result.status} requests=${result.requestCount}`
-      + ` observedCompleted=${observedCompletedRequests ?? 'unknown'} failed=${result.failedRequestCount}`
+      + ` observedCompleted=${observedCompletedRequests ?? 'unknown'} failed=${result.failedRequestCount} speedAvailable=${Boolean(result.sessionTpsTenths)}`
       + ` credits=${result.creditsUsed} totalTokens=${result.totalTokens} scope=${result.billingScope ?? 'unknown'}.`;
     if (result.status === CoworkTurnUsageStatus.Settled) {
       console.log(logLine);
@@ -412,8 +443,7 @@ export class CoworkTurnUsageService {
     }
     const summaries: unknown[] = [];
     for (const [index, traceId] of getCoworkLlmTraceIds(trace).entries()) {
-      if (!isCurrent()) return { kind: UsageFetchOutcome.Error };
-      // Media costs are keyed by task, not trace; add them once.
+      // fetchTraceSummary rechecks access for each trace. Count media costs once.
       const summary = await this.fetchTraceSummary(traceId, trace.startedAt, index === 0 ? mediaTaskIds : [], isCurrent);
       if (!summary) return { kind: UsageFetchOutcome.Error };
       summaries.push(summary.data);

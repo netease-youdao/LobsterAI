@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
+import { foregroundCommands } from './desktop-commands.mjs';
 import { completedLegacyCuaTurn, CUA_ACTIVITY, isCuaNotice, isPtcResetNotice, PTC_MODE } from './cua-activity.mjs';
-import { confirmDesktopChildren } from './desktop-child-recovery.mjs';
+import { CHILD_RETURN_REASON, confirmDesktopChildren } from './desktop-child-recovery.mjs';
 import { INTERRUPTED_TURN, isInterruptedTurnNotice } from './interrupted-turn-context.mjs';
 import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mjs';
 import { confirmReturnedDesktopInput, flushDesktopInput, hasUnflushedDesktopInput } from './returned-desktop-input.mjs';
@@ -18,8 +19,7 @@ export const REMOTE_TURN_UNKNOWN_REASON = {
   JournalInvalid: 'journal_invalid',
   SubagentActivationAmbiguous: 'subagent_activation_ambiguous',
   NotAccepted: 'not_accepted',
-  ForeignInput: 'foreign_input',
-  AmbiguousChildren: 'ambiguous_children',
+  ...CHILD_RETURN_REASON,
   SharedTurnUnowned: 'shared_turn_unowned',
   UnrecognizedEndReason: 'unrecognized_end_reason',
   ColdRunning: 'cold_running',
@@ -108,7 +108,9 @@ function attestedContext(message, ids, originalInputs) {
     case 'skill-catalog': return source.form === 'catalog' && Array.isArray(source.entries);
     case 'working-directory': return true;
     case 'model-selection':
-    case 'repeat-tool-reminder': return source.form === 'notice' && typeof source.summary === 'string';
+    case 'repeat-tool-reminder':
+    // Older DSH sessions used this name for the same progress reminder.
+    case 'latest-reminder': return source.form === 'notice' && typeof source.summary === 'string';
     case 'lobsterai-output-continuation': return message.role === 'user' && typeof source.withoutText === 'boolean';
     default: return false;
   }
@@ -660,7 +662,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       || matchesPolicyNotice(item, policyNotices.get(item.id)?.text)
       || matchesJobNotice(item, jobNotices.get(item.id))
       || isVerifiedContinuation(item, continuationNotices)
-      || ['working-directory', 'skill-catalog', 'model-selection', 'tool-jobs', 'lobsterai-output-continuation'].includes(item.source?.kind)
+      || ['working-directory', 'skill-catalog', 'model-selection', 'repeat-tool-reminder', 'latest-reminder', 'tool-jobs', 'lobsterai-output-continuation'].includes(item.source?.kind)
         && attestedContext(item, passiveIds, originalInputs));
   const unused = item => !duplicateSteers.has(item.rpcId) && !deliveredSteers.has(item.rpcId) && !claimedMessages.has(item.id);
   const isRecoverableSteer = item => {
@@ -1005,6 +1007,9 @@ export async function recoverDesktopSteers(ctx, payload) {
   }
 }
 
+// Weak keys prevent a receipt from surviving replacement of a live agent.
+const desktopReceipts = new WeakMap();
+
 export async function remoteTurnOperation(ctx, payload, cancel, desktopStop = false) {
   const result = await readRemoteTurn(ctx, payload, cancel, desktopStop);
   if (result._childDiscardSeq === undefined) return result;
@@ -1151,12 +1156,22 @@ async function readRemoteTurn(ctx, payload, cancel, desktopStop) {
         return stripInternal(settled !== evidence ? settled : { ...evidence, canCancel: false });
       }
     }
-    if (cancel && evidence.canCancel && evidence.status === 'running') {
+    const stopId = desktopStop && typeof payload.stopId === 'string' && payload.stopId;
+    const receipt = stopId && desktopReceipts.get(agent);
+    let requested = !!receipt && receipt.stopId === stopId && receipt.requestId === requestId && receipt.turn === evidence.turn;
+    if (cancel && evidence.canCancel && evidence.status === 'running' && !requested) {
       // No await between the conditional proof and cancellation on the host event loop.
       agent.cancel({ kind: 'user' }, { keepInbox: true });
+      if (stopId) {
+        requested = true;
+        desktopReceipts.set(agent, { stopId, requestId, turn: evidence.turn });
+      }
     }
+    const foreground = requested ? foregroundCommands(ctx, sessionId, agent, evidence.turn, true) : 0;
     const result = await settleEndedChildrenLive(cancel ? inspect() : evidence);
-    return stripInternal(result);
+    if (!stopId) return stripInternal(result);
+    return { ...stripInternal(result), stopId, cancelRequested: requested, seq: agent.session.seq, foreground,
+      ...(foreground ? { status: 'running', hasActiveRun: true } : {}) };
   }
   const persistence = ctx.get('sessionPersistence');
   if (!persistence) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.PersistenceUnavailable };

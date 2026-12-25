@@ -8,6 +8,7 @@ struct UsageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var model: UsageViewModel
     @ObservedObject private var loginClient: LoginClient
+    @State private var focusRecords: Bool
     @State private var expandedAllCredits = false
     @State private var expandedLegacy = false
     @State private var expandedSessionID: String?
@@ -25,6 +26,7 @@ struct UsageView: View {
     init(user: LoginUser,
          loginClient: LoginClient,
          initialBalanceText: String? = nil,
+         focusRecords: Bool = false,
          isFreeUser: Bool = false,
          showsTrial: Bool = false,
          onUpgrade: (() -> Void)? = nil,
@@ -33,6 +35,7 @@ struct UsageView: View {
         model.onBalanceUpdated = onBalanceUpdated
         _model = StateObject(wrappedValue: model)
         self.loginClient = loginClient
+        _focusRecords = State(initialValue: focusRecords)
         self.initialBalanceText = initialBalanceText
         self.isFreeUser = isFreeUser
         self.showsTrial = showsTrial
@@ -43,30 +46,38 @@ struct UsageView: View {
         GeometryReader { viewport in
             let split = LobsterDuoLayout.usesColumns(enabled: duo, width: viewport.size.width,
                                                      largeText: sizeCategory.isAccessibilityCategory)
-            ScrollView(showsIndicators: false) {
-                LazyVStack(spacing: 16) {
-                    LobsterAdaptiveColumns(split: split, spacing: 16) {
-                        VStack(spacing: 16) {
-                            balanceCard
-                            creditBreakdownCard
-                        }
-                        .frame(maxWidth: split ? 360 : .infinity)
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(spacing: 16) {
+                        LobsterAdaptiveColumns(split: split, spacing: 16) {
+                            VStack(spacing: 16) {
+                                balanceCard
+                                creditBreakdownCard
+                            }
+                            .frame(maxWidth: split ? 360 : .infinity)
 
-                        recordsCard
-                            .frame(maxWidth: .infinity)
+                            recordsCard
+                                .id("usage-records")
+                                .frame(maxWidth: .infinity)
+                        }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 28)
+                    .frame(maxWidth: LobsterDuoLayout.formContentWidth(enabled: duo, split: split))
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 28)
-                .frame(maxWidth: LobsterDuoLayout.formContentWidth(enabled: duo, split: split))
-                .frame(maxWidth: .infinity)
-            }
-            .coordinateSpace(name: "usage-scroll")
-            .environment(\.usageViewportHeight, viewport.size.height)
-            .refreshable {
-                AppAnalytics.record(.usage, [.operation: "refresh"])
-                await model.refreshCredits()
+                .coordinateSpace(name: "usage-scroll")
+                .environment(\.usageViewportHeight, viewport.size.height)
+                .refreshable {
+                    AppAnalytics.record(.usage, [.operation: "refresh"])
+                    await model.refreshCredits()
+                }
+                .onChange(of: hasCompletedInitialLoad && !model.loading) { ready in
+                    guard ready, focusRecords, !split else { return }
+                    focusRecords = false
+                    proxy.scrollTo("usage-records", anchor: .top)
+                }
             }
         }
         .background(Self.canvasBackground)
@@ -251,14 +262,14 @@ struct UsageView: View {
                 .padding(.horizontal, 18)
 
             if let balance = model.balance {
-                if balance.creditItems.isEmpty {
+                let items = balance.availableCreditItems
+                if items.isEmpty {
                     Text(L10n.text("usage.no_credits"))
                         .lobsterFont(.secondaryBody)
                         .foregroundColor(LobsterTheme.Colors.secondaryText)
                         .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading)
                         .padding(.horizontal, 18)
                 } else {
-                    let items = balance.creditItems
                     let visibleItems = expandedAllCredits ? items : Array(items.prefix(3))
                     ForEach(Array(visibleItems.enumerated()), id: \.offset) { index, credit in
                         HStack(alignment: .center, spacing: 12) {

@@ -5,6 +5,7 @@ import {stripTypeScriptTypes} from 'node:module';
 import {runInNewContext} from 'node:vm';
 import {setImmediate} from 'node:timers/promises';
 import * as history from '../entry/src/main/ets/model/RemoteHistory.ts';
+import {personalProfilePath,teamProfilePath} from '../entry/src/main/ets/model/Workspace.ts';
 import {SnapshotRateLimit,SnapshotReadRetry} from '../entry/src/main/ets/model/RemoteReadRetry.ts';
 import {CloudTaskDetail} from '../entry/src/main/ets/model/CloudTasks.ts';
 
@@ -21,7 +22,7 @@ test('desktop snapshot and read-view both propagate 429 and respect the later se
   const remote=source('model/RemoteJsonRequest').replace(/^import .*?;$/gm,'');
   const js=stripTypeScriptTypes((remote+file.slice(file.indexOf('interface HistoryError'))).replaceAll('export ','')+'\nreadDesktopHistory');
   const paths=[];let destroyed=0;
-  const read=runInNewContext(js,{...history,SnapshotRateLimit,feedbackDiagnostics:{record(){}},http:{RequestMethod:{GET:'GET'},HttpDataType:{STRING:1},createHttp:()=>({
+  const read=runInNewContext(js,{...history,personalProfilePath,teamProfilePath,SnapshotRateLimit,feedbackDiagnostics:{record(){}},http:{RequestMethod:{GET:'GET'},HttpDataType:{STRING:1},createHttp:()=>({
     request:async path=>{
       paths.push(path);
       return {responseCode:429,result:JSON.stringify({code:47011,data:{retryAfterMs:5500,reasonDetail:'请稍后'}}),
@@ -80,6 +81,25 @@ function desktop(...responses){
   return {view,reads,tick,hint:()=>{view.hintReads.add('detail');view.scheduleHints();}};
 }
 
+test('foreground preserves older pages only for the verified completed snapshot',async()=>{
+  for (const changed of [{},{sequence:'5'},{route:'legacy'},{viewVersion:'v2'},
+    {control:{...target,status:'running'}},{control:{...target,version:'2'}}]) {
+    const {view,reads}=desktop({...snapshot,route:'view',viewVersion:'v1',before:'latest',...changed});
+    const messages=[{...answer,messageId:'older'},answer];
+    view.current().messages=messages;
+    Object.assign(view,{historyScope:JSON.stringify(['local','me']),historyRoute:'view',liveViewVersion:'v1',
+      olderCursors:new Set(['latest','earlier']),beforeMessage:'earlier',liveControl:undefined});
+    await view.restoreHistory('a','',0,target);
+    assert.equal(reads.length,1);
+    assert.equal(view.messageReadFailed,false);
+    assert.equal(view.liveControl,changed.control ?? target);
+    const stable=Object.keys(changed).length===0;
+    assert.equal(view.current().messages===messages,stable);
+    assert.equal(view.beforeMessage,stable?'earlier':'latest');
+    assert.equal(view.olderCursors.has('earlier'),stable);
+  }
+});
+
 test('completed replies survive 2/4/8s backoff, then require one explicit read even under repeated socket hints',async()=>{
   const {view,reads,hint,tick}=desktop(limit(),limit(),limit(),limit(),snapshot);
   await view.readLive(target,1,6000);
@@ -133,6 +153,24 @@ test('non-retryable limits pause initial loads and live polling, session switche
   assert.equal(view.snapshotUnverified,false);assert.equal(view.liveTimer,-1);
 });
 
+test('reopening a completed run skips its cached streaming prefix and keeps offline fallback static',async()=>{
+  const partial = {...snapshot,sequence:'3',control:{...target,status:'running'},
+    messages:[{...answer,runId:'r',status:'streaming',text:'完整'}]};
+  for (const offline of [false,true]) {
+    let resolve;
+    const {view}=desktop(new Promise(done=>{resolve=done}));
+    Object.assign(view.current(),{runId:'r',messages:[]});
+    view.snapshotStore={read:()=>partial,save:()=>{}};
+    const pending=view.restoreHistory('a');
+    assert.equal(view.current().messages.length,0);
+    resolve(offline ? Promise.reject(limit()) : snapshot);
+    await pending;
+    assert.equal(view.current().runStatus,'succeeded');
+    assert.equal(view.current().messages[0].text,offline ? '完整' : answer.text);
+    assert.equal(history.detailHasStreaming(view.current()),false);
+  }
+});
+
 test('a cache-only read shows immediate retry without losing the answer or allowing hints to skip Retry-After',async()=>{
   const {view,reads,hint,tick}=desktop(limit({retryAfterMs:12000}),snapshot);
   view.current().messages=[];view.snapshotStore={read:()=>snapshot,save:()=>{}};
@@ -177,7 +215,7 @@ test('expired desktop cursors recover via one fresh snapshot and never cross a r
   const js=stripTypeScriptTypes((remote+file.slice(file.indexOf('interface HistoryError'))).replaceAll('export ','')+'\nreadDesktopHistory');
   for(const code of [47008,47015]){
     const paths=[];
-    const read=runInNewContext(js,{...history,SnapshotRateLimit,feedbackDiagnostics:{record(){}},retireChangedTarget:()=>{},
+    const read=runInNewContext(js,{...history,personalProfilePath,teamProfilePath,SnapshotRateLimit,feedbackDiagnostics:{record(){}},retireChangedTarget:()=>{},
       http:{RequestMethod:{GET:'GET'},HttpDataType:{STRING:1},createHttp:()=>({destroy(){},request:async path=>{
         paths.push(path);
         return {responseCode:409,result:JSON.stringify({code})};

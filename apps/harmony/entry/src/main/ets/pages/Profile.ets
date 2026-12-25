@@ -15,13 +15,18 @@ import { iconTint } from '../components/IconTint';
 import { TestModeGesture } from '../model/ServiceEnvironment';
 import { switchEnvironment } from '../model/ServiceEnvironmentStore';
 import { systemDateTime } from '@kit.BasicServicesKit';
-import { workspaceTeamId } from '../model/Workspace';
-import { TeamProfile, AccountSummary, AccountPlan, profileName, summaryBalance, planLabel, freePlan } from '../model/ProfileSummary';
+import { teamCredits, teamQuotaFraction, workspaceProfilePath, workspaceTeamId } from '../model/Workspace';
+import { TeamProfile, AccountSummary, AccountPlan, profileName, summaryBalance, planLabel, freePlan, employeeDiscountLabel } from '../model/ProfileSummary';
 import { historyRequest } from '../model/RemoteHistoryRequest';
 import { InputConnection } from '../model/RemoteInputFile';
 import { interfaceText } from '../model/InterfaceText';
 import { languageOptions,languageOptionTitle } from '../model/AppLanguage';
 import { selectLanguage } from '../model/AppLanguageStore';
+import { wechatCheckoutAvailable } from '../auth/WechatChannel';
+import { ProfileRenewal } from '../components/ProfileRenewal';
+import { TrialEntry } from '../components/TrialEntry';
+import { TrialOffer } from '../model/MobileOffers';
+import { fetchTrial, elapsed, openTrial } from '../model/TrialRequest';
 import { ProfileUsage } from '../components/ProfileUsage';
 import { ProfileHelp } from '../components/ProfileHelp';
 import { ProfileCacheRow } from '../components/ProfileCacheRow';
@@ -37,7 +42,7 @@ const REPOSITORY_URL = 'https://github.com/netease-youdao/LobsterAI';
 const LICENSE_URL = REPOSITORY_URL + '/blob/main/LICENSE';
 const FORK_URL = REPOSITORY_URL + '/fork';
 const MANUAL_CLOSURE_URL:string = 'https://shared.ydstatic.com/dict/market/cancel_dict_account/index.html';
-interface ProfileParams { account?: string; showAbout?:boolean; showUsage?:boolean; policyFile?: string; feedbackPolicy?: boolean }
+interface ProfileParams { account?: string; showAbout?:boolean; showUsage?:boolean; focusRecords?:boolean; policyFile?: string; feedbackPolicy?: boolean }
 interface PolicyDocument { title:string; file:string; url?:string }
 const policies: PolicyDocument[] = [
   {title:'服务协议',file:'service_agreement.html'},
@@ -65,6 +70,27 @@ struct Profile {
   @State savingEnvironment:boolean = false;
   private unlockGesture:TestModeGesture = new TestModeGesture();
   private resetGesture():void { this.unlockGesture.reset(); this.testUnlocked = false; }
+  @State trial?:TrialOffer = undefined;
+  private trialTimer:number = -1;
+  private trialRevision:number = 0;
+  private async refreshTrial():Promise<void> {
+    clearTimeout(this.trialTimer);
+    const revision = ++this.trialRevision;
+    const offer = await fetchTrial(AppStorage.get<InputConnection>('businessConnection'));
+    if (revision !== this.trialRevision || !this.pageVisible) return;
+    this.trial = offer?.menu && offer.expires > elapsed() ? offer : undefined;
+    if (!wechatCheckoutAvailable || !this.connection || workspaceTeamId(this.connection.owner)) return;
+    const delay = this.trial ? Math.min(300000,this.trial.expires-elapsed()) : 300000;
+    this.trialTimer = setTimeout(() => {
+      if (this.trial && this.trial.expires <= elapsed()) this.trial = undefined;
+      this.refreshTrial();
+    },Math.max(1,delay));
+  }
+  private startTrial():void {
+    if (!this.trial || this.trial.expires <= elapsed()) { this.refreshTrial(); return; }
+    this.returningFromPlans = true;
+    openTrial(this.trial);
+  }
   private returningFromPlans:boolean = false;
   private openPlans():void {
     this.returningFromPlans = true;
@@ -74,6 +100,7 @@ struct Profile {
     const resumed = !this.pageVisible;
     if (resumed) this.rememberSection();
     this.pageVisible = true;
+    this.refreshTrial();
     this.refreshProfileBars();
     if (this.returningFromPlans) {
       this.returningFromPlans = false;
@@ -85,6 +112,9 @@ struct Profile {
     }
   }
   onPageHide():void {
+    clearTimeout(this.trialTimer);
+    this.trialRevision++;
+    this.trial = undefined;
     this.resetGesture(); this.pageVisible = false;
     if (!this.dialogOpen) this.bars.hide();
   }
@@ -121,6 +151,8 @@ struct Profile {
     this.team = undefined;
     this.generation++;
     this.summaryRefreshRequested = false;
+    this.trial = undefined;
+    if (this.pageVisible) this.refreshTrial();
     this.nickname = ''; this.account = this.connection ? '—' : '未登录'; this.balance = '—'; this.plan = undefined;
     this.loadingSummary = false; this.summaryFailed = false;
     if (this.pageVisible) this.loadSummary();
@@ -142,16 +174,16 @@ struct Profile {
       if (!current() || accountService.accountDisplay && !native) return;
       if (native?.name) this.account = native.name;
       const request = historyRequest(conn);
-      const summary = json.parse(await request('/api/user/profile-summary'),undefined,
+      const teamId = workspaceTeamId(conn.owner);
+      const summary = json.parse(await request(workspaceProfilePath(teamId)),undefined,
         {bigIntMode:json.BigIntMode.PARSE_AS_BIGINT}) as AccountSummary;
       if (!current()) return;
-      const teamId = workspaceTeamId(conn.owner);
       if (teamId) {
         const team = summary.enterpriseContext;
         if (!team || String(team.enterpriseId) !== teamId || !team.memberQuota || !team.permissions)
           throw new Error('Invalid team profile');
+        this.balance = teamCredits(team.memberQuota.remaining)+' / '+teamCredits(team.memberQuota.limit);
         this.team = team;
-        this.balance = summaryBalance(team.memberQuota.remaining)+' / '+summaryBalance(team.memberQuota.limit);
         return;
       }
       const value = summaryBalance(summary.totalCreditsRemaining);
@@ -364,24 +396,55 @@ struct Profile {
 
   @Builder
   teamCard() {
-    Column({space:14}) {
-      Text(this.account).fontSize(17).fontWeight(600).fontColor($r('app.color.ink'))
+    Column() {
+      Column({space:this.compactMenu ? 10 : 12}) {
+        Text(this.account).fontSize(17).lineHeight('22fp').fontWeight(600).fontColor($r('app.color.ink'))
+          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+        if (this.team) {
+          Row({space:8}) {
+            Text(this.tr('所属团队')).fontSize(15).fontColor($r('app.color.secondary'))
+            Text(this.team.enterpriseName?.trim() || this.team.enterpriseCode || String(this.team.enterpriseId))
+              .fontSize(15).fontColor($r('app.color.ink')).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
+            Text(this.tr(this.team.role === 'super_admin' ? '超级管理员' : '成员'))
+              .fontSize(12).lineHeight('15fp').fontWeight(FontWeight.Medium).fontColor($r('app.color.appearance_switch'))
+              .padding({left:7,right:7,top:4,bottom:4}).backgroundColor($r('app.color.plan_badge_fill')).borderRadius(6)
+          }.width('100%')
+        } else if (this.summaryFailed) {
+          ProfileRetryAction({controlId:'profile-team-retry',label:this.tr('重试'),appearance:'balance',
+            action:() => this.loadSummary()})
+        } else { ActivityIndicator() }
+      }.padding({left:18,right:18,top:this.compactMenu ? 14 : 18,bottom:this.compactMenu ? 14 : 18})
+        .width('100%').alignItems(HorizontalAlign.Start)
       if (this.team) {
-        Text(this.tr('所属团队')+'   '+(this.team.enterpriseName || this.team.enterpriseCode || String(this.team.enterpriseId))+
-          ' · '+this.tr(this.team.role === 'super_admin' ? '超级管理员' : '成员')).fontSize(15).fontColor($r('app.color.ink'))
-        Text(this.tr('我的额度')+'   '+this.balance+' '+this.tr('积分')).fontSize(15).fontColor($r('app.color.ink'))
-        Divider().strokeWidth(0.5).color($r('app.color.profile_separator'))
+        Divider().strokeWidth(0.5).color($r('app.color.profile_separator')).margin({left:18,right:18})
+        Column({space:this.compactMenu ? 10 : 12}) {
+          Row({space:8}) {
+            Text(this.tr('我的额度')).fontSize(15).lineHeight('20fp').fontColor($r('app.color.ink'))
+            Text(this.balance+' '+this.tr('积分')).fontSize(15).lineHeight('20fp').fontColor($r('app.color.ink'))
+              .fontWeight(FontWeight.Medium).textAlign(TextAlign.End).layoutWeight(1)
+          }.width('100%')
+          Progress({value:teamQuotaFraction(this.team.memberQuota.remaining,this.team.memberQuota.limit)*100,
+            total:100,type:ProgressType.Linear})
+            .style({strokeWidth:4}).width('100%').height(4).color($r('app.color.appearance_switch'))
+            .backgroundColor($r('app.color.profile_separator')).accessibilityLevel('no')
+        }.padding({left:18,right:18,top:this.compactMenu ? 14 : 18,bottom:this.compactMenu ? 14 : 18}).width('100%')
+      }
+    }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(18)
+      .border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
+    if (this.team) {
+      Column() {
         if (this.team.role === 'super_admin' && this.team.permissions.manageEnterprise) {
-          Text(this.tr('团队管理后台')).width('100%').constraintSize({minHeight:44}).fontColor($r('app.color.ink'))
-            .onClick(() => this.openTeam(true))
+          Column() {
+            this.row('团队管理后台',$r('app.media.profile_team_console'),$r('app.media.profile_disclosure'))
+          }.id('profile-team-console').onClick(() => this.openTeam(true))
+          Divider().strokeWidth(0.5).color($r('app.color.profile_separator')).margin({left:52,right:18})
         }
-        Text(this.tr('用量概览')).width('100%').constraintSize({minHeight:44}).fontColor($r('app.color.ink'))
-          .onClick(() => this.openTeam(false))
-      } else if (this.summaryFailed) {
-        ProfileRetryAction({controlId:'profile-team-retry',label:this.tr('重试'),appearance:'balance',
-          action:() => this.loadSummary()})
-      } else { ActivityIndicator() }
-    }.padding(18).alignItems(HorizontalAlign.Start).width('100%').backgroundColor($r('app.color.surface')).borderRadius(18)
+        Column() {
+          this.row('用量概览',$r('app.media.profile_team_usage'),$r('app.media.profile_disclosure'))
+        }.id('profile-team-usage').onClick(() => this.openTeam(false))
+      }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(18)
+        .border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
+    }
   }
 
   @Builder
@@ -392,6 +455,7 @@ struct Profile {
           this.teamCard()
         } else {
           Column() {
+            if (this.trial) { TrialEntry({english:this.language === 'en',onOpen:() => this.startTrial()}) }
             Row({space:12}) {
               Column({space:5}) {
                 Row({space:8}) {
@@ -402,13 +466,14 @@ struct Profile {
                     .fontColor(freePlan(this.plan) ? $r('app.color.secondary') : $r('app.color.plan_badge_ink'))
                     .backgroundColor(freePlan(this.plan) ? $r('app.color.profile_canvas') : $r('app.color.plan_badge_fill'))
                 }
-                if (freePlan(this.plan)) {
+                if (freePlan(this.plan) && !this.trial) {
                   Text(this.tr('升级解锁更多积分与权益')).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.secondary'))
                 }
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               if (this.account && this.account !== '未登录') {
                 Button({type:ButtonType.Normal,stateEffect:false}) {
-                  Text(this.tr(freePlan(this.plan) ? '升级' : '查看套餐')).fontSize(14).lineHeight('20fp')
+                  Text(employeeDiscountLabel(this.plan,this.language) || this.tr(freePlan(this.plan) ? '升级' : '查看套餐'))
+                    .maxLines(1).fontSize(14).lineHeight('20fp')
                     .fontWeight(FontWeight.Medium).padding({left:14,right:14,top:8,bottom:8}).borderRadius(50)
                     .backgroundColor(freePlan(this.plan) ? $r('app.color.ink') : $r('app.color.account_surface'))
                     .fontColor(freePlan(this.plan) ? $r('app.color.surface') : $r('app.color.ink'))
@@ -453,6 +518,9 @@ struct Profile {
         }.backgroundColor($r('app.color.surface')).borderRadius(18).border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
         Column() {
           if (!workspaceTeamId(this.connection?.owner) && !this.team) {
+            if (wechatCheckoutAvailable && this.connection && this.pageVisible) {
+              ProfileRenewal()
+            }
             Column() {
               this.row('账单与发票',$r('app.media.profile_bill_document'),$r('app.media.profile_disclosure'))
             }.id('profile-billing').onClick(() => router.pushUrl({url:'pages/Billing'}))
@@ -670,9 +738,10 @@ struct Profile {
             if (this.progress < 100) { Progress({value:this.progress,total:100}).width('100%').height(4) }
           }.width('100%').layoutWeight(1).padding({bottom:1}).backgroundColor($r('app.color.profile_canvas'))
         } else if (this.page === '关于LobsterAI') { this.about() }
-        else if (this.page === '积分与用量') { ProfileUsage({initialBalance:this.balance,pageVisible:this.pageVisible,
+        else if (this.page === '积分与用量') { ProfileUsage({focusRecords:(router.getParams() as ProfileParams)?.focusRecords === true,initialBalance:this.balance,pageVisible:this.pageVisible,
           onDialogVisible:(visible:boolean) => { this.dialogOpen = visible; },
-          canUpgrade:freePlan(this.plan),
+          showTrial:!!this.trial && freePlan(this.plan),onTrial:() => this.startTrial(),
+          canUpgrade:freePlan(this.plan) && !this.trial,
           onUpgrade:() => this.openPlans(),onBalanceChanged:(value:string)=>{
           this.balanceRevision++; this.balance=value; this.summaryFailed=false;
         }}).layoutWeight(1) }

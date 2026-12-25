@@ -18,6 +18,7 @@ import {
 } from '../../shared/desktopCompanion/selectionActions';
 import { getLanguage, t } from '../i18n';
 import { extractApiErrorSnippet } from '../libs/coworkModelApi';
+import { createModelGatewayFetch } from '../libs/modelAuthProxy';
 import {
   buildOneShotHttpRequest,
   type OneShotPresetResolver,
@@ -157,7 +158,7 @@ export class CompanionQuickAnswerService {
         messages: prompt.messages,
         maxTokens: MAX_OUTPUT_TOKENS,
       });
-      const response = await (this.deps.fetch ?? fetch)(url, { ...init, signal: controller.signal });
+      const response = await (this.deps.fetch ?? createModelGatewayFetch(fetch))(url, { ...init, signal: controller.signal });
       if (!isCurrent()) { finish(Outcome.Cancelled); await response.body?.cancel(); return; }
       controller.signal.throwIfAborted();
       if (!response.ok || !response.body) {

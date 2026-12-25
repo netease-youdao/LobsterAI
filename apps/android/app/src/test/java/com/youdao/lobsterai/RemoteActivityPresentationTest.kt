@@ -231,7 +231,10 @@ class RemoteActivityPresentationTest {
 
     @Test fun terminalRunOverridesItsStaleStreamingFragment() {
         val streaming = message(emptyList(), "streaming", "r1")
-        for (status in listOf("succeeded", "failed", "cancelled", "interrupted")) {
+        assertTrue(RemoteActivityPresentation.shouldStreamReply(streaming, session("r1", "running")))
+        assertFalse(RemoteActivityPresentation.shouldStreamReply(streaming, session("other", "running")))
+        for (status in listOf("succeeded", "failed", "cancelled", "interrupted", "timed_out")) {
+            assertFalse(RemoteActivityPresentation.shouldStreamReply(streaming, session("r1", status)))
             assertFalse(RemoteActivityPresentation.isActive(listOf(streaming), session("r1", status)))
             assertFalse(RemoteActivityPresentation.showsStreamingIndicator(streaming, session("r1", status)))
         }

@@ -7,14 +7,16 @@ import {cloudActivityRows} from '../entry/src/main/ets/model/CloudActivity.ts';
 import {CloudTaskDetail,cloudToolDetails,cloudToolRef,cloudToolStatus,runNotice} from '../entry/src/main/ets/model/CloudTasks.ts';
 import {cloudRowSpacing} from '../entry/src/main/ets/model/ConversationMessageSpacing.ts';
 import {withCloudPendingInput} from '../entry/src/main/ets/model/CloudPendingInput.ts';
-import {usageHosts} from '../entry/src/main/ets/model/CloudCredits.ts';
+import {usageHosts,usageLabel} from '../entry/src/main/ets/model/CloudCredits.ts';
 import {cloudCopyText} from '../entry/src/main/ets/model/Conversation.ts';
+import {cloudShareRows} from '../entry/src/main/ets/model/CloudShare.ts';
+import {selectedFor} from '../entry/src/main/ets/model/ConversationShare.ts';
 
 const page=readFileSync(new URL('../entry/src/main/ets/components/CloudDetailContent.ets',import.meta.url),'utf8');
 const methods=page.slice(page.indexOf('  private spaceTimeline('),page.indexOf('  @Builder\n  activityStep('))+
   page.slice(page.indexOf('  private toolRunStatus('),page.indexOf('  private async readMessage('));
 const Page=runInNewContext(stripTypeScriptTypes('class Page {\n'+methods+'}\nPage'),{
-  cloudRowSpacing,withCloudPendingInput,cloudActivityRows,usageHosts,runNotice,cloudCopyText,
+  cloudRowSpacing,withCloudPendingInput,cloudActivityRows,usageHosts,usageLabel,runNotice,cloudCopyText,
   cloudToolDetails,cloudToolRef,cloudToolStatus,playTapFeedback(){},callTitle:()=>'Tool',cloudReplyModel:()=>'',Set,Map
 });
 function view(status='running'){
@@ -39,6 +41,25 @@ test('cloud page treats a folded process as one padded section when expanded or 
   assert.equal(p.rows[2].activityTool,'read');
   assert.ok(p.rows.every(row=>!row.indent));
   assert.equal(p.rows.at(-1).replyFooter,true);
+});
+test('progress after the last tool folds and only the final reply has actions and shares with the question',()=>{
+  const p=view();
+  p.detail.messages=[msg('q','user','1'),msg('progress','assistant','3'),
+    {...msg('answer','assistant','4'),text:'',blocks:[{type:'markdown',text:'A CSV file.'},{type:'markdown',text:'Three rows.'}]}];
+  p.detail.tools=[tool('read','2')];
+  p.updateRows();
+  assert.deepEqual(Array.from(p.rows,row=>row.key),['message/q','tool/read','message/progress','message/answer']);
+  p.detail.run.status='succeeded';
+  p.updateRows();
+  assert.deepEqual(Array.from(p.rows,row=>row.key),['message/q','process/activity/tool/read','message/answer']);
+  p.toggleGroup(p.rows[1].key);
+  const progress=p.rows.find(row=>row.key==='message/progress');
+  assert.equal(progress.sectionKind,'process');
+  assert.deepEqual(Array.from(p.rows.filter(row=>row.replyFooter || row.shareable),row=>row.key),['message/answer']);
+  const rows=cloudShareRows(p.detail.timeline(),new Map(),p.detail.run,p.pastRuns);
+  assert.deepEqual(rows.map(row=>row.id),['q','answer']);
+  assert.equal(rows[1].blocks[0].text,'A CSV file.\nThree rows.');
+  assert.deepEqual(selectedFor(rows,'answer'),['q','answer']);
 });
 test('cloud thought notices and tools share one group in execution order above the answer',()=>{
   const p=view('succeeded');
@@ -75,6 +96,27 @@ test('status-only calls can expand without replacing provided details or loading
   assert.equal(p.toolDetails({...call,inputSummary:'  input',outputSummary:'output\n'}),'  input\noutput\n');
   assert.equal(p.hasDetails({toolCallId:'2',blocks:[{type:'tool_output',contentRef:{}}]}),true);
   assert.equal(p.hasDetails({toolCallId:'3'}),false);
+});
+test('failed turns keep their own run IDs and credits when the next reply arrives',()=>{
+  const p=view('failed');
+  p.access={turnCredits:true};
+  p.detail.messages=[{...msg('previous','user','1'),runId:'old'},msg('current','user','2')];
+  p.pastRuns.set('old',{id:'old',status:'failed',attemptId:'attempt-1',error:{code:'ERR',message:'failed'}});
+  const usage={schemaVersion:1,source:'cloud_ledger',billingScope:'personal',status:'partial'};
+  p.usages.set('old',{...usage,displayCreditsUsed:'1.20'});
+  p.usages.set('r',{...usage,displayCreditsUsed:'2.76'});
+  p.updateRows();
+  const notices=()=>Array.from(p.rows.filter(row=>row.noticeRun),row=>[row.noticeRun.runId,row.credits]);
+  assert.deepEqual(notices(),[['old','≥1.20'],['r','≥2.76']]);
+  assert.equal(p.rows.find(row=>row.historical).noticeRun.diagnostics,'ERR\nt\nold\nattempt-1');
+  assert.ok(p.rows.every(row=>!row.replyFooter));
+  p.detail.run.status='succeeded';
+  p.detail.messages.push(msg('reply','assistant','3'));
+  p.updateRows();
+  assert.deepEqual(notices(),[['old','≥1.20']]);
+  assert.equal(p.rows.at(-1).credits,'≥2.76');
+  assert.equal(p.rows.at(-1).replyFooter,true);
+  assert.equal(p.rows.at(-1).shareable,true);
 });
 test('live status sits below the last response and moves to its own row after a question',()=>{
   const p=view();

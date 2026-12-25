@@ -8,12 +8,13 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 
-import { delayed, fixture as childJournal, remoteTurnOperation, stopped } from '../../../tests/fixtures/dshDesktopChildRecovery';
+import { delayed, fixture as childJournal, remoteTurnOperation, siblingReplyFixture, stopped } from '../../../tests/fixtures/dshDesktopChildRecovery';
 import { AgentId } from '../../shared/agent/constants';
 import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
-import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
+import { AgentAccessError } from '../agentOwnership';
 import { CoworkStore } from '../coworkStore';
 import { buildExternalDshMessageId, DshExternalMessagePartKind } from '../libs/agentEngine/dshExternalEventTranslator';
 import { DshRuntimeAdapter } from '../libs/agentEngine/dshRuntimeAdapter';
@@ -577,13 +578,17 @@ it('stops a live request once and permits only a new follow-up after the last ch
   } finally { service.recovery.dispose(); }
 });
 
-it.each([true, false])('upgrades a blocked desktop journal on readiness without user input or replay, stop=%s', async stop => {
+it.each([
+  { scenario: 'stop', stop: true, createJournal: () => childJournal(stopped) },
+  { scenario: 'delayed reply', stop: false, createJournal: () => childJournal(delayed) },
+  { scenario: 'sibling reply', stop: false, createJournal: siblingReplyFixture },
+])('upgrades a blocked desktop journal on readiness without user input or replay, $scenario', async ({ stop, createJournal }) => {
   const dir = mkdtempSync(join(tmpdir(), 'lobster-child-upgrade-'));
   onTestFinished(() => removeFixtureDirectory(dir));
   const file = join(dir, 'cowork.sqlite');
   const old = detachedDesktopTurn(file);
   const { id, requestId, native, run } = old;
-  const journal = childJournal(stop ? stopped : delayed);
+  const journal = createJournal();
   old.store.updateSession(id, { status: stop ? CoworkSessionStatusValue.Idle : CoworkSessionStatusValue.Completed });
   old.remote.updateRun(id, RemoteRunStatus.Reconciling);
   if (stop) old.remote.put(`desktopStop:${id}`, { owner, route: RemoteEnvironment.Test, runId: run.runId, nativeId: native, requestId });
@@ -633,6 +638,28 @@ it('recovers a completed desktop stream with delayed child messages before resta
     expect(store.getSession(id)?.status).toBe(CoworkSessionStatusValue.Idle);
     expect(promptSession).not.toHaveBeenCalled();
     expect(journal.splice).not.toHaveBeenCalled();
+  } finally { service.recovery.dispose(); }
+});
+
+it('rechecks sibling replies once and admits only the new desktop instruction after recovery', async () => {
+  const { store, remote, id } = closingDesktopFixture();
+  remote.updateRun(id, RemoteRunStatus.Reconciling);
+  const journal = siblingReplyFixture();
+  const { service, callOps, promptSession } = childRecoveryRuntime(store, journal);
+  const send = vi.fn(async () => ({ success: true }));
+  try {
+    journal.agent.status = DshRemoteTurnStatus.Running;
+    expect(await service.submit({ sessionId: id, prompt: 'blocked' }, false, send)).toMatchObject({ recoveryRequired: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+    journal.agent.status = CoworkSessionStatusValue.Idle;
+    callOps.mockClear();
+    expect(await Promise.all([service.reconcileSession(id), service.reconcileSession(id)])).toEqual([true, true]);
+    expect(callOps.mock.calls.filter(([, params]) => params.confirmChildren)).toHaveLength(1);
+    expect(remote.run(id)?.status).toBe(RemoteRunStatus.Interrupted);
+    expect(promptSession).not.toHaveBeenCalled();
+    expect(await service.submit({ sessionId: id, prompt: 'next' }, false, send)).toEqual({ success: true });
+    expect(send).toHaveBeenCalledOnce();
   } finally { service.recovery.dispose(); }
 });
 
@@ -1206,6 +1233,8 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
       client: () => null, evidence: new DshRemoteTurnEvidence(() => open!.store, () => null), settle: vi.fn() });
     expect(await before.request(id, 'original')).toBe(false);
     expect(open.remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+    const stopId = open.remote.get<{ stopId: string }>(`desktopStop:${id}`)?.stopId;
+    expect(stopId).toEqual(expect.stringMatching(/\S/));
     const source = open.store.getSession(id)!;
     expect(historyRecoveryToken(open.store, source, owner, 'epoch', true)).toBeUndefined();
     expect(historyRecoveryToken(open.store, source, owner, 'epoch', false)).toEqual(expect.any(String));
@@ -1227,13 +1256,61 @@ it('persists a desktop stop while the Host is offline and rechecks the original 
     expect(callOps).not.toHaveBeenCalled();
     route = 'old'; after.recover();
     await vi.waitFor(() => expect(settle).toHaveBeenCalledExactlyOnceWith(id, 'original', 'succeeded'));
-    expect(callOps).toHaveBeenCalledExactlyOnceWith('cancelDesktopTurn', { sessionId: 'native', requestId: 'original' }, expect.anything(), expect.any(Function));
+    expect(callOps).toHaveBeenCalledExactlyOnceWith(DshOpsAction.CancelDesktopTurn,
+      { sessionId: 'native', requestId: 'original', stopId }, expect.anything(), expect.any(Function));
     expect(open.remote.get(`desktopStop:${id}`)).toBeNull();
   } finally {
     open?.bridge.stop();
     if (open?.db.open) open.db.close();
     await removeFixtureDirectory(dir);
   }
+});
+
+it.each([false, true])('keeps history recovery with the source Agent (legacy main copy=%s)', hasLegacyCopy => {
+  const { store, remote, db, start } = fixture();
+  const agentId = 'writer';
+  db.prepare('INSERT INTO agents(id,name,created_at,updated_at) VALUES(?,?,1,1)').run(agentId, agentId);
+  store.agentOwnership.transaction(() => store.agentOwnership.assignNew(agentId, owner));
+  const source = store.createSession('draft', '/old-project', '', 'local', [], agentId, '', { owner });
+  store.addMessage(source.id, { type: 'user', content: 'Original draft' });
+  const run = remote.beginRun(source.id);
+  remote.updateRun(source.id, RemoteRunStatus.Reconciling);
+  const token = historyRecoveryToken(store, source, owner, 'epoch')!;
+  const getCwd = vi.fn((id: string) => `/${id}`);
+  const recover = () => createSessionFromHistory(store, source.id, token, owner, 'epoch', getCwd);
+
+  let legacyId: string | undefined;
+  if (hasLegacyCopy) {
+    const legacy = store.createSession('legacy', '/main', '', 'local', [], AgentId.Main, '', { owner });
+    legacyId = legacy.id;
+    store.addMessage(legacy.id, { type: 'user', content: 'Later edits' });
+    const identity = payloadHash([owner, source.id, run.runId, null, null]);
+    remote.put(`historyRecoverySession:${identity}`, legacy.id);
+  }
+
+  const copy = recover();
+  if (legacyId) {
+    expect(copy.id).not.toBe(legacyId);
+    expect(store.getSession(legacyId)?.messages[0].content).toBe('Later edits');
+  }
+  expect(store.getSession(copy.id)).toMatchObject({
+    agentId, cwd: '/writer', permissionPreset: DshPermissionPreset.ReadOnly,
+    messages: [{ content: 'Original draft' }],
+  });
+  expect(recover().id).toBe(copy.id);
+  expect(getCwd).toHaveBeenCalledExactlyOnceWith(agentId);
+  expect(start).not.toHaveBeenCalled();
+});
+
+it('rejects history recovery when the source Agent is unavailable', () => {
+  const { store, remote, createSession } = fixture();
+  const source = store.createSession('draft', '/old-project', '', 'local', [], 'missing', '', { owner });
+  remote.beginRun(source.id);
+  remote.updateRun(source.id, RemoteRunStatus.Reconciling);
+  const token = historyRecoveryToken(store, source, owner, 'epoch')!;
+  createSession.mockClear();
+  expect(() => createSessionFromHistory(store, source.id, token, owner, 'epoch', () => '/main')).toThrow(AgentAccessError);
+  expect(createSession).not.toHaveBeenCalled();
 });
 
 it('isolates search, totals, detail and history recovery across accounts in a file-backed database', async () => {
@@ -1273,10 +1350,14 @@ it('isolates search, totals, detail and history recovery across accounts in a fi
     const token = historyRecoveryToken(store, a, owner, 'epoch-a')!;
     expect(token).toEqual(expect.any(String));
     expect(historyRecoveryToken(store, a, other, 'epoch-b')).toBeUndefined();
-    expect(() => createSessionFromHistory(store, a.id, token, owner, 'later', '/current')).toThrow();
-    const copy = createSessionFromHistory(store, a.id, token, owner, 'epoch-a', '/current');
-    expect(createSessionFromHistory(store, a.id, token, owner, 'epoch-a', '/current').id).toBe(copy.id);
-    expect(copy).toMatchObject({ cwd: '/current', status: 'idle', permissionPreset: 'read-only', claudeSessionId: null, activeSkillIds: [] });
+    const getCwd = () => '/current';
+    expect(() => createSessionFromHistory(store, a.id, token, owner, 'later', getCwd)).toThrow();
+    const copy = createSessionFromHistory(store, a.id, token, owner, 'epoch-a', getCwd);
+    expect(createSessionFromHistory(store, a.id, token, owner, 'epoch-a', getCwd).id).toBe(copy.id);
+    expect(copy).toMatchObject({
+      agentId: AgentId.Main, cwd: '/current', status: 'idle', permissionPreset: DshPermissionPreset.ReadOnly,
+      claudeSessionId: null, activeSkillIds: [],
+    });
     expect(copy.messages.map(message => message.content)).toEqual(['Please help', 'Summary. Cookie: [redacted]', 'ongoing', 'committed', 'unrelated seq']);
     expect(copy.messages[0].id).not.toBe(visible.id);
     expect(copy.messages[0].metadata?.requestId).toBeUndefined();

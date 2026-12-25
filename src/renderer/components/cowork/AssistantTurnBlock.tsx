@@ -14,6 +14,7 @@ import {
 import type { CoworkGoal } from '../../../shared/cowork/goal';
 import { gatewayFailureLabel, getGatewayErrorCode, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
 import { hasLayerDecompositionWarning } from '../../../shared/media/warnings';
+import { ProviderName } from '../../../shared/providers/constants';
 import purchaseOfferFirstBadge from '../../assets/purchase-offer-first.svg';
 import purchaseOfferLimitedBadge from '../../assets/purchase-offer-limited.svg';
 import { dedupeArtifactsForDisplay, orderArtifactsByReplyReferences } from '../../services/artifactParser';
@@ -193,6 +194,7 @@ const STREAM_STALL_MS = 3000;
 export const ActivityIndicator: React.FC<{
   fingerprint: string;
   startTimestamp: number | null;
+  stepTimestamp?: number | null;
   /** Session-level override (e.g. context maintenance); wins over everything else. */
   statusTextOverride?: string | null;
   /** What the running step is doing right now; null while the model is silent. */
@@ -204,6 +206,7 @@ export const ActivityIndicator: React.FC<{
 }> = ({
   fingerprint,
   startTimestamp,
+  stepTimestamp,
   statusTextOverride,
   liveStatusText = null,
   hasContent = false,
@@ -221,6 +224,10 @@ export const ActivityIndicator: React.FC<{
   const awaitingEngine = awaitingRunStart
     && elapsedMs != null
     && elapsedMs >= ACTIVITY_RUN_START_WAIT_HINT_DELAY_MS;
+  // Engine startup and manual compaction already have their own clock.
+  // A live tool must never borrow the turn's start if its timestamp is missing.
+  const showStepTime = Boolean(liveStatusText) && !statusTextOverride && !awaitingEngine;
+  const durationMs = showStepTime ? (stepTimestamp == null ? null : Math.max(0, now - stepTimestamp)) : elapsedMs;
   // Waiting for the model's first output: nothing overrides the label, no
   // step is running, and the turn has shown nothing yet.
   const thinking = !statusTextOverride && !awaitingEngine && !liveStatusText && !isLongWaiting && !hasContent;
@@ -274,30 +281,27 @@ export const ActivityIndicator: React.FC<{
       >
         {statusText}
       </span>
-      {elapsedMs != null && elapsedMs >= ACTIVITY_TIMER_APPEAR_DELAY_MS && (
+      {durationMs != null && durationMs >= ACTIVITY_TIMER_APPEAR_DELAY_MS && (
         <span
           className="text-xs text-muted tabular-nums flex-shrink-0 animate-fade-in"
-          aria-hidden="true"
+          title={!showStepTime || elapsedMs == null ? undefined : i18nService.t('coworkTurnElapsed').replace('{time}', formatElapsedDuration(elapsedMs))}
         >
-          {formatElapsedDuration(elapsedMs)}
+          {showStepTime ? i18nService.t('coworkStepElapsed').replace('{time}', formatElapsedDuration(durationMs))
+            : formatElapsedDuration(durationMs)}
         </span>
       )}
     </div>
   );
 };
 
-const getSystemMessageDisplayContent = (message: CoworkMessage, content: string): string => {
-  const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : null;
-  if (!errorText) return content;
-
-  const key = classifyErrorKey(errorText) ?? classifyErrorKey(content);
-  return key ? i18nService.t(key) : content;
-};
-
 const getSystemMessageErrorKey = (message: CoworkMessage, content: string): string | null => {
   const errorText = typeof message.metadata?.error === 'string' ? message.metadata.error : null;
   if (!errorText) return classifyErrorKey(content);
-  return classifyErrorKey(errorText) ?? classifyErrorKey(content);
+  const detail = message.metadata?.errorDetail;
+  const provider = detail?.modelSource === CoworkErrorModelSource.LobsterAIPlan
+    ? ProviderName.LobsteraiServer
+    : typeof detail?.provider === 'string' ? detail.provider : undefined;
+  return classifyErrorKey(errorText, provider) ?? classifyErrorKey(content, provider);
 };
 
 const isCreditQuotaExhaustedKey = (key: string | null): boolean => (
@@ -547,6 +551,7 @@ const AssistantTurnBlock: React.FC<{
   searchTargetMessageId?: string | null;
   /** True when this turn is the one currently streaming; keeps the latest activity step visible. */
   isStreamingTurn?: boolean;
+  isStoppingTurn?: boolean;
   /** True while subagents spawned in this turn are still running; keeps the process unfolded. */
   hasRunningSubagents?: boolean;
   /** Only the latest interrupted turn can offer a manual continuation. */
@@ -582,6 +587,7 @@ const AssistantTurnBlock: React.FC<{
   hiddenSystemMessageId,
   searchTargetMessageId,
   isStreamingTurn = false,
+  isStoppingTurn = false,
   hasRunningSubagents = false,
   continuationMessageId,
   onContinueGeneration,
@@ -819,7 +825,7 @@ const AssistantTurnBlock: React.FC<{
     const gatewayCode = getGatewayErrorCode(message.metadata);
     const displayContent = gatewayCode
       ? gatewayFailureLabel(gatewayCode, message.metadata?.errorDetail?.retryAttempts, key => i18nService.t(key))
-      : getSystemMessageDisplayContent(message, normalizedContent);
+      : message.metadata?.error && errorKey ? i18nService.t(errorKey) : normalizedContent;
     const content = mapDisplayText ? mapDisplayText(displayContent) : displayContent;
     if (!content.trim() && !isContextCompactionMessage(message)) return null;
 
@@ -1066,6 +1072,7 @@ const AssistantTurnBlock: React.FC<{
           retainedMediaPollCounts={retainedMediaPollCounts}
           variant={displayVariant}
           isLive={isLive}
+          awaitingStop={isStoppingTurn}
           defaultExpanded={expandFileDetails}
         />
       );
@@ -1110,7 +1117,7 @@ const AssistantTurnBlock: React.FC<{
         key={`activity-${getConsolidatedItemKey(chunk.entries[0].item)}`}
         entries={chunk.entries}
         isLiveRun={isStreamingTurn && chunkIndex === renderChunks.length - 1}
-        isTailStalled={isTailTextStalled}
+        isTailStalled={isStoppingTurn || isTailTextStalled}
         renderEntry={(entry, isLive, expandFileDetails) => renderConsolidatedItem(
           entry.item,
           entry.index,
@@ -1229,6 +1236,7 @@ const AssistantTurnBlock: React.FC<{
               <ActivityIndicator
                 fingerprint={getTurnActivityFingerprint(turn)}
                 startTimestamp={activityStartedAt ?? getTurnStartTimestamp(turn)}
+                stepTimestamp={liveStepStatusText && liveTailItem?.type === 'tool_group' ? liveTailItem.group.toolUse.timestamp : null}
                 statusTextOverride={activityStatusOverride}
                 liveStatusText={liveStatusText}
                 hasContent={visibleAssistantItems.length > 0}

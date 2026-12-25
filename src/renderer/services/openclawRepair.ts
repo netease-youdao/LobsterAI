@@ -1,5 +1,5 @@
 import { isAutomaticBaseMode } from '../../shared/dshEngine/pluginRecovery';
-import { OpenClawEnginePhase, OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
+import { OpenClawEngineErrorCode, OpenClawEnginePhase, OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
 import { OpenClawRepairStage } from '../../shared/openclawEngine/repair';
 import type { OpenClawGatewayRepairResult, OpenClawLoopbackRepairResult } from '../types/cowork';
 import { i18nService } from './i18n';
@@ -42,7 +42,13 @@ export function credentialStartupHintKey(message?: string): string | undefined {
 
 export function resolveOpenClawRepairError(result: OpenClawGatewayRepairResult, includeBackupPath = true): string {
   if (result.errorCode === OpenClawGatewayRepairErrorCode.Busy) return i18nService.t('openClawRepairBusyError');
+  if (result.status?.channelsUnavailable) return i18nService.t('dshChannelsRepairFailed');
   if (result.errorCode === OpenClawGatewayRepairErrorCode.ConfigApplyPending) return i18nService.t('openClawRepairConfigApplyPendingError');
+  switch (result.status?.errorCode) {
+    case OpenClawEngineErrorCode.NetworkResourcesUnavailable: return i18nService.t('dshNetworkRepairFailed');
+    case OpenClawEngineErrorCode.RuntimeFilesMissing: return i18nService.t('dshBundleRepairFailed');
+    case OpenClawEngineErrorCode.SessionServiceUnavailable: return i18nService.t('dshSessionRepairFailed');
+  }
   const credentialHint = credentialStartupHintKey(result.error) ?? credentialStartupHintKey(result.status?.message);
   if (credentialHint) return i18nService.t(credentialHint);
   if (result.status?.profileRecovery && result.status.phase === OpenClawEnginePhase.Error) return i18nService.t('dshProfileBootFailed');

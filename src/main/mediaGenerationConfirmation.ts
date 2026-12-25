@@ -1,7 +1,7 @@
 import { UsageOutcome, UsageStage } from '../shared/analytics/usage';
 import { ConfirmationBehavior, MediaConfirmationReason, type MediaConfirmationResponse } from '../shared/media/confirmation';
 import { MediaTaskStatus } from '../shared/media/constants';
-import type { AskUserRequest } from './libs/mcpBridgeServer';
+import type { AskUserRequest } from './libs/hostBridgeTypes';
 
 type Translate = (key: string, params?: Record<string, string | number>) => string;
 const ImageBillingUnit = { PerImage: 'per_image' } as const;

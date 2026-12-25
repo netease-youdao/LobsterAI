@@ -306,6 +306,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     }
                     if (state.value == Screen.CLOUD_DETAIL) { cancelVoiceInput(); showAttachmentMenu = false }
                     if (state.value == Screen.SESSION_DETAIL) {
+                        pauseInputSync()
                         persistCurrentRemoteDraft("leave_detail")
                         cancelVoiceInput()
                         snapshotRetry.cancel()
@@ -321,6 +322,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         override fun component1(): Screen = value
         override fun component2(): (Screen) -> Unit = { value = it }
     }
+    private var focusUsageRecords = false
     private var usageReturnScreen = Screen.PROFILE
     private var profileReturnScreen = Screen.HOME
     private var remoteHistoryVisited = false
@@ -595,6 +597,10 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var selectedDetailThinking by mutableStateOf<String?>(null)
     private val detailModelDraftSubmission = RemoteSessionModelDraftSubmission()
     private var showDetailModelPicker by mutableStateOf(false)
+    private var inputConflict by mutableStateOf<RemoteInputConflict?>(null)
+    private var inputSyncJob: Job? = null
+    private var inputSyncPaused by mutableStateOf(false)
+    private var resendJob by mutableStateOf<Job?>(null)
     private var remoteDetailSubmissionStatus by mutableStateOf<String?>(null)
     private var remoteOptimisticContinuation by mutableStateOf<RemoteOptimisticContinuation?>(null)
     // Survives detail navigation; only the matching request may remove its entry.
@@ -674,6 +680,11 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var remoteProjectionWaitReason by mutableStateOf(RemoteDetailReadWait.VERIFYING_STATE)
     private var remoteControlStateStale by mutableStateOf(false)
     private var remoteDetailEpoch = 0
+        set(value) {
+            pauseInputSync()
+            inputConflict = null
+            field = value
+        }
     private var remoteClient by mutableStateOf<RemoteDevicesClient?>(null)
     private var failedUnreadSessionIDs by mutableStateOf<Set<String>>(emptySet())
     private var completedUnreadSessionIDs by mutableStateOf<Set<String>>(emptySet())
@@ -1152,6 +1163,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     override fun onStop() {
+        pauseInputSync()
         remoteHistoryContinuation?.cancel()
         remoteHistoryContinuation = null
         snapshotRetry.cancel()
@@ -1579,6 +1591,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 .distinctUntilChanged()
                 .collect { isOpen ->
                     if (isOpen) {
+                        cancelResend()
                         focusManager.clearFocus()
                         keyboardController?.hide()
                         if (user != null && remoteSyncEnabled && !remoteRecentLoading &&
@@ -1607,7 +1620,20 @@ class MainActivity : AdaptiveOrientationActivity() {
                 analyticsEntry = if (isOpen) "drawer" else "history",
             )
         }
-        CompositionLocalProvider(LocalSessionListDeletionActions provides deletionActions) {
+        CompositionLocalProvider(
+            LocalSessionListDeletionActions provides deletionActions,
+            LocalHomeBannerAllowed provides (screen == Screen.HOME),
+            LocalOpenTurnUsage provides {
+                if (user?.enterpriseId != null) {
+                    profileReturnScreen = screen
+                    screen = Screen.PROFILE
+                } else {
+                    usageReturnScreen = screen
+                    focusUsageRecords = true
+                    requireLogin(Screen.PROFILE_USAGE)
+                }
+            },
+        ) {
         AppRevealDrawer(
             state = drawerState,
             gesturesEnabled = hasDrawer && (screen != Screen.SCHEDULES ||
@@ -1769,7 +1795,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 Screen.DEVICES -> RemoteDevicesScreen(openDrawer)
                                 Screen.SESSIONS -> if (historyCloud && workspace != null) CloudHistory() else RemoteSessionsScreen()
                                 Screen.CLOUD_DETAIL -> androidx.compose.runtime.key(workspace, workspace?.taskId) {
-                                    CloudDetail(openDrawer, drawerState.isOpen, promotions)
+                                    CloudDetail(openDrawer, drawerState.isOpen)
                                 }
                                 Screen.TASK_SEARCH -> {
                                     val owner = user?.userId
@@ -1788,7 +1814,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                             }
                                         })
                                 }
-                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen, promotions)
+                                Screen.SESSION_DETAIL -> RemoteSessionDetailScreen(openDrawer, drawerState.isOpen)
                             }
                             }
                             if (screen == Screen.PROFILE_PURCHASE) {
@@ -2060,8 +2086,13 @@ class MainActivity : AdaptiveOrientationActivity() {
                     onAccount = { navigateFromDrawer {
                         profileReturnScreen = screen
                         usageReturnScreen = screen
-                        if (user != null) recordNavigation("usage", "drawer_account")
-                        screen = if (user == null) Screen.LOGIN_METHOD else Screen.PROFILE_USAGE
+                        val team = user?.enterpriseId != null
+                        if (user != null) recordNavigation(if (team) "profile" else "usage", "drawer_account")
+                        screen = when {
+                            user == null -> Screen.LOGIN_METHOD
+                            team -> Screen.PROFILE
+                            else -> Screen.PROFILE_USAGE
+                        }
                     } },
                     onSettings = { navigateFromDrawer {
                         profileReturnScreen = screen
@@ -2289,6 +2320,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         val (desktopAgent, agentGroups) = homeActiveAgent(device)
         val requestAgentPicker = remember(user?.ownerId, device?.id) { mutableStateOf(false) }
         val customAgent = desktopAgent.takeIf { !inCloud && !it.isMain }
+        val showsRecommendations = !keyboardVisible && !scheduleTagged && customAgent == null
         NavigationGlassScaffold(
             constrainReadingWidth = true,
             containerColor = if (isLobsterInDarkTheme()) LobsterColors.DarkCanvas else LobsterColors.Canvas,
@@ -2320,7 +2352,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         DrawerMenuIcon(t("打开菜单"), badge = badge)
                     }
                 }
-                    if (!keyboardVisible) MobileTopBanner(promotions) { openPromotion(promotions, it) }
+                    if (showsRecommendations) MobileTopBanner(promotions) { openPromotion(promotions, it) }
                     if (!awaitingCloudInitialTarget && availability?.placeholder != null) {
                         val cloud = workspace?.canSelectCloud == true
                         val other = remoteSnapshot?.items.orEmpty().any { it.id != device?.id && it.availableForHomeTask }
@@ -2341,7 +2373,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             bottomBar = { Composer(requestAgentPicker, onEditingChanged = { editing = it }) },
         ) { padding ->
             HomeWorkspaceLayout(modifier = Modifier.padding(bottom = padding.calculateBottomPadding()),
-                navigationInset = padding.calculateTopPadding(), showsRecommendations = !keyboardVisible && !scheduleTagged,
+                navigationInset = padding.calculateTopPadding(), showsRecommendations = showsRecommendations,
                 headline = t("我能为你做什么？"), isActive = isActive,
                 customAgent = customAgent,
                 restrictionMessage = agentGroups.firstOrNull { it.id == desktopAgent.id }?.restriction?.message,
@@ -2733,8 +2765,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                             submitHomeTask(initialPermission) { initialPermission = null }
                         },
                         attachmentPreview = if (tagged || composerFiles.isEmpty()) null else {{
-                            Row(Modifier.horizontalScroll(rememberScrollState()).padding(top = 2.dp, start = 8.dp, end = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(Modifier.horizontalScroll(rememberScrollState())
+                                .padding(top = 8.dp, start = 16.dp, end = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 composerFiles.forEach { attachment -> AttachmentPreview(attachment) {
                                     if (ws != null) discardCloudUploads()
                                     if (composerFiles.remove(attachment)) AppAnalytics.record(RLogAction.FILE, "operation" to "remove", "page" to "new_task", "attachment_count" to 1)
@@ -3586,15 +3620,15 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun AttachmentPreview(attachment: HomeAttachment, remove: () -> Unit) {
         val dark = isLobsterInDarkTheme()
-        val elevatedSurface = if (dark) LobsterColors.DarkElevatedSurface else LobsterColors.ElevatedSurface
+        val shape = RoundedCornerShape(12.dp)
+        val bitmap = attachment.previewBitmap?.takeIf { attachment.isImage }
         Box {
-            if (attachment.isImage && attachment.previewBitmap != null) {
+            if (bitmap != null) {
                 Image(
-                    bitmap = attachment.previewBitmap.asImageBitmap(),
+                    bitmap = bitmap.asImageBitmap(),
                     contentDescription = attachment.label,
-                    modifier = Modifier.padding(top = 14.dp, end = 14.dp).size(64.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp)),
+                    modifier = Modifier.size(64.dp).clip(shape)
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
                     contentScale = ContentScale.Crop,
                 )
             } else {
@@ -3613,32 +3647,31 @@ class MainActivity : AdaptiveOrientationActivity() {
                     "ppt", "pptx" -> if (dark) LobsterColors.DarkFilePresentation else LobsterColors.FilePresentation
                     else -> if (dark) LobsterColors.DarkCatalogAccent else LobsterColors.CatalogAccent
                 }
+                val fill = if (dark) LobsterColors.DarkComposerAttachmentSurface else LobsterColors.ComposerAttachmentSurface
                 Row(
-                    Modifier.padding(top = 14.dp, end = 14.dp).width(132.dp).height(64.dp)
-                        .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp),
+                    Modifier.heightIn(min = 48.dp).background(fill, shape)
+                        .padding(start = 12.dp, end = 44.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    LobsterIcon(fileIcon, 22.dp, tint = fileColor)
-                    Text(attachment.label,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        style = LobsterTypography.Badge)
+                    LobsterIcon(fileIcon, 20.dp, tint = fileColor)
+                    ArtifactTitle(attachment.label, Modifier.widthIn(max = 176.dp), points = 14f)
                 }
             }
             IconButton(
                 onClick = remove,
-                modifier = Modifier.align(Alignment.TopEnd).size(34.dp),
+                modifier = Modifier.align(if (bitmap != null) Alignment.TopEnd else Alignment.CenterEnd).size(44.dp),
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Box(Modifier.size(16.dp).background(elevatedSurface, CircleShape))
-                    LobsterIcon(
-                        LobsterIconName.CloseCircleFilled, 18.dp,
-                        contentDescription = "删除${attachment.label}",
-                        tint = supportingIconColor(),
-                    )
+                val label = t("删除") + " " + attachment.label
+                if (bitmap != null) {
+                    Box(Modifier.fillMaxSize().padding(5.dp), contentAlignment = Alignment.TopEnd) {
+                        Box(Modifier.size(20.dp).background(Color.Black.copy(alpha = .55f), CircleShape),
+                            contentAlignment = Alignment.Center) {
+                            LobsterIcon(LobsterIconName.Close, 14.dp, contentDescription = label, tint = Color.White)
+                        }
+                    }
+                } else {
+                    LobsterIcon(LobsterIconName.Close, 16.dp, contentDescription = label, tint = supportingIconColor())
                 }
             }
         }
@@ -4645,23 +4678,26 @@ class MainActivity : AdaptiveOrientationActivity() {
         val asset = requireNotNull(item.field(if (messageId == null) "artifactId" else "assetId"))
         val prefix = "tasks/" + cloudId(id) + (if (messageId == null) "/artifacts/" else "/messages/" + cloudId(messageId) + "/attachments/")
         val path = prefix + cloudId(asset) + "/versions/" + cloudId(item.getString("version")) + "/content"
-        val name = item.field("fileName")?.substringAfterLast('/')?.substringAfterLast('\\')
+        val name = item.cloudFileName()?.substringAfterLast('/')?.substringAfterLast('\\')
             ?.takeIf { it.isNotBlank() && it != "." && it != ".." } ?: "download"
         val size = item.getLong("sizeBytes")
         val hash = item.getString("sha256")
         val file = if (cacheArtifact) ws.api.cachedArtifact(directory, path, name, size, hash, progress)
             else ws.api.download(path, size, hash, File(directory, name))
+        val mime = item.cloudMimeType(name) ?: mimeTypeForName(name)
+        val previewKind = item.cloudPreviewKind()
+        if (previewKind == CLOUD_DOWNLOAD_ONLY) return RemoteDownloadedFile(file, mime, name, previewKind = previewKind)
         val video = withContext(Dispatchers.IO) { DownloadedVideo.verify(this@MainActivity, Uri.fromFile(file), name) }
         if (DownloadedVideo.candidate(name) != null) ws.recordVideo(hash, video != null)
         if (video != null) {
             return RemoteDownloadedFile(file, DownloadedVideo.mime(video), video)
         }
-        return RemoteDownloadedFile(file, item.field("mimeType") ?: mimeTypeForName(name), name)
+        return RemoteDownloadedFile(file, mime, name)
     }
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
+    private fun CloudDetail(openDrawer: () -> Unit, drawerOpen: Boolean) {
         val ws = workspace ?: return
         val id = ws.taskId ?: return
         val scope = rememberCoroutineScope()
@@ -4831,12 +4867,19 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         LaunchedEffect(id, networkAvailable, retry) {
             lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+                fun onRemoved() {
+                    if (workspace !== ws) return
+                    AppDrawerNavigation.cloudTaskRemoved(
+                        ws.taskId, id, screen == Screen.CLOUD_DETAIL,
+                        closeDetail = ::back, retire = ws::retire,
+                    )
+                }
                 try {
                     ws.refresh(id); if (retryRead == null) error = null
-                    ws.watch(id) { if (screen == Screen.CLOUD_DETAIL && ws.taskId == id) { back(); ws.retire(id) } }
+                    ws.watch(id, ::onRemoved)
                 } catch (e: kotlinx.coroutines.CancellationException) { throw e }
                 catch (e: Exception) {
-                    if (e is CloudFailure && e.status == 404 && ws.taskId == id) { back(); ws.retire(id) }
+                    if (e is CloudFailure && e.status == 404) onRemoved()
                     else { retryRead = null; error = cloudError(e) }
                 }
             }
@@ -4872,9 +4915,10 @@ class MainActivity : AdaptiveOrientationActivity() {
             }
         }
         suspend fun conversationFile(item: JSONObject, messageId: String?, progress: ((Int) -> Unit)? = null): RemoteDownloadedFile {
-            val dir = if (messageId == null) File(cacheDir, "remote-downloads/cloud")
+            val cache = messageId == null || item.isCloudInputThumbnail()
+            val dir = if (cache) File(cacheDir, "remote-downloads/cloud")
                 else File(cacheDir, "remote-downloads/cloud/" + cloudUuid()).apply { mkdirs() }
-            return cloudHistoryFile(ws, id, item, messageId, dir, cacheArtifact = messageId == null, progress = progress)
+            return cloudHistoryFile(ws, id, item, messageId, dir, cacheArtifact = cache, progress = progress)
         }
         fun download(item: JSONObject, share: Boolean, messageId: String? = null, entry: String = "message") {
             if (busyFile != null) return
@@ -4898,9 +4942,9 @@ class MainActivity : AdaptiveOrientationActivity() {
         @Composable
         fun GeneratedFiles(items: List<JSONObject>, reply: String) {
             ConversationGeneratedFiles {
-                DeliverableRows(items, reply, { it.field("fileName").orEmpty() },
-                    { inlineDeliverable(it.field("fileName"), it.field("mimeType"), it.field("sizeBytes")?.toLongOrNull()) },
-                    { file -> InlineArtifactImage(listOf(ws, id, file.field("artifactId"), file.field("version")), file.field("fileName").orEmpty(),
+                DeliverableRows(items, reply, { it.cloudFileName().orEmpty() },
+                    { it.isCloudInlineImage() },
+                    { file -> InlineArtifactImage(listOf(ws, id, file.field("artifactId"), file.field("version")), file.cloudFileName().orEmpty(),
                         load = { conversationFile(file, null).file }, open = { download(file, false) }) }) { file ->
                     val busy = busyFile != null && busyFile == file.field("artifactId")
                     CloudArtifactButton(file, busy = busy, percent = if (busy) fileProgress.collectAsState().value else null,
@@ -4970,7 +5014,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                         if (menu) ConversationMenu(ws.deletionVersion != null && !cloudSubmitting, { menu = false },
                             onFiles = { files = true }, onDelete = { confirmVersion = ws.deletionVersion })
                 }
-                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
             Column {
@@ -5010,7 +5053,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         if (answer != null) cloudCommand("answer", pendingQuestion, answer)
                     }
                 }) {
-                    Text(pendingQuestion.field("prompt") ?: t("待回答"), style = LobsterTypography.CardTitle)
+                    RemoteMarkdownNativeLeaf(pendingQuestion.field("prompt") ?: t("待回答"), tone = RemoteMarkdownTone.Primary)
                     Column {
                         choices.forEachIndexed { index, option ->
                             if (index > 0) HorizontalDivider()
@@ -5077,11 +5120,21 @@ class MainActivity : AdaptiveOrientationActivity() {
                                     LobsterActivityIndicator()
                                 }
                             }
-                            ws.originalFiles[mid].orEmpty().forEach { asset ->
+                            UserAttachmentRows(ws.originalFiles[mid].orEmpty(), { asset ->
+                                row.field("role") == "user" && asset.isCloudInputThumbnail()
+                            }) { asset, _ ->
                                 val busy = busyFile != null && busyFile == asset.field("assetId")
-                                CloudArtifactButton(asset, videoName = ws.attachmentVideoName(asset), busy = busy,
-                                    percent = if (busy) fileProgress.collectAsState().value else null,
-                                    onShare = { download(asset, true, mid) }) { download(asset, false, mid) }
+                                val name = ws.attachmentVideoName(asset) ?: asset.cloudFileName() ?: t("文件")
+                                val open = { download(asset, false, mid) }
+                                val label: @Composable () -> Unit = {
+                                    CloudInputFileLabel(name, asset.cloudMimeType(name), busy, open)
+                                }
+                                if (asset.isCloudInputThumbnail()) {
+                                    InlineArtifactImage(
+                                        listOf(ws, id, mid, asset.field("assetId"), asset.field("version"), asset.field("sha256")),
+                                        name, load = { conversationFile(asset, mid).file }, open = open, fallback = label,
+                                    )
+                                } else label()
                             }
                         }
                         if (row.optJSONObject("contentRef") != null) {
@@ -5092,8 +5145,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                             }
                         } else {
                             val runFiles = ws.snapshot?.optJSONObject("artifacts")?.cloudRows("items").orEmpty()
-                            ConversationLinks((entry.files + runFiles).distinctBy { it.field("artifactId") to it.field("version") },
-                                { it.field("fileName").orEmpty() }, { download(it, false, entry = "markdown_link") }) {
+                            val links = (entry.files + runFiles).distinctBy { it.field("artifactId") to it.field("version") }
+                                .flatMap { file -> file.cloudLinkNames().map { name -> name to file } }
+                            ConversationLinks(links, { it.first }, { download(it.second, false, entry = "markdown_link") }) {
                                 CompositionLocalProvider(LocalCloudMessageSnapshot provides true) {
                                     val effectiveRunId = entry.runId ?: row.field("runId") ?: currentRun?.field("id")
                                     val runIsTerminal = run?.cloudActive() == false || (run == null && row.field("runId") == null && !ws.active)
@@ -5101,7 +5155,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                         ws.turnUsage(effectiveRunId)?.display(runIsTerminal = true)
                                     } else null
                                     RemoteConversationMessage(row.cloudMessage(run.cloudReplyModel(row.field("modelLabel"))), id,
-                                        showFooter = row.field("role") == "user" || run?.cloudActive() != true, activityAvailable = false, desktopActions = false, generatedFiles = generatedFiles, userAttachments = originalAttachments,
+                                        showFooter = !entry.isProcessMessage && run?.cloudActive() != true,
+                                        activityAvailable = false, desktopActions = false, generatedFiles = generatedFiles, userAttachments = originalAttachments,
                                         responseIsActive = ws.active && row.field("runId") == ws.run?.field("id"),
                                         onCloudShare = if (runIsTerminal) ({ share(mid) }) else null,
                                         cloudCredits = turnCredits)
@@ -5111,7 +5166,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                         "activity" -> CloudActivitySteps(ws, entry, live = entry.liveActivity)
                         "questions" -> Column {
-                            Text(row.field("prompt") ?: t("待回答"), style = LobsterTypography.SecondaryBody)
+                            RemoteMarkdownNativeLeaf(row.field("prompt") ?: t("待回答"), tone = RemoteMarkdownTone.Primary)
                             if (row.field("questionId") != null && row.field("questionId") == pendingQuestion?.field("questionId")) {
                                 TextButton(onClick = {
                                     if (deferred) AppAnalytics.record(RLogAction.CONVERSATION,
@@ -5149,7 +5204,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             val fallbackCredits = if (lastAssistantKeyByRun[timelineEntry.runId] == null) {
                                 ws.turnUsage(timelineEntry.runId)?.display(runIsTerminal = !older.cloudActive())
                             } else null
-                            val failure = older.runFailure()
+                            val failure = older.runFailureNotice()
                             if (failure != null || fallbackCredits != null) {
                                 Column(
                                     Modifier.fillMaxWidth().padding(
@@ -5247,17 +5302,35 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun CloudFailureNotice(failure: CloudRunFailure, identifiers: List<String?>, historical: Boolean = false) {
         val diagnostics = (listOf(failure.code, failure.businessCode?.toString()) + identifiers).filterNotNull().joinToString("\n")
-        var menu by remember(diagnostics) { mutableStateOf(false) }
+        val runId = failure.runId
+        var menu by remember(diagnostics, runId) { mutableStateOf(false) }
         val label = t("复制诊断信息")
-        Box(Modifier.pointerInput(diagnostics) { detectTapGestures(onLongPress = { menu = true }) }
-            .semantics { onLongClick(label) { menu = true; true } }) {
-            if (failure.personalCredits) RemoteCreditsExhaustedCard(isHistorical = historical, message = failure.message)
-            else Text(failure.displayMessage(::t), style = LobsterTypography.SecondaryBody, color = catalogSecondaryText())
-            LobsterActionMenu(menu, { menu = false }) {
-                LobsterActionMenuItem(label, LobsterIconName.Copy) {
-                    menu = false
-                    getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, diagnostics))
+        fun copy(title: String, value: String) {
+            menu = false
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(title, value))
+            LobsterHaptics.play(window.decorView, LobsterHaptics.Event.Copied)
+        }
+        Column {
+            Box(Modifier.pointerInput(diagnostics, runId) { detectTapGestures(onLongPress = { menu = true }) }
+                .semantics { onLongClick(label) { menu = true; true } }) {
+                if (failure.personalCredits) RemoteCreditsExhaustedCard(isHistorical = historical, message = failure.message)
+                else Text(failure.displayMessage(::t), style = LobsterTypography.SecondaryBody, color = catalogSecondaryText())
+            }
+            if (runId != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(t("运行 ID：%s").format(runId), modifier = Modifier.weight(1f, fill = false),
+                        style = LobsterTypography.Caption, color = catalogSecondaryText())
+                    IconButton(onClick = { menu = true }, modifier = Modifier.size(44.dp)) {
+                        LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, contentDescription = t("更多信息"), tint = catalogSecondaryText())
+                    }
                 }
+            }
+            LobsterActionMenu(menu, { menu = false }) {
+                if (runId != null) {
+                    val copyId = t("复制运行 ID")
+                    LobsterActionMenuItem(copyId, LobsterIconName.Copy) { copy(copyId, runId) }
+                }
+                LobsterActionMenuItem(label, LobsterIconName.Copy) { copy(label, diagnostics) }
             }
         }
     }
@@ -5266,7 +5339,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     private fun CloudRunStatus(run: JSONObject, rows: List<JSONObject>, ws: CloudWorkspace) {
         val status = run.field("status")
         val id = run.field("id")
-        run.runFailure()?.let { failure ->
+        run.runFailureNotice()?.let { failure ->
             Box(Modifier.padding(top = if (failure.isExecutionBudgetExceeded) 12.dp else 0.dp)) {
                 CloudFailureNotice(failure, listOf(ws.taskId, id, run.field("attemptId")))
             }
@@ -6119,6 +6192,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
             }) { modifier ->
             UsageScreen(page.api, account.maskedDisplayName, languageStore.language, modifier, activityOnly = activityOnly,
+                focusRecords = focusUsageRecords, onRecordsFocused = { focusUsageRecords = false },
                 state = page, onBalanceChanged = { value ->
                     if (profileOwnerId == account.userId) profileContent = profileContent?.copy(creditsBalance = value)
                 },
@@ -7418,7 +7492,7 @@ class MainActivity : AdaptiveOrientationActivity() {
 
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
-    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean, promotions: MobilePromotions) {
+    private fun RemoteSessionDetailScreen(openDrawer: () -> Unit, drawerOpen: Boolean) {
         val session = selectedSession ?: return
         conversationShareRequest?.takeIf { it.session.id == session.id }?.let { request ->
             ConversationShareScreen(request,
@@ -7481,7 +7555,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     RemoteConversationEntry.PendingUser("optimistic-create", session.id, optimistic.text.trim(), optimistic.attachmentCount, isCreate = true)
                 continuation != null && continuation.projectedUser(remoteMessages) == null ->
                     RemoteConversationEntry.PendingUser("optimistic-continuation-${continuation.submissionId}", session.id,
-                        continuation.text.trim(), continuation.attachmentCount, isCreate = false)
+                        continuation.text.trim(), continuation.attachmentIds.size, isCreate = false)
                 else -> null
             }
             RemoteConversationTimeline.entries(displayedTurnMessages, remoteTools, localModelChanges.notices, pendingUser, placementResponseId)
@@ -7766,14 +7840,17 @@ class MainActivity : AdaptiveOrientationActivity() {
         val canDeleteSession = canDeleteRemoteSession(session, detailDevice)
         val showsStopControl = isOptimisticCreate || RemoteCancellationPolicy.canRequestStop(currentRun?.status) || currentRun?.status == "cancelling"
         val detailLock = conversationLockedMessage(detailDevice, networkAvailable).takeUnless { showsStopControl || isOptimisticCreate }
-        val lockedEmpty = detailLock != null && remoteDetailDraft.isEmpty() && remoteDetailAttachments.isEmpty()
+        // Keep the upload sources alive until confirmation. A failed turn exposes them for retry.
+        val draftAttachments = remoteDetailAttachments.filterNot { it.id in continuation?.attachmentIds.orEmpty() }
+        val lockedEmpty = detailLock != null && remoteDetailDraft.isEmpty() && draftAttachments.isEmpty()
         val hasStopRequest = currentRun?.let {
             remoteStopRequests[session.id to it.id]?.blocksRetry(it.status)
         } == true
-        val canStopRun = !hasStopRequest && networkAvailable && RemoteCancellationPolicy.canRequestStop(currentRun?.status) &&
+        val stopReady = !hasStopRequest && networkAvailable &&
             detailDevice?.hasControlAccess == true && "run.cancel" in detailDevice.capabilities &&
             remoteDetailStaleSessionId != session.id && hasCurrentRemoteReadBaseline() && !remoteControlStateStale &&
             !remoteCommandBusy
+        val canStopRun = stopReady && RemoteCancellationPolicy.canRequestStop(currentRun?.status)
         val sendUnavailable = if (!networkAvailable) "网络不可用，草稿已保留" else if (detailDevice?.isOnline == false) "电脑离线，草稿会保留" else
             if (projectionWaitingMessage != null) projectionWaitingMessage else
             if ((remoteDetailStaleSessionId == session.id || !hasCurrentRemoteReadBaseline()) || remoteControlStateStale)
@@ -7826,7 +7903,12 @@ class MainActivity : AdaptiveOrientationActivity() {
         var requestedAlbumDestination by rememberSaveable { mutableStateOf<String?>(null) }
         val importAlbum = rememberAlbumImporter(albumDestination,
             isCurrent = { user?.ownerId == albumOwner && screen == Screen.SESSION_DETAIL && selectedSession?.id == session.id },
-            imageCount = { remoteDetailAttachments.count { it.isImage } }, add = { remoteDetailAttachments.addAll(it); it.size },
+            imageCount = {
+                // Upload failure can restore earlier photos while the album is importing.
+                val sendingIds = remoteOptimisticContinuation?.takeIf { it.sessionId == session.id }?.attachmentIds.orEmpty()
+                remoteDetailAttachments.count { it.isImage && it.id !in sendingIds }
+            },
+            add = { remoteDetailAttachments.addAll(it); it.size },
             report = { attachmentFailure(it) })
         val photos = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
             val destination = requestedAlbumDestination
@@ -7854,7 +7936,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             if (!saved || uri == null) {
                 uri?.let(::deleteTemporaryAttachment)
                 if (saved) attachmentFailure("未获取到相机照片", "无法打开相机")
-            } else if (remoteDetailAttachments.count { it.isImage } >= 10) {
+            } else if (draftAttachments.count { it.isImage } >= 10) {
                 analytics?.record("end", "failed", "attachment_count" to 0, "reason_code" to "invalid")
                 deleteTemporaryAttachment(uri)
                 attachmentFailure("最多可添加 10 张图片", "图片数量已达上限")
@@ -7872,7 +7954,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     else "当前电脑暂不支持在会话中发送附件")
                 return
             }
-            if (remoteDetailAttachments.count { it.isImage } >= 10) {
+            if (draftAttachments.count { it.isImage } >= 10) {
                 attachmentFailure("最多可添加 10 张图片", "图片数量已达上限")
                 return
             }
@@ -7901,7 +7983,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     else "当前电脑暂不支持在会话中发送附件")
                 return
             }
-            if (remoteDetailAttachments.count { it.isImage } >= 10) {
+            if (draftAttachments.count { it.isImage } >= 10) {
                 attachmentFailure("最多可添加 10 张图片", "图片数量已达上限")
                 return
             }
@@ -7978,7 +8060,6 @@ class MainActivity : AdaptiveOrientationActivity() {
                                                     }
                             }, onDelete = { showRemoteDeleteConfirmation = true })
                 }
-                MobileTopBanner(promotions) { openPromotion(promotions, it) }
             }
         }, bottomBar = {
             val hasDecision = pendingQuestion != null || activeApproval != null
@@ -8005,6 +8086,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                             if (visibleQuestion != null) {
                                 RemoteQuestionCard(session, visibleQuestion, selectedAnswers, otherAnswers,
                                     now, questionIndex, { questionIndex = it }, { questionReplyFocused = it },
+                                    stopReady = stopReady && currentRun?.id == visibleQuestion.runId &&
+                                        RemoteCancellationPolicy.canRequestStop(currentRun.status, hasExpiredQuestion = true),
+                                    stopping = isStoppingRun,
                                     later = { focusManager.clearFocus(); questionDeferred = true })
                             } else if (visibleApproval != null) {
                                 RemoteApprovalPrompt(session, visibleApproval, now, pendingApprovals,
@@ -8013,7 +8097,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                     }
                 }
-                if ((!questionReplyFocused || visibleQuestion == null) && (unavailable == null || remoteDetailDraft.isNotBlank() || remoteDetailAttachments.isNotEmpty())) {
+                if ((!questionReplyFocused || visibleQuestion == null) && (unavailable == null || remoteDetailDraft.isNotBlank() || draftAttachments.isNotEmpty())) {
                     if (unavailable != null) {
                         if (unavailable.first == "电脑已离线") {
                             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
@@ -8027,7 +8111,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             LobsterIcon(LobsterIconName.AlertCircleFilled, 13.5.dp,
                                 tint = if (isLobsterInDarkTheme()) Color(0xFFFBBF24) else Color(0xFFF59E0B))
-                            val status = if (remoteDetailDraft.isNotEmpty() || remoteDetailAttachments.isNotEmpty())
+                            val status = if (remoteDetailDraft.isNotEmpty() || draftAttachments.isNotEmpty())
                                 "电脑离线，草稿会保留" else "电脑离线"
                             Text(session.deviceName + " · " + t(status), Modifier.weight(1f), style = LobsterTypography.Caption,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -8036,6 +8120,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 retryDesktopStatus(detailDevice)
                             }
                         }
+                    } else if (inputConflict?.matches(session) == true) {
+                        InputSyncNotice()
                     } else if (supportsInputV2) {
                         remoteDetailSubmissionStatus?.let { status ->
                             Text(status,
@@ -8090,8 +8176,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 showDetailModelPicker = true
                             }
                         }},
-                        hasAttachments = remoteDetailAttachments.isNotEmpty(),
-                        canSend = !importingDocument && detailLock == null && detailDevice?.isSyncOnly != true && sendUnavailable == null && !remoteCommandBusy && !remoteCommandStoreBlocked,
+                        hasAttachments = draftAttachments.isNotEmpty(),
+                        canSend = resendJob == null && !importingDocument && detailLock == null && detailDevice?.isSyncOnly != true && sendUnavailable == null && !remoteCommandBusy && !remoteCommandStoreBlocked,
                         canStartVoiceInput = !lockedEmpty && !remoteCommandBusy,
                         onAttachment = {
                             focusManager.clearFocus(); keyboardController?.hide()
@@ -8122,11 +8208,12 @@ class MainActivity : AdaptiveOrientationActivity() {
                             focusManager.clearFocus(); keyboardController?.hide()
                             sendRemoteCurrentMessage()
                         },
-                        attachmentPreview = if (remoteDetailAttachments.isEmpty()) null else {{
+                        attachmentPreview = if (draftAttachments.isEmpty()) null else {{
                             Row(Modifier.horizontalScroll(rememberScrollState())
-                                .padding(top = 2.dp, start = 8.dp, end = 2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                remoteDetailAttachments.forEach { attachment -> AttachmentPreview(attachment) {
+                                .padding(top = 8.dp, start = 16.dp, end = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                draftAttachments.forEach { attachment -> AttachmentPreview(attachment) {
                                     if (remoteDetailAttachments.remove(attachment)) AppAnalytics.record(RLogAction.FILE, "operation" to "remove", "page" to "conversation", "attachment_count" to 1)
                                     releaseAttachment(attachment)
                                 } }
@@ -8262,6 +8349,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 ),
                                 responseIsActive = allowsLiveActivity && RemoteActivityPresentation.isActive(
                                     listOf(entry.value), session, latestActivityUser, continuation),
+                                streamMarkdown = allowsLiveActivity && RemoteActivityPresentation.shouldStreamReply(entry.value, session),
                                 activityAvailable = allowsLiveActivity,
                                 artifacts = RemoteConversationArtifacts.blocks(listOf(entry.value)),
                             )
@@ -8294,7 +8382,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                                     inProgress && section.key == sections.lastOrNull()?.key, live)
                                             } else if (section.blocks.isEmpty()) {
                                                 section.message?.let { RemoteConversationMessage(it, session.id, showFooter = false,
-                                                    responseIsActive = live, activityAvailable = allowsLiveActivity) }
+                                                    responseIsActive = live, activityAvailable = allowsLiveActivity,
+                                                    streamMarkdown = !folded && RemoteActivityPresentation.shouldStreamReply(it, session)) }
                                             } else {
                                                 val hasImmediateFooter = !folded && showsTrailingFooter && artifacts.isEmpty() && section.key == trailingNonActivityKey
                                                 Column(
@@ -8306,7 +8395,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                                 ) {
                                                     section.blocks.forEach { row ->
                                                         val owner = entry.values.first { it.id == row.messageId }
-                                                        RemoteReplyBlock(owner, row.block, session.id, responseBlocks = responseBlocks)
+                                                        RemoteReplyBlock(owner, row.block, session.id, responseBlocks = responseBlocks,
+                                                            streamMarkdown = live && !folded && RemoteActivityPresentation.shouldStreamReply(owner, session))
                                                     }
                                                 }
                                             }
@@ -8492,7 +8582,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     showRemoteDetailAttachmentMenu = false
                     requestedAlbumDestination = albumDestination
                     try {
-                        photos.launch(PickVisualMediaRequest(if (remoteDetailAttachments.count { it.isImage } >= 10)
+                        photos.launch(PickVisualMediaRequest(if (draftAttachments.count { it.isImage } >= 10)
                             ActivityResultContracts.PickVisualMedia.VideoOnly else ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     } catch (_: Exception) {
                         requestedAlbumDestination = null
@@ -8652,7 +8742,8 @@ class MainActivity : AdaptiveOrientationActivity() {
         responseHasTerminalContent: Boolean = RemoteConversationTimeline.hasTerminalResponseContent(message),
         responseBlocks: List<RemoteResponseBlock> = message.blocks.map { RemoteResponseBlock(message.id, it) },
         suppressedBlocks: Set<RemoteResponseBlock> = emptySet(),
-        responseIsActive: Boolean = message.status == "streaming",
+        responseIsActive: Boolean,
+        streamMarkdown: Boolean = responseIsActive,
         artifacts: List<RemoteContentBlock> = emptyList(),
         activityAvailable: Boolean = true, desktopActions: Boolean = true,
         generatedFiles: (@Composable () -> Unit)? = null,
@@ -8669,7 +8760,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                 .ifBlank { if (attachments.isEmpty()) message.body else "" }.trim()
             ConversationUserBubble(visibleText, message.id, modifier, textBlocks = if (desktopActions) textBlocks else emptyList()) {
                 userAttachments?.invoke()
-                attachments.forEach { attachment -> RemoteUserAttachment(attachment, sessionId, message.id) }
+                UserAttachmentRows(attachments, RemoteContentBlock::canPreviewInputImage) { attachment, inGrid ->
+                    RemoteUserAttachment(attachment, sessionId, message.id, inGrid)
+                }
                 if (activityAvailable && responseIsActive && message.status == "streaming") RemoteGeneratingLabel()
             }
             return
@@ -8707,7 +8800,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 } else null
                                 RemoteReplyBlock(
                                     message, block, sessionId, pairedOutput,
-                                    streamMarkdown = if (desktopActions) message.status == "streaming" else responseIsActive,
+                                    streamMarkdown = responseIsActive && streamMarkdown,
                                     isThinkingActive = activityAvailable && responseIsActive && !responseHasTerminalContent &&
                                         !RemoteConversationTimeline.hasTerminalResponseContent(message),
                                     toolState = block.toolCallId?.let { id -> remoteTools.firstOrNull { it.id == id } },
@@ -8805,8 +8898,9 @@ class MainActivity : AdaptiveOrientationActivity() {
             val client = remoteClient
             val files = RemoteArtifactPolicy.resolveForReply(artifacts, sessionId, remoteArtifacts, messageIds)
             DeliverableRows(files, reply, { it.name.orEmpty() },
-                { session != null && canReadRemoteArtifactBlock(session, it, allowWhileBusy = true) && inlineDeliverable(it.name, it.mimeType, it.sizeBytes?.toLongOrNull()) },
-                { block -> InlineArtifactImage(listOf(user?.userId, sessionId, block), block.name.orEmpty(),
+                { session != null && supportsRemoteArtifact(session, it) && inlineDeliverable(it.name, it.mimeType, it.sizeBytes?.toLongOrNull()) },
+                { block -> InlineArtifactImage(listOf(client, user?.userId, sessionId, remoteReadBaselineGeneration, block), block.name.orEmpty(),
+                    remoteReadable = session != null && canReadRemoteArtifactBlock(session, block, allowWhileBusy = true),
                     load = { withContext(Dispatchers.IO) { downloadConversationBlock(requireNotNull(client), sessionId, block, purpose = ArtifactPurpose.CONTENT).second.file } },
                     open = { session?.let { openRemoteArtifactBlock(it, block) } },
                     share = { session?.let { openRemoteArtifactBlock(it, block, share = true) } }) }) { block ->
@@ -9183,7 +9277,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         isNestedThinking: Boolean = false,
         allowsToolActivity: Boolean = false,
         responseBlocks: List<RemoteResponseBlock> = message.blocks.map { RemoteResponseBlock(message.id, it) },
-        streamMarkdown: Boolean = message.status == "streaming",
+        streamMarkdown: Boolean = false,
     ) {
         val key = "${message.id}:${block.blockId ?: block.type}"
         val contentKey = remoteReplyContentKey(sessionId, block)
@@ -9268,7 +9362,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         if (body.isNotBlank()) {
                             if (isNestedThinking) SelectionContainer {
                                 Text(body, style = LobsterTypography.SecondaryBody, color = processTextColor())
-                            } else RemoteMarkdownText(body, tone = RemoteMarkdownTone.Process, isStreaming = message.status == "streaming")
+                            } else RemoteMarkdownText(body, tone = RemoteMarkdownTone.Process, isStreaming = isThinkingActive)
                         }
                         RemoteReplyContentStatus(contentKey) {
                             contentKey?.let { loadRemoteReplyContent(sessionId, message.id, block, it) }
@@ -9308,6 +9402,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         attachment: RemoteContentBlock,
         sessionId: String,
         messageId: String,
+        inGrid: Boolean = false,
     ) {
         val directoryAttachment = isDirectoryAttachmentMimeType(attachment.mimeType)
         val imageAttachment = !directoryAttachment && attachment.mimeType?.startsWith("image/") == true
@@ -9320,16 +9415,18 @@ class MainActivity : AdaptiveOrientationActivity() {
         val fileKey = listOf(sessionId, messageId, attachment.assetId, attachment.version).joinToString(":")
         val bitmap = key?.let(remoteAttachmentImages::get)
         LaunchedEffect(key, attachment.availability) {
-            if (imageAttachment && attachment.type == "attachment" &&
-                attachment.availability == "ready" && key != null && bitmap == null) {
+            if (attachment.canPreviewInputImage() && key != null && bitmap == null) {
                 loadRemoteAttachmentImage(attachment, sessionId, messageId, key)
             }
         }
         if (bitmap != null) {
+            val frame = if (inGrid) {
+                Modifier.heightIn(max = 260.dp).aspectRatio(bitmap.width.toFloat() / bitmap.height)
+            } else Modifier.size(width = 220.dp, height = 180.dp)
             Image(
                 bitmap = bitmap.asImageBitmap(),
                 contentDescription = attachment.name ?: "图片",
-                modifier = Modifier.size(width = 220.dp, height = 180.dp)
+                modifier = frame
                     .clip(RoundedCornerShape(10.dp)).clickable { AppAnalytics.record(RLogAction.FILE, "operation" to "preview", "page" to "conversation", "resource_source" to "input_attachment"); previewRemoteAttachment = bitmap },
                 contentScale = ContentScale.Fit,
             )
@@ -9751,10 +9848,13 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
+    private fun questionControlReady(session: RemoteSessionSummary): Boolean =
+        decisionReadySessionId == session.id && hasCurrentRemoteReadBaseline() && !remoteControlStateStale
+
     private fun canRespondToQuestion(session: RemoteSessionSummary, question: RemoteQuestion, now: java.time.Instant): Boolean {
         val desktop = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId }
         val capabilities = remoteClient?.controlCapabilities
-        return networkAvailable && decisionReadySessionId == session.id && hasCurrentRemoteReadBaseline() && !remoteControlStateStale &&
+        return networkAvailable && questionControlReady(session) &&
             desktop != null && capabilities?.sessionControl == true && RemoteQuestionPolicy.canRespond(question, capabilities.capabilities,
                 capabilities.projectionVersion, desktop, session.runId, session.runStatus, remoteQuestionBusyId != null, now)
     }
@@ -9762,15 +9862,21 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun RemoteQuestionCard(session: RemoteSessionSummary, question: RemoteQuestion,
         selected: MutableMap<String, Set<String>>, other: MutableMap<String, String>, now: java.time.Instant,
-        page: Int, stepTo: (Int) -> Unit, onReplyFocus: (Boolean) -> Unit, later: () -> Unit) {
-        val canRespond = canRespondToQuestion(session, question, now)
-        val status = if (canRespond) null else RemoteQuestionPolicy.statusLabel(
+        page: Int, stepTo: (Int) -> Unit, onReplyFocus: (Boolean) -> Unit,
+        stopReady: Boolean, stopping: Boolean, later: () -> Unit) {
+        val canRespond = !stopping && canRespondToQuestion(session, question, now)
+        val stop: (() -> Unit)? = if (stopReady && !stopping && remoteQuestionBusyId == null &&
+            questionControlReady(session) && RemoteQuestionPolicy.expiredForStop(question, session.runId, now)) {
+            { cancelRemoteCurrentRun(question) }
+        } else null
+        val status = if (stopping) "正在停止，草稿会保留" else if (canRespond) null else RemoteQuestionPolicy.statusLabel(
             question, remoteQuestionBusyId == question.id, now, remoteClient?.controlCapabilities,
-            remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId }, decisionReadySessionId == session.id,
+            remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId },
+            questionControlReady(session) && remoteQuestionBusyId == null && session.runId == question.runId, networkAvailable, canStop = stop != null,
         )
         val media = remember(question) { MediaConfirmation.from(question.items) }
         if (media != null) {
-            MediaConfirmationCard(media, question, status?.let(::t), later,
+            MediaConfirmationCard(media, question, status?.let(::t), later, stop,
                 answer = { label -> submitRemoteQuestion(session, question, "answer", mapOf(question.items.single().id to listOf(label))) },
                 cancel = { submitRemoteQuestion(session, question, "cancel", emptyMap()) })
             return
@@ -9788,11 +9894,12 @@ class MainActivity : AdaptiveOrientationActivity() {
         val missing = question.items.indexOfFirst { !it.accepts(answers.getValue(it.id)) }
         val currentValid = item != null && item.accepts(answers.getValue(item.id))
         val jump = next == null && currentValid && missing >= 0
-        DisposableEffect(question.id, item?.id) { onDispose { onReplyFocus(false) } }
+        DisposableEffect(question.id, item?.id, canRespond) { onDispose { onReplyFocus(false) } }
         val header = item?.header.orEmpty().trim()
         val showMetadata = item != null && (question.items.size > 1 || item.multiSelect ||
             header.isNotEmpty() && header != question.title && header != item.question)
         ConversationPrompt(questionTitle(question), LobsterIconName.QuestionBubble, later = later, collapseLabel = t("收起问题"), stacked = next != null,
+            notice = status?.let(::t),
             stepper = if (showMetadata && item != null) ({
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     if (question.items.size > 1) DecisionStepper(index, question.items.size, t("上一题"), t("下一题"), ::step)
@@ -9802,7 +9909,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     if (item.multiSelect) Text(t("可多选"), style = LobsterTypography.Badge, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }) else null,
-            reply = if (item?.isOther == true) ({
+            reply = if (canRespond && item?.isOther == true) ({
                 BasicTextField(value = other[item.id].orEmpty(), onValueChange = { value ->
                     other[item.id] = value
                     if (!item.multiSelect && value.isNotBlank()) selected.remove(item.id)
@@ -9821,6 +9928,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                     })
             }) else null, actions = {
+            if (stop != null) PromptAction(t("停止本轮"), false, onClick = stop)
             if (canRespond && item != null) {
                 if (item.allowSkip) PromptAction(t("跳过"), false) {
                     selected.remove(item.id)
@@ -9853,12 +9961,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                     }
                 }
             }
-            if (status != null) {
-                Text(t(status), style = LobsterTypography.Caption, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
         }) {
             if (item != null) {
-                Text(item.question, style = LobsterTypography.NavigationTitle)
+                RemoteMarkdownNativeLeaf(item.question, tone = RemoteMarkdownTone.Primary)
                 Column {
                     item.options.forEachIndexed { index, option ->
                         if (index > 0) HorizontalDivider(thickness = .5.dp, color = modalBorderColor())
@@ -10331,7 +10436,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "present_share_sheet", "resource_source" to "download")
-        runCatching { startActivity(Intent.createChooser(send, t("分享文件"))) }
+        runCatching { startActivity(fileShareChooser(this, send, t("分享文件"), downloaded.exportName)) }
             .onSuccess { analytics.record("end", "presented") }.onFailure(analytics::failure)
             .onFailure { toast(t("无法分享此文件")) }
     }
@@ -10340,11 +10445,15 @@ class MainActivity : AdaptiveOrientationActivity() {
         session: RemoteSessionSummary,
         block: RemoteContentBlock,
         allowWhileBusy: Boolean = false,
-    ): Boolean {
+    ): Boolean = supportsRemoteArtifact(session, block) && !remoteControlStateStale &&
+        (allowWhileBusy || remoteArtifactBusyId == null)
+
+    // A foreground refresh temporarily suspends actions, but can keep the verified grid mounted.
+    private fun supportsRemoteArtifact(session: RemoteSessionSummary, block: RemoteContentBlock): Boolean {
         val capabilities = remoteClient?.controlCapabilities ?: return false
         val desktop = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId } ?: return false
-        return (allowWhileBusy || remoteArtifactBusyId == null) && remoteDetailStaleSessionId != session.id && hasCurrentRemoteReadBaseline() &&
-            !remoteControlStateStale && block.type == "artifact" && block.availability == "ready" &&
+        return remoteDetailStaleSessionId != session.id && hasCurrentRemoteReadBaseline() &&
+            block.type == "artifact" && block.availability == "ready" &&
             RemoteArtifactPresentation.metadataReadable(
                 block.artifactId, block.artifactVersion, block.referenceMode,
             ) && RemoteArtifactPolicy.enabled(capabilities, desktop)
@@ -10365,14 +10474,18 @@ class MainActivity : AdaptiveOrientationActivity() {
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Composable
     internal fun InlineArtifactImage(identity: Any, name: String, load: suspend () -> File, open: () -> Unit,
-        share: (() -> Unit)? = null) {
+        share: (() -> Unit)? = null, fallback: (@Composable () -> Unit)? = null, remoteReadable: Boolean? = null) {
         val grid = LocalImageGridTile.current
         val shape = RoundedCornerShape(if (grid) 12.dp else 16.dp)
         var failed by remember(identity) { mutableStateOf(false) }
         var thumbnail by remember(identity) { mutableStateOf<Bitmap?>(null) }
-        LaunchedEffect(identity) {
+        var unavailable by remember(identity) { mutableStateOf(false) }
+        var retry by remember(identity) { mutableStateOf(0) }
+        LaunchedEffect(identity, remoteReadable, retry) {
+            if (remoteReadable == false || thumbnail != null || unavailable) return@LaunchedEffect
+            failed = false
             try {
-                val file = load()
+                val file = if (remoteReadable == true) loadRemoteThumbnail(load) else load()
                 thumbnail = withContext(Dispatchers.IO) {
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeFile(file.path, bounds)
@@ -10382,27 +10495,47 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
                 failed = thumbnail == null
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { failed = true }
+            catch (error: Exception) {
+                failed = true
+                unavailable = error is RemoteApiException && error.httpStatus in listOf(403, 404, 410)
+            }
         }
         val image = thumbnail
+        var menu by remember(identity) { mutableStateOf(false) }
+        val showMenu: (() -> Unit)? = if (share == null) null else ({ menu = true })
         if (image != null) {
             val ratio = image.width.toFloat() / image.height
             val frame = if (grid) Modifier.fillMaxSize() else Modifier.widthIn(max = 280.dp * ratio).aspectRatio(ratio)
-            var menu by remember(identity) { mutableStateOf(false) }
             Box {
                 Image(image.asImageBitmap(), name, frame.clip(shape)
                     .border(.5.dp, drawerPalette().separator, shape)
-                    .combinedClickable(onClick = open, onLongClick = if (share == null) null else ({ menu = true })),
+                    .combinedClickable(enabled = remoteReadable != false, onClick = open, onLongClick = showMenu),
                     contentScale = if (grid) ContentScale.Crop else ContentScale.Fit)
-                if (share != null) LobsterActionMenu(menu, { menu = false }) {
-                    LobsterActionMenuItem(t("预览文件"), LobsterIconName.DocumentText) { menu = false; open() }
-                    LobsterActionMenuItem(t("分享文件"), LobsterIconName.Share) { menu = false; share() }
-                }
+                if (share != null) ThumbnailMenu(menu, { menu = false }, open, share)
             }
-        } else if (failed) ConversationFileCard(name, null, onShare = share, onOpen = open)
-        else Box((if (grid) Modifier.fillMaxSize() else Modifier.widthIn(max = 260.dp).fillMaxWidth().height(176.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant, shape).clip(shape).clickable(onClick = open),
-            contentAlignment = Alignment.Center) { LobsterActivityIndicator(Modifier.size(18.dp)) }
+        } else if (failed && fallback != null) fallback()
+        else if (failed && remoteReadable == null) ConversationFileCard(name, null, onShare = share, onOpen = open)
+        else Box((if (grid) Modifier.fillMaxSize() else Modifier.width(260.dp).aspectRatio(260f / 176f))
+            .background(MaterialTheme.colorScheme.surfaceVariant, shape).clip(shape)
+            .combinedClickable(enabled = remoteReadable != false && !unavailable,
+                onClick = { if (failed) retry++ else open() }, onLongClick = showMenu),
+            contentAlignment = Alignment.Center) {
+            if (failed) Column(Modifier.padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!unavailable) LobsterIcon(LobsterIconName.Refresh, 18.dp)
+                Text(if (unavailable) t("文件已不可用") else t("加载失败，点击重试"),
+                    style = LobsterTypography.Caption, textAlign = TextAlign.Center)
+            } else LobsterActivityIndicator(Modifier.size(18.dp))
+            if (share != null && !unavailable) ThumbnailMenu(menu, { menu = false }, open, share)
+        }
+    }
+
+    @Composable
+    private fun ThumbnailMenu(visible: Boolean, dismiss: () -> Unit, open: () -> Unit, share: () -> Unit) {
+        LobsterActionMenu(visible, dismiss) {
+            LobsterActionMenuItem(t("预览文件"), LobsterIconName.DocumentText) { dismiss(); open() }
+            LobsterActionMenuItem(t("分享文件"), LobsterIconName.Share) { dismiss(); share() }
+        }
     }
 
     private fun openRemoteArtifactBlock(session: RemoteSessionSummary, block: RemoteContentBlock, share: Boolean = false, entry: String = "message") {
@@ -11216,6 +11349,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     private fun updateRemoteDetailDraft(value: String) {
+        if (remoteDetailDraft != value) cancelResend()
         remoteDetailDraft = value
         val ownerId = user?.userId ?: return
         val sessionId = selectedSession?.id ?: return
@@ -11230,7 +11364,87 @@ class MainActivity : AdaptiveOrientationActivity() {
             L10n.source(title, languageStore.language), L10n.source(message, languageStore.language))
     }
 
+    @Composable
+    private fun InputSyncNotice() {
+        val color = MaterialTheme.colorScheme.onSurfaceVariant
+        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (inputSyncPaused) {
+                Text(t("会话暂未同步，可尝试发送"), Modifier.weight(1f), color = color, style = LobsterTypography.Caption)
+                Text(t("重新同步"), Modifier.clickable { inputConflict?.let(::syncRejectedInput) },
+                    color = color, style = LobsterTypography.Caption)
+            } else {
+                LobsterActivityIndicator()
+                Text(t(if (resendJob == null) "会话正在同步，可继续发送" else "正在同步，完成后发送…"),
+                    color = color, style = LobsterTypography.Caption)
+            }
+        }
+    }
+
+    private fun cancelResend() {
+        resendJob?.cancel()
+        resendJob = null
+    }
+
+    private fun pauseInputSync() {
+        cancelResend()
+        inputSyncJob?.cancel()
+        inputSyncJob = null
+        inputSyncPaused = inputConflict != null
+    }
+
+    private fun syncRejectedInput(conflict: RemoteInputConflict) {
+        if (!conflict.matches(selectedSession)) return
+        pauseInputSync()
+        if (conflict.resolvedBy(selectedSession)) {
+            inputConflict = null
+            return
+        }
+        inputConflict = conflict
+        inputSyncPaused = true
+        if (screen != Screen.SESSION_DETAIL || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        inputSyncPaused = false
+        inputSyncJob = lifecycleScope.launch {
+            fetchRemoteMessages(silent = true)
+            for (wait in RemoteInputConflict.retryDelays) {
+                delay(wait)
+                if (inputConflict != conflict || !conflict.matches(selectedSession)) return@launch
+                if (networkAvailable) fetchRemoteMessages(silent = true)
+            }
+            inputSyncPaused = true
+        }
+    }
+
+    private fun refreshBeforeResend(conflict: RemoteInputConflict) {
+        val client = remoteClient ?: return
+        val connection = client.connectionEpoch
+        val draft = remoteDetailDraft
+        val files = remoteDetailAttachments.map { it.id }
+        val epoch = remoteDetailEpoch
+        val owner = user?.userId
+        syncRejectedInput(conflict)
+        val job = lifecycleScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            val ready = kotlinx.coroutines.withTimeoutOrNull(RemoteInputConflict.SEND_TIMEOUT_MS) {
+                snapshotFlow { inputConflict == null || remoteDetailAttachments.map { it.id } != files }.first { it }
+            }
+            resendJob = null
+            if (client !== remoteClient || client.connectionEpoch != connection ||
+                epoch != remoteDetailEpoch || owner != user?.userId || screen != Screen.SESSION_DETAIL ||
+                !conflict.matches(selectedSession) || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) ||
+                draft != remoteDetailDraft || files != remoteDetailAttachments.map { it.id }) return@launch
+            if (ready == null) toast(t("消息未发送，草稿已保留，请稍后重试。"))
+            else if (inputConflict == null && conflict.resolvedBy(selectedSession)) sendRemoteCurrentMessage()
+        }
+        resendJob = job
+        job.start()
+    }
+
     private fun sendRemoteCurrentMessage() {
+        if (resendJob != null) return
+        inputConflict?.takeIf { it.matches(selectedSession) }?.let {
+            refreshBeforeResend(it)
+            return
+        }
         val analytics = beginSubmit("conversation", "continue", remoteDetailDraft, remoteDetailAttachments.size)
         val commandStore = remoteCommandStore
         val session = selectedSession ?: return analytics.blocked("target_changed")
@@ -11328,7 +11542,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         remoteOptimisticContinuation = RemoteOptimisticContinuation(
             sessionId = session.id,
             text = text,
-            attachmentCount = submittedAttachments.size,
+            attachmentIds = submittedAttachmentIds,
             baselineUserMessageIds = remoteMessages.filter { !it.isReference && it.role == "user" }.mapTo(mutableSetOf()) { it.id },
             baselineResponseMessageIds = remoteMessages.filter { !it.isReference && it.role != "user" }.mapTo(mutableSetOf()) { it.id },
             baselineRunId = session.runId,
@@ -11366,6 +11580,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         } else null
         lifecycleScope.launch {
             var pending: RemotePendingSend? = null
+            var rejectedVersion = false
             val result = runCatching { withContext(Dispatchers.IO) {
                 val body = if (usesV2) {
                     val draftId = UUID.randomUUID().toString().lowercase()
@@ -11415,6 +11630,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         }
                     }
                     check(preparationFinished.compareAndSet(false, true)) { preparationTimeoutMessage }
+                    rejectedVersion = receipt.status != "ready" && receipt.reason == RemoteInputConflict.REASON
                     check(receipt.status == "ready" && !receipt.inputDigest.isNullOrBlank()) {
                         RemoteInputPreparationFailure.message(receipt.reason)
                     }
@@ -11465,11 +11681,15 @@ class MainActivity : AdaptiveOrientationActivity() {
                     remoteOptimisticContinuation = null
                     if (remoteDetailDraft.isEmpty()) updateRemoteDetailDraft(submittedDraft)
                     val savedPending = pending
-                    if (savedPending == null) {
+                    val conflict = rejectedVersion || failure is RemoteApiException &&
+                        (failure.code == RemoteInputConflict.CODE || failure.reason == RemoteInputConflict.REASON)
+                    if (savedPending == null && conflict) {
+                        syncRejectedInput(RemoteInputConflict.from(session))
+                    } else if (savedPending == null) {
                         showRemoteConversationAlert("消息未发送", failure.message ?: "消息未发送，请检查附件和输入设置后重试。")
                     } else if (failure is RemoteApiException && failure.httpStatus in 400..499 &&
                         failure.code != 47011) {
-                        rejectRemotePending(ownerId, savedPending, RemoteCommandMessages.forError(failure))
+                        rejectRemotePending(ownerId, savedPending, RemoteCommandMessages.forError(failure), conflict)
                         if (epoch == remoteDetailEpoch && selectedSession?.id == session.id &&
                             failure.code in setOf(47004, 47005, 47007, 47014)) refreshRemoteMessages()
                     } else {
@@ -11484,15 +11704,19 @@ class MainActivity : AdaptiveOrientationActivity() {
         RemoteRunControlResolver.currentRun(session, remotePendingSend,
             remoteOptimisticCreate?.takeIf { it.sessionId == session.id }?.runId)
 
-    private fun cancelRemoteCurrentRun() {
+    private fun cancelRemoteCurrentRun() = cancelRemoteCurrentRun(null)
+
+    private fun cancelRemoteCurrentRun(question: RemoteQuestion?) {
         val session = selectedSession ?: return
         if ((remoteDetailStaleSessionId == session.id || !hasCurrentRemoteReadBaseline()) || remoteControlStateStale) return
         val client = remoteClient ?: return
         val ownerId = user?.userId ?: return
         val device = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId } ?: return
         val run = currentRemoteRun(session) ?: return
+        if (question != null && (question !in remoteQuestions || remoteQuestionBusyId != null ||
+            !questionControlReady(session) || !RemoteQuestionPolicy.expiredForStop(question, run.id, decisionNow()))) return
         if (remoteStopRequests[session.id to run.id]?.blocksRetry(run.status) == true ||
-            !networkAvailable || remoteCommandBusy || !RemoteCancellationPolicy.canRequestStop(run.status) ||
+            !networkAvailable || remoteCommandBusy || !RemoteCancellationPolicy.canRequestStop(run.status, question != null) ||
             !device.hasControlAccess || "run.cancel" !in device.capabilities) return
         val commandId = UUID.randomUUID().toString().lowercase()
         val request = runCatching { JSONObject().apply {
@@ -11624,7 +11848,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 .onFailure { error ->
                                     if (error is RemoteApiException && error.httpStatus in 400..499 &&
                                         error.code != 47011) rejectRemotePending(ownerId, retried,
-                                        RemoteCommandMessages.forError(error))
+                                        RemoteCommandMessages.forError(error),
+                                        error.code == RemoteInputConflict.CODE || error.reason == RemoteInputConflict.REASON)
                                     else remoteCommandError = "重试结果尚未确认，继续核对原命令"
                                 }
                         } else if (request == null || !client.canRetrySend(request)) {
@@ -11637,7 +11862,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
-    private fun rejectRemotePending(ownerId: String, pending: RemotePendingSend, reason: String) {
+    private fun rejectRemotePending(ownerId: String, pending: RemotePendingSend, reason: String, versionConflict: Boolean = false) {
         if (remoteCommandStore.loadPending(ownerId, pending.sessionId)?.id != pending.id) return
         if (runCatching { remoteCommandStore.removePending(ownerId, pending.sessionId) }.isFailure) {
             remoteCommandStoreBlocked = true
@@ -11647,10 +11872,13 @@ class MainActivity : AdaptiveOrientationActivity() {
         if (user?.userId == ownerId && selectedSession?.id == pending.sessionId &&
             remotePendingSend?.id == pending.id) {
             detailDraftSubmission.clear()
+            if (remoteOptimisticContinuation?.commandId == pending.id) remoteOptimisticContinuation = null
             detailModelDraftSubmission.observe(pending.id, "rejected")
             remotePendingSend = null
             if (remoteDetailDraft.isBlank()) updateRemoteDetailDraft(pending.text)
-            showRemoteConversationAlert("消息未发送", reason)
+            val conflict = if (versionConflict) RemoteInputConflict.from(pending) else null
+            if (conflict != null) syncRejectedInput(conflict)
+            else showRemoteConversationAlert("消息未发送", reason)
         }
     }
 
@@ -11706,7 +11934,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                 if (remoteDetailDraft.isBlank()) updateRemoteDetailDraft(updated.text)
                 remoteCommandError = null
                 if (RemoteConversationNoticePolicy.isNewFailure(latest, updated)) {
-                    showRemoteConversationAlert("消息未发送", remotePendingLabel(updated))
+                    val conflict = if (result.inputVersionConflict) RemoteInputConflict.from(pending) else null
+                    if (conflict != null) syncRejectedInput(conflict)
+                    else showRemoteConversationAlert("消息未发送", remotePendingLabel(updated))
                 }
             }
             updated.status in setOf("accepted", "received", "applied") -> {
@@ -11927,6 +12157,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                         agentIcon = if (it.agentId != null) it.agentIcon else session.agentIcon,
                         agentVersion = if (it.agentId != null) it.agentVersion else session.agentVersion,
                     )
+                }
+                if (inputConflict?.resolvedBy(selectedSession) == true) {
+                    inputSyncJob?.cancel()
+                    inputConflict = null
                 }
                 reconcileDetailModelDraft()
                 selectedSession?.let(::reconcileRemoteContinuation)
@@ -12321,6 +12555,13 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
     }
 
+    private fun refreshIfInputAhead(rows: List<RemoteSessionSummary>) {
+        val current = selectedSession ?: return
+        if (screen != Screen.SESSION_DETAIL || !hasCurrentRemoteReadBaseline()) return
+        val baseline = RemoteInputConflict.from(current)
+        if (rows.any { baseline.resolvedBy(it) }) fetchRemoteMessages(silent = true)
+    }
+
     private fun refreshRemoteRecentSessions(refreshAgentGroups: Boolean = true) {
         if (refreshAgentGroups) remoteDrawerFullRevision++
         val owner = user ?: return
@@ -12379,6 +12620,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     }
                 }
                 remoteRecentSessions = RemoteRecentSessionPolicy.visibleSessions(page.items, deviceId, readable)
+                refreshIfInputAhead(page.items)
                 remoteRecentHasMore = RemoteRecentSessionPolicy.hasMore(page.items, deviceId, page.nextCursor, readable)
                 Log.i("LobsterRenderer", "Recent sessions published generation=$generation count=${remoteRecentSessions.size}")
             }.onFailure { error ->
@@ -12492,6 +12734,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                 remoteSessionAgentCatalog = catalog
                 // Empty results are loaded too; background refreshes keep the empty state visible.
                 remoteSessionsLoaded = true
+                if (onlyCatalog) refreshIfInputAhead(page.items)
                 val previousSessions = remoteSessions
                 remoteHistoryAgentFilters = remoteHistoryAgentFilters.observe(page.items).retainDevices(
                     devices.items.filter { it.hasReadAccess }.map { it.id }.toSet(),

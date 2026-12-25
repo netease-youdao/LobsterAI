@@ -60,7 +60,7 @@ function benefits(tier:string,en:boolean):PlanBenefit[] {
   }
   return items;
 }
-export function purchasePlans(raw:string,lang:string,campaign?:PlanCampaign,discount?:PlanDiscount):PlanCard[] {
+export function purchasePlans(raw:string,lang:string,campaign?:PlanCampaign,discount?:PlanDiscount,keepLegacy:boolean = false):PlanCard[] {
   const rows = JSON.parse(raw) as CatalogItem[];
   if (!Array.isArray(rows)) throw new Error('套餐目录不可用');
   const en = lang === 'en', locale = en ? 'en' : 'zh-CN';
@@ -120,8 +120,30 @@ export function purchasePlans(raw:string,lang:string,campaign?:PlanCampaign,disc
       nextChange:presentation?.nextChangeAtEpochMs || 0,serverDriven:supplied});
   }
   const replacement = plans.some(plan => plan.code === 'standard_v2');
-  return plans.filter(plan => !replacement || plan.code !== 'standard').sort((a,b) => a.order-b.order);
+  return plans.filter(plan => keepLegacy || !replacement || plan.code !== 'standard').sort((a,b) => a.order-b.order);
 }
 
-export interface CheckoutChoice { id:string; notice:string; blocked:boolean }
+export interface CheckoutChoice {
+  canRecheck?:boolean;
+  id:string; notice:string; blocked:boolean; monthlyFen?:number; staffLabel?:string; staffBadge?:string; originalPrice?:string; convertLegacy?:boolean; action?:string
+}
+
+export function checkedAt(english:boolean):string {
+  const now = new Date();
+  const time = [now.getHours(),now.getMinutes(),now.getSeconds()].map(value => String(value).padStart(2,'0')).join(':');
+  return (english ? 'Checked at ' : '核对时间 ')+time;
+}
+
+export function pricedPlans(rows:PlanCard[],choices:CheckoutChoice[]):PlanCard[] {
+  const replacement = rows.some(row => row.code === 'standard_v2');
+  const visible:PlanCard[] = [];
+  for (const row of rows) {
+    const choice = choices.find(item => item.id === row.id);
+    if (replacement && row.code === 'standard' && !choice?.convertLegacy) continue;
+    if (choice?.monthlyFen && choice.monthlyFen !== Math.round(row.amount*100)) {
+      visible.push({...row,displayPrice:'¥'+String(choice.monthlyFen/100)});
+    } else visible.push(row);
+  }
+  return visible;
+}
 export interface CheckoutAvailability { choices:CheckoutChoice[]; pending:boolean; error:string }

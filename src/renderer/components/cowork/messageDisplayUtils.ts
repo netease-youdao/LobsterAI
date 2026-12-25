@@ -11,9 +11,11 @@ import {
   isModelStreamInterruptedError,
   ModelReconnectStatus,
 } from '../../../common/coworkSystemMessages';
+import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import { type CoworkTurnUsage, type CoworkTurnUsageAnchor, CoworkTurnUsageStatus, TurnUsageModelType } from '../../../shared/cowork/llmTurnUsage';
 import { getGatewayErrorCode, getGatewayHttpCode } from '../../../shared/cowork/modelGateway';
 import { isDshSubagentSpawn, SubagentToolName } from '../../../shared/cowork/subagent';
+import { ToolOutcome } from '../../../shared/cowork/toolOutcome';
 import { MediaTaskStatus, TERMINAL_MEDIA_TASK_STATUSES } from '../../../shared/media/constants';
 import { parseModelPresetId, parseModelPresetModelId } from '../../../shared/modelPresets/constants';
 import { hasToolResultMediaAssets, normalizeFilePathForDedup } from '../../services/artifactParser';
@@ -25,6 +27,7 @@ import { formatModelDisplayName } from '../../utils/modelDisplayName';
 import { ActivityStepKind } from './constants';
 import type { MediaPollingGroup } from './MediaPollingIndicator';
 import type { MediaTaskPresentations } from './mediaTaskPresentation';
+import { activityToolOutcome } from './toolOutcome';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -888,10 +891,46 @@ export const getTurnActivityFingerprint = (turn: ConversationTurn): string => {
 
 // ── Build pipeline ───────────────────────────────────────────────────────────
 
+// Older desktop builds saved DSH's model-only replacements without surfaceOp.
+// Match the historical pruner's exact Unicode head/marker/tail even when the
+// original call is on an unloaded page. A pending call can still finish late.
+const legacyPruneMarker = '\n\n[... tool result middle pruned ...]\n\n';
+const legacyHeadChars = 4096;
+const legacyTailChars = 1024;
+
+function hasPrunedLength(text: string, chars: number): boolean {
+  // Only count code points when UTF-16 surrogate pairs can affect the length.
+  if (text.length === chars) return !/[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text);
+  if (text.length < chars || text.length > 2 * chars) return false;
+  let count = 0;
+  for (let i = 0; i < text.length; count++) {
+    i += text.codePointAt(i)! > 0xffff ? 2 : 1;
+  }
+  return count === chars;
+}
+
+function isLegacyPrunedCopy(message: CoworkMessage, group: ToolGroupItem | undefined): boolean {
+  const meta = message.metadata;
+  if (!meta?.toolUseId || !Number.isSafeInteger(meta.seq)) return false;
+  if (meta.isFinal !== true && meta.externalSource !== CoworkSessionSource.DshExternal) return false;
+  if (group && !isToolGroupSettled(group)) return false;
+
+  const text = message.content;
+  if (text.length > 2 * (legacyHeadChars + legacyTailChars) + legacyPruneMarker.length) return false;
+  const marker = text.indexOf(legacyPruneMarker, legacyHeadChars);
+  if (marker < 0) return false;
+  const head = text.slice(0, marker);
+  const tail = text.slice(marker + legacyPruneMarker.length);
+  if (!hasPrunedLength(head, legacyHeadChars) || !hasPrunedLength(tail, legacyTailChars)) return false;
+  const original = group?.toolResult?.content;
+  return original === undefined || (original.startsWith(head) && original.endsWith(tail));
+}
+
 export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
   const items: DisplayItem[] = [];
   const groupsByToolUseId = new Map<string, ToolGroupItem>();
   let pendingAdjacentGroup: ToolGroupItem | null = null;
+  let beforeFirstCall = false;
 
   for (const message of messages) {
     if (isSilentAssistantMessage(message)) {
@@ -901,7 +940,9 @@ export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
       continue;
     }
 
+    if (message.type === 'user') beforeFirstCall = true;
     if (message.type === 'tool_use') {
+      beforeFirstCall = false;
       const group: ToolGroupItem = { type: 'tool_group', toolUse: message };
       items.push(group);
 
@@ -916,12 +957,11 @@ export const buildDisplayItems = (messages: CoworkMessage[]): DisplayItem[] => {
     if (message.type === 'tool_result') {
       let matched = false;
       const toolUseId = message.metadata?.toolUseId;
-      if (typeof toolUseId === 'string' && groupsByToolUseId.has(toolUseId)) {
-        const group = groupsByToolUseId.get(toolUseId);
-        if (group) {
-          group.toolResult = message;
-          matched = true;
-        }
+      const group = typeof toolUseId === 'string' ? groupsByToolUseId.get(toolUseId) : undefined;
+      if (beforeFirstCall && isLegacyPrunedCopy(message, group)) continue;
+      if (group) {
+        group.toolResult = message;
+        matched = true;
       } else if (pendingAdjacentGroup && !pendingAdjacentGroup.toolResult) {
         pendingAdjacentGroup.toolResult = message;
         matched = true;
@@ -1821,7 +1861,16 @@ const getFileBasename = (value: string): string => {
   return lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
 };
 
+const outcomeLabels = {
+  [ToolOutcome.Failed]: ['coworkToolFailed', 'coworkReadImageFailed', 'coworkStepsFailed'],
+  [ToolOutcome.Cancelled]: ['coworkToolStopped', 'coworkReadImageStopped', 'coworkStepsStopped'],
+  [ToolOutcome.Interrupted]: ['coworkToolInterrupted', 'coworkReadImageInterrupted', 'coworkStepsInterrupted'],
+  [ToolOutcome.NotStarted]: ['coworkToolNotStarted', 'coworkReadImageNotStarted', 'coworkStepsNotStarted'],
+  [ToolOutcome.Incomplete]: ['coworkToolIncomplete', 'coworkReadImageIncomplete', 'coworkStepsIncomplete'],
+} as const;
+
 type ActivityCategoryCounts = {
+  otherOutcomes: Map<keyof typeof outcomeLabels, number>;
   commands: number;
   reads: number;
   edits: number;
@@ -1842,11 +1891,20 @@ const isAuxiliaryActivityStep = (item: ConsolidatedItem): boolean => (
 
 const countActivityCategories = (items: ConsolidatedItem[]): ActivityCategoryCounts => {
   const counts: ActivityCategoryCounts = {
+    otherOutcomes: new Map(),
     commands: 0, reads: 0, edits: 0, modifiedFiles: 0, failedEdits: 0, incompleteEdits: 0, tools: 0, thinking: 0,
   };
   const modifiedFiles = new Set<string>();
   for (const item of items) {
     if (isAuxiliaryActivityStep(item)) continue;
+    const outcome = activityToolOutcome(item);
+    if (outcome !== ToolOutcome.Succeeded) {
+      const edit = getActivityStepKind(item) === ActivityStepKind.Edit;
+      if (edit && outcome === ToolOutcome.Failed) counts.failedEdits++;
+      else if (edit && outcome === ToolOutcome.Incomplete) counts.incompleteEdits++;
+      else counts.otherOutcomes.set(outcome, (counts.otherOutcomes.get(outcome) ?? 0) + 1);
+      continue;
+    }
     if (item.type === 'tool_group') {
       const rawName = item.group.toolUse.metadata?.toolName;
       const normalized = typeof rawName === 'string' ? normalizeToolName(rawName) : '';
@@ -1855,16 +1913,9 @@ const countActivityCategories = (items: ConsolidatedItem[]): ActivityCategoryCou
       } else if (READ_TOOL_NAMES.has(normalized)) {
         counts.reads += 1;
       } else if (EDIT_TOOL_NAMES.has(normalized)) {
-        if (item.group.toolResult?.metadata?.isError || item.group.toolResult?.metadata?.error) {
-          counts.failedEdits += 1;
-        } else if (!isToolGroupSettled(item.group)) {
-          counts.incompleteEdits += 1;
-        } else {
-          const path = getToolInputString(item.group.toolUse.metadata?.toolInput ?? {}, FILE_PATH_INPUT_KEYS);
-          if (path) modifiedFiles.add(normalizeFilePathForDedup(path));
-          // Without a path, report an operation rather than guessing a file count.
-          else counts.edits += 1;
-        }
+        const path = getToolInputString(item.group.toolUse.metadata?.toolInput ?? {}, FILE_PATH_INPUT_KEYS);
+        if (path) modifiedFiles.add(normalizeFilePathForDedup(path));
+        else counts.edits += 1;
       } else {
         counts.tools += 1;
       }
@@ -1924,6 +1975,9 @@ export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string =
   }
   if (counts.tools > 0) {
     segments.push(segment(counts.tools, 'coworkActivitySegmentTool', 'coworkActivitySegmentTools'));
+  }
+  for (const [outcome, count] of counts.otherOutcomes) {
+    segments.push(i18nService.t(outcomeLabels[outcome][2]).replace('{count}', String(count)));
   }
   if (segments.length === 0) {
     return i18nService.t('coworkActivityThoughtProcess');
@@ -2151,7 +2205,7 @@ const MEMORY_TOOL_NAMES = new Set(['memorysearch', 'memoryget']);
 const ASK_USER_TOOL_NAMES = new Set(['askuser', 'askuserquestion', 'btw']);
 const SUBAGENT_IO_TOOL_NAMES = new Set(['sessionssend', 'sessionsread', 'sessionshistory', 'sessionslist', 'sessionsresume']);
 const MESSAGE_TOOL_NAMES = new Set(['message', 'sendmessage']);
-const IMAGE_VIEW_TOOL_NAMES = new Set(['image', 'viewimage']);
+const IMAGE_VIEW_TOOL_NAMES = new Set(['image', 'viewimage', 'readimage']);
 const FILE_PATH_INPUT_KEYS = ['file_path', 'path', 'filePath', 'target_file', 'targetFile'];
 
 /** Reads under a skills directory are the agent studying its instructions, not the user's files. */
@@ -2319,7 +2373,7 @@ export const getActivityLiveStatusText = (item: ConsolidatedItem): string => {
   if (SUBAGENT_IO_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusSubagentIo');
   if (MESSAGE_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusMessaging');
   if (IMAGE_VIEW_TOOL_NAMES.has(normalized)) return i18nService.t('coworkActivityStatusViewingImage');
-  return i18nService.t('coworkActivityStatusTool');
+  return i18nService.t('coworkProcessing');
 };
 
 const MEDIA_GENERATE_TOOL_NAMES = new Set(['lobsteraivideogenerate', 'lobsteraiimagegenerate']);
@@ -2375,6 +2429,23 @@ export const getActivityStepDoneLabel = (item: ConsolidatedItem): string => {
   if (item.type === 'assistant') {
     return i18nService.t('coworkActivityThoughtProcess');
   }
+  const outcome = activityToolOutcome(item);
+  if (outcome !== ToolOutcome.Succeeded) {
+    const raw = item.type === 'tool_group' ? item.group.toolUse.metadata?.toolName
+      : item.type === 'media_polling_group' ? item.group.toolName : item.message.metadata?.toolName;
+    const name = typeof raw === 'string' ? raw : undefined;
+    const normalized = normalizeToolName(name ?? '');
+    if (item.type === 'tool_group' && EDIT_TOOL_NAMES.has(normalized)
+      && (outcome === ToolOutcome.Failed || outcome === ToolOutcome.Incomplete)) {
+      const { summary } = getToolStepDisplay(name, item.group.toolUse.metadata?.toolInput);
+      const failed = outcome === ToolOutcome.Failed;
+      if (!summary) return i18nService.t(failed ? 'coworkActivityFailedEditGeneric' : 'coworkActivityIncompleteEditGeneric');
+      return i18nService.t(failed ? 'coworkActivityFailedEdit' : 'coworkActivityIncompleteEdit').replace('{target}', summary);
+    }
+    const [generic, image] = outcomeLabels[outcome];
+    if (IMAGE_VIEW_TOOL_NAMES.has(normalized)) return i18nService.t(image);
+    return i18nService.t(generic).replace('{target}', name ? getToolDisplayName(name) : i18nService.t('coworkToolStep'));
+  }
   if (item.type === 'media_polling_group') {
     return i18nService.t(
       normalizeToolName(item.group.toolName) === 'lobsteraivideogenerate' ? 'coworkActivityDoneVideo' : 'coworkActivityDoneImage',
@@ -2404,14 +2475,6 @@ export const getActivityStepDoneLabel = (item: ConsolidatedItem): string => {
       : i18nService.t(genericKey)
   );
   if (READ_TOOL_NAMES.has(normalized)) return verb('coworkActivityDoneRead', 'coworkActivityDoneReadGeneric');
-  if (EDIT_TOOL_NAMES.has(normalized)) {
-    if (item.group.toolResult?.metadata?.isError || item.group.toolResult?.metadata?.error) {
-      return verb('coworkActivityFailedEdit', 'coworkActivityFailedEditGeneric');
-    }
-    if (!isToolGroupSettled(item.group)) {
-      return verb('coworkActivityIncompleteEdit', 'coworkActivityIncompleteEditGeneric');
-    }
-  }
   if (WRITE_TOOL_NAMES.has(normalized)) return verb('coworkActivityDoneWrite', 'coworkActivityDoneWriteGeneric');
   if (EDIT_ONLY_TOOL_NAMES.has(normalized)) return verb('coworkActivityDoneEdit', 'coworkActivityDoneEditGeneric');
   return i18nService.t('coworkActivityDoneTool').replace('{target}', getToolDisplayName(toolName));

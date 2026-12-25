@@ -48,7 +48,6 @@ struct InvoiceRequest: Encodable {
 struct InvoiceDraft {
     static let batchLimit = 50
     var enterprise = false
-    var special = false
     var name = ""
     var tax = ""
     var email = ""
@@ -83,7 +82,7 @@ struct InvoiceDraft {
         var errors: [InvoiceField: String] = [:]
         for field in InvoiceField.allCases { errors[field] = validationMessage(for: field) }
         guard errors.isEmpty else { throw InvoiceValidation.fields(errors) }
-        return InvoiceRequest(orderNos: orders.map(\.id), invoiceType: enterprise && special ? "special" : "ordinary",
+        return InvoiceRequest(orderNos: orders.map(\.id), invoiceType: "ordinary",
                               headerType: enterprise ? "enterprise" : "personal",
                               headerName: name.trimmingCharacters(in: .whitespacesAndNewlines),
                               taxNumber: enterprise ? tax.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() : nil,

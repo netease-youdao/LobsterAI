@@ -1,12 +1,15 @@
 package com.youdao.lobsterai
 
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.Alignment
@@ -21,11 +24,72 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 
+internal const val CLOUD_DOWNLOAD_ONLY = "downloadOnly"
+
+internal fun JSONObject.cloudFileName(): String? {
+    val original = field("originalFileName")?.trim()
+    if (!original.isNullOrEmpty() && original !in setOf(".", "..") &&
+        original.none { it == '/' || it == '\\' || it.isISOControl() }) return original
+
+    val name = field("fileName") ?: return null
+    // Older cloud outputs only have a transport name. Never unwrap arbitrary text files.
+    val suffix = ".download.txt"
+    if (field("artifactId") != null && name.endsWith(suffix, ignoreCase = true) &&
+        (field("previewMode") == null || cloudPreviewKind() == CLOUD_DOWNLOAD_ONLY)) {
+        val candidate = name.dropLast(suffix.length)
+        if (deliverableKind(candidate) == "压缩包") return candidate
+    }
+    return name
+}
+
+internal fun JSONObject.cloudLinkNames(): List<String> =
+    listOfNotNull(cloudFileName(), field("fileName")).distinctBy { it.substringAfterLast('/').lowercase() }
+
+internal fun JSONObject.cloudPreviewKind(): String? =
+    CLOUD_DOWNLOAD_ONLY.takeIf { field("previewMode") == it }
+
+internal fun JSONObject.cloudMimeType(name: String): String? = when {
+    name.endsWith(".zip", ignoreCase = true) -> "application/zip"
+    deliverableKind(name) == "压缩包" && field("mimeType")?.startsWith("text/") == true -> "application/octet-stream"
+    else -> field("mimeType")
+}
+
+internal fun JSONObject.isCloudInlineImage(): Boolean {
+    val name = cloudFileName().orEmpty()
+    return cloudPreviewKind() == null && inlineDeliverable(name, cloudMimeType(name), field("sizeBytes")?.toLongOrNull())
+}
+
+internal fun JSONObject.isCloudInputThumbnail(): Boolean {
+    val bytes = field("sizeBytes")?.toLongOrNull() ?: return false
+    return bytes > 0 && isCloudInlineImage()
+}
+
+@Composable
+internal fun CloudInputFileLabel(name: String, mimeType: String?, busy: Boolean, open: () -> Unit) {
+    val shape = RoundedCornerShape(12.dp)
+    Row(
+        modifier = Modifier.clip(shape)
+            .background(if (isLobsterInDarkTheme()) Color(0xFF383C49) else Color.White)
+            .border(.5.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+            .heightIn(min = 44.dp)
+            .clickable(enabled = !busy, onClick = open)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        RemoteUserAttachmentIcon(name, mimeType)
+        Text(name, Modifier.weight(1f, fill = false), maxLines = 2,
+            overflow = TextOverflow.Ellipsis, style = LobsterTypography.SecondaryBody)
+        if (busy) LobsterActivityIndicator()
+    }
+}
+
 internal fun JSONObject.cloudArtifact(task: String): RemoteArtifact {
     val id = getString("artifactId")
-    val name = field("fileName") ?: id
+    val name = cloudFileName() ?: id
     val version = getString("version")
-    val file = RemoteArtifactVersion(version, id, version, name, optString("mimeType"), optString("sizeBytes"), optString("sha256"), optString("createdAt"))
+    val file = RemoteArtifactVersion(version, id, version, name, cloudMimeType(name).orEmpty(),
+        optString("sizeBytes"), optString("sha256"), optString("createdAt"), previewKind = cloudPreviewKind())
     return RemoteArtifact(id, task, name, version, version, "ready", "", null, file, null, null)
 }
 
@@ -65,21 +129,73 @@ internal const val SCHEDULE_CARD_SECTION = "scheduleCard"
 internal data class CloudTimelineRow(val section: String, val key: String, val item: JSONObject, val files: List<JSONObject> = emptyList(),
     val steps: List<CloudTimelineRow> = emptyList(), val folded: List<CloudTimelineRow> = emptyList(),
     val runId: String? = item.field("runId"), val timestamps: List<Long> = emptyList(), val liveActivity: Boolean = false,
-    val scheduleCard: ScheduleCardReference? = null)
+    val scheduleCard: ScheduleCardReference? = null, val isProcessMessage: Boolean = false)
 
 private fun CloudTimelineRow.hasAnswerContent(body: String? = null): Boolean =
     item.optJSONObject("contentRef") != null || (body ?: item.cloudMessage().body).isNotBlank() ||
         files.isNotEmpty() || item.cloudRows("assets").isNotEmpty()
 
+private fun CloudTimelineRow.isAssistantReply(): Boolean =
+    section == "messages" && item.field("role") == "assistant" && item.optJSONObject("contentRef") == null &&
+        item.field("status") != "error" && (files.isNotEmpty() || item.cloudMessage().body.isNotBlank())
+
+private fun List<CloudTimelineRow>.answerStartIndex(): Int {
+    val start = indexOfLast { it.section == "activity" } + 1
+    if (start == 0 || this[start - 1].steps.none { it.section == "tools" }) return start
+    // Progress can follow the last tool. Keep all blocks of the last consecutive reply together.
+    var answer = start
+    for (index in start until size) {
+        if (!this[index].isAssistantReply()) break
+        answer = index
+    }
+    return answer
+}
+
+private fun JSONObject.replacesCloudOutput(current: JSONObject): Boolean {
+    val seq = field("firstSeq")?.toULongOrNull()
+    val priorSeq = current.field("firstSeq")?.toULongOrNull()
+    if (seq != null && priorSeq != null && seq != priorSeq) return seq > priorSeq
+    if (field("artifactId") != null && field("artifactId") == current.field("artifactId")) {
+        val version = field("version")?.toULongOrNull()
+        val priorVersion = current.field("version")?.toULongOrNull()
+        if (version != null && priorVersion != null && version != priorVersion) return version > priorVersion
+    }
+    // Loading older pages can append legacy files without sequence numbers.
+    if (seq != priorSeq) return seq != null
+    fun JSONObject.created() = field("createdAt")?.let { runCatching { Instant.parse(it) }.getOrNull() }
+    return compareValues(created(), current.created()) > 0
+}
+
+// Rewrites can change artifact IDs. Resolve them before assigning files to messages or standalone rows.
+private fun JSONObject.timelineOutputs(assistants: Map<String, JSONObject>): List<JSONObject> {
+    val outputs = mutableListOf<JSONObject>()
+    val positions = mutableMapOf<Pair<String, String>, Int>()
+    for (file in optJSONObject("artifacts")?.cloudRows("items").orEmpty()) {
+        val run = file.field("runId") ?: assistants[file.field("messageId")]?.field("runId")
+        val name = file.cloudFileName()
+        if (run == null || name == null) {
+            outputs.add(file)
+            continue
+        }
+        val index = positions.getOrPut(run to name) { outputs.size }
+        if (index == outputs.size) outputs.add(file)
+        else if (file.replacesCloudOutput(outputs[index])) outputs[index] = file
+    }
+    return outputs
+}
+
 internal fun JSONObject.cloudTimeline(): List<CloudTimelineRow> {
-    val assistantIds = optJSONObject("messages")?.cloudRows("items").orEmpty()
-        .filter { it.field("role") == "assistant" }.mapNotNull { it.field("messageId") }.toSet()
-    val filesByMessage = optJSONObject("artifacts")?.cloudRows("items").orEmpty()
+    val assistants = optJSONObject("messages")?.cloudRows("items").orEmpty()
+        .filter { it.field("role") == "assistant" && it.field("messageId") != null }.associateBy { it.getString("messageId") }
+    val assistantIds = assistants.keys
+    val outputs = timelineOutputs(assistants)
+    val filesByMessage = outputs
         .filter { it.field("messageId") in assistantIds }.groupBy { it.field("messageId") }
     val rows = mutableListOf<CloudTimelineRow>()
     val unassigned = mutableListOf<CloudTimelineRow>()
     for ((section, id) in listOf("messages" to "messageId", "tools" to "toolCallId", "questions" to "questionId", "artifacts" to "artifactId")) {
-        optJSONObject(section)?.cloudRows("items")?.forEach { item ->
+        val items = if (section == "artifacts") outputs else optJSONObject(section)?.cloudRows("items").orEmpty()
+        items.forEach { item ->
             val key = item.field(id) ?: return@forEach
             if (section == "artifacts" && item.field("messageId") in assistantIds) return@forEach
             val files = if (section == "messages") filesByMessage[key].orEmpty() else emptyList()
@@ -93,9 +209,13 @@ internal fun JSONObject.cloudTimeline(): List<CloudTimelineRow> {
 private fun JSONObject.cloudConversationRows(): List<CloudTimelineRow> {
     val rows = cloudTimeline()
     val answers = mutableMapOf<String, String>()
+    val toolRuns = mutableSetOf<String>()
     for (row in rows) {
+        if (row.section == "tools" && row.runId != null) toolRuns.add(row.runId)
+        // A file-only result after a tool must not move back onto folded progress text.
         if (row.section == "messages" && row.runId != null && row.item.field("role") == "assistant" &&
-            (row.item.optJSONObject("contentRef") != null || row.item.cloudMessage().body.isNotEmpty())) {
+            (row.item.optJSONObject("contentRef") != null || row.item.cloudMessage().body.isNotBlank() ||
+                row.files.isNotEmpty() && row.runId in toolRuns)) {
             answers[row.runId] = row.key
         }
     }
@@ -161,7 +281,11 @@ internal fun JSONObject.cloudTimelineEntries(): List<CloudTimelineRow> {
     }
     fun flushTurn() {
         flushSteps()
-        val answerStart = sections.indexOfLast { it.section == "activity" } + 1
+        val answerStart = sections.answerStartIndex()
+        for (index in 0 until answerStart) {
+            val row = sections[index]
+            if (row.section == "messages") sections[index] = row.copy(isProcessMessage = true)
+        }
         val live = run?.cloudActive() == true && (runId == run.field("id") || runId == null && containsLastResponse)
         val tail = sections.lastOrNull()
         if (live && tail?.section == "activity") {
@@ -205,6 +329,11 @@ internal fun JSONObject.cloudTimelineEntries(): List<CloudTimelineRow> {
                     rawThoughts.filterNot { it.field("displayKind") == "activity" }
                 } else rawThoughts
                 thoughts.forEachIndexed { index, block ->
+                    val previous = steps.lastOrNull()
+                    if (block.field("displayKind") == "activity" && previous?.section == "thinking" &&
+                        previous.runId == owner && previous.item.field("displayKind") == "activity" &&
+                        previous.item.field("text")?.trim() == block.field("text")?.trim()
+                    ) return@forEachIndexed
                     val id = block.field("blockId") ?: block.field("id") ?: index.toString()
                     steps += CloudTimelineRow("thinking", row.key + "/thinking/" + id, block, runId = owner)
                 }
@@ -240,7 +369,7 @@ internal fun JSONObject.cloudLastVisibleAssistantKeyByRun(entries: List<CloudTim
     val currentRunId = optJSONObject("run")?.field("id")
     val result = mutableMapOf<String, String>()
     for (entry in entries) {
-        if (entry.section != "messages") continue
+        if (entry.section != "messages" || entry.isProcessMessage) continue
         val item = entry.item
         if (item.field("role") != "assistant" || item.optJSONObject("contentRef") != null) continue
         if (item.cloudMessage().body.isBlank()) continue
@@ -336,8 +465,8 @@ internal fun cloudStatus(status: String?): RemoteSessionStatusPresentation? {
 
 @Composable
 internal fun CloudArtifactButton(item: JSONObject, videoName: String? = null, busy: Boolean = false, percent: Int? = null, onShare: (() -> Unit)? = null, onDownload: () -> Unit) {
-    val name = videoName ?: item.field("fileName") ?: L10n.source("文件")
-    ConversationFileCard(name, item.field("sizeBytes")?.toLongOrNull(), busy = busy, percent = percent, mimeType = videoName?.let(DownloadedVideo::mime) ?: item.field("mimeType"), onShare = onShare, onOpen = onDownload)
+    val name = videoName ?: item.cloudFileName() ?: L10n.source("文件")
+    ConversationFileCard(name, item.field("sizeBytes")?.toLongOrNull(), busy = busy, percent = percent, mimeType = videoName?.let(DownloadedVideo::mime) ?: item.cloudMimeType(name), onShare = onShare, onOpen = onDownload)
 }
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
@@ -485,25 +614,33 @@ internal fun CloudDrawerTasks(
 
 internal val cloudDrawerLoadingStates = setOf("preparing", "queued", "starting", "running", "cancelling", "reconciling", "persisting")
 
-internal fun CloudWorkspace.shareRows(): List<ConversationShareRow> {
-    val snapshot = snapshot ?: return emptyList()
-    return snapshot.cloudConversationRows().filter { it.section == "messages" }.mapNotNull { row ->
+internal fun CloudWorkspace.shareRows(): List<ConversationShareRow> =
+    snapshot?.cloudShareRows(originalFiles, runs).orEmpty()
+
+internal fun JSONObject.cloudShareRows(
+    originalFiles: Map<String, List<JSONObject>>,
+    runs: Map<String, JSONObject>,
+): List<ConversationShareRow> {
+    val run = optJSONObject("run")
+    return cloudTimelineEntries().mapNotNull { row ->
+        if (row.section != "messages" || row.isProcessMessage) return@mapNotNull null
         val item = row.item
         val message = item.cloudMessage()
         val user = message.role == "user"
         if (!user && (message.role != "assistant" || !row.hasAnswerContent(message.body))) return@mapNotNull null
+        val ownerRun = if (message.runId == null || message.runId == run?.field("id")) run else runs[message.runId]
+        if (!user && ownerRun?.cloudActive() == true) return@mapNotNull null
         val refs = item.cloudRows("assets")
         val originals = originalFiles[message.id].orEmpty()
         val inputs = refs.mapNotNull { ref -> originals.firstOrNull { file ->
             listOf("assetId", "version", "sha256").all { file.field(it) == ref.field(it) }
         } }
         fun block(file: JSONObject, input: Boolean) = RemoteContentBlock(
-            if (input) "attachment" else "artifact", null, file.field("fileName"),
+            if (input) "attachment" else "artifact", null, file.cloudFileName(),
             blockId = (file.field("assetId").takeIf { input } ?: file.field("artifactId")) + "/" + file.field("version"),
             artifactId = file.field("artifactId"), assetId = file.field("assetId"), version = file.field("version"),
             mimeType = file.field("mimeType"), sizeBytes = file.field("sizeBytes"))
         val blocks = message.blocks + inputs.map { block(it, true) } + row.files.map { block(it, false) }
-        val ownerRun = if (message.runId == null || message.runId == run?.field("id")) run else runs[message.runId]
         val eligible = blocks.isNotEmpty() && item.optJSONObject("contentRef") == null && inputs.size == refs.size &&
             (user || ownerRun?.field("status") in setOf("failed", "succeeded", "cancelled"))
         ConversationShareRow(message.id, listOf(message.copy(blocks = blocks)), user, eligible)

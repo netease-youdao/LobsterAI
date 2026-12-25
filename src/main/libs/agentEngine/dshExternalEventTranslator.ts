@@ -9,7 +9,8 @@ import * as path from 'path';
 import { AgentId } from '../../../shared/agent/constants';
 import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import type { CoworkMessage } from '../../coworkStore';
-import { record } from '../dsh/dshSubagentHistory';
+import { dshToolResultMetadata } from '../dsh/dshRemoteResultMetadata';
+import { isDshTranscriptAppend, record } from '../dsh/dshSubagentHistory';
 
 export const DshExternalMessagePartKind = {
   User: 'user',
@@ -297,7 +298,7 @@ export function translateDshDurableEvent(
         return { kind: 'ignore', seq };
       }
       // Skip non-append replacement records so compaction/rewrite doesn't duplicate prompts.
-      if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') {
+      if (!isDshTranscriptAppend(event)) {
         return { kind: 'ignore', seq };
       }
       const messageObj = record(data.message);
@@ -375,12 +376,10 @@ export function translateDshDurableEvent(
     }
 
     case DshDurableEventType.ToolResult: {
+      if (!isDshTranscriptAppend(event)) return { kind: 'ignore', seq };
       const messageObj = record(data.message);
       const callId = String(messageObj.callId ?? messageObj.toolCallId ?? data.callId ?? '');
       const text = extractExternalTextFromBlocks(messageObj.content ?? data.content);
-      const resultMeta = record(data.meta);
-      const hostResult = record(resultMeta.lobsterToolResult);
-      const isError = Boolean(hostResult.isError || messageObj.isError || data.isError);
       return {
         kind: 'messages',
         seq,
@@ -393,8 +392,7 @@ export function translateDshDurableEvent(
             dshSeq: seq,
             metadata: {
               toolUseId: callId,
-              isError,
-              ...(hostResult.details ? { toolResultDetails: record(hostResult.details) } : {}),
+              ...dshToolResultMetadata(data),
               seq,
               dshSessionId,
               externalSource: CoworkSessionSource.DshExternal,

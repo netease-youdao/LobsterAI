@@ -4,6 +4,7 @@
  */
 import {
   ApiFormat,
+  buildModelCapabilityOverrides,
   isOpenAIApiModeAvailable,
   type ModelCapabilityOverrides,
   ModelRuntimeProfile,
@@ -146,6 +147,42 @@ export const resolveModelSupportsImageForProvider = (
   model.supportsImage,
   model.capabilityOverrides?.image,
 );
+
+/**
+ * Compute `capabilityOverrides` when saving the Model Editor form without
+ * accidentally locking untouched default `false` toggles over registry defaults.
+ */
+export const resolveModelEditorCapabilityOverrides = (params: {
+  provider: string;
+  modelId: string;
+  selected: { supportsImage: boolean; supportsThinking: boolean };
+  touched: { image: boolean; thinking: boolean };
+  isEditing: boolean;
+  existingOverrides?: ModelCapabilityOverrides;
+  runtimeProfile?: ModelRuntimeProfile;
+}): ModelCapabilityOverrides | undefined => {
+  const computed = buildModelCapabilityOverrides(
+    params.provider,
+    params.modelId,
+    params.selected,
+    params.runtimeProfile,
+  );
+  const image = params.touched.image
+    ? computed?.image
+    : params.isEditing
+      ? params.existingOverrides?.image
+      : (params.selected.supportsImage ? computed?.image : undefined);
+  const thinking = params.touched.thinking
+    ? computed?.thinking
+    : params.isEditing
+      ? params.existingOverrides?.thinking
+      : (params.selected.supportsThinking ? computed?.thinking : undefined);
+
+  const result: ModelCapabilityOverrides = {};
+  if (image !== undefined) result.image = image;
+  if (thinking !== undefined) result.thinking = thinking;
+  return Object.keys(result).length > 0 ? result : undefined;
+};
 
 export const getOpenClawProviderIdForConfig = (
   providerName: string,

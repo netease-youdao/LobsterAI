@@ -5,6 +5,10 @@ import path from 'path';
 import { COMPUTER_USE_MCP_TOOL_CALL_TIMEOUT_MS } from '../../shared/computerUse/constants';
 import { CoworkIpcChannel } from '../../shared/cowork/constants';
 import { ASK_USER_QUESTION_TOOL_NAME, SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../shared/cowork/constants';
+import {
+  DSH_BRIDGE_ASK_USER_PATH,
+  LOBSTER_HOST_IPC_ORIGIN,
+} from '../../shared/dshEngine/hostConstants';
 import { McpAuthMode } from '../../shared/mcp/auth';
 import { McpIpcChannel, McpManagedConnection } from '../../shared/mcp/constants';
 import type { McpToolDiscoveryRequest } from '../../shared/mcp/toolDiscovery';
@@ -29,21 +33,17 @@ import { resolveComputerUseMcpServer } from '../computerUse/computerUseMcpServer
 import { installComputerUseRuntime } from '../computerUse/computerUseRuntime';
 import { t } from '../i18n';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
+import { AskUserBridge } from '../libs/askUserBridge';
 import { ensureElectronNodeShim, getElectronNodeRuntimePath } from '../libs/coworkUtil';
 import {
-  type AgentSettingsToolHandler,
   type AskUserOptions,
   type AskUserRequest,
   type AskUserResponse,
   AskUserResponseReason,
-  type BrowserToolRequest,
-  type BrowserToolResponse,
-  type DecisionToolHandler,
-  type EditorToolHandler,
-  McpBridgeServer,
   type MediaGenerationRequest,
   type MediaGenerationResponse,
-} from '../libs/mcpBridgeServer';
+} from '../libs/hostBridgeTypes';
+import { LobsterHostIpcServer } from '../libs/hostIpcServer';
 import { applyNodeSystemCaDefault } from '../libs/nodeSystemCaEnv';
 import { resolveLocalDesktopCoworkSessionIdByOpenClawSessionKey } from '../libs/openclawLocalSessionResolver';
 import { applyPythonEncodingDefaults } from '../libs/pythonEncodingEnv';
@@ -314,26 +314,20 @@ export interface McpRuntimeDeps {
   onAskUserDismissed?: (requestId: string) => void;
   registerQuestion?: NonNullable<CoworkRuntime['registerQuestion']>;
   settleQuestion?: NonNullable<CoworkRuntime['settleQuestion']>;
-  /** Persisted bridge secret; openclaw.json must stay stable across launches. */
+  /** Shared main-process IPC server (Named Pipe / UDS) hosting `/dsh-bridge/ask-user`. */
+  hostIpcServer?: LobsterHostIpcServer;
+  /** Optional explicit secret (tests only); defaults to the active Host IPC ephemeral secret. */
   bridgeSecret?: string;
-  /** Callback-server port from the previous launch. */
-  getBridgePreferredPort?: () => number | undefined;
-  onBridgePortBound?: (port: number) => void;
 }
 
 export class McpRuntime {
-  private agentSettingsToolHandler: AgentSettingsToolHandler | null = null;
-  setAgentSettingsToolHandler(handler: AgentSettingsToolHandler): void {
-    this.agentSettingsToolHandler = handler;
-    this.bridgeServer?.onAgentSettingsTool(handler);
-  }
-  getAgentSettingsCallbackUrl(): string | null { return this.bridgeServer?.agentSettingsCallbackUrl ?? null; }
-
   private mcpStore: McpStore | null = null;
   private launchResolverManager: McpLaunchResolverManager | null = null;
   private readonly launchConnections = new Map<string, ManagedLaunchConnection>();
-  private bridgeServer: McpBridgeServer | null = null;
-  private readonly bridgeSecret: string;
+  private askUserBridge: AskUserBridge | null = null;
+  private ownedHostIpcServer: LobsterHostIpcServer | null = null;
+  private hostIpcSocketPath: string | null = null;
+  private bridgeSecret: string;
   private readonly remoteQuestions = new Map<string, PendingRemoteQuestion>();
   private readonly localQuestionAccess = new Map<string, {
     sessionId: string;
@@ -344,11 +338,6 @@ export class McpRuntime {
   private mediaGenerationHandler:
     | ((request: MediaGenerationRequest) => Promise<MediaGenerationResponse>)
     | null = null;
-  private browserToolHandler:
-    | ((request: BrowserToolRequest) => Promise<BrowserToolResponse>)
-    | null = null;
-  private decisionToolHandler: DecisionToolHandler | null = null;
-  private readonly editorToolHandlers = new Map<string, { editorName: string; handler: EditorToolHandler }>();
 
   constructor(private readonly deps: McpRuntimeDeps) {
     this.bridgeSecret = deps.bridgeSecret || crypto.randomUUID();
@@ -470,45 +459,12 @@ export class McpRuntime {
     return await this.mediaGenerationHandler(request);
   }
 
-  setBrowserToolHandler(
-    handler: (request: BrowserToolRequest) => Promise<BrowserToolResponse>,
-  ): void {
-    this.browserToolHandler = handler;
-    this.bridgeServer?.onBrowserTool(handler);
-  }
-
-  setDecisionToolHandler(handler: DecisionToolHandler): void {
-    this.decisionToolHandler = handler;
-  }
-
-  /** Serve a document editor's agent tools on the bridge at `/<route>/tool`. */
-  setEditorToolHandler(route: string, editorName: string, handler: EditorToolHandler): void {
-    this.editorToolHandlers.set(route, { editorName, handler });
-    this.bridgeServer?.onEditorTool(route, editorName, handler);
-  }
-
-  getEditorCallbackUrl(route: string): string | null {
-    return this.bridgeServer?.editorCallbackUrl(route) ?? null;
-  }
-
   getAskUserCallbackUrl(): string | null {
-    return this.bridgeServer?.askUserCallbackUrl ?? null;
+    return this.hostIpcSocketPath ? `${LOBSTER_HOST_IPC_ORIGIN}${DSH_BRIDGE_ASK_USER_PATH}` : null;
   }
 
-  getMediaCallbackUrl(): string | null {
-    return this.bridgeServer?.mediaCallbackUrl ?? null;
-  }
-
-  getBrowserCallbackUrl(): string | null {
-    return this.bridgeServer?.browserCallbackUrl ?? null;
-  }
-
-  getDecisionCallbackUrl(): string | null {
-    return this.bridgeServer?.decisionCallbackUrl ?? null;
-  }
-
-  getHostInfoUrl(): string | null {
-    return this.bridgeServer?.hostInfoUrl ?? null;
+  getHostIpcSocketPath(): string | null {
+    return this.hostIpcSocketPath;
   }
 
   getBridgeSecret(): string {
@@ -529,16 +485,19 @@ export class McpRuntime {
   }
 
   async startAskUserServer(): Promise<void> {
-    if (this.bridgeServer?.port) return;
+    if (this.askUserBridge && this.hostIpcSocketPath) return;
 
-    if (!this.bridgeServer) {
-      this.bridgeServer = new McpBridgeServer(this.bridgeSecret);
-    }
-    console.log('[AskUser] starting HTTP callback server...');
-    const port = await this.bridgeServer.start(this.deps.getBridgePreferredPort?.());
-    this.deps.onBridgePortBound?.(port);
+    const bridge = this.askUserBridge ?? new AskUserBridge();
+    this.askUserBridge = bridge;
 
-    this.bridgeServer.onAskUser(request => {
+    const ipcServer = this.deps.hostIpcServer ?? (this.ownedHostIpcServer ??= new LobsterHostIpcServer({ secret: this.bridgeSecret }));
+    ipcServer.registerRoute(DSH_BRIDGE_ASK_USER_PATH, (req, res) => bridge.handleHttpRequest(req, res));
+    const endpoint = await ipcServer.start();
+    this.hostIpcSocketPath = endpoint.socketPath;
+    this.bridgeSecret = endpoint.secret;
+    console.log(`[AskUser] mounted on Host IPC (${DSH_BRIDGE_ASK_USER_PATH})`);
+
+    bridge.onAskUser(request => {
       const sessionId = request.sessionKey
         ? resolveLocalDesktopCoworkSessionIdByOpenClawSessionKey(
             this.deps.getStore().getDatabase(),
@@ -600,7 +559,7 @@ export class McpRuntime {
       });
     });
 
-    this.bridgeServer.onAskUserSettled((requestId, response) => {
+    bridge.onAskUserSettled((requestId, response) => {
       const pending = this.remoteQuestions.get(requestId);
       if (!pending) return;
       pending.terminal = response;
@@ -623,7 +582,7 @@ export class McpRuntime {
       });
     });
 
-    this.bridgeServer.onAskUserDismiss(requestId => {
+    bridge.onAskUserDismiss(requestId => {
       this.localQuestionAccess.delete(requestId);
       this.deps.permissionSessions?.delete(requestId);
       const orphaned = this.remoteQuestions.get(requestId);
@@ -647,26 +606,6 @@ export class McpRuntime {
       });
       this.deps.onAskUserDismissed?.(requestId);
     });
-
-    this.bridgeServer.onMediaGeneration(request => this.executeMediaGeneration(request));
-
-    if (this.agentSettingsToolHandler) this.bridgeServer.onAgentSettingsTool(this.agentSettingsToolHandler);
-    this.bridgeServer.onDecisionTool(async (request, signal) => {
-      if (!this.decisionToolHandler) {
-        return {
-          content: [{ type: 'text', text: 'The decision model service is not ready yet.' }],
-          isError: true,
-        };
-      }
-      return await this.decisionToolHandler(request, signal);
-    });
-
-    if (this.browserToolHandler) {
-      this.bridgeServer.onBrowserTool(this.browserToolHandler);
-    }
-    for (const [route, { editorName, handler }] of this.editorToolHandlers) {
-      this.bridgeServer.onEditorTool(route, editorName, handler);
-    }
   }
 
   /** Only a verified desktop session may publish a legacy or media confirmation form to remote control. */
@@ -855,7 +794,7 @@ export class McpRuntime {
           if (applied) {
             return { kind: 'known_not_applied', status: 'unavailable', reason: 'QUESTION_STALE' };
           }
-          const stillPendingSameRevision = (this.bridgeServer?.getPendingMediaConfirmations() ?? [])
+          const stillPendingSameRevision = (this.askUserBridge?.getPendingMediaConfirmations() ?? [])
             .some(item => item.requestId === request.requestId && item.mediaConfirmation?.revision === revision);
           return stillPendingSameRevision
             ? { kind: 'known_not_applied', reason: 'QUESTION_NOT_DISPATCHED' }
@@ -898,27 +837,41 @@ export class McpRuntime {
     timeoutMs?: number,
     options?: AskUserOptions,
   ): Promise<AskUserResponse | null> {
-    if (!this.bridgeServer) return null;
-    return await this.bridgeServer.askUserInternal(questions, timeoutMs, options);
+    if (!this.askUserBridge) return null;
+    return await this.askUserBridge.askUserInternal(questions, timeoutMs, options);
   }
 
   getPendingMediaConfirmations() {
-    return (this.bridgeServer?.getPendingMediaConfirmations() ?? []).flatMap(request => {
+    return (this.askUserBridge?.getPendingMediaConfirmations() ?? []).flatMap(request => {
       const sessionId = request.sessionKey ? resolveLocalDesktopCoworkSessionIdByOpenClawSessionKey(
         this.deps.getStore().getDatabase(), request.sessionKey,
       ) : null;
-      if (!sessionId) { this.bridgeServer?.resolveAskUser(request.requestId, { behavior: 'deny' }); return []; }
+      if (!sessionId) { this.askUserBridge?.resolveAskUser(request.requestId, { behavior: 'deny' }); return []; }
       return [{ sessionId, requestId: request.requestId, toolName: ASK_USER_QUESTION_TOOL_NAME,
         toolInput: { questions: request.questions, mediaConfirmation: request.mediaConfirmation } }];
     });
   }
 
   actOnMediaConfirmation(command: MediaConfirmationCommand): Promise<boolean> {
-    return this.bridgeServer?.actOnMediaConfirmation(command) ?? Promise.resolve(false);
+    return this.askUserBridge?.actOnMediaConfirmation(command) ?? Promise.resolve(false);
   }
 
   resolveAskUser(requestId: string, response: AskUserResponse): boolean {
-    return this.bridgeServer?.resolveAskUser(requestId, response) ?? false;
+    return this.askUserBridge?.resolveAskUser(requestId, response) ?? false;
+  }
+
+  async stopAskUserServer(): Promise<void> {
+    this.askUserBridge?.dispose();
+    this.askUserBridge = null;
+    this.hostIpcSocketPath = null;
+    if (this.deps.hostIpcServer) {
+      this.deps.hostIpcServer.unregisterRoute(DSH_BRIDGE_ASK_USER_PATH);
+    }
+    if (this.ownedHostIpcServer) {
+      const owned = this.ownedHostIpcServer;
+      this.ownedHostIpcServer = null;
+      await owned.stop();
+    }
   }
 
   broadcastServersChanged(): void {
@@ -1125,7 +1078,8 @@ export class McpRuntime {
       ? resolveComputerUseMcpServer({
         askUserCallbackUrl,
         electronNodePath: electronPath,
-        hostInfoUrl: this.getHostInfoUrl(),
+        hostIpcSocketPath: this.getHostIpcSocketPath(),
+        hostPid: process.pid,
       })
       : null;
     if (computerUseServer) {

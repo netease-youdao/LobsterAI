@@ -57,6 +57,7 @@ import {
   OpenClawEnginePhase,
   OpenClawGatewayRepairErrorCode,
 } from '../../../shared/openclawEngine/constants';
+import { OpenClawRepairStage } from '../../../shared/openclawEngine/repair';
 import { type DecisionModelConfig, DEFAULT_DECISION_MODEL_CONFIG } from '../decisionModelConfig';
 import { type LoopbackBlockCheck, LoopbackSelfTestOutcome } from '../loopbackSelfTest';
 import {
@@ -66,7 +67,7 @@ import {
 } from './dshBootstrap';
 import { createDshDecisionToolProvider } from './dshDecisionTool';
 import { DshHostBootTimeoutError } from './dshHostManager';
-import type { DshTypertClient } from './dshTypertClient';
+import { DshSocketErrorCode, type DshTypertClient } from './dshTypertClient';
 
 const tempDirs: string[] = [];
 const openDbs: Database.Database[] = [];
@@ -154,6 +155,33 @@ test('preserves Cordis severity and the default levels of ordinary host output',
 });
 
 describe('DSH Quick Repair', () => {
+  test('suspending during an engine restart prevents stale tool sync and scheduler startup', async () => {
+    const { bootstrap, db } = createTestBootstrap();
+    const started = deferred();
+    const finish = deferred();
+    vi.spyOn(bootstrap.hostManager, 'restart').mockImplementation(async () => {
+      started.resolve();
+      await finish.promise;
+    });
+    const tools = vi.spyOn(bootstrap['bridgeWiring'], 'syncDynamicHostTools').mockResolvedValue({ ok: true });
+    const scheduler = vi.spyOn(bootstrap.scheduler, 'start').mockImplementation(() => undefined);
+    try {
+      const repair = bootstrap.repair(() => false);
+      await started.promise;
+      await bootstrap.suspend();
+      finish.resolve();
+      expect(await repair).toMatchObject({ success: false });
+      expect(tools).not.toHaveBeenCalled();
+      expect(scheduler).not.toHaveBeenCalled();
+      expect(bootstrap.isBootstrapInProgress()).toBe(false);
+    } finally {
+      finish.resolve();
+      vi.restoreAllMocks();
+      await bootstrap.stop();
+      db.close();
+    }
+  });
+
   test('requires idle confirmation and only reports success once the original profile is usable', async () => {
     const { bootstrap, db } = createTestBootstrap();
     const manager = bootstrap.hostManager;
@@ -196,6 +224,103 @@ describe('DSH Quick Repair', () => {
 });
 
 describe('DshBootstrap startup deduplication and initial config sync gate', () => {
+  test.each([true, false])('drains pending config and shares bounded retries across consecutive resets (recovers=%s)', async recovers => {
+    const { bootstrap, db } = createTestBootstrap();
+    try {
+      const manager = bootstrap.hostManager;
+      const status = { ...manager.getStatus(), phase: DshHostPhase.Ready };
+      const start = vi.spyOn(manager, 'start').mockResolvedValue(undefined);
+      vi.spyOn(manager, 'getStatus').mockReturnValue(status);
+      vi.spyOn(manager, 'isReady').mockReturnValue(true);
+      const health = vi.fn().mockResolvedValue({ ok: true });
+      vi.spyOn(manager, 'getClient').mockReturnValue({ callOps: health } as unknown as DshTypertClient);
+      vi.spyOn(bootstrap['bridgeWiring'], 'syncDynamicHostTools').mockResolvedValue({});
+      const scheduler = vi.spyOn(bootstrap.scheduler, 'start').mockImplementation(() => undefined);
+      const reset = Object.assign(new Error('Connection reset'), { code: DshSocketErrorCode.ConnectionReset });
+      const providers = vi.spyOn(manager, 'syncProviders').mockRejectedValueOnce(reset).mockRejectedValueOnce(reset);
+      if (recovers) providers.mockResolvedValue({});
+      else providers.mockRejectedValue(reset);
+      const skills = deferred<Record<string, unknown>>();
+      vi.spyOn(manager, 'syncSkillsPolicy').mockReturnValueOnce(skills.promise).mockResolvedValue({});
+      vi.spyOn(manager, 'syncMcpServers').mockResolvedValue({});
+      const syncInitialConfig = () => bootstrap.syncAllConfig({
+        providers: {}, skillsPolicy: {}, mcpServers: [],
+      }, { deferExternalSync: true });
+      const attempts = Promise.all([bootstrap.start({ syncInitialConfig }), bootstrap.start({ syncInitialConfig })]);
+      await vi.waitFor(() => expect(providers).toHaveBeenCalledOnce());
+      expect(bootstrap.getEngineStatus().phase).toBe(OpenClawEnginePhase.Starting);
+      expect(health).not.toHaveBeenCalled();
+      skills.resolve({});
+      const results = await attempts;
+      expect(start).toHaveBeenCalledOnce();
+      expect(providers).toHaveBeenCalledTimes(recovers ? 3 : 4);
+      expect(health).toHaveBeenCalledTimes(recovers ? 2 : 3);
+      expect(health).toHaveBeenCalledWith(DshOpsAction.Health, undefined, expect.any(AbortSignal));
+      expect(bootstrap.isReadyForTurns()).toBe(recovers);
+      expect(scheduler).toHaveBeenCalledTimes(recovers ? 1 : 0);
+      for (const result of results) {
+        expect(result.phase).toBe(recovers ? OpenClawEnginePhase.Running : OpenClawEnginePhase.Error);
+      }
+      if (!recovers) {
+        providers.mockResolvedValue({});
+        expect((await bootstrap.start({ syncInitialConfig })).phase).toBe(OpenClawEnginePhase.Running);
+        expect(scheduler).toHaveBeenCalledOnce();
+        expect(start).toHaveBeenCalledOnce();
+      }
+    } finally {
+      await bootstrap.stop();
+      db.close();
+    }
+  });
+
+  test('never pushes config to an unresponsive or superseded host during recovery', async () => {
+    const { bootstrap, db } = createTestBootstrap();
+    try {
+      const manager = bootstrap.hostManager;
+      vi.spyOn(manager, 'isReady').mockReturnValue(true);
+      const health = vi.fn().mockRejectedValueOnce(new Error('not responding'));
+      const original = { callOps: health } as unknown as DshTypertClient;
+      const current = vi.spyOn(manager, 'getClient').mockReturnValue(original);
+      health.mockImplementationOnce(async () => {
+        current.mockReturnValue({} as DshTypertClient);
+        return { ok: true };
+      });
+      const reset = Object.assign(new Error('read ECONNRESET'), { code: DshSocketErrorCode.ConnectionReset });
+      const providers = vi.spyOn(manager, 'syncProviders').mockRejectedValue(reset);
+      vi.spyOn(manager, 'syncSkillsPolicy').mockResolvedValue({});
+      vi.spyOn(manager, 'syncMcpServers').mockResolvedValue({});
+      const sync = vi.fn(() => bootstrap.syncAllConfig({
+        providers: {}, mcpServers: [], skillsPolicy: {},
+      }, { deferExternalSync: true, skipHostToolsSync: true }));
+      expect(await bootstrap.runInitialConfigSync(sync)).toBe(false);
+      expect(health).toHaveBeenCalledTimes(2);
+      expect(providers).toHaveBeenCalledOnce();
+      expect(sync).toHaveBeenCalledOnce();
+      expect(bootstrap.isInitialConfigSynced()).toBe(false);
+    } finally {
+      await bootstrap.stop();
+      db.close();
+    }
+  });
+
+  test('does not retry a config from a stopped lifecycle or publish stale success', async () => {
+    const { bootstrap, db } = createTestBootstrap();
+    try {
+      vi.spyOn(bootstrap.hostManager, 'isReady').mockReturnValue(true);
+      const gate = deferred<{ success: boolean }>();
+      const sync = vi.fn(() => gate.promise);
+      const pending = bootstrap.runInitialConfigSync(sync);
+      await bootstrap.suspend();
+      gate.resolve({ success: true });
+      expect(await pending).toBe(false);
+      expect(sync).toHaveBeenCalledOnce();
+      expect(bootstrap.isInitialConfigSynced()).toBe(false);
+    } finally {
+      await bootstrap.stop();
+      db.close();
+    }
+  });
+
   test('deduplicates concurrent start() calls and keeps engine in Starting until syncInitialConfig completes', async () => {
     const phases: OpenClawEnginePhase[] = [];
     const { bootstrap, db } = createTestBootstrap({
@@ -399,7 +524,10 @@ describe('DshBootstrap startup deduplication and initial config sync gate', () =
       vi.spyOn(bootstrap.scheduler, 'start').mockImplementation(() => undefined);
 
       const failingSync = vi.fn(async () => ({ success: false }));
-      await bootstrap.start({ syncInitialConfig: failingSync });
+      const failure = await bootstrap.start({ syncInitialConfig: failingSync });
+      expect(failure.phase).toBe(OpenClawEnginePhase.Error);
+      expect(failure.canRetry).toBe(true);
+      expect(failingSync).toHaveBeenCalledOnce();
       expect(bootstrap.isInitialConfigSynced()).toBe(false);
       expect(bootstrap.isReadyForTurns()).toBe(false);
 
@@ -490,6 +618,65 @@ describe('DshBootstrap startup deduplication and initial config sync gate', () =
     }
   });
 
+  test.each([true, false])('Quick Repair checks the initial sync result after socket recovery (synced: %s)', async synced => {
+    let available = false;
+    const { bootstrap, db } = createTestBootstrap({
+      platform: 'win32',
+      detectLoopbackBlock: async () => ({
+        blocked: false, attempts: 1,
+        last: available ? { outcome: LoopbackSelfTestOutcome.Ok, elapsedMs: 2 }
+          : { outcome: LoopbackSelfTestOutcome.Inconclusive, code: 'ENOBUFS', elapsedMs: 1 },
+      }),
+    });
+    const manager = bootstrap.hostManager;
+    const original = manager.getStatus();
+    const restart = vi.spyOn(manager, 'restart').mockImplementation(async () => {
+      vi.spyOn(manager, 'getStatus').mockReturnValue({ ...original, phase: DshHostPhase.Ready });
+    });
+    vi.spyOn(bootstrap['bridgeWiring'], 'syncDynamicHostTools').mockResolvedValue({ ok: true });
+    vi.spyOn(bootstrap.scheduler, 'start').mockImplementation(() => undefined);
+    try {
+      const sync = vi.fn(async () => ({ success: synced }));
+      expect((await bootstrap.start({ syncInitialConfig: sync })).errorCode).toBe(OpenClawEngineErrorCode.NetworkResourcesUnavailable);
+      orphanReapMock.mockImplementationOnce(async () => { available = true; return 1; });
+      vi.spyOn(manager, 'isReady').mockImplementation(() => available);
+      const result = await bootstrap.repair(() => false);
+      expect(result.success).toBe(synced);
+      if (!synced) expect(result).toMatchObject({ failedStage: OpenClawRepairStage.Configuration });
+      expect(sync).toHaveBeenCalledTimes(1);
+      expect(orphanReapMock).toHaveBeenLastCalledWith(expect.objectContaining({ platform: 'win32', pidFilePath: expect.any(String) }));
+      expect(restart).toHaveBeenCalledWith({ repairProfile: false });
+    } finally {
+      vi.restoreAllMocks();
+      await bootstrap.stop();
+      db.close();
+    }
+  });
+
+  test('pauses startup and repair when Windows has no socket buffers', async () => {
+    const { bootstrap, db } = createTestBootstrap({
+      platform: 'win32',
+      detectLoopbackBlock: async () => ({
+        blocked: false,
+        attempts: 2,
+        last: { outcome: LoopbackSelfTestOutcome.Inconclusive, code: 'ENOBUFS', elapsedMs: 1 },
+      }),
+    });
+    const start = vi.spyOn(bootstrap.hostManager, 'start').mockResolvedValue();
+    const restart = vi.spyOn(bootstrap.hostManager, 'restart').mockResolvedValue();
+    try {
+      const status = await bootstrap.start();
+      expect(status.errorCode).toBe(OpenClawEngineErrorCode.NetworkResourcesUnavailable);
+      expect(bootstrap.isBootstrapInProgress()).toBe(false);
+      expect(await bootstrap.repair(() => false)).toMatchObject({ success: false, status });
+      expect(start).not.toHaveBeenCalled();
+      expect(restart).not.toHaveBeenCalled();
+    } finally {
+      await bootstrap.stop();
+      db.close();
+    }
+  });
+
   test('continues Windows DSH startup when loopback self-test is inconclusive', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const { bootstrap, db } = createTestBootstrap({
@@ -540,6 +727,133 @@ describe('DshBootstrap.syncAllConfig', () => {
     vi.restoreAllMocks();
     while (openDbs.length > 0) openDbs.pop()!.close();
     while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  });
+
+  function runtimeConfig() {
+    const { bootstrap, db } = createTestBootstrap();
+    openDbs.push(db);
+    const manager = bootstrap.hostManager;
+    vi.spyOn(manager, 'isReady').mockReturnValue(true);
+    const health = vi.fn().mockResolvedValue({ ok: true });
+    vi.spyOn(manager, 'getClient').mockReturnValue({ callOps: health } as unknown as DshTypertClient);
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: DshSocketErrorCode.ConnectionReset });
+    const providers = vi.spyOn(manager, 'syncProviders').mockRejectedValueOnce(reset).mockResolvedValue({});
+    const skills = vi.spyOn(manager, 'syncSkillsPolicy').mockResolvedValue({});
+    const mcp = vi.spyOn(manager, 'syncMcpServers').mockResolvedValue({});
+    const sync = (isCurrent = () => true) => bootstrap.syncAllConfig({
+      providers: {}, mcpServers: [], skillsPolicy: {},
+    }, { reason: 'cowork-config-change', isCurrent, skipHostToolsSync: true });
+    return { bootstrap, health, reset, providers, skills, mcp, sync };
+  }
+
+  test('recovers a hot refresh without replaying successful writes or requiring a turn', async () => {
+    const { health, reset, providers, skills, mcp, sync } = runtimeConfig();
+    providers.mockRejectedValueOnce(reset);
+    const warn = vi.spyOn(console, 'warn');
+    expect((await sync()).success).toBe(true);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('reason=cowork-config-change'));
+    expect(health).toHaveBeenCalledTimes(2);
+    expect(providers).toHaveBeenCalledTimes(3);
+    expect(skills).toHaveBeenCalledOnce();
+    expect(mcp).toHaveBeenCalledOnce();
+  });
+
+  test('never replays a superseded configuration or a previous account after health succeeds', async () => {
+    const { health, providers, sync } = runtimeConfig();
+    health.mockImplementationOnce(async () => {
+      expect((await sync()).success).toBe(true);
+      return { ok: true };
+    });
+    expect((await sync()).success).toBe(false);
+    expect(providers).toHaveBeenCalledTimes(2);
+    const other = runtimeConfig();
+    let current = true;
+    other.health.mockImplementationOnce(async () => {
+      current = false;
+      return { ok: true };
+    });
+    expect((await other.sync(() => current)).success).toBe(false);
+    expect(other.providers).toHaveBeenCalledOnce();
+    expect(other.health).toHaveBeenCalledOnce();
+  });
+
+  test('does not retry mixed transport and validation errors', async () => {
+    const { sync, health, skills, providers } = runtimeConfig();
+    skills.mockRejectedValueOnce(new Error('invalid policy'));
+    expect(await sync()).toMatchObject({ success: false, error: 'invalid policy' });
+    expect(providers).toHaveBeenCalledOnce();
+    expect(health).not.toHaveBeenCalled();
+  });
+
+  test('retries a reset while a slow sibling is pending and waits for its original reply', async () => {
+    const { sync, providers, skills, health, bootstrap } = runtimeConfig();
+    const slow = deferred<Record<string, unknown>>();
+    skills.mockReturnValueOnce(slow.promise);
+    vi.useFakeTimers();
+    try {
+      const pending = sync();
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(health).toHaveBeenCalledOnce();
+      expect(providers).toHaveBeenCalledTimes(2);
+      expect(skills).toHaveBeenCalledOnce();
+      expect(bootstrap.isInitialConfigSynced()).toBe(false);
+      slow.resolve({});
+      expect((await pending).success).toBe(true);
+      expect(bootstrap.isInitialConfigSynced()).toBe(true);
+    } finally {
+      slow.resolve({});
+      vi.useRealTimers();
+    }
+  });
+
+  test('shares one retry budget across failed runtime writes and stops after three probes', async () => {
+    const { sync, health, reset, providers, skills, mcp } = runtimeConfig();
+    providers.mockRejectedValue(reset);
+    mcp.mockRejectedValueOnce(reset);
+    vi.useFakeTimers();
+    try {
+      const pending = sync();
+      await vi.runAllTimersAsync();
+      expect((await pending).success).toBe(false);
+      expect(health).toHaveBeenCalledTimes(3);
+      expect(providers).toHaveBeenCalledTimes(4);
+      expect(skills).toHaveBeenCalledOnce();
+      expect(mcp).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('reserves health probes while a busy host finishes slow configuration writes', async () => {
+    const { sync, providers, skills, health, reset, mcp } = runtimeConfig();
+    const slow = deferred<Record<string, unknown>>();
+    skills.mockReturnValueOnce(slow.promise);
+    vi.useFakeTimers();
+    try {
+      let busy = true;
+      health.mockImplementation(async () => {
+        if (busy) {
+          await new Promise(resolve => setTimeout(resolve, 8_000));
+          throw new Error('health timeout');
+        }
+        return { ok: true };
+      });
+      const pending = sync();
+      await vi.advanceTimersByTimeAsync(37_000);
+      expect(health).toHaveBeenCalledOnce();
+      expect(providers).toHaveBeenCalledOnce();
+      busy = false;
+      slow.reject(reset);
+      await vi.runAllTimersAsync();
+      expect((await pending).success).toBe(true);
+      expect(health).toHaveBeenCalledTimes(2);
+      expect(providers).toHaveBeenCalledTimes(2);
+      expect(skills).toHaveBeenCalledTimes(2);
+      expect(mcp).toHaveBeenCalledOnce();
+    } finally {
+      slow.resolve({});
+      vi.useRealTimers();
+    }
   });
 
   test('calls syncDynamicHostTools so toggling decision model hot-syncs without restart', async () => {
@@ -639,6 +953,7 @@ describe('DshBootstrap.syncAllConfig', () => {
     });
 
     vi.spyOn(bootstrap.hostManager, 'isReady').mockReturnValue(true);
+    vi.spyOn(bootstrap.hostManager, 'getClient').mockReturnValue({} as DshTypertClient);
     vi.spyOn(bootstrap.hostManager, 'syncProviders').mockResolvedValue({ ok: true });
     vi.spyOn(bootstrap.hostManager, 'syncSkillsPolicy').mockResolvedValue({ ok: true });
     const syncMcpSpy = vi.spyOn(bootstrap.hostManager, 'syncMcpServers').mockResolvedValue({ ok: true });

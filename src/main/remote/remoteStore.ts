@@ -281,6 +281,7 @@ export class RemoteStore {
   private fileProjectionSupported = false;
   private replyProjectionSupported = false;
   private taskCreditsProjectionSupported = false;
+  private turnDetailsSupported = false;
   private taskCreditsSourceVersion: string | undefined;
   private projectionIdentity: { key: string; environment: string; owner: RemoteOwner; deviceId: string } | null = null;
   private fileEnvironment: string | null = null;
@@ -300,6 +301,7 @@ export class RemoteStore {
   private readonly getStmt: Database.Statement;
   private readonly hasStateKeyStmt: Database.Statement;
   private readonly ownerStmt: Database.Statement;
+  private readonly ownershipRecordStmt: Database.Statement;
   private readonly controlBindingStmt: Database.Statement;
   private readonly syncStmt: Database.Statement;
   private readonly isRunIsolatedStmt: Database.Statement;
@@ -409,6 +411,7 @@ export class RemoteStore {
     this.getStmt = db.prepare('SELECT value FROM remote_state WHERE key=?');
     this.hasStateKeyStmt = db.prepare('SELECT 1 FROM remote_state WHERE key=?');
     this.ownerStmt = db.prepare("SELECT owner_user_id,owner_scope_key FROM cowork_session_ownership WHERE session_id=? AND ownership_status='confirmed'");
+    this.ownershipRecordStmt = db.prepare('SELECT * FROM cowork_session_ownership WHERE session_id=?');
     this.controlBindingStmt = db.prepare('SELECT local_id,session_id,device_id,sync_environment,migration_frozen FROM remote_sync WHERE local_id=?');
     this.syncStmt = db.prepare('SELECT * FROM remote_sync WHERE local_id=?');
     this.isRunIsolatedStmt = db.prepare('SELECT 1 FROM remote_run_isolation WHERE session_id=?');
@@ -574,6 +577,7 @@ export class RemoteStore {
     this.modelPresetNames = work.modelPresetNames;
     this.replyModelLabelSupported = work.replyModelLabelSupported === true;
     this.taskCreditsProjectionSupported = work.taskCredits === true;
+    this.turnDetailsSupported = work.turnDetails === true;
     this.taskCreditsSourceVersion = work.taskCreditsSourceVersion;
     this.enabledOwner = work.owner; this.approvalProjectionSupported = work.approval; this.questionProjectionSupported = work.questions; this.inputProjectionSupported = work.input;
     this.fileProjectionSupported = work.files; this.replyProjectionSupported = work.reply; this.fileEnvironment = work.environment; this.deletionProjectionSupported = work.deletions === true;
@@ -664,7 +668,7 @@ export class RemoteStore {
         const work: ProjectionWork = { annotationLanguage: getLanguage(), modelPresetNames: replyModelPresetNames(), questionEvidenceDigest: remoteQuestionEvidenceDigest(this.db), database: this.db.name, target: '', sessionId: id, owner: { ...this.enabledOwner },
           deviceId: this.projectionIdentity?.deviceId || sync.device_id, environment: this.fileEnvironment || this.projectionIdentity?.environment || null,
           agent: this.agentSummary?.(id, this.enabledOwner) || null, approval: this.approvalProjectionSupported, questions: this.questionProjectionSupported,
-          permissionDefault: this.projectedPermissionDefault, replyModelLabelSupported: this.replyModelLabelSupported, input: this.inputProjectionSupported, files: this.fileProjectionSupported, reply: this.replyProjectionSupported, taskCredits: this.taskCreditsProjectionSupported, deletions: this.deletionProjectionSupported };
+          permissionDefault: this.projectedPermissionDefault, replyModelLabelSupported: this.replyModelLabelSupported, input: this.inputProjectionSupported, files: this.fileProjectionSupported, reply: this.replyProjectionSupported, taskCredits: this.taskCreditsProjectionSupported, turnDetails: this.turnDetailsSupported, deletions: this.deletionProjectionSupported };
         this.projectionTargetContexts.set(work, stableJson(activeRemoteSyncTargetContext(this, work.owner)));
         this.projectionFaultEpochs.set(work, projectionFault(this.db, id)?.epoch ?? null);
         // Rotate after service: a continuously dirty old task must not monopolize
@@ -693,6 +697,7 @@ export class RemoteStore {
       && work.permissionDefault === this.projectedPermissionDefault && work.approval === this.approvalProjectionSupported && work.questions === this.questionProjectionSupported && work.input === this.inputProjectionSupported
       && (work.replyModelLabelSupported === true) === this.replyModelLabelSupported
       && (work.taskCredits === true) === this.taskCreditsProjectionSupported
+      && (work.turnDetails === true) === this.turnDetailsSupported
       && work.files === this.fileProjectionSupported && work.reply === this.replyProjectionSupported && (work.deletions === true) === this.deletionProjectionSupported
       && work.deviceId === (this.projectionIdentity?.deviceId || this.sync(work.sessionId)?.device_id)
       && work.environment === (this.fileEnvironment || this.projectionIdentity?.environment || null);
@@ -776,6 +781,7 @@ export class RemoteStore {
       AND local_id IN (SELECT session_id FROM cowork_session_ownership WHERE owner_user_id=? AND owner_scope_key=?)`).run(environment, deviceId, owner.userId, owner.scopeKey);
     this.replyProjectionSupported = this.get<boolean>(key) ?? this.get<boolean>('replyProjectionMode') ?? false;
     this.questionProjectionSupported = this.get<boolean>(`questionProjectionMode:${key}`) ?? false;
+    this.turnDetailsSupported = this.get<boolean>(`turnDetailsMode:${key}`) === true;
     this.taskCreditsProjectionSupported = this.get<boolean>(`taskCreditsProjectionMode:${key}`) ?? false;
     this.refreshForkTitles(key);
   }
@@ -823,20 +829,34 @@ export class RemoteStore {
       }
     });
   }
-  setTaskCreditsProjectionSupported(supported: boolean): void {
-    const key = `taskCreditsProjectionMode:${this.projectionIdentity?.key || 'default'}`;
-    if (supported) this.put(`taskCreditsProjectionSeen:${this.projectionIdentity?.key || 'default'}`, true);
-    if (supported === this.taskCreditsProjectionSupported) { this.put(key, supported); return; }
-    this.taskCreditsProjectionSupported = supported;
+  setTaskCreditsProjectionSupported(supported: boolean, details = false): void {
+    const identity = this.projectionIdentity?.key || 'default';
+    const key = `taskCreditsProjectionMode:${identity}`;
+    const includeDetails = supported && details;
+    const detailsOnly = supported === this.taskCreditsProjectionSupported;
+    if (detailsOnly && includeDetails === this.turnDetailsSupported) return;
     this.transaction(() => {
+      if (supported) this.put(`taskCreditsProjectionSeen:${identity}`, true);
+      this.put(`turnDetailsMode:${identity}`, includeDetails);
       this.put(key, supported);
+      // A details-only upgrade changes user messages, never tools, assistant replies or control totals.
+      const invalidate = this.db.prepare(detailsOnly
+        ? `UPDATE remote_live_revisions SET revision=revision+1 WHERE session_id=? AND deleted=0
+            AND object_id IN (SELECT id FROM cowork_messages WHERE session_id=? AND type='user')`
+        : 'UPDATE remote_live_revisions SET revision=revision+1 WHERE session_id=? AND deleted=0');
       for (const { session_id } of this.projectionSessions()) {
+        if (detailsOnly) invalidate.run(session_id, session_id);
+        else {
+          invalidate.run(session_id);
+          touchAvailabilityControl(this.db, session_id);
+        }
         this.markProjectionDirty(session_id);
-        touchAvailabilityControl(this.db, session_id);
-        this.db.prepare('UPDATE remote_live_revisions SET revision=revision+1 WHERE session_id=? AND deleted=0').run(session_id);
         this.requireSnapshot(session_id, 'projection_changed');
       }
     });
+    this.turnDetailsSupported = includeDetails;
+    this.taskCreditsProjectionSupported = supported;
+    console.debug(`[RemoteStore] Usage projection changed credits=${supported} details=${includeDetails}`);
   }
   taskCreditsBackfillEnabled(sessionId: string): boolean {
     const owner = this.projectionIdentity?.owner || this.enabledOwner;
@@ -1152,11 +1172,11 @@ export class RemoteStore {
     if (!row) return null;
     try { return JSON.parse(row.value) as T; }
     catch (error) {
-      if (!/^(?:replyProjectionMode$|projectionMode:|questionProjectionMode:|taskCreditsProjectionMode:|taskCreditsProjectionSeen:|syncFailure:|agentCatalogFailure:|lastSuccessfulSync:)/u.test(key)) throw error;
+      if (!/^(?:replyProjectionMode$|projectionMode:|questionProjectionMode:|turnDetailsMode:|taskCreditsProjectionMode:|taskCreditsProjectionSeen:|syncFailure:|agentCatalogFailure:|lastSuccessfulSync:)/u.test(key)) throw error;
       // Only reconstructible/display-only keys have a fallback; run/approval/inbox/ownership facts never do.
       this.db.prepare('INSERT OR IGNORE INTO remote_corrupt_state VALUES (?,?,?)').run(key, row.value, Date.now());
       this.db.prepare('DELETE FROM remote_state WHERE key=?').run(key);
-      if (key === 'replyProjectionMode' || key.startsWith('projectionMode:') || key.startsWith('questionProjectionMode:') || key.startsWith('taskCreditsProjectionMode:')) {
+      if (key === 'replyProjectionMode' || key.startsWith('projectionMode:') || key.startsWith('questionProjectionMode:') || key.startsWith('turnDetailsMode:') || key.startsWith('taskCreditsProjectionMode:')) {
         // Only live tasks can be invalidated by projection capability changes. Deletion
         // intents retain their original protocol bytes and have an independent recovery path.
         this.db.prepare('UPDATE remote_sync SET needs_snapshot=1 WHERE local_id IN (SELECT id FROM cowork_sessions)').run();
@@ -1279,8 +1299,7 @@ export class RemoteStore {
   }
   /** Absence is anonymous; quarantined rows must never be treated as anonymous. */
   ownershipRecord(sessionId: string): SessionOwnershipRecord | null {
-    return this.db.prepare('SELECT * FROM cowork_session_ownership WHERE session_id=?')
-      .get(sessionId) as SessionOwnershipRecord | undefined ?? null;
+    return this.ownershipRecordStmt.get(sessionId) as SessionOwnershipRecord | undefined ?? null;
   }
   associateHistorical(sessionId: string, owner: RemoteOwner, associatedAt: number, source: string = OWNERSHIP_MANUAL_SOURCE): void {
     if (!this.db.inTransaction || this.depth === 0) throw new Error('Historical association requires a trusted session transaction');
@@ -1323,6 +1342,17 @@ export class RemoteStore {
     this.publicationOrigins.associate(RemotePublicationKind.Session, sessionId, owner, hasNoRemotePublicationAuthority(this.db, sessionId));
     this.db.prepare('INSERT INTO remote_sync(local_id,session_id) VALUES (?,?)').run(sessionId, randomUUID());
     this.markProjectionDirty(sessionId);
+  }
+  /** Restores a same-machine read-only history session back to confirmed local-only ownership for its original owner. */
+  restoreReadOnlyOwnership(sessionId: string, owner: RemoteOwner): void {
+    if (!this.db.inTransaction || this.depth === 0) throw new Error('Read-only history restore requires a trusted session transaction');
+    const updated = this.db.prepare(`
+      UPDATE cowork_session_ownership
+      SET ownership_status='confirmed'
+      WHERE session_id=? AND ownership_status=? AND owner_user_id=? AND owner_scope_key=?
+    `).run(sessionId, RemoteHistoryRestore.ReadOnly, owner.userId, owner.scopeKey);
+    if (updated.changes !== 1) throw new Error(t('coworkHistoryRecoveryChanged'));
+    this.signOwnership(sessionId, owner);
   }
   /** Read-only restore records may only disclose local history to their original account and space. */
   assertHistoryReader(sessionId: string, actor: RemoteOwner | null): boolean {
@@ -2146,7 +2176,7 @@ export class RemoteStore {
       if (this.taskCreditsProjectionSupported && m.type === 'user' && !foreignHistory && !isInheritedTaskUsage(m.created_at, s.forked_at)) {
         try {
           if (taskUsageVisible(metadata, targetHistory, key => readTaskUsageState(this.db, key),
-            id => hasTaskUsageRunOrigin(this.db, sessionId, id))) turnUsage = remoteTurnUsage(metadata);
+            id => hasTaskUsageRunOrigin(this.db, sessionId, id))) turnUsage = remoteTurnUsage(metadata, this.turnDetailsSupported);
         } catch { /* Corrupt optional attribution cannot expose a usage snapshot. */ }
       }
       const modelLabel = this.replyModelLabelSupported && !foreignHistory && (!desktopInput || sameOwner(desktopInput.owner, this.owner(sessionId)))

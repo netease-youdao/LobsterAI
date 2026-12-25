@@ -48,6 +48,7 @@ private const val UsageDisclosureDurationMillis = 240
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun UsageScreen(api: UsageApi, name: String, language: AppLanguage, modifier: Modifier = Modifier,
+    focusRecords: Boolean = false, onRecordsFocused: () -> Unit = {},
     activityOnly: Boolean = false, initialBalance: String? = null, onUpgrade: (() -> Unit)? = null,
     onTrial: (() -> Unit)? = null,
     state: UsageState = remember(api) { UsageState(api, { Log.i("LobsterUsage", it) }) },
@@ -84,9 +85,17 @@ internal fun UsageScreen(api: UsageApi, name: String, language: AppLanguage, mod
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(focusRecords, activityOnly) {
+        if (focusRecords && !activityOnly) {
+            // The balance and credit breakdown cards precede the records header.
+            listState.scrollToItem(2)
+            onRecordsFocused()
+        }
+    }
     val metrics = remember(state.days) { UsageMetrics.from(state.days) }
     LobsterPullToRefresh(isRefreshing=state.refreshing, onRefresh={AppAnalytics.record(RLogAction.USAGE, "operation" to "refresh"); scope.launch { state.refresh(sections) }}, modifier=modifier.fillMaxSize().background(profileCanvas())) {
-        LazyColumn(Modifier.widthIn(max=720.dp).fillMaxSize().align(Alignment.TopCenter), contentPadding=PaddingValues(start=16.dp, end=16.dp, top=LocalNavigationContentTop.current + 12.dp, bottom=28.dp),
+        LazyColumn(Modifier.widthIn(max=720.dp).fillMaxSize().align(Alignment.TopCenter), state = listState, contentPadding=PaddingValues(start=16.dp, end=16.dp, top=LocalNavigationContentTop.current + 12.dp, bottom=28.dp),
             verticalArrangement=Arrangement.spacedBy(0.dp)) {
             if (!activityOnly) {
                 item("balance") { UsageCard {
@@ -149,7 +158,7 @@ internal fun UsageScreen(api: UsageApi, name: String, language: AppLanguage, mod
                         if (UsageSection.BALANCE in state.errors) UsageError(state, UsageSection.BALANCE, language, onLogin)
                         else UsageSkeletonRows(listOf(116, 92))
                     } else {
-                        val credits = balance.credits
+                        val credits = balance.availableCredits
                         val visibleCredits = if (creditsOpen) credits else credits.take(3)
                         visibleCredits.forEachIndexed { index, credit ->
                             Row(Modifier.fillMaxWidth().heightIn(min = 60.dp), verticalAlignment = Alignment.CenterVertically) {

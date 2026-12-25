@@ -15,6 +15,7 @@ import { common } from '@kit.AbilityKit';
 import { router, LengthMetrics } from '@kit.ArkUI';
 import { fileIo, fileUri } from '@kit.CoreFileKit';
 import { systemShare } from '@kit.ShareKit';
+import { showSharePanel } from '../model/SharePanel';
 import { metricLayout, MetricLayout, ActivityDay, ActivityChart, ActivityWeek, ActivityCell, activityChart, activityColors, activityModes, compactTokens } from '../model/TokenActivity';
 import { renderActivityCard } from '../model/TokenActivityShare';
 import { readUsage } from '../model/UsageRequest';
@@ -219,7 +220,12 @@ struct TokenActivity {
     try {
       const data = new systemShare.SharedData({utd:'general.png',uri:fileUri.getUriFromPath(this.previewPath),title:this.tr('Token 活动')});
       analytics.record('usage_action',{operation:'open_share_sheet'});
-      await new systemShare.ShareController(data).show(this.ctx(),{});
+      const epoch = this.epoch;
+      await showSharePanel(data, this.ctx(), () => {
+        if (this.epoch === epoch && this.preview && this.previewPath === path) {
+          this.getUIContext().getPromptAction().showToast({message:this.tr('操作成功')});
+        }
+      });
     } catch (_) {
       if (this.preview && this.previewPath === path) this.previewFailed = true;
     } finally { this.sharing = false; }

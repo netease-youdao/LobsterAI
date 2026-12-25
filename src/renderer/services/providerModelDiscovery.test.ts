@@ -368,6 +368,69 @@ describe('mergeDiscoveredModels & adoptDiscoveredModel', () => {
       maxTokens: 32_768,
     });
   });
+
+  test('carries thinkingLevelMap on adoption and backfills missing metadata on existing rows without clobbering overrides', () => {
+    const levelMap = { off: null, low: 'low', high: 'high', max: 'max' };
+    const existing: Model[] = [
+      {
+        id: 'claude-sonnet-4-6',
+        name: 'My Claude',
+        supportsImage: false,
+      },
+      {
+        id: 'opted-out-model',
+        name: 'No Vision Or Thinking',
+        supportsImage: false,
+        capabilityOverrides: { image: false, thinking: false },
+      },
+    ];
+    const candidates = [
+      {
+        id: 'claude-sonnet-4-6',
+        name: 'Claude Sonnet 4.6',
+        contextWindow: 1_000_000,
+        maxTokens: 128_000,
+        inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+        reasoning: true,
+        thinkingLevelMap: levelMap,
+      },
+      {
+        id: 'opted-out-model',
+        name: 'Opted Out',
+        contextWindow: 200_000,
+        maxTokens: 64_000,
+        inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+        reasoning: true,
+        thinkingLevelMap: levelMap,
+      },
+    ];
+
+    const merged = mergeDiscoveredModels({
+      provider: 'custom_0',
+      effectiveApiFormat: 'openai',
+      currentModels: existing,
+      candidates,
+      selectedIds: new Set(['claude-sonnet-4-6', 'opted-out-model']),
+    });
+
+    expect(merged[0]).toEqual({
+      id: 'claude-sonnet-4-6',
+      name: 'My Claude',
+      supportsImage: true,
+      supportsThinking: true,
+      thinkingLevelMap: levelMap,
+      contextWindow: 1_000_000,
+      maxTokens: 128_000,
+    });
+    expect(merged[1]).toEqual({
+      id: 'opted-out-model',
+      name: 'No Vision Or Thinking',
+      supportsImage: false,
+      capabilityOverrides: { image: false, thinking: false },
+      contextWindow: 200_000,
+      maxTokens: 64_000,
+    });
+  });
 });
 
 describe('formatModelDiscoveryError', () => {

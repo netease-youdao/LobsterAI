@@ -6,7 +6,9 @@ import { feedbackDiagnostics } from '../model/FeedbackDiagnostics';
 import { iconTint } from './IconTint';
 import { interfaceText } from '../model/InterfaceText';
 import { downloadFailureMessage } from '../model/ArtifactDownload';
+import { thumbnailQueue, thumbnailUnavailable } from '../model/ThumbnailQueue';
 import { image } from '@kit.ImageKit';
+import { MessageAttachmentLabel } from './MessageAttachmentLabel';
 import { fileUri } from '@kit.CoreFileKit';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
@@ -43,6 +45,8 @@ export struct ArtifactCard {
   @State thumbnailRatio:number = 1;
   private thumbnailGeneration:number = 0;
   @State loadingThumbnail:boolean = false;
+  @State thumbnailFailed:boolean = false;
+  @State unavailable:boolean = false;
   @State retry: string = '';
   @State busy: boolean = false;
   @State percent: number = -1;
@@ -75,27 +79,36 @@ export struct ArtifactCard {
     const generation = ++this.thumbnailGeneration;
     this.loadingThumbnail = this.thumbnailsEnabled;
     if (!this.thumbnailsEnabled) return;
+    this.thumbnailFailed = false;
+    this.unavailable = false;
     const current = ():boolean => generation === this.thumbnailGeneration;
-    try {
+    let selected = this.file;
+    const load = async ():Promise<string> => {
       const file = this.resolveFile ? await this.resolveFile(this.file) : this.file;
-      if (!current() || !inlineImage(file)) return;
-      const selected = representation(file, exportUnavailable(file) ? 'preview' : 'content');
-      if (exportUnavailable(file) && !selected.representation) return;
-      const path = await this.loader(selected, () => {});
-      if (!current()) return;
+      if (!current() || !inlineImage(file)) return '';
+      selected = representation(file, exportUnavailable(file) ? 'preview' : 'content');
+      if (exportUnavailable(file) && !selected.representation) return '';
+      return this.loader(selected, () => {});
+    };
+    try {
+      const path = this.cloud ? await load() : await thumbnailQueue.load(current,load);
+      if (!current() || !path) return;
       // Let ArkUI play animated images. A single PixelMap contains only the first frame.
       if (this.cloud || /\.(gif|webp)$/i.test(selected.name ?? '') || /^image\/(gif|webp)\b/i.test(selected.mimeType ?? '')) {
         this.thumbnail = fileUri.getUriFromPath(path);
         return;
       }
       const bitmap = await decodeArtifactImage(path,current,720);
-      if (!bitmap) return;
+      if (!bitmap) { if (current()) this.thumbnailFailed = !this.cloud; return; }
       if (!current()) { await bitmap.release(); return; }
       const size = bitmap.getImageInfoSync().size;
       this.thumbnailRatio = size.width / size.height;
       this.thumbnail = bitmap;
-    } catch (_) {
-      // Keep the file card available for manual preview and sharing.
+    } catch (error) {
+      if (current() && !this.cloud) {
+        this.thumbnailFailed = true;
+        this.unavailable = thumbnailUnavailable(error as Error);
+      }
     } finally {
       if (current()) this.loadingThumbnail = false;
     }
@@ -151,12 +164,14 @@ export struct ArtifactCard {
       if (action === 'share') {
         let exported = exportFile(file,this.tr('仅预览副本'));
         const name = safeName(exported.name);
-        const video = await verifiedVideoName(path,name).catch(() => '');
+        const video = file.downloadOnly ? '' : await verifiedVideoName(path,name).catch(() => '');
         if (!current()) return;
         if (video && video !== name) exported = {name:video,mimeType:videoMime(video)};
         const sharing = analytics.begin('file_action',{operation:'present_share_sheet',resource_source:'download'});
         try {
-          await shareArtifact(exported,path,this.getUIContext().getHostContext() as common.UIAbilityContext,current);
+          await shareArtifact(exported,path,this.getUIContext().getHostContext() as common.UIAbilityContext,current,() => {
+            if (current()) this.toast('操作成功');
+          });
           sharing.finish(current() ? 'presented' : 'cancelled');
         } catch (e) {
           sharing.failure(e as Error);
@@ -199,11 +214,27 @@ export struct ArtifactCard {
   @Builder
   contents() {
     Column() {
-      if (this.loadingThumbnail) {
-        Stack() { ActivityIndicator() }
-          .width('100%').constraintSize({maxWidth:this.tile ? '100%' : 260}).height(this.tile ? undefined : 176)
-          .aspectRatio(this.tile ? 1 : undefined).borderRadius(this.tile ? 12 : 16).backgroundColor($r('app.color.chat_bubble'))
-          .accessibilityText(safeName(this.file.name)).onClick(() => { this.request('preview'); })
+      if (this.loadingThumbnail || this.thumbnailFailed ||
+        (!this.cloud && !this.listRow && !this.thumbnail && !this.thumbnailsEnabled && this.readable() && inlineImage(this.file))) {
+        Stack() {
+          if (this.thumbnailFailed) {
+            Column({space:6}) {
+              if (!this.unavailable) {
+                Image($r('app.media.device_refresh')).width(18).height(18).colorFilter(iconTint($r('app.color.secondary')))
+              }
+              Text(this.tr(this.unavailable ? '文件已不可用' : '加载失败，点击重试'))
+                .fontSize(12).textAlign(TextAlign.Center).fontColor($r('app.color.secondary'))
+            }.padding(8)
+          } else { ActivityIndicator() }
+        }
+          .width('100%').constraintSize({maxWidth:this.tile ? '100%' : 260})
+          .aspectRatio(this.tile ? 1 : 260 / 176).borderRadius(this.tile ? 12 : 16).backgroundColor($r('app.color.chat_bubble'))
+          .accessibilityText(this.thumbnailFailed ? this.tr(this.unavailable ? '文件已不可用' : '加载失败，点击重试') : safeName(this.file.name))
+          .onClick(() => {
+            if (this.unavailable || !this.thumbnailsEnabled) return;
+            if (this.thumbnailFailed) this.loadThumbnail();
+            else this.request('preview');
+          })
       } else if (this.thumbnail) {
         Image(this.thumbnail).width('100%').constraintSize({maxWidth:this.tile ? '100%' : 280 * this.thumbnailRatio})
           .aspectRatio(this.tile ? 1 : this.thumbnailRatio).draggable(false)
@@ -212,12 +243,18 @@ export struct ArtifactCard {
               this.thumbnailRatio = event.width / event.height;
             }
           })
-          .onError(() => { this.thumbnail = undefined; })
+          .onError(() => { this.thumbnail = undefined; this.thumbnailFailed = !this.cloud; })
           .objectFit(this.tile ? ImageFit.Cover : ImageFit.Contain).accessibilityText(safeName(this.file.name))
           .border({width:0.5,color:$r('app.color.border'),radius:this.tile ? 12 : 16}).clip(true)
           .bindContextMenu(this.menu(),ResponseType.LongPress,{placement:Placement.BottomLeft})
           .onClick(() => { this.request('preview'); })
         if (isPreviewCopy(this.file)) { Text(this.tr('仅预览副本')).fontSize(12).fontColor($r('app.color.secondary')) }
+      } else if (this.inputAttachment) {
+        MessageAttachmentLabel({
+          file:{type:'attachment',name:safeName(this.file.name),mimeType:this.file.mimeType,availability:this.file.availability},
+          busy:this.busy,failed:!!this.retry,interactive:this.readable() && !this.busy && !this.otherTransfer,
+          openFile:() => { this.request('preview'); }
+        })
       } else {
         Row({ space: this.compact ? 10 : 12 }) {
           ArtifactIcon({ file: this.file, iconSize: this.compact ? 32 : 42 })

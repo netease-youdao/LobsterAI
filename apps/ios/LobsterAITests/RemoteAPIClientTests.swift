@@ -1,3 +1,5 @@
+import PDFKit
+import SwiftUI
 import XCTest
 import WebKit
 import ZIPFoundation
@@ -1489,6 +1491,163 @@ final class RemoteAPIClientTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testOfficePDFDownloadPreviewAndExportOriginal() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = Data("original document".utf8)
+        let pdf = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 300, height: 420)).pdfData { context in
+            context.beginPage()
+            ("Report" as NSString).draw(at: CGPoint(x: 30, y: 50), withAttributes: nil)
+            context.beginPage()
+        }
+        let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        let version = RemoteArtifactVersion(artifactVersion: "2", assetId: "asset", assetVersion: "1",
+            fileName: "年度报告.docx", mimeType: mime, sizeBytes: String(original.count),
+            sha256: RemoteCommandCodec.hash(original), publishedAt: "", previewKind: "document",
+            compatiblePreview: .init(mimeType: "application/pdf", sizeBytes: String(pdf.count), sha256: RemoteCommandCodec.hash(pdf)))
+        let manifest = Self.artifactFixture(content: original).artifact
+        var paths = [String]()
+        RemoteURLProtocolStub.install { request in
+            let path = try XCTUnwrap(request.url?.path)
+            paths.append(path)
+            let isCopy = path.hasSuffix("/compatible-preview")
+            let bytes = isCopy ? pdf : original
+            var response = Self.artifactContentStub(bytes, total: bytes.count, hash: RemoteCommandCodec.hash(bytes))
+            response.headers["Content-Type"] = isCopy ? "application/pdf" : mime
+            return response
+        }
+        let service = RemoteSessionService(api: makeClient(), auth: RemoteAuthStub(), artifactFiles: RemoteArtifactFileStore(rootURL: root))
+        let scope = RemoteOwnerScope(userId: "owner", scopeKey: "personal", mobileDeviceId: "phone")
+        func download(_ purpose: RemoteArtifactPurpose, _ completion: @escaping (Result<URL, Error>) -> Void) {
+            service.downloadArtifact(sessionId: "session", artifact: manifest, version: version, purpose: purpose,
+                scope: scope, user: RemoteTestFixture.user, localDevice: RemoteTestFixture.localDevice,
+                progress: { _, _ in }, completion: completion)
+        }
+        let ready = expectation(description: "PDF downloaded")
+        var downloaded: Result<URL, Error>?
+        download(.preview) { downloaded = $0; ready.fulfill() }
+        wait(for: [ready], timeout: 10)
+        let url = try XCTUnwrap(downloaded).get()
+        var file = RemoteDownloadedArtifact(url: url, version: version, artifactName: "report.docx")
+        file.loadOriginal = { download(.content, $0) }
+        let item = ConversationArtifactPreviewItem(file: file)
+        XCTAssertEqual(item.descriptor.iconStyle, .pdf)
+        XCTAssertEqual(item.name, "年度报告.docx")
+        let window = Self.showReader(ArtifactPDFPreview(url: item.url) { XCTFail("Invalid PDF") })
+        defer { window.isHidden = true }
+        let view = try XCTUnwrap(Self.findReader(PDFView.self, in: window))
+        XCTAssertEqual(view.document?.pageCount, 2)
+        XCTAssertTrue(view.autoScales)
+        let exported = expectation(description: "Original exported")
+        item.prepareExport { result in
+            defer { exported.fulfill() }
+            guard case .success(let output) = result else { return XCTFail("Export failed") }
+            defer { try? FileManager.default.removeItem(at: output.directory) }
+            XCTAssertEqual(output.url.lastPathComponent, "年度报告.docx")
+            XCTAssertEqual(try? Data(contentsOf: output.url), original)
+        }
+        wait(for: [exported], timeout: 10)
+        XCTAssertEqual(paths, ["compatible-preview", "content"].map { "/api/remote/v1/sessions/session/artifacts/artifact/versions/2/" + $0 })
+    }
+
+    @MainActor
+    private static func showReader<Content: View>(_ content: Content) -> UIWindow {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 800))
+        window.rootViewController = UIHostingController(rootView: content)
+        window.isHidden = false
+        window.layoutIfNeeded()
+        window.rootViewController?.view.layoutIfNeeded()
+        return window
+    }
+
+    @MainActor
+    private static func findReader<T: UIView>(_ type: T.Type, in view: UIView) -> T? {
+        if let match = view as? T { return match }
+        for child in view.subviews {
+            if let match = findReader(type, in: child) { return match }
+        }
+        return nil
+    }
+
+    @MainActor
+    func testOfficeWebReadersRenderLocalFilesAndRejectBrokenContent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let sheets = """
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+        <sheets><sheet name="销售" sheetId="1" r:id="rId1"/><sheet name="明细" sheetId="2" r:id="rId2"/></sheets></workbook>
+        """
+        let links = """
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+        <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+        </Relationships>
+        """
+        let sheet = """
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cols><col min="1" max="2" width="42" customWidth="1"/></cols>
+        <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>季度汇总</t></is></c></row>
+        <row r="2"><c r="A2"><f>1-1</f><v>0</v></c><c r="B2"><v>12345</v></c></row></sheetData>
+        <mergeCells count="1"><mergeCell ref="A1:B1"/></mergeCells></worksheet>
+        """
+        let document = """
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+        <w:p><w:r><w:t>年度总结</w:t></w:r></w:p><w:p><w:r><w:br w:type="page"/></w:r></w:p>
+        <w:p><w:r><w:t>第二页</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>
+        """
+        let documentLinks = """
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+        <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+        </Relationships>
+        """
+        let workbook = [("xl/workbook.xml", Data(sheets.utf8)), ("xl/_rels/workbook.xml.rels", Data(links.utf8)),
+                        ("xl/worksheets/sheet1.xml", Data(sheet.utf8)),
+                        ("xl/worksheets/sheet2.xml", Data(sheet.replacingOccurrences(of: "季度汇总", with: "成本").utf8))]
+        let cases: [(OfficePreview.Format, [(String, Data)], String?)] = [
+            (.xlsx, workbook, """
+                const buttons = document.querySelectorAll('button');
+                const table = document.querySelector('table');
+                if (!table || buttons.length !== 2) return false;
+                const valid = table.rows[0].cells[0].colSpan === 2 && table.rows[1].cells[0].textContent === '0'
+                    && table.offsetWidth > document.querySelector('main').clientWidth;
+                buttons[1].click();
+                return valid && document.querySelector('table').textContent.includes('成本');
+                """),
+            (.docx, [("_rels/.rels", Data(documentLinks.utf8)), ("word/document.xml", Data(document.utf8))], """
+                const pages = document.querySelectorAll('.page');
+                return pages.length === 2 && pages[1].textContent.includes('第二页')
+                    && pages[0].getBoundingClientRect().width <= document.documentElement.clientWidth;
+                """),
+            (.xlsx, workbook + [("xl/charts/chart1.xml", Data())], nil),
+            (.xlsx, [("xl/worksheets/sheet1.xml", Data("<worksheet><mergeCell ref=\"A1:XFD1048576\"/></worksheet>".utf8))], nil),
+            (.docx, [], nil)
+        ]
+        for (format, files, check) in cases {
+            let url = root.appendingPathComponent(UUID().uuidString + "." + format.rawValue)
+            if files.isEmpty { try Data("broken".utf8).write(to: url) }
+            else { try FileManager.default.moveItem(at: makePreviewZip(in: root, files: files), to: url) }
+            var failed = false
+            let window = Self.showReader(OfficePreview(url: url, format: format) { failed = true })
+            defer { window.isHidden = true }
+            let view = try XCTUnwrap(Self.findReader(WKWebView.self, in: window))
+            var rendered = false
+            let probe = check ?? "return !!document.querySelector('main table, main .page');"
+            // Cold simulators may need to launch a new WebContent process for each isolated reader.
+            let deadline = Date().addingTimeInterval(60)
+            while Date() < deadline {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                if failed { break }
+                if let value = try? await view.evaluateJavaScript("(() => { \(probe) })()") as? Bool, value {
+                    rendered = true
+                    break
+                }
+            }
+            XCTAssertEqual(failed, check == nil, "\(format) fallback")
+            XCTAssertEqual(rendered, check != nil, "\(format) render")
+        }
+    }
+
     func testCompatiblePreviewUsesItsOwnBytesAndKeepsOriginalForExport() throws {
         let original = Data("AVIF fixture".utf8), copy = Data("PNG fixture".utf8)
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -2898,6 +3057,134 @@ final class RemoteAPIClientTests: XCTestCase {
         XCTAssertEqual(downloads, 1)
         cloud.clearPreview()
         cloud.configure(nil)
+    }
+
+    func testCloudDownloadOnlyZIPUsesOriginalNameAndExportsArchiveBytes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let zip = try makePreviewZip(in: root, files: [("index.html", Data("<p>Hello</p>".utf8))])
+        let bytes = try Data(contentsOf: zip)
+        let json = #"""
+        {"artifactId":"site","version":"1","fileName":"static-website.zip.download.txt",
+         "originalFileName":"static-website.zip","previewMode":"downloadOnly","mimeType":"text/plain",
+         "sizeBytes":"\#(bytes.count)","sha256":"\#(CloudWorkspace.digest(bytes))"}
+        """#
+        let file = try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: Data(json.utf8))
+        XCTAssertEqual(file.downloadSize, bytes.count)
+        XCTAssertEqual(file.resolvedFileName, "static-website.zip")
+        XCTAssertEqual(file.artifactLinkNames, ["static-website.zip", "static-website.zip.download.txt"])
+        let preview = file.previewItem(url: zip, namespace: nil)
+        XCTAssertEqual(preview.descriptor.iconStyle, .archive)
+        XCTAssertEqual(preview.descriptor.previewMode, .exportOnly)
+        let done = expectation(description: "export original cloud ZIP")
+        preview.prepareExport { result in
+            defer { done.fulfill() }
+            do {
+                let export = try result.get()
+                defer { try? FileManager.default.removeItem(at: export.directory) }
+                XCTAssertEqual(export.url.lastPathComponent, "static-website.zip")
+                XCTAssertEqual(try Data(contentsOf: export.url), bytes)
+            } catch { XCTFail(error.localizedDescription) }
+        }
+        wait(for: [done], timeout: 5)
+    }
+
+    func testCloudDownloadOnlyOverridesReadersAndPreservesOrdinaryText() throws {
+        func preview(_ fields: [String: String]) throws -> ConversationArtifactPreviewItem {
+            let json = try JSONSerialization.data(withJSONObject: fields)
+            let file = try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: json)
+            return file.previewItem(url: URL(fileURLWithPath: "/content.txt"), namespace: nil)
+        }
+        let blocked = try preview(["fileName": "content.txt", "originalFileName": "report.html",
+                                   "previewMode": "downloadOnly"])
+        XCTAssertEqual(blocked.name, "report.html")
+        XCTAssertEqual(blocked.descriptor.previewMode, .exportOnly)
+        let noOriginal = try preview(["fileName": "payload.txt", "previewMode": "downloadOnly"])
+        XCTAssertEqual(noOriginal.descriptor.previewMode, .exportOnly)
+        let legacy = try preview(["artifactId": "site", "fileName": "site.ZIP.download.txt"])
+        XCTAssertEqual(legacy.name, "site.ZIP")
+        XCTAssertEqual(legacy.descriptor.previewMode, .exportOnly)
+        let explicitText = try preview(["artifactId": "note", "fileName": "site.zip.download.txt", "previewMode": "text"])
+        XCTAssertEqual(explicitText.name, "site.zip.download.txt")
+        XCTAssertEqual(explicitText.descriptor.previewMode, .code(language: "text"))
+        let text = try preview(["fileName": "notes.txt", "originalFileName": "../unsafe.zip"])
+        XCTAssertEqual(text.name, "notes.txt")
+        XCTAssertEqual(text.descriptor.previewMode, .code(language: "text"))
+    }
+
+    func testCloudInputThumbnail() throws {
+        func input(_ name: String, size: Int = 1024, mode: String = "preview") throws -> CloudTaskSnapshot.Item {
+            let data = try JSONSerialization.data(withJSONObject: [
+                "assetId": "photo", "fileName": name, "version": "1", "previewMode": mode,
+                "sizeBytes": String(size), "sha256": String(repeating: "a", count: 64)
+            ])
+            return try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: data)
+        }
+        XCTAssertTrue(try input("cat.JPG").canShowInputThumbnail)
+        XCTAssertFalse(try input("table.xlsx").canShowInputThumbnail)
+        XCTAssertFalse(try input("table.csv").canShowInputThumbnail)
+        XCTAssertFalse(try input("empty.png", size: 0).canShowInputThumbnail)
+        XCTAssertFalse(try input("large.png", size: 10_485_761).canShowInputThumbnail)
+        XCTAssertFalse(try input("image.jpg", mode: "downloadOnly").canShowInputThumbnail)
+        let files = try [input("a.jpg"), input("b.jpg"), input("c.png", mode: "downloadOnly"),
+                         input("d.jpg"), input("e.png")]
+        let groups = ConversationAttachmentLayout.groups(files, isImage: \.canShowInputThumbnail)
+        XCTAssertEqual(groups.map(\.count), [2, 1, 2])
+    }
+
+    func testCloudInputThumbnailSharesDownloadAcrossRecreatedCells() throws {
+        let auth = RemoteAuthStub()
+        let claims = try JSONEncoder().encode(["sub": UUID().uuidString])
+        auth.accessTokens = [.success("fixture." + claims.base64EncodedString().replacingOccurrences(of: "=", with: "") + ".fixture")]
+        let cloud = CloudWorkspace(auth: auth, client: makeClient())
+        let bytes = Data("input image bytes".utf8)
+        let hash = CloudWorkspace.digest(bytes)
+        let task = #"{"id":"task-photo","version":"1","title":"Photo","canContinue":false}"#
+        let photo = #"{"assetId":"photo","version":"1","fileName":"cat.jpg","sha256":"\#(hash)","sizeBytes":"\#(bytes.count)"}"#
+        let empty = #"{"items":[],"snapshotSeq":"2","snapshotId":"s"}"#
+        var downloads = 0
+        RemoteURLProtocolStub.install { request in
+            let url = try XCTUnwrap(request.url)
+            let data: String
+            switch url.path {
+            case "/api/cloud/v1/capabilities":
+                data = #"{"environmentId":"test","protocolVersions":[1],"admission":{"available":true},"features":{"mainAgent":true,"inputAttachmentHistory":true}}"#
+            case "/api/cloud/v1/main-agent": data = #"{"catalogVersion":"1","executionModes":[]}"#
+            case "/api/cloud/v1/tasks": data = #"{"items":[]}"#
+            case "/api/cloud/v1/tasks/task-photo/snapshot":
+                data = #"{"task":\#(task),"run":{"id":"r","version":"1","status":"completed"},"snapshotSeq":"2","snapshotId":"s","messages":\#(empty),"tools":\#(empty),"questions":\#(empty),"artifacts":\#(empty)}"#
+            case "/api/cloud/v1/tasks/task-photo/messages/m1/attachments/photo/versions/1/content":
+                downloads += 1
+                return .init(statusCode: 206, data: bytes, headers: [
+                    "Content-Type": "image/jpeg", "ETag": "\"" + hash + "\"",
+                    "Content-Range": "bytes 0-\(bytes.count - 1)/\(bytes.count)"
+                ])
+            default: XCTFail("Unexpected request: " + url.path); throw URLError(.badURL)
+            }
+            return .init(statusCode: 200, data: Data(#"{"code":0,"data":\#(data)}"#.utf8))
+        }
+        func until(_ condition: @escaping () -> Bool) {
+            wait(for: [XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in condition() }, object: nil)], timeout: 6)
+        }
+        cloud.configure(RemoteTestFixture.user)
+        until { cloud.catalog != nil }
+        cloud.open(try JSONDecoder().decode(CloudTaskSummary.self, from: Data(task.utf8)))
+        until { cloud.snapshot != nil }
+        let file = try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: Data(photo.utf8))
+        let received = expectation(description: "Both cells receive the verified image")
+        received.expectedFulfillmentCount = 2
+        for _ in 0..<2 {
+            cloud.fetchInlineImageData(for: file, messageID: "m1") { data in
+                XCTAssertEqual(data, bytes)
+                received.fulfill()
+            }
+        }
+        wait(for: [received], timeout: 6)
+        XCTAssertEqual(downloads, 1)
+        XCTAssertTrue(cloud.activeThumbnailDownloads.isEmpty)
+        XCTAssertFalse(cloud.transferring)
+        XCTAssertNil(cloud.previewTarget)
     }
 
     func testCloudArtifactDownloadPersistsInArtifactCacheAcrossClearPreview() throws {

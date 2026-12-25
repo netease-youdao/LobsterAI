@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -177,6 +178,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
     appearance: AppAppearanceStore? = null, languageCode: AppLanguage = AppLanguage.ENGLISH,
     onFeedback: (() -> Unit)? = null, onFontSize: () -> Unit = {}, onAccountClosure: (() -> Unit)? = null, onUsage: (() -> Unit)? = null,
     onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null, isFreeUser: Boolean = false,
+    planActionLabel: String? = null,
     beforeClearCache: (() -> Unit)? = null, availableAppVersion: String? = null, onTrial: (() -> Unit)? = null,
     isTeam: Boolean = false, team: TeamProfile? = null, openTeam: (String) -> Unit = {},
     balance: @Composable () -> Unit) {
@@ -190,24 +192,10 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
     Column(modifier.fillMaxSize().background(profileCanvas()), horizontalAlignment = Alignment.CenterHorizontally) {
         Column(Modifier.weight(1f).widthIn(max = 720.dp).fillMaxWidth().verticalScroll(rememberScrollState()).navigationContentInset()
             .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 28.dp)) {
-            if (isTeam) Column(Modifier.fillMaxWidth().profileCard()) {
-                Text(name, Modifier.padding(18.dp), color = titleTextColor(), style = LobsterTypography.CardTitle)
-                if (team == null) Box(Modifier.padding(18.dp)) { balance() }
-                else {
-                    val id = team.team.id
-                    val role = L10n.text(if (team.team.administrator) "team.admin" else "team.member", languageCode)
-                    Text(L10n.text("team.name", languageCode) + "   " + team.team.name + " · " + role,
-                        Modifier.padding(horizontal = 18.dp), color = colors.primary)
-                    Text(L10n.text("team.quota", languageCode) + "   " + UsageFormat.credits(team.remaining) +
-                        " / " + UsageFormat.credits(team.limit) + " " + L10n.text("team.credits", languageCode),
-                        Modifier.padding(18.dp), color = colors.primary)
-                    HorizontalDivider(color = colors.separator)
-                    if (team.canManage) ProfileMenuRow(L10n.text("team.console", languageCode), LobsterIconName.Users,
-                        onClick = { openTeam("console/$id/overview") })
-                    ProfileMenuRow(L10n.text("team.usage", languageCode), LobsterIconName.UsageChart,
-                        onClick = { openTeam("profile/$id") })
-                }
+            if (isTeam) {
+                TeamProfileCards(name, team, languageCode, openTeam, balance)
             } else Column(Modifier.fillMaxWidth().profileCard()) {
+                if (onTrial != null) TrialEntry(languageCode, compact = false, onClick = onTrial)
                 Row(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -224,7 +212,8 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                     }
                     onPurchase?.let { purchase ->
                         Box(Modifier.heightIn(min = 44.dp).clickable(role = Role.Button, onClick = purchase), contentAlignment = Alignment.Center) {
-                            Text(if (isFreeUser) storageText("升级", "Upgrade", languageCode) else storageText("查看套餐", "View plans", languageCode),
+                            Text(planActionLabel ?: if (isFreeUser) storageText("升级", "Upgrade", languageCode) else storageText("查看套餐", "View plans", languageCode),
+                                maxLines = 1,
                                 style = LobsterTypography.Emphasis, color = if (isFreeUser) primaryActionText() else colors.primary,
                                 modifier = Modifier.background(if (isFreeUser) colors.primary else colors.accountSurface,
                                     RoundedCornerShape(50)).padding(horizontal = 14.dp, vertical = 8.dp))
@@ -241,7 +230,6 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                     balance()
                     if (onUsage != null) ProfileDisclosure(colors.tertiary)
                 }
-                if (onTrial != null) TrialEntry(languageCode, compact = false, onClick = onTrial)
             }
             Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
             Column(Modifier.profileCard()) {
@@ -303,13 +291,74 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
 }
 
 @Composable
+private fun compactProfileLayout(): Boolean =
+    LocalConfiguration.current.screenWidthDp < 400 && LocalDensity.current.fontScale <= 1f
+
+@Composable
+private fun TeamProfileCards(
+    name: String, team: TeamProfile?, language: AppLanguage, openTeam: (String) -> Unit,
+    loadingOrRetry: @Composable () -> Unit,
+) {
+    val colors = drawerPalette()
+    val dark = isLobsterInDarkTheme()
+    val blue = if (dark) LobsterColors.DarkSwitchOn else LobsterColors.SwitchOn
+    val body = LobsterTypography.Body.copy(fontSize = 15.sp, lineHeight = 20.sp)
+    val compact = compactProfileLayout()
+    val inset = if (compact) 14.dp else 18.dp
+    val spacing = Arrangement.spacedBy(if (compact) 10.dp else 12.dp)
+    Column(Modifier.fillMaxWidth().profileCard()) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = inset), verticalArrangement = spacing) {
+            Text(name, color = titleTextColor(), style = LobsterTypography.CardTitle.copy(fontSize = 17.sp),
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (team == null) loadingOrRetry()
+            else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(L10n.text("team.name", language), color = colors.secondary, style = body)
+                Text(team.team.name, Modifier.weight(1f, fill = false), color = colors.primary, style = body,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Text(L10n.text(if (team.team.administrator) "team.admin" else "team.member", language),
+                    Modifier.background(blue.copy(alpha = .1f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                    color = if (dark) LobsterColors.DarkDeviceHelpLink else blue,
+                    style = LobsterTypography.Caption.copy(fontSize = 12.sp, lineHeight = 15.sp, fontWeight = FontWeight.Medium))
+            }
+        }
+        if (team != null) {
+            HorizontalDivider(Modifier.padding(horizontal = 18.dp), thickness = .5.dp, color = colors.separator)
+            Column(Modifier.padding(horizontal = 18.dp, vertical = inset), verticalArrangement = spacing) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(L10n.text("team.quota", language), color = colors.primary, style = body)
+                    Text(team.formattedQuota() + " " + L10n.text("team.credits", language),
+                        Modifier.weight(1f), textAlign = TextAlign.End, color = colors.primary,
+                        style = body.copy(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum"))
+                }
+                Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(colors.separator)) {
+                    Box(Modifier.fillMaxHeight().fillMaxWidth(team.remainingFraction).background(blue, CircleShape))
+                }
+            }
+        }
+    }
+    if (team == null) return
+    Spacer(Modifier.height(ProfileVisuals.sectionSpacing))
+    Column(Modifier.fillMaxWidth().profileCard()) {
+        val id = team.team.id
+        if (team.canManage) {
+            ProfileMenuRow(L10n.text("team.console", language), LobsterIconName.TeamConsole,
+                onClick = { openTeam("console/$id/overview") })
+            HorizontalDivider(Modifier.padding(start = 52.dp, end = 18.dp), thickness = .5.dp, color = colors.separator)
+        }
+        ProfileMenuRow(L10n.text("team.usage", language), LobsterIconName.TeamUsage,
+            onClick = { openTeam("profile/$id") })
+    }
+}
+
+@Composable
 internal fun ProfileMenuRow(label: String, icon: LobsterIconName, value: String? = null,
     onClick: (() -> Unit)? = null, showChevron: Boolean = true, iconTint: Color? = null,
     trailingIcon: LobsterIconName = LobsterIconName.ChevronRight,
     symbolLanguage: AppLanguage = AppLanguage.ENGLISH, badgeDescription: String? = null) {
     val colors = drawerPalette()
-    val compact = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp < 400 &&
-        LocalDensity.current.fontScale <= 1f
+    val compact = compactProfileLayout()
     Row(Modifier.fillMaxWidth().heightIn(min = if (compact) 48.dp else 54.dp)
         .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
         .then(if (badgeDescription != null) Modifier.semantics { stateDescription = badgeDescription } else Modifier)

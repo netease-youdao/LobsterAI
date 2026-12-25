@@ -78,6 +78,18 @@ class RemoteMarkdownStreamTest {
         } finally { main { view.streaming.dispose(); activity.finish() } }
     }
 
+    @Test fun restoredReplyAndCompletionBypassPendingAnimation() = fixture { view, markwon ->
+        val initial = "已收到的正文".repeat(200)
+        val final = initial + "新增的正文".repeat(200)
+        main {
+            view.streaming.submit(initial, "style", markwon, true, showInitialSnapshot = true)
+            assertEquals(initial, view.text.toString())
+            view.streaming.submit(initial + "新增", "style", markwon, true, showInitialSnapshot = true)
+            view.streaming.submit(final, "style", markwon, false, showInitialSnapshot = true)
+            assertEquals(final, view.text.toString())
+        }
+    }
+
     @Test fun scrollingBackToLiveCloudReplyShowsOffscreenDeltasOnFirstFrame() {
         val activity = foregroundUiTestActivity()
         val original = "云端回复".repeat(45)

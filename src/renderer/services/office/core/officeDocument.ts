@@ -79,6 +79,8 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
   readonly file: OfficeDocumentFile;
   /** What was opened, until the editor has shown it. */
   private opened?: OfficeOpenResult<TInfo>;
+  /** Private source copy verified by the main process on the latest save attempt. */
+  private retainedOriginalPath?: string;
 
   constructor(
     file: OfficeOpenResult<TInfo>,
@@ -106,6 +108,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
   get busy(): boolean { return this.loading || this.resolving || Boolean(this.saving || this.refreshing); }
   /** Monotonic counter of edits; agents use it to detect intervening user edits. */
   get currentRevision(): number { return this.revision; }
+  get originalCopyPath(): string | undefined { return this.retainedOriginalPath; }
 
   getSnapshot = (): OfficeDocumentState<TInfo['readOnly'][number]> => this.state;
   subscribe = (listener: () => void): (() => void) => {
@@ -195,6 +198,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
         this.publish({ status: OfficeSaveState.Saving });
         const result = await this.api.save(checkpoint);
         if (!result.success) {
+          this.retainedOriginalPath = result.originalCopyPath;
           if (result.code === OfficeFileError.InUse) {
             // Not a failure: the edits wait in the recovery copy until a refresh finds the file free.
             this.publish({ status: OfficeSaveState.Pending, errorCode: undefined, inUse: true });
@@ -207,6 +211,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
           if (this.unsafe) this.schedule();
           return;
         }
+        this.retainedOriginalPath = result.value.originalCopyPath;
         this.baseVersion = result.value.version;
         this.savedRevision = checkpoint.revision;
         this.publish({ status: this.dirty ? OfficeSaveState.Pending : OfficeSaveState.Saved, errorCode: undefined, inUse: false,

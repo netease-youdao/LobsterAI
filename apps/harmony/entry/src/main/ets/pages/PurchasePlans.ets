@@ -12,7 +12,7 @@ import { ActivityIndicator } from '../components/ActivityIndicator';
 import { ProfileNavigationButton } from '../components/ProfileNavigationButton';
 import { wechatAvailability } from '../auth/WechatAvailability';
 import { InputConnection } from '../model/RemoteInputFile';
-import { CheckoutAvailability, PlanBenefit,PlanCard } from '../model/PurchasePlans';
+import { checkedAt, CheckoutChoice, pricedPlans, CheckoutAvailability, PlanBenefit,PlanCard } from '../model/PurchasePlans';
 import { loadPurchasePlans } from '../model/PurchaseCatalogRequest';
 
 interface Params { planId?:string }
@@ -32,6 +32,8 @@ struct PurchasePlans {
   @State failed:boolean = false;
   @StorageProp('businessConnection') @Watch('availabilityChanged') account?:InputConnection = undefined;
   @State availability?:CheckoutAvailability = undefined;
+  @State checkingEntry:boolean = false;
+  @State checkTime:string = '';
   private availabilityEpoch:number = 0;
   private visible:boolean = false;
   private currentId:string = '';
@@ -39,6 +41,7 @@ struct PurchasePlans {
   private timer:number = -1;
   private expiresAt:number = 0;
   private expiryTimer:number = -1;
+  private catalog:PlanCard[] = [];
   private baseline:PlanCard[] = [];
   private cardScroll:Scroller = new Scroller();
   @State private preferred:Map<string,string> = new Map();
@@ -60,38 +63,75 @@ struct PurchasePlans {
   aboutToAppear():void { this.currentId = String((router.getParams() as Params)?.planId || ''); }
   private resetCatalog():void {
     this.availabilityChanged();
-    this.plans = []; this.baseline = []; this.expiresAt = 0; this.selected = '';
+    this.catalog = []; this.plans = []; this.baseline = []; this.expiresAt = 0; this.selected = '';
     clearTimeout(this.expiryTimer); this.reload();
   }
   private expireCampaign():void {
     if (!this.expiresAt || Date.now() < this.expiresAt) return;
-    this.plans = this.baseline; this.baseline = []; this.expiresAt = 0;
+    this.catalog = this.baseline; this.updatePrices(); this.baseline = []; this.expiresAt = 0;
   }
   private scheduleExpiry():void {
     clearTimeout(this.expiryTimer);
     this.expireCampaign();
     if (this.expiresAt) this.expiryTimer = setTimeout(() => this.scheduleExpiry(),Math.min(2147483000,this.expiresAt-Date.now()+1));
   }
-  private async availabilityChanged():Promise<void> {
+  private updatePrices():void {
+    const tier = this.chosen()?.tier;
+    const choices = this.availability?.choices || [];
+    this.plans = pricedPlans(this.catalog,choices);
+    const cards = this.tiers();
+    const conversion = choices.find(choice => choice.convertLegacy);
+    const samePlan = cards.find(row => row.id === conversion?.id);
+    const previous = cards.find(row => row.tier === tier);
+    const fallback = cards.find(row => row.tier === 'advanced') || cards[0];
+    const preferred = this.preferred.size ? previous : samePlan || previous;
+    this.selected = (preferred || fallback)?.id || '';
+  }
+  private availabilityChanged():void { this.loadAvailability(false); }
+  private async loadAvailability(manual:boolean):Promise<void> {
     const generation = ++this.availabilityEpoch;
     if (!wechatCheckoutAvailable || !this.visible) return;
-    this.availability = undefined;
+    const selected = this.selected;
+    this.checkingEntry = manual;
+    this.checkTime = '';
+    if (!manual) {
+      this.availability = undefined;
+      this.updatePrices();
+    }
     const current = ():boolean => this.visible && generation === this.availabilityEpoch;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const info = await wechatAvailability(context,this.language === 'en',current);
-    if (current()) this.availability = info;
+    if (!current()) return;
+    this.checkingEntry = false;
+    this.availability = info;
+    this.updatePrices();
+    if (manual && this.selected === selected && !info.pending && !info.error && this.accountPrice(selected)?.notice) {
+      this.checkTime = checkedAt(this.language === 'en');
+    }
+  }
+  private canRecheck():boolean {
+    return !!this.availability && !this.availability.pending &&
+      (!!this.availability.error || !!this.accountPrice(this.selected)?.canRecheck);
+  }
+  private checkoutTitle():string {
+    if (this.checkingEntry) return this.t('正在核对…','Checking…');
+    if (this.canRecheck()) return this.t('重新核对','Check again');
+    return this.accountPrice(this.selected)?.action || this.t('订阅套餐','Subscribe');
   }
   private availabilityNotice():string {
+    if (this.checkingEntry) return this.t('正在核对购买资格…','Checking availability…');
     if (!this.availability) return this.t('正在读取购买资格…','Checking availability…');
     if (this.availability.pending) return '';
     if (this.availability.error) return this.availability.error;
     if (!this.selected) return '';
     const selected = this.availability.choices.find(choice => choice.id === this.selected);
-    return selected ? selected.notice : this.t('该套餐暂不可订阅','This plan is currently unavailable');
+    if (!selected) return this.t('该套餐暂不可订阅','This plan is currently unavailable');
+    return selected.notice && this.checkTime ? selected.notice+'\n'+this.checkTime : selected.notice;
   }
   private checkoutEnabled():boolean {
-    return !!this.availability?.pending || !!this.chosen() && !this.failed &&
-      !this.availability?.choices.find(choice => choice.id === this.selected)?.blocked;
+    if (!this.availability || this.checkingEntry) return false;
+    if (this.availability.pending || this.canRecheck()) return true;
+    return !!this.chosen() && !this.failed && !this.accountPrice(this.selected)?.blocked;
   }
   onPageShow():void {
     analytics.page('purchase');
@@ -108,11 +148,10 @@ struct PurchasePlans {
     try {
       const result = await loadPurchasePlans(this.language);
       if (this.epoch !== epoch) return;
-      const tier = this.chosen()?.tier;
       const rows = result.plans;
-      this.plans = rows;
+      this.catalog = rows;
+      this.updatePrices();
       this.baseline = result.baseline; this.expiresAt = result.expiresAt; this.scheduleExpiry();
-      if (!rows.some(row => row.id === this.selected)) this.selected = (this.tiers().find(row => row.tier === tier) || this.tiers().find(row => row.tier === 'advanced') || this.tiers()[0])?.id || '';
       const changes = rows.map(row => row.nextChange).filter(value => value > 0);
       const until = changes.length ? Math.min(...changes)-Date.now() : 0;
       if (changes.length) this.timer = setTimeout(() => this.reload(),until > 0 ? Math.min(2147483000,until+25) : 5000);
@@ -123,6 +162,9 @@ struct PurchasePlans {
     } }
     finally { if (this.epoch === epoch) this.busy = false; }
   }
+  private accountPrice(id:string):CheckoutChoice|undefined {
+    return this.availability?.choices.find(item => item.id === id);
+  }
   private chosen():PlanCard|undefined { return this.plans.find(row => row.id === this.selected); }
   private options(tier:string):PlanCard[] { return this.plans.filter(row => row.tier === tier).sort((a,b) => a.amount-b.amount); }
   private tiers():PlanCard[] {
@@ -130,11 +172,14 @@ struct PurchasePlans {
     const result:PlanCard[] = [];
     keys.forEach(key => {
       const options = this.options(key);
-      result.push(options.find(row => row.id === this.preferred.get(key)) || options.find(row => row.id === this.currentId) || options[0]);
+      result.push(options.find(row => row.id === this.preferred.get(key)) ||
+        options.find(row => this.accountPrice(row.id)?.convertLegacy) ||
+        options.find(row => row.id === this.currentId) || options[0]);
     });
     return result;
   }
   private pick(plan:PlanCard):void {
+    this.checkTime = '';
     if (plan.id !== this.selected) playTapFeedback();
     analytics.record('purchase_action',{operation:'select_plan',plan_id:plan.id});
     const next = new Map(this.preferred);
@@ -151,7 +196,7 @@ struct PurchasePlans {
       ForEach(this.options(this.chosen()?.tier || ''),(row:PlanCard) => {
         MenuItem({content:row.monthlyPoints+' · '+row.displayPrice}).id('plan-option-'+row.id)
           .selected(row.id === this.selected).onClick(() => this.pick(row))
-      },(row:PlanCard) => row.id)
+      },(row:PlanCard) => JSON.stringify([row.id,row.displayPrice,row.monthlyPoints]))
     }.attributeModifier(glassMenu)
   }
   @Builder
@@ -179,6 +224,13 @@ struct PurchasePlans {
               Span(row.displayPrice).fontSize(23).fontWeight(700)
               Span(this.t(' / 月',' / month')).fontSize(11.5).fontColor($r('app.color.secondary'))
             }.maxLines(1)
+            if (this.accountPrice(row.id)?.staffBadge) {
+              Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center}) {
+                this.badge(this.accountPrice(row.id)?.staffBadge || '',true)
+                Text(this.accountPrice(row.id)?.originalPrice || '').fontSize(11.5).margin({left:4})
+                  .decoration({type:TextDecorationType.LineThrough}).fontColor($r('app.color.secondary'))
+              }
+            }
             Text(row.monthlyPoints).fontSize(11.5).fontColor($r('app.color.secondary'))
           }.padding({left:13,right:13,top:12,bottom:12}).alignItems(HorizontalAlign.Start).width(this.cardWidth())
             .constraintSize({minHeight:122}).borderRadius(16)
@@ -186,7 +238,7 @@ struct PurchasePlans {
             .border({width:row.tier === this.chosen()?.tier ? 1.5 : 0.75,color:row.tier === this.chosen()?.tier ? $r('app.color.ink') : $r('app.color.border'),radius:16})
             .id('plan-tier-'+row.tier).accessibilityRole(AccessibilityRoleType.BUTTON).accessibilitySelected(row.tier === this.chosen()?.tier)
             .onClick(() => this.pick(row))
-        },(row:PlanCard) => JSON.stringify([row.id,row.title,row.displayPrice,row.monthlyPoints,row.tag]))
+        },(row:PlanCard) => JSON.stringify([row.id,row.title,row.displayPrice,row.monthlyPoints,row.tag,this.accountPrice(row.id)?.staffBadge,this.accountPrice(row.id)?.originalPrice]))
       }
     }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
       .onAreaChange((_,area) => { this.cardSpace = Number(area.width); this.centerTier(); })
@@ -257,10 +309,14 @@ struct PurchasePlans {
       }
       if (wechatCheckoutAvailable) {
         if (this.availabilityNotice()) { Text(this.availabilityNotice()).id('plan-checkout-status').width('100%').fontSize(14).fontColor($r('app.color.secondary')) }
-        Button(this.t('订阅套餐','Subscribe'),{stateEffect:false}).width('100%').height(48).borderRadius(13)
+        Button(this.checkoutTitle(),{stateEffect:false}).width('100%').height(48).borderRadius(13)
           .fontColor($r('app.color.primary_action_text')).backgroundColor($r('app.color.primary_action_surface'))
           .enabled(this.checkoutEnabled()).id('plan-subscribe')
-          .onClick(() => router.pushUrl({url:'pages/WechatOrder',params:{planId:this.selected,planName:this.chosen()?.title,displayPrice:this.chosen()?.displayPrice}}))
+          .onClick(() => {
+            if (!this.checkoutEnabled()) return;
+            if (this.canRecheck()) this.loadAvailability(true);
+            else router.pushUrl({url:'pages/WechatOrder',params:{planId:this.selected,planName:this.chosen()?.title,displayPrice:this.chosen()?.displayPrice}});
+          })
       } else {
         Row() {
           Text(this.t('订阅套餐','Subscribe')).fontSize(16).fontWeight(600).fontColor($r('app.color.purchase_muted'))
@@ -311,7 +367,7 @@ struct PurchasePlans {
       Scroll() {
         Column({space:16}) {
           Text(this.t('选择适合你的套餐','Choose the plan that fits you')).width('100%').fontSize(22).fontWeight(700)
-          Text(this.chosen()?.subscription || this.t('每月自动续订，可随时取消。','Renews monthly. Cancel anytime.')).width('100%').fontSize(14).fontColor($r('app.color.secondary'))
+          Text(this.accountPrice(this.selected)?.staffLabel || this.chosen()?.subscription || this.t('每月自动续订，可随时取消。','Renews monthly. Cancel anytime.')).width('100%').fontSize(14).fontColor($r('app.color.secondary'))
           if (this.busy) { ActivityIndicator() }
           if (this.failed || !this.busy && !this.plans.length) {
             this.catalogFailure()

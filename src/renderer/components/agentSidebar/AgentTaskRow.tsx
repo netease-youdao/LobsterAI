@@ -20,7 +20,6 @@ import ClockIcon from '../icons/ClockIcon';
 import EditIcon from '../icons/EditIcon';
 import EllipsisHorizontalIcon from '../icons/EllipsisHorizontalIcon';
 import ListChecksIcon from '../icons/ListChecksIcon';
-import LoadingIcon from '../icons/LoadingIcon';
 import PushPinIcon from '../icons/PushPinIcon';
 import TrashIcon from '../icons/TrashIcon';
 import AgentTaskDeleteDialog from './AgentTaskDeleteDialog';
@@ -36,6 +35,7 @@ import {
   getScheduledTaskDisplayTitle,
   hasLegacyScheduledTaskTitle,
 } from './scheduledTaskSession';
+import { SidebarRunningIcon } from './SidebarRunningIcon';
 import type { TaskHoverCardAnchor } from './taskHoverCard';
 import { formatAgentTaskRelativeTime } from './time';
 import type { AgentSidebarTaskNode } from './types';
@@ -399,7 +399,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
   const handleTitleDoubleClick = (event: React.MouseEvent<HTMLSpanElement>) => {
     // Batch mode uses clicks to toggle selection, so a double click there must
     // not open the editor on top of two selection toggles.
-    if (isBatchMode || effectiveSelectionDisabled || isDelegatedRun) return;
+    if (isBatchMode || effectiveSelectionDisabled || isDelegatedRun || task.readOnlyHistory) return;
     event.stopPropagation();
     window.getSelection()?.removeAllRanges();
     startRename('task_rename_double_click');
@@ -504,32 +504,36 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
               {i18nService.t('batchOperations')}
             </button>
           )}
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              closeMenu();
-              startRename('task_rename_start');
-            }}
-            className={menuItemClassName}
-            role="menuitem"
-          >
-            <EditIcon className={menuIconClassName} />
-            {i18nService.t('renameConversation')}
-          </button>
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              closeMenu();
-              void onTogglePin(!task.pinned);
-            }}
-            className={menuItemClassName}
-            role="menuitem"
-          >
-            <PushPinIcon slashed={task.pinned} className={menuIconClassName} />
-            {pinLabel}
-          </button>
+          {!task.readOnlyHistory && (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                closeMenu();
+                startRename('task_rename_start');
+              }}
+              className={menuItemClassName}
+              role="menuitem"
+            >
+              <EditIcon className={menuIconClassName} />
+              {i18nService.t('renameConversation')}
+            </button>
+          )}
+          {(!task.readOnlyHistory || task.pinned) && (
+            <button
+              type="button"
+              onClick={(event) => {
+                event.stopPropagation();
+                closeMenu();
+                void onTogglePin(!task.pinned);
+              }}
+              className={menuItemClassName}
+              role="menuitem"
+            >
+              <PushPinIcon slashed={task.pinned} className={menuIconClassName} />
+              {pinLabel}
+            </button>
+          )}
           <button
             type="button"
             onClick={(event) => {
@@ -725,7 +729,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
                       title={indicatorLabel}
                       aria-label={indicatorLabel}
                     >
-                      <LoadingIcon className="h-3 w-3 animate-spin text-secondary" aria-hidden="true" />
+                      <SidebarRunningIcon />
                     </span>
                   )}
                   {task.indicator === AgentSidebarIndicator.CompletedUnread && (
@@ -762,7 +766,7 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
                     scheduleHoverCard();
                   }}
                 >
-                  {!isDelegatedRun && (
+                  {!isDelegatedRun && (!task.readOnlyHistory || task.pinned) && (
                     <button
                       type="button"
                       onClick={(event) => {

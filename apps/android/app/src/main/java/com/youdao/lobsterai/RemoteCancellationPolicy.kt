@@ -2,7 +2,8 @@ package com.youdao.lobsterai
 
 /** The original request fixes the cancel protocol across retries; never downgrade a submitted command. */
 internal object RemoteCancellationPolicy {
-    fun canRequestStop(runStatus: String?): Boolean = runStatus in setOf("queued", "running", "reconciling")
+    fun canRequestStop(runStatus: String?, hasExpiredQuestion: Boolean = false): Boolean =
+        runStatus in setOf("queued", "running", "reconciling") || (runStatus == "waiting_local" && hasExpiredQuestion)
 
     fun stopBlocksRetry(commandStatus: String, runStatus: String?): Boolean = when (commandStatus) {
         "rejected", "expired" -> false

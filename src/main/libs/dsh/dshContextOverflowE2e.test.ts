@@ -1635,6 +1635,36 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     expect(extractMessageText(lastInput?.content)).toContain(nextPrompt);
   }, 40_000);
 
+  test.each([
+    ['invalid_api_key', 'authentication_error', 'AUTH'],
+    ['content_filter', 'invalid_request_error', 'CONTENT_REFUSED'],
+    ['insufficient_quota', 'insufficient_quota', 'QUOTA'],
+    ['incomplete_response', 'server_error', null],
+  ] as const)('keeps HTTP 200 SSE error %s through the real SDK and retry policy', async (code, type, terminalCode) => {
+    let attempts = 0;
+    const sid = await createBoundSession({
+      coworkSessionId: `cw-stream-${code}`, provider: OpenClawProviderId.LobsteraiServer, model: 'deepseek-flash',
+      responder: (call, res) => {
+        if (++attempts > 1) {
+          sendSse(res, { model: call.model, text: 'Recovered.', promptTokens: 500 });
+          return;
+        }
+        // Identical text forces the adapter to distinguish errors by code/type.
+        const error = { code, type, message: 'The model failed to generate a complete response. Please retry.' };
+        const choices = [{ index: 0, delta: { role: 'assistant', content: 'partial' }, finish_reason: null }];
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ model: call.model, choices })}\n\n`);
+        res.end(`data: ${JSON.stringify({ error })}\n\ndata: [DONE]\n\n`);
+      },
+    });
+    const result = await runPromptTurn(manager!, sid, 'Check stream failure', `stream-${code}`);
+    expect(attempts).toBe(terminalCode ? 1 : 2);
+    expect(result.turnEndReason).toMatchObject(terminalCode
+      ? { kind: 'error', error: { code: terminalCode } }
+      : { kind: 'completed' });
+    expect(result.assistantTexts).toEqual(terminalCode ? [] : ['Recovered.']);
+  }, 30_000);
+
   test('malformed tool arguments retry at most three times without executing or blocking the next turn', async () => {
     const coworkSessionId = 'cw-invalid-tool-arguments';
     let attempts = 0;

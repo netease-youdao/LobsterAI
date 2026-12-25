@@ -12,6 +12,16 @@
     "resources/SYSTEM_PROMPT.md",
     "resources/desktop-entry.cjs",
     {
+      "from": "dsh-bundles",
+      "to": "dsh-bundles",
+      "filter": [
+        "lobsterai-host/**/*",
+        "lobsterai-channels/**/*",
+        "!**/*.test.*",
+        "!**/*.spec.*"
+      ]
+    },
+    {
       "from": "dist",
       "to": "dist",
       "filter": ["**/*", "!**/*.map"]
@@ -111,24 +121,6 @@
     {
       "from": "build/icons/png/512x512.png",
       "to": "app-icon/512x512.png"
-    },
-    {
-      "from": "dsh-bundles/lobsterai-host",
-      "to": "dsh-bundles/lobsterai-host",
-      "filter": [
-        "**/*",
-        "!**/*.test.*",
-        "!**/*.spec.*"
-      ]
-    },
-    {
-      "from": "dsh-bundles/lobsterai-channels",
-      "to": "dsh-bundles/lobsterai-channels",
-      "filter": [
-        "**/*",
-        "!**/*.test.*",
-        "!**/*.spec.*"
-      ]
     }
   ],
   "protocols": [

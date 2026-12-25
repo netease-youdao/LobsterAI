@@ -398,6 +398,10 @@ describe('active synchronization target working sets', () => {
       else if (damage === 'row') f.db.prepare("DELETE FROM remote_sync_target_archives WHERE target_id=? AND table_name='remote_sync'").run(first.targetId);
       else f.db.prepare("UPDATE remote_sync_target_archives SET row_json='{}' WHERE target_id=? AND table_name='remote_sync'").run(first.targetId);
       expect(() => f.activate(spaceA)).toThrow('archive is missing or damaged');
+      expect(f.db.prepare('SELECT reason FROM remote_sync_target_recovery_failures WHERE target_id=?').get(first.targetId)).toMatchObject({
+        reason: damage === 'manifest' ? 'manifest_missing' : damage === 'row' ? 'row_count_mismatch' : 'digest_mismatch',
+      });
+      expect(() => f.activate(spaceA)).toThrow('archive is missing or damaged');
       expect(f.store.sync('s')).toEqual(active); expect(f.targets.active(owner)!.targetId).toBe(remoteSyncTargetId(spaceB, owner));
     }
   });

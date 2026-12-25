@@ -7,6 +7,60 @@ import java.net.URL
 import java.time.Instant
 
 class CloudProjectionTest {
+    @Test fun cloudArchiveUsesOriginalNameAndDownloadOnlyAlwaysOverridesReaders() {
+        val file = cloudObject("artifactId" to "site", "version" to "1", "fileName" to "static-website.zip.download.txt",
+            "originalFileName" to "static-website.zip", "previewMode" to "downloadOnly", "mimeType" to "text/plain")
+        val artifact = file.cloudArtifact("task")
+        val version = requireNotNull(artifact.latest)
+        assertEquals("static-website.zip", artifact.name)
+        assertEquals(artifact.name, version.fileName)
+        assertEquals("application/zip", version.mimeType)
+        val names = file.cloudLinkNames()
+        assertEquals(ConversationLink.File(0), conversationLink("sandbox:/static-website.zip", names))
+        assertEquals(ConversationLink.File(1), conversationLink("sandbox:/static-website.zip.download.txt", names))
+        assertEquals("压缩包", deliverableKind(artifact.name, version.mimeType))
+        assertEquals(RemoteFilePreviewKind.EXTERNAL, RemoteFilePreviewKind.resolve(artifact.name, version.mimeType, version.previewKind))
+
+        file.put("originalFileName", "report.html")
+        assertEquals("report.html", file.cloudFileName())
+        assertEquals(RemoteFilePreviewKind.EXTERNAL, RemoteFilePreviewKind.resolve("report.html", "text/html", file.cloudPreviewKind()))
+        file.put("originalFileName", "photo.png")
+        assertFalse(file.isCloudInlineImage())
+        file.remove("originalFileName")
+        file.remove("previewMode")
+        assertEquals("static-website.zip", file.cloudFileName())
+        file.put("previewMode", "text")
+        assertEquals("static-website.zip.download.txt", file.cloudFileName())
+        assertEquals(1, file.cloudLinkNames().size)
+        file.put("fileName", "notes.txt").put("originalFileName", "../unsafe.zip")
+        assertEquals("notes.txt", file.cloudFileName())
+        assertEquals(RemoteFilePreviewKind.TEXT, RemoteFilePreviewKind.resolve("notes.txt", "text/plain", file.cloudPreviewKind()))
+    }
+
+    @Test fun failureNoticeUsesOnlyTheFailedRunsOwnId() {
+        val run = cloudObject("id" to "run-1", "attemptId" to "attempt", "status" to "failed")
+        assertEquals("run-1", run.runFailureNotice()?.runId)
+        run.put("error", cloudObject("message" to "failed"))
+        assertEquals("run-1", run.runFailureNotice()?.runId)
+        assertNull(run.put("id", "invalid id").runFailureNotice()?.runId)
+        assertNull(cloudObject("status" to "running", "id" to "run-2").runFailureNotice())
+        assertNull(cloudObject("diagnosticId" to "rejection", "error" to run.get("error")).runFailure()?.runId)
+    }
+
+    @Test fun inputThumbnailsRequireAnInlineImageWithinTheSizeLimit() {
+        fun file(name: String, bytes: Long = 1024L) = cloudObject(
+            "fileName" to name, "sizeBytes" to bytes.toString(), "assetId" to "asset",
+        )
+        assertTrue(file("cat.JPG").isCloudInputThumbnail())
+        assertTrue(file("photo").put("mimeType", "image/png").isCloudInputThumbnail())
+        assertTrue(cloudObject("mimeType" to "image/png", "sizeBytes" to "1024").isCloudInputThumbnail())
+        assertFalse(file("sheet.xlsx").isCloudInputThumbnail())
+        assertFalse(file("data.csv").isCloudInputThumbnail())
+        assertFalse(file("empty.jpg", 0).isCloudInputThumbnail())
+        assertFalse(file("large.jpg", 10_485_761L).isCloudInputThumbnail())
+        assertFalse(file("cat.JPG").put("previewMode", "downloadOnly").isCloudInputThumbnail())
+    }
+
     @Test fun replyModelLabelsUseTheirOwnRun() {
         val ref = cloudObject("modelRef" to "model", "displayName" to "快速", "presetId" to "balanced")
         val direct = cloudObject("modelRef" to "direct", "displayName" to "Direct")
@@ -157,6 +211,81 @@ class CloudProjectionTest {
         assertEquals("answer", rows.last().item.cloudMessage().body)
     }
 
+    @Test fun progressAfterLastToolFoldsWithoutActionsAndKeepsFinalBlocksAndFiles() {
+        val snapshot = JSONObject("""{"run":{"id":"r","status":"running"},
+            "tools":{"items":[{"runId":"r","toolCallId":"read","firstSeq":"2","status":"succeeded"}]},
+            "messages":{"items":[
+                {"runId":"r","role":"user","messageId":"q","firstSeq":"1","text":"What is this?"},
+                {"runId":"r","role":"assistant","messageId":"progress","firstSeq":"3","text":"Trying Python."},
+                {"runId":"r","role":"assistant","messageId":"answer","firstSeq":"5","blocks":[
+                    {"type":"markdown","text":"A CSV file."},{"type":"markdown","text":"Three rows."}]}]},
+            "artifacts":{"items":[{"artifactId":"report","version":"1","runId":"r","firstSeq":"4"}]}}""")
+        assertEquals(listOf("messages/q", "activity/tools/read", "messages/progress", "messages/answer"),
+            snapshot.cloudTimelineEntries().map { it.key })
+        snapshot.getJSONObject("run").put("status", "succeeded")
+        val rows = snapshot.cloudTimelineEntries()
+        assertEquals(listOf("messages/q", "process/activity/tools/read", "messages/answer"), rows.map { it.key })
+        assertEquals(listOf("activity/tools/read", "messages/progress"), rows[1].folded.map { it.key })
+        assertTrue(rows[1].folded.last().isProcessMessage)
+        assertFalse(rows.last().isProcessMessage)
+        assertEquals("A CSV file.\nThree rows.", rows.last().item.cloudMessage().body)
+        assertEquals("report", rows.last().files.single().field("artifactId"))
+        assertEquals(mapOf("r" to "messages/answer"), snapshot.cloudLastVisibleAssistantKeyByRun(rows))
+    }
+
+    @Test fun cloudShareOmitsNarrationBetweenToolsAndWhileRunning() {
+        val snapshot = JSONObject("""{"run":{"id":"r","status":"running"},
+            "messages":{"items":[
+                {"runId":"r","role":"user","messageId":"q","firstSeq":"1","text":"整理三条 AI 新闻"},
+                {"runId":"r","role":"assistant","messageId":"plan","firstSeq":"2","text":"先检索新闻。"},
+                {"runId":"r","role":"assistant","messageId":"check","firstSeq":"4","text":"正在核对原文。"},
+                {"runId":"r","role":"assistant","messageId":"progress","firstSeq":"6","text":"准备整理。"},
+                {"runId":"r","role":"assistant","messageId":"answer","firstSeq":"7","text":"以下是三条新闻。"}]},
+            "tools":{"items":[
+                {"runId":"r","toolCallId":"search","firstSeq":"3","status":"succeeded"},
+                {"runId":"r","toolCallId":"read","firstSeq":"5","status":"succeeded"}]}}""")
+        fun rows() = snapshot.cloudShareRows(emptyMap(), emptyMap())
+        assertEquals(listOf("q"), rows().map { it.id })
+
+        snapshot.getJSONObject("run").put("status", "succeeded")
+        val choices = rows()
+        assertEquals(listOf("q", "answer"), choices.map { it.id })
+        assertEquals(setOf("q", "answer"), ConversationShareSelection.defaults(choices, "answer"))
+        assertEquals(listOf("整理三条 AI 新闻", "以下是三条新闻。"),
+            choices.filter { it.eligible }.flatMap { ConversationShareSelection.preview(it).blocks }.map { it.text })
+
+        val messages = snapshot.getJSONObject("messages").getJSONArray("items")
+        messages.remove(4)
+        messages.remove(3)
+        assertEquals(listOf("q"), rows().map { it.id })
+    }
+
+    @Test fun cloudShareKeepsFileOnlyResultAfterProgressAndTool() {
+        val snapshot = JSONObject("""{"run":{"id":"r","status":"succeeded"},
+            "messages":{"items":[
+                {"runId":"r","role":"user","messageId":"q","firstSeq":"1","text":"Export"},
+                {"runId":"r","role":"assistant","messageId":"plan","firstSeq":"2","text":"Preparing"},
+                {"runId":"r","role":"assistant","messageId":"progress","firstSeq":"4","text":"Checking"},
+                {"runId":"r","role":"assistant","messageId":"result","firstSeq":"5"}]},
+            "tools":{"items":[{"runId":"r","toolCallId":"write","firstSeq":"3","status":"succeeded"}]},
+            "artifacts":{"items":[{"messageId":"result","artifactId":"report","version":"1","fileName":"report.pdf"}]}}""")
+        val rows = snapshot.cloudShareRows(emptyMap(), emptyMap())
+        assertEquals(listOf("q", "result"), rows.map { it.id })
+        assertEquals("report.pdf", ConversationShareSelection.preview(rows.last()).blocks.single().fileName)
+        assertEquals(setOf("q", "result"), ConversationShareSelection.defaults(rows, "result"))
+    }
+
+    @Test fun thinkingAloneKeepsBothRepliesVisibleAndShareable() {
+        val snapshot = JSONObject("""{"run":{"id":"r","status":"succeeded"},
+            "messages":{"items":[
+                {"runId":"r","role":"assistant","messageId":"thought","blocks":[{"type":"thinking","text":"Planning"}]},
+                {"runId":"r","role":"assistant","messageId":"first","text":"First result"},
+                {"runId":"r","role":"assistant","messageId":"second","text":"Second result"}]}}""")
+        val rows = snapshot.cloudTimelineEntries()
+        assertEquals(listOf("process", "messages", "messages"), rows.map { it.section })
+        assertEquals(listOf("first", "second"), snapshot.cloudShareRows(emptyMap(), emptyMap()).filter { it.eligible }.map { it.id })
+    }
+
     @Test fun nonTextAnswersSurviveTheCloudAnswerContentFilter() {
         val snapshot = JSONObject("""{"messages":{"items":[
             {"role":"assistant","messageId":"blank","text":"  "},
@@ -181,6 +310,33 @@ class CloudProjectionTest {
         assertTrue(rows.first().files.isEmpty())
         assertEquals(listOf("doc", "img"), rows.last().files.map { it.field("artifactId") })
         assertEquals("tools", snapshot.nextCloudHistorySection())
+    }
+
+    @Test fun cloudReplyShowsLatestSameNameFileEvenWhenLinkedToAnEarlierMessage() {
+        val snapshot = JSONObject("""{"messages":{"items":[
+            {"role":"assistant","messageId":"answer","runId":"r","firstSeq":"180","text":"done"}]},
+            "artifacts":{"items":[
+            {"artifactId":"final","assetId":"new","messageId":"answer","firstSeq":"205","version":"1","fileName":"年度总结.docx","sizeBytes":"81920"},
+            {"artifactId":"draft","assetId":"old","runId":"r","firstSeq":"190","version":"1","fileName":"年度总结.docx","sizeBytes":"81920"},
+            {"artifactId":"pdf","runId":"r","firstSeq":"200","version":"1","fileName":"年度总结.pdf","sizeBytes":"81920"}]}}""")
+        val files = snapshot.cloudTimelineEntries().single().files
+        assertEquals(listOf("final", "pdf"), files.map { it.field("artifactId") })
+        assertEquals("new", files.first().field("assetId"))
+        assertEquals(3, snapshot.getJSONObject("artifacts").cloudRows("items").size)
+        val history = snapshot.getJSONObject("artifacts").getJSONArray("items")
+        history.put(JSONObject("""{"artifactId":"legacy","runId":"r","version":"1","fileName":"年度总结.docx"}"""))
+        assertEquals(files, snapshot.cloudTimelineEntries().single().files)
+    }
+
+    @Test fun cloudFileOnlyRepliesKeepRunsSeparateAndCompareVersionsNumerically() {
+        val snapshot = JSONObject("""{"artifacts":{"items":[
+            {"artifactId":"a","runId":"r","version":"10","fileName":"report.docx"},
+            {"artifactId":"a","runId":"r","version":"9","fileName":"report.docx"},
+            {"artifactId":"b","runId":"other","version":"1","fileName":"report.docx"},
+            {"artifactId":"c","runId":"other","version":"1"},
+            {"artifactId":"d","runId":"other","version":"1"}]}}""")
+        assertEquals(listOf("artifacts/a/10", "artifacts/b/1", "artifacts/c/1", "artifacts/d/1"),
+            snapshot.cloudTimelineEntries().map { it.key })
     }
 
     @Test fun upgradeUsesExactTicketOriginAndDoesNotAlterQuery() {
@@ -229,6 +385,34 @@ class CloudProjectionTest {
         val map = snapshot.cloudLastVisibleAssistantKeyByRun(entries)
         assertEquals("messages/m3", map["run_1"])
         assertNull(map["run_2"])
+    }
+
+    @Test fun onlyAdjacentMatchingThinkingNoticesCollapseWithinARun() {
+        val notice = """{"type":"thinking","displayKind":"activity","text":"模型思考"}"""
+        val snapshot = JSONObject("""{
+            "run":{"id":"r","status":"running"},
+            "messages":{"items":[
+                {"messageId":"a","runId":"r","firstSeq":"1","role":"assistant","blocks":[$notice,$notice]},
+                {"messageId":"b","runId":"r","firstSeq":"2","role":"assistant","blocks":[
+                    {"type":"thinking","displayKind":"activity","text":" 模型思考 "},$notice]},
+                {"messageId":"c","runId":"r","firstSeq":"4","role":"assistant","blocks":[
+                    $notice,{"type":"thinking","text":"分析"},{"type":"thinking","text":"分析"},$notice,
+                    {"type":"thinking","displayKind":"activity","text":"检索素材"},$notice,
+                    {"type":"text","text":"生成中"}]},
+                {"messageId":"d","runId":"r","firstSeq":"5","role":"assistant","blocks":[$notice]},
+                {"messageId":"e","runId":"next","firstSeq":"6","role":"assistant","blocks":[$notice]}
+            ]},
+            "tools":{"items":[{"toolCallId":"read","runId":"r","firstSeq":"3","name":"read"}]},
+            "questions":{"items":[]},"artifacts":{"items":[]}
+        }""")
+        val entries = snapshot.cloudTimelineEntries()
+        assertEquals(listOf("activity", "messages", "activity", "activity"), entries.map { it.section })
+        assertEquals(listOf(
+            "messages/a/thinking/0", "tools/read", "messages/c/thinking/0", "messages/c/thinking/1",
+            "messages/c/thinking/2", "messages/c/thinking/3", "messages/c/thinking/4", "messages/c/thinking/5"
+        ), entries.first().steps.map { it.key })
+        assertEquals("messages/d/thinking/0", entries[2].steps.single().key)
+        assertEquals("messages/e/thinking/0", entries[3].steps.single().key)
     }
 
     @Test fun thinkingSummarySuppressesActivityBlocksAndStructuredToolsWork() {

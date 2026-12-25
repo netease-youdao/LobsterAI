@@ -122,7 +122,7 @@ interface CoworkState {
   steerDrafts: Record<string, string>;
   /** Keyed by sessionId, stores follow-up inputs queued while a turn is active. */
   pendingSteers: Record<string, CoworkPendingSteer[]>;
-  stopRequests: Record<string, { id: number; phase: CoworkStopPhase }>;
+  stopRequests: Record<string, { id: number; phase: CoworkStopPhase; runId?: string; failed?: boolean }>;
   /** Keyed by sessionId, stores steer requests rejected by the runtime. */
   rejectedSteers: Record<string, CoworkPendingSteer[]>;
   /** Sessions with any unread background activity. */
@@ -534,6 +534,7 @@ const applyPendingMediaStatusUpdates = (
 
 const toSessionSummary = (session: CoworkSession): CoworkSessionSummary => ({
   id: session.id,
+  readOnlyHistory: session.readOnlyHistory,
   title: session.title,
   scheduledTaskId: session.scheduledTaskId,
   status: session.status,
@@ -830,9 +831,19 @@ const coworkSlice = createSlice({
       }
     },
 
-    beginStopRequest(state, action: PayloadAction<{ sessionId: string; id: number }>) {
+    beginStopRequest(state, action: PayloadAction<{ sessionId: string; id: number; runId?: string }>) {
       const { sessionId, id } = action.payload;
-      state.stopRequests[sessionId] = { id, phase: CoworkStopPhase.Requesting };
+      state.stopRequests[sessionId] = { id, phase: CoworkStopPhase.Requesting, runId: action.payload.runId };
+    },
+
+    endStopRequest(state, action: PayloadAction<{ sessionId: string; id: number; failed?: boolean }>) {
+      const { sessionId, id, failed } = action.payload;
+      const current = state.stopRequests[sessionId];
+      if (current?.id !== id) return;
+      if (failed) {
+        current.failed = true;
+        current.phase = CoworkStopPhase.Unconfirmed;
+      } else delete state.stopRequests[sessionId];
     },
 
     markStopUnconfirmed(state, action: PayloadAction<{ sessionId: string; id: number }>) {
@@ -1536,16 +1547,22 @@ const coworkSlice = createSlice({
     updateCurrentSessionRecoveryTokens(state, action: PayloadAction<{
       sessionId: string;
       readOnlyHistory?: boolean;
+      readOnlyRestoreToken?: string;
       legacyContinuationToken?: string;
       historyRecoveryToken?: string;
     }>) {
-      const { sessionId, legacyContinuationToken, historyRecoveryToken } = action.payload;
+      const { sessionId, readOnlyRestoreToken, legacyContinuationToken, historyRecoveryToken } = action.payload;
       if (state.currentSession?.id !== sessionId) return;
       const hadTokens = Boolean(
         state.currentSession.legacyContinuationToken || state.currentSession.historyRecoveryToken,
       );
       const hasTokens = Boolean(legacyContinuationToken || historyRecoveryToken);
-      if (action.payload.readOnlyHistory !== undefined) state.currentSession.readOnlyHistory = action.payload.readOnlyHistory;
+      if (action.payload.readOnlyHistory !== undefined) {
+        state.currentSession.readOnlyHistory = action.payload.readOnlyHistory;
+        const summary = state.sessions.find(item => item.id === sessionId);
+        if (summary) summary.readOnlyHistory = action.payload.readOnlyHistory;
+      }
+      if ('readOnlyRestoreToken' in action.payload) state.currentSession.readOnlyRestoreToken = readOnlyRestoreToken;
       state.currentSession.legacyContinuationToken = legacyContinuationToken;
       state.currentSession.historyRecoveryToken = historyRecoveryToken;
       // When previously-present recovery tokens clear, drop transient client-only
@@ -1876,6 +1893,7 @@ export const {
   setSteerDraft,
   setSteerDelivery,
   beginStopRequest,
+  endStopRequest,
   markStopUnconfirmed,
   addPendingSteer,
   updateSteerStatus,

@@ -5,8 +5,10 @@ import { readable } from './DesktopCatalog.ts';
 import { negotiateProjection } from './RemoteProjection.ts';
 import type { TimelinePart } from './ToolCalls';
 import { replyCopyText } from './ToolCalls.ts';
+import type { TurnTokens } from './TurnTokens';
 
 export interface DesktopTurnUsage {
+  details?:TurnTokens;
   schemaVersion:number; source:string; status:string; billingScope:string; displayCreditsUsed?:string|null;
   requestCount:number; failedRequestCount:number; mediaPending:boolean; updatedAt:string;
 }
@@ -18,6 +20,7 @@ export function desktopCreditsEnabled(server:CreditCapabilities | undefined,devi
 }
 
 export interface StoppedTurnFooter {
+  details?:TurnTokens;
   source:number; extra:boolean; after:string; timestamp?:string; model:string; copyText:string; credits:string;
 }
 
@@ -48,6 +51,7 @@ export function stoppedTurnFooter(messages:ConversationMessage[],rows:TimelinePa
   const billed = replies.slice().reverse().find(i => credits.has(messages[i].messageId));
   return {source,extra:!answer,after:last.key,timestamp:answer ? anchor.createdAt : finishedAt || anchor.createdAt,
     model:(anchor.inputModel?.displayName || (!answer ? user.inputModel?.displayName : '') || '').trim(),copyText,
+    details:user.turnUsage?.details,
     credits:answer ? (billed !== undefined ? credits.get(messages[billed].messageId) || '' : '') : creditLabel(user.turnUsage)};
 }
 
@@ -69,21 +73,28 @@ function creditLabel(value?:DesktopTurnUsage):string {
   return value.status === 'failed' ? '统计未完成' : '已统计';
 }
 
-export function desktopReplyCredits(messages:ConversationMessage[]):Map<string,string> {
+export function desktopReplyCredits(messages:ConversationMessage[], details?:Map<string,TurnTokens>):Map<string,string> {
   const byMessage = new Map<string,string>();
   let lastAnswer = '', label = '';
+  let tokens:TurnTokens | undefined;
+  const flush = ():void => {
+    if (!lastAnswer || !label) return;
+    byMessage.set(lastAnswer,label);
+    if (tokens) details?.set(lastAnswer,tokens);
+  };
   const ordered = messages.slice().sort((a,b) => compareRevision(a.displayOrdinal ?? a.ordinal ?? '0',b.displayOrdinal ?? b.ordinal ?? '0'));
   for (const item of ordered) {
     if (item.type === 'reference') { lastAnswer = ''; label = ''; }
     else if (item.role === 'user') {
-      if (lastAnswer && label) byMessage.set(lastAnswer,label);
+      flush();
       label = creditLabel(item.turnUsage);
+      tokens = item.turnUsage?.details;
       lastAnswer = '';
     } else if (label && item.role === 'assistant' && (!item.blocks?.length ||
         item.blocks.some(block => ['text','markdown','error','artifact','attachment'].includes(block.type)))) {
       lastAnswer = item.messageId;
     }
   }
-  if (lastAnswer && label) byMessage.set(lastAnswer,label);
+  flush();
   return byMessage;
 }

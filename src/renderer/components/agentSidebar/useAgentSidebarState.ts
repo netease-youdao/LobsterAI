@@ -82,9 +82,11 @@ const SIDEBAR_REFRESH_DEBOUNCE_MS = 250;
 export const subscribeToSidebarSessionChanges = (
   removeTaskPreviews: (sessionIds: string[]) => void,
   refreshSidebar: () => void,
+  refreshHistory?: () => void,
 ) => {
   let refreshTimer: number | null = null;
   const unsubscribe = window.electron?.cowork?.onSessionsChanged?.((payload) => {
+    if (payload?.historyReset) refreshHistory?.();
     // A paginated session refresh can merge updates but cannot infer deletions.
     if (payload?.deletedSessionIds?.length) {
       removeTaskPreviews(payload.deletedSessionIds);
@@ -120,6 +122,7 @@ const hasSessionChanged = (
     || (previous.source ?? null) !== (next.source ?? null)
     || previous.parentSessionId !== next.parentSessionId
     || (previous.parentSessionTitle ?? null) !== (next.parentSessionTitle ?? null)
+    || Boolean(previous.readOnlyHistory) !== Boolean(next.readOnlyHistory)
     || previous.updatedAt !== next.updatedAt
     || previous.createdAt !== next.createdAt
     || normalizeAgentId(previous.agentId) !== normalizeAgentId(next.agentId);
@@ -228,6 +231,23 @@ export const applyOptimisticPinnedTaskOrder = (
   }));
 };
 
+// The list IPC omits a false readOnlyHistory flag. A fresh summary replaces the
+// previous access state even when we retain cached display metadata.
+const mergeSidebarSummary = (
+  existing: CoworkSessionSummary | undefined,
+  live: CoworkSessionSummary,
+): CoworkSessionSummary => ({
+  ...existing,
+  ...live,
+  readOnlyHistory: live.readOnlyHistory,
+  cwd: live.cwd || existing?.cwd || '',
+  parentSessionId: live.parentSessionId !== undefined ? live.parentSessionId : (existing?.parentSessionId ?? null),
+  parentSessionTitle: live.parentSessionTitle !== undefined ? live.parentSessionTitle : (existing?.parentSessionTitle ?? null),
+  forkGitBranch: live.forkGitBranch !== undefined ? live.forkGitBranch : (existing?.forkGitBranch ?? null),
+  imPlatform: live.imPlatform !== undefined ? live.imPlatform : (existing?.imPlatform ?? null),
+  source: live.source !== undefined ? live.source : (existing?.source ?? null),
+});
+
 export const reconcilePinnedSidebarSessions = (
   current: CoworkSessionSummary[],
   liveSessions: CoworkSessionSummary[],
@@ -248,16 +268,7 @@ export const reconcilePinnedSidebarSessions = (
       return;
     }
 
-    const merged: CoworkSessionSummary = {
-      ...existing,
-      ...live,
-      cwd: live.cwd || existing?.cwd || '',
-      parentSessionId: live.parentSessionId !== undefined ? live.parentSessionId : (existing?.parentSessionId ?? null),
-      parentSessionTitle: live.parentSessionTitle !== undefined ? live.parentSessionTitle : (existing?.parentSessionTitle ?? null),
-      forkGitBranch: live.forkGitBranch !== undefined ? live.forkGitBranch : (existing?.forkGitBranch ?? null),
-      imPlatform: live.imPlatform !== undefined ? live.imPlatform : (existing?.imPlatform ?? null),
-      source: live.source !== undefined ? live.source : (existing?.source ?? null),
-    };
+    const merged = mergeSidebarSummary(existing, live);
     if (!existing || hasSessionChanged(existing, merged)) {
       byId.set(live.id, merged);
       changed = true;
@@ -304,6 +315,7 @@ export const toAgentSidebarTaskNode = (
     forkGitBranch: session.forkGitBranch ?? null,
     imPlatform: session.imPlatform ?? null,
     isExternalDshSession: session.source === CoworkSessionSource.DshExternal,
+    readOnlyHistory: session.readOnlyHistory === true ? true : undefined,
     updatedAt: session.updatedAt,
     createdAt: session.createdAt,
     indicator: deriveAgentSidebarIndicator(
@@ -736,26 +748,7 @@ export const useAgentSidebarState = (showScheduled = true, showDelegated = true)
         }
 
         const existing = existingTasks[index];
-        const mergedSession: CoworkSessionSummary = {
-          ...existing,
-          ...session,
-          cwd: session.cwd || existing.cwd || '',
-          parentSessionId: session.parentSessionId !== undefined
-            ? session.parentSessionId
-            : (existing.parentSessionId ?? null),
-          parentSessionTitle: session.parentSessionTitle !== undefined
-            ? session.parentSessionTitle
-            : (existing.parentSessionTitle ?? null),
-          forkGitBranch: session.forkGitBranch !== undefined
-            ? session.forkGitBranch
-            : (existing.forkGitBranch ?? null),
-          imPlatform: session.imPlatform !== undefined
-            ? session.imPlatform
-            : (existing.imPlatform ?? null),
-          source: session.source !== undefined
-            ? session.source
-            : (existing.source ?? null),
-        };
+        const mergedSession = mergeSidebarSummary(existing, session);
         if (hasSessionChanged(existing, mergedSession)) {
           const updatedTasks = [...existingTasks];
           updatedTasks[index] = mergedSession;
@@ -1106,6 +1099,15 @@ export const useAgentSidebarState = (showScheduled = true, showDelegated = true)
         }
       }
       affectedAgents.clear();
+    }, () => {
+      // A credential reset changes access beyond the first Redux page. Discard
+      // any in-flight snapshots taken before it, including pinned tasks.
+      previewScopeVersionRef.current += 1;
+      void loadPinnedSessions();
+      for (const agentId of activeAgentIdsRef.current) {
+        const count = taskPreviewsByAgentIdRef.current[agentId]?.length ?? 0;
+        void loadAgentTasks(agentId, { limit: Math.max(AgentSidebarPageSize.Preview, count) });
+      }
     });
   }, [loadAgentTasks, loadPinnedSessions, removeTaskPreviews]);
 

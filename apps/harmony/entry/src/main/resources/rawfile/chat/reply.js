@@ -242,8 +242,22 @@ function layoutTables() {
     if (!available || measured.get(table) === available) continue;
     const columns = table.rows[0]?.cells.length;
     if (!columns) continue;
+    const inlineColumns = columns >= 3 && !document.body.classList.contains("expanded-table");
     if (!measured.has(table)) table.parentElement.addEventListener("scroll",tableEdges,{passive:true});
     if (columns * table.rows.length > 500) {
+      // Keep native layout for large tables. Estimate full-width glyphs without measuring every cell.
+      if (inlineColumns && !measured.has(table)) {
+        const headers = table.rows[0].cells;
+        for (let column = 0; column < columns; column++) {
+          for (let row = 1; row < table.rows.length; row++) {
+            const text = table.rows[row].cells[column].textContent.trim().slice(0,20);
+            if (text.replace(/[^\x00-\xff]/g, "xx").length >= 20) {
+              headers[column].style.minWidth = "12.25em";
+              break;
+            }
+          }
+        }
+      }
       tableEdges.call(table.parentElement);
       measured.set(table,available);
       continue;
@@ -267,6 +281,10 @@ function layoutTables() {
         const ideal = width(value);
         preferred[c] = Math.max(preferred[c],Math.min(ideal,18*em));
         if (r === 0) minimum[c] = Math.max(minimum[c],Math.min(ideal,5.2*em));
+        else if (inlineColumns && ideal >= 10*em+pad) {
+          // Match Android: reserve ten full-width glyphs plus padding and rounding.
+          minimum[c] = Math.max(minimum[c],10.25*em+pad);
+        }
         if (c === 0 && value.length >= 10) minimum[c] = Math.max(minimum[c],6.5*em);
         if (value.length <= 24 && /^(?:约\s*)?[-+¥￥$€£]?\d[\d,.]*(?:\s*(?:元|万元|亿元|%|℃|°C|[A-Za-z]+))?$/.test(value))
           minimum[c] = Math.max(minimum[c],Math.min(ideal,10*em));

@@ -7,7 +7,7 @@ import {
   parseDecisionEvaluateInput,
 } from './decisionModelClient';
 import { type DecisionModelConfig, isDecisionModelActive } from './decisionModelConfig';
-import type { DecisionToolRequest, DecisionToolResponse } from './mcpBridgeServer';
+import type { DecisionToolRequest, DecisionToolResponse } from './hostBridgeTypes';
 
 export interface DecisionToolDeps {
   getConfig: () => DecisionModelConfig;

@@ -129,12 +129,19 @@ internal object AndroidAttribution {
         val entries = queue.entries()
         if (entries.isEmpty()) return
         val firstOpen = firstOpenAt(app)
+        val identifierGeneration = BusinessUmengIds.generation
+        val source = OaidSource.device
+        val vendorOaid = if (source == OaidSource.UMENG) null else DeviceOaid.read(app, source) {
+            scope === AppConfiguration.capture() && identifierGeneration == BusinessUmengIds.generation &&
+                attributionPermitted(app)
+        }
         var needsRetry = false
         for (entry in entries) {
             if (scope !== AppConfiguration.capture() || !attributionPermitted(app)) return
             // An account attempt can span an opt-out before its installation-only fallback.
-            val identifierGeneration = BusinessUmengIds.generation
-            val ids = BusinessUmengIds.forAttribution(app)
+            if (identifierGeneration != BusinessUmengIds.generation) return
+            val cached = BusinessUmengIds.cached(app)
+            val ids = if (source == OaidSource.UMENG) cached else cached.copy(oaid = vendorOaid)
             val credential = bearer?.takeIf { it.scope === scope && it.current() && it.owner == selectedOwner &&
                 ownerKey(it.owner) == entry.owner && !businessJWTNeedsRefresh(it.token) }
             val result = queue.deliver(entry, firstOpen, ids, hasCredential = credential != null) { authenticated ->

@@ -1,9 +1,10 @@
 import { expect, test } from 'vitest';
 
 import { DshRemoteTurnStatus as Status } from '../src/main/libs/dsh/dshRemoteTurnEvidence';
+import { DshRemoteTurnUnknownReason } from '../src/shared/dshEngine/hostConstants';
 import {
   abort, catalog, child, delayed, end, fixture, input, notice, params, prefix, queue, relay,
-  remoteTurnOperation, row, sessionId, stamp, start, stopped, target, task, user,
+  remoteTurnOperation, row, sessionId, siblingReplyFixture, stamp, start, stopped, target, task, user,
 } from './fixtures/dshDesktopChildRecovery';
 
 for (const live of [true, false]) {
@@ -32,6 +33,33 @@ for (const live of [true, false]) {
     expect(f.splice).not.toHaveBeenCalled();
   });
 }
+
+test('a sibling reply requires both children to stay idle and grants only a desktop inactivity proof', async () => {
+  const f = siblingReplyFixture();
+  const original = structuredClone(f.events);
+  const ambiguous = {
+    status: Status.Unknown, unknownReason: DshRemoteTurnUnknownReason.AmbiguousChildren,
+    hasActiveRun: false, foreignSourceKinds: [relay.source.kind, notice.source.kind],
+  };
+  expect(await f.observe()).toMatchObject(ambiguous);
+  expect((await f.confirm(true)).status).toBe(Status.Unknown);
+  expect((await remoteTurnOperation(f.ctx, target, false)).status).toBe(Status.Unknown);
+  for (const agent of [f.agent, f.sibling]) {
+    agent.status = Status.Running;
+    expect((await f.confirm(false)).status).toBe(Status.Unknown);
+    agent.status = 'idle';
+  }
+  f.flush.mockImplementationOnce(async () => {
+    f.agent.status = Status.Running;
+    return true;
+  });
+  expect((await f.confirm(false)).status).toBe(Status.Unknown);
+  f.agent.status = 'idle';
+  expect(await f.confirm(false)).toMatchObject({ status: Status.Interrupted, hasActiveRun: false, idleChildrenConfirmed: true });
+  expect(await f.observe()).toMatchObject(ambiguous);
+  expect(f.events).toEqual(original);
+  expect(f.splice).not.toHaveBeenCalled();
+});
 
 test('both recovery paths fail closed on a busy, unverified or changed child or journal', async () => {
   for (const rows of [delayed, stopped]) {

@@ -19,10 +19,13 @@ import { net } from 'electron';
 
 import { formatLlmTraceparent, NATIVE_RUN_LLM_TRACE_PROXY_PATH } from '../../shared/cowork/llmTurnUsage';
 import { clearLlmUsageContexts, configureLlmUsageContextResolver, getLlmUsageHeaders, LlmUsageHeader, registerLlmUsageContext } from './llmUsageContext';
+import { ModelNetworkRecovery, ModelNetworkRecoveryTimeout } from './modelNetworkRecovery';
 import { claimNativeRunTurnUsage } from './nativeRunTurnUsage';
 import {
   __openClawTokenProxyTestUtils,
+  configureModelGateway,
   consumeRecentOpenClawTokenProxyQuotaError,
+  dispatchModelGatewayRequest,
   getOpenClawTokenProxyTraceStats,
   type ProxyRequestObservation,
   startOpenClawTokenProxy,
@@ -30,6 +33,45 @@ import {
 } from './openclawTokenProxy';
 
 const testUtils = __openClawTokenProxyTestUtils;
+
+test('a recovery timeout is a local network failure and never reaches the model', async () => {
+  vi.mocked(net.fetch).mockReset();
+  const networkRecovery = new ModelNetworkRecovery(() => false);
+  vi.spyOn(networkRecovery, 'waitUntilReady').mockRejectedValueOnce(new ModelNetworkRecoveryTimeout());
+  configureModelGateway({
+    getAuthTokens: () => ({ accessToken: 'access', refreshToken: 'refresh' }),
+    refreshToken: vi.fn(), getServerBaseUrl: () => 'https://server.example', getClientVersion: () => 'test',
+    networkRecovery,
+  });
+  try {
+    const response = await dispatchModelGatewayRequest('/v1/chat/completions', { method: 'POST', body: '{}' });
+    expect(response.headers.get('x-lobsterai-proxy-error')).toBe('upstream_network_error');
+    expect(await response.json()).toMatchObject({ error: { code: 'network_recovery_timeout' } });
+    expect(net.fetch).not.toHaveBeenCalled();
+  } finally {
+    stopOpenClawTokenProxy();
+  }
+});
+
+test.each(['lobsterai-server', 'github-copilot'])('does not send a delayed %s request after an account switch', async provider => {
+  vi.mocked(net.fetch).mockReset();
+  const networkRecovery = new ModelNetworkRecovery(() => true);
+  let owner = 'user-a';
+  vi.spyOn(networkRecovery, 'waitUntilReady').mockImplementationOnce(async () => { owner = 'user-b'; });
+  configureModelGateway({
+    getAuthTokens: () => ({ accessToken: 'access', refreshToken: 'refresh' }),
+    refreshToken: vi.fn(), getServerBaseUrl: () => 'https://server.example', getClientVersion: () => 'test',
+    getSessionKey: () => owner, networkRecovery,
+    resolveOAuthProviderUpstream: () => ({ baseUrl: 'https://oauth.example', headers: {} }),
+  });
+  try {
+    const response = await dispatchModelGatewayRequest('/v1/' + provider + '/chat/completions', { method: 'POST', body: '{}' });
+    expect(response.status).toBe(409);
+    expect(net.fetch).not.toHaveBeenCalled();
+  } finally {
+    stopOpenClawTokenProxy();
+  }
+});
 
 test.each([undefined, 'live-instance', 'stale-instance'])('observation leaves authentication/forwarding unchanged for marker=%s', async marker => {
   vi.mocked(net.fetch).mockReset();
@@ -715,6 +757,32 @@ test('node stream: upstream read error aborts the proxied response instead of en
   expect(res.end).not.toHaveBeenCalled();
 });
 
+test('a suspended SSE stream notifies recovery without replaying the request', async () => {
+  const networkRecovery = new ModelNetworkRecovery(() => true);
+  const observed = vi.spyOn(networkRecovery, 'observeError');
+  vi.mocked(net.fetch).mockReset();
+  configureModelGateway({
+    getAuthTokens: () => null,
+    refreshToken: vi.fn(), getServerBaseUrl: () => 'https://server.example', getClientVersion: () => 'test',
+    networkRecovery,
+  });
+  try {
+    const upstream = new PassThrough();
+    const res = createMockProxyResponse();
+    testUtils.pipeStreamingResponseWithQuotaScan(upstream, asServerResponse(res));
+    upstream.write('data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}\n\n');
+    await flushStreamEvents();
+    upstream.destroy(new Error('net::ERR_NETWORK_IO_SUSPENDED'));
+    await flushStreamEvents();
+    expect(observed).toHaveBeenCalledWith('ERR_NETWORK_IO_SUSPENDED');
+    expect(res.destroy).toHaveBeenCalledOnce();
+    expect(res.end).not.toHaveBeenCalled();
+    expect(net.fetch).not.toHaveBeenCalled();
+  } finally {
+    stopOpenClawTokenProxy();
+  }
+});
+
 test('node stream: upstream SSE error payload still passes through and ends cleanly', async () => {
   const upstream = new PassThrough();
   const res = createMockProxyResponse();
@@ -1022,10 +1090,88 @@ test('non-zero code SSE error envelope passes through as upstream_error instead 
   expect(getOpenClawTokenProxyTraceStats(TURN_TRACE_ID)).toMatchObject({ requests: 1, completed: 0, failed: 1 });
   expect(warnSpy.mock.calls.some(([line]) => typeof line === 'string'
     && line.includes('outcome=upstream_error')
-    && line.includes('terminal=error'))).toBe(true);
+    && line.includes('terminal=error')
+    && line.includes('errorEvent=none')
+    && line.includes('errorShape=keys=code,message;code=50001')
+    && !line.includes('upstream channel unavailable'))).toBe(true);
   expect(errorSpy).not.toHaveBeenCalled();
   errorSpy.mockRestore();
   warnSpy.mockRestore();
+});
+
+test('in-stream SSE error envelope followed by downstream close logs sanitized errorType and code without raw text', async () => {
+  testUtils.resetTraceStats();
+  const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const trace = testUtils.createProxyRequestTrace(traceparentFor('dddddddddddddddf'), '/v1/chat/completions', Date.now());
+  testUtils.recordProxyRequestStarted(trace, 1);
+  const res = createMockProxyResponse();
+  const upstream = new PassThrough();
+
+  testUtils.pipeNodeReadableResponseWithQuotaScan(
+    upstream,
+    asServerResponse(res),
+    testUtils.createProxySSEStreamScanState(Date.now(), undefined, trace),
+  );
+  upstream.write('data: {"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}\n\n');
+  upstream.write('event: error\ndata: {"error":{"type":"server_error","code":"incomplete_response","message":"The model failed to generate a complete response. Please retry."}}\n\n');
+  await flushStreamEvents();
+  res.emitClose();
+
+  expect(debugSpy.mock.calls.some(([line]) => typeof line === 'string'
+    && line.includes('downstream_closed_upstream_cancelled')
+    && line.includes('terminal=error')
+    && line.includes('errorEvent=error')
+    && line.includes('errorShape=keys=error;errorType=server_error;code=incomplete_response')
+    && !line.includes('complete response'))).toBe(true);
+  expect(warnSpy.mock.calls.some(([line]) => typeof line === 'string'
+    && line.includes('outcome=upstream_error')
+    && line.includes('errorEvent=error')
+    && line.includes('errorShape=keys=error;errorType=server_error;code=incomplete_response')
+    && !line.includes('complete response'))).toBe(true);
+  debugSpy.mockRestore();
+  warnSpy.mockRestore();
+});
+
+test('SSE diagnostics suppress provider-controlled names, codes, headers and transport errors without changing the response', async () => {
+  testUtils.resetTraceStats();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const marker = 'QA-LOG-CANARY';
+  try {
+    const trace = testUtils.createProxyRequestTrace(traceparentFor('ddddddddddddddda'), '/v1/chat/completions', Date.now());
+    trace.serverTraceId = marker;
+    testUtils.recordProxyRequestStarted(trace, 1);
+    const res = createMockProxyResponse();
+    const upstream = new PassThrough();
+    testUtils.pipeNodeReadableResponseWithQuotaScan(
+      upstream, asServerResponse(res), testUtils.createProxySSEStreamScanState(Date.now(), undefined, trace),
+    );
+    const payload = {
+      [marker]: marker,
+      type: marker,
+      error: { type: marker, code: marker, message: marker },
+      choices: [{ delta: { [marker]: marker }, finish_reason: marker }],
+    };
+    const packet = `event: ${marker}\ndata: ${JSON.stringify(payload)}\n\n`;
+    upstream.end(packet);
+    await flushStreamEvents();
+    expect(Buffer.concat(res.write.mock.calls.map(([data]) => data)).toString()).toBe(packet);
+    const logs = JSON.stringify(warn.mock.calls);
+    expect(logs).toContain('errorEvent=other');
+    expect(logs).toContain('errorType=other;code=other;delta=other;finish=other');
+    expect(logs).not.toContain(marker);
+
+    const broken = new PassThrough();
+    testUtils.pipeStreamingResponseWithQuotaScan(broken, asServerResponse(createMockProxyResponse()));
+    broken.destroy(new Error(`net::ERR_CONNECTION_RESET ${marker}`));
+    await flushStreamEvents();
+    expect(error).toHaveBeenCalled();
+    expect(error.mock.calls.flat().map(String).join(' ')).not.toContain(marker);
+  } finally {
+    warn.mockRestore();
+    error.mockRestore();
+  }
 });
 
 test('a client that closes after the terminal packet still completes the traced request', async () => {

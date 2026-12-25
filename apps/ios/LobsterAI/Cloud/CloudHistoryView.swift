@@ -1,3 +1,4 @@
+import ImageIO
 import SwiftUI
 import Toaster
 
@@ -497,7 +498,6 @@ struct CloudTaskDetailView: View {
                                 }
                                 .padding(.horizontal, LobsterTheme.Spacing.large)
                                 .padding(.top, 6).padding(.bottom, 8)
-                                MobileTopBanner()
                             }
                         }
                     if let snapshot = cloud.snapshot, snapshot.task.id == task.id {
@@ -557,8 +557,8 @@ struct CloudTaskDetailView: View {
                 questionTime = Date()
             } catch {}
         }
-        .lobsterEdgeSwipeBack(isEnabled: isActive && !usesDrawer && cloud.previewFile == nil && cloud.previewTarget == nil && taskAction == nil && presentedQuestion == nil, action: leadingAction)
-        .preference(key: AppDrawerOpeningDisabledKey.self, value: isActive && (cloud.previewFile != nil || cloud.previewTarget != nil || taskAction != nil || presentedQuestion != nil))
+        .lobsterEdgeSwipeBack(isEnabled: isActive && !usesDrawer && cloud.previewTarget == nil && taskAction == nil && presentedQuestion == nil, action: leadingAction)
+        .preference(key: AppDrawerOpeningDisabledKey.self, value: isActive && (cloud.previewTarget != nil || taskAction != nil || presentedQuestion != nil))
         .onChange(of: deletionVersion) { version in
             if case .confirmDelete(let expected) = taskAction, expected != version { taskAction = nil }
         }
@@ -618,21 +618,12 @@ struct CloudTaskDetailView: View {
             }
         }
         .fullScreenCover(isPresented: Binding(
-            get: { cloud.previewTarget != nil || cloud.previewFile != nil },
+            get: { cloud.previewTarget != nil },
             set: { if !$0 { cloud.clearPreview() } }
         )) {
-            let target = cloud.previewTarget
-            if let file = target?.url ?? cloud.previewFile {
-                ConversationArtifactPreviewPage(
-                    item: ConversationArtifactPreviewItem(
-                        url: file,
-                        name: target?.name ?? file.lastPathComponent,
-                        mimeType: target?.mimeType,
-                        sizeBytes: target?.sizeBytes, videoHistoryKey: target?.videoHistoryKey
-                    ),
-                    back: cloud.clearPreview
-                )
-                .lobsterEdgeSwipeBack(action: cloud.clearPreview)
+            if let target = cloud.previewTarget {
+                ConversationArtifactPreviewPage(item: target, back: cloud.clearPreview)
+                    .lobsterEdgeSwipeBack(action: cloud.clearPreview)
             }
         }
         .sheet(item: $cardExport, onDismiss: {
@@ -641,7 +632,7 @@ struct CloudTaskDetailView: View {
                 cardExportDirectory = nil
             }
         }) { prepared in
-            ConversationArtifactActivityView(url: prepared.url, done: { cardExport = nil })
+            FileShareSheet(item: prepared.url) { cardExport = nil }
         }
         .onDisappear {
             headerCompletionHighlighted = false
@@ -706,7 +697,7 @@ struct CloudTaskDetailView: View {
     private var presentedQuestion: CloudTaskSnapshot.Item? {
         guard isActive, !readingEarlierRun, let question = pendingQuestion, deferredQuestion != question.questionKey,
               taskAction == nil, !showsAttachments, !showsTurnOptions, conversationShare == nil,
-              picker == nil, cloud.previewFile == nil, cloud.previewTarget == nil else { return nil }
+              picker == nil, cloud.previewTarget == nil else { return nil }
         return question
     }
 
@@ -760,12 +751,7 @@ struct CloudTaskDetailView: View {
                         cloud.more("artifacts", \.artifacts) { failedArtifactCursor = snapshot.artifacts.cursor }
                     },
                     close: closeArtifacts, isPresented: { taskAction == .artifacts && cloud.openedTask?.id == snapshot.task.id },
-                    openPreview: { item in
-                        cloud.previewFile = item.url
-                        cloud.previewTarget = CloudWorkspace.CloudPreviewTarget(
-                            url: item.url, name: item.name, mimeType: item.mimeType, sizeBytes: item.sizeBytes
-                        )
-                    })
+                    openPreview: { cloud.previewTarget = $0 })
             }
         case .confirmDelete(let version):
             RemoteDeleteSessionDialog(message: L10n.text("cloud.delete.message"), isRunning: false,
@@ -786,11 +772,11 @@ struct CloudTaskDetailView: View {
 
     private func artifactListItem(_ file: CloudTaskSnapshot.Item) -> ConversationArtifactListItem {
         let available = file.downloadSize != nil && file.artifactId.map(CloudWorkspace.validID) == true
-        let name = file.fileName ?? file.artifactId ?? L10n.source("文件")
+        let name = file.resolvedFileName ?? file.artifactId ?? L10n.source("文件")
         return ConversationArtifactListItem(id: file.artifactVersionID, name: name, size: file.sizeBytes.flatMap(Int64.init),
                                            ready: available, canOpen: available) { _, completion in
             cloud.fetchFile(file) { result in
-                completion(result.map { ConversationArtifactPreviewItem(url: $0, name: name, mimeType: file.mimeType, sizeBytes: file.sizeBytes.flatMap(Int64.init)) }.mapError { error in
+                completion(result.map { file.previewItem(url: $0, namespace: cloud.preferenceKey) }.mapError { error in
                     NSError(domain: "CloudArtifact", code: 1, userInfo: [NSLocalizedDescriptionKey: cloudUserMessage(error)])
                 })
             }
@@ -968,8 +954,8 @@ struct CloudTaskDetailView: View {
     }
 
     @ViewBuilder private func runStatus(_ snapshot: CloudTaskSnapshot) -> some View {
-        if let run = snapshot.run, let failure = run.displayFailure {
-            CloudFailureNotice(failure: failure, run: run, taskID: snapshot.task.id)
+        if let run = snapshot.run, run.displayFailure != nil || run.status == "failed" {
+            CloudFailureNotice(run: run, taskID: snapshot.task.id)
         } else if let run = snapshot.run, snapshot.historyOnlyMessage == nil || run.status == "cancelled",
                   let status = Self.statusLabel(run.status) {
             switch run.status {
@@ -1275,16 +1261,15 @@ struct CloudTaskDetailView: View {
     }
 
     private func shouldSmoothReveal(_ item: CloudTaskSnapshot.Item, in snapshot: CloudTaskSnapshot) -> Bool {
-        guard item.role == "assistant", let id = item.messageId else { return false }
+        guard item.role == "assistant", let id = item.messageId,
+              let run = snapshot.run, !run.isTerminal, item.runId == run.id else { return false }
         if liveBaselineTaskID == snapshot.task.id {
             guard hasObservedLiveRun else { return false }
             if baselineAssistantMessageIDs.contains(id) { return false }
             if let seq = UInt64(item.firstSeq ?? ""), seq <= liveBaselineMaxSeq { return false }
             return true
         }
-        if cloud.freshlyCreatedTaskID == snapshot.task.id { return true }
-        if snapshot.run?.isTerminal == false, item.runId == snapshot.run?.id { return true }
-        return false
+        return true
     }
 
     fileprivate static func headerActivitySnapshot(for snapshot: CloudTaskSnapshot?) -> RemoteAgentActivitySnapshot {
@@ -1497,15 +1482,15 @@ struct CloudTaskDetailView: View {
                 let fallbackCredits: TurnCreditsDisplay? = lastAssistantRowByRun[id] == nil
                     ? cloud.turnUsage(for: id)?.display(runIsTerminal: run.isTerminal)
                     : nil
-                if run.status == "failed", let failure = run.displayFailure {
+                if run.status == "failed" {
                     VStack(alignment: .leading, spacing: 6) {
-                        CloudFailureNotice(failure: failure, run: run, taskID: snapshot.task.id, historical: true)
+                        CloudFailureNotice(run: run, taskID: snapshot.task.id, historical: true)
                         if let credits = fallbackCredits {
                             RemoteCreditsLabel(credits: credits)
                         }
                     }
                     .remoteConversationRow()
-                } else if ["failed", "cancelled"].contains(run.status), let status = Self.statusLabel(run.status) {
+                } else if run.status == "cancelled", let status = Self.statusLabel(run.status) {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(status).lobsterFont(.secondaryBody)
                         if let credits = fallbackCredits {
@@ -1614,7 +1599,8 @@ struct CloudTaskDetailView: View {
                                 let effectiveRunID = row.item.runId ?? fallbackRunID
                                 let run = effectiveRunID.flatMap { $0 == snapshot.run?.id ? snapshot.run : cloud.previousRuns[$0] }
                                 let runIsTerminal = run?.isTerminal ?? (snapshot.run?.isTerminal == true)
-                                if row.item.role == "assistant", row.item.contentRef == nil, !row.item.displayText.isEmpty,
+                                if case .row = sections.last, row.item.role == "assistant",
+                                   row.item.contentRef == nil, !row.item.displayText.isEmpty,
                                    runIsTerminal {
                                     let turnCredits: TurnCreditsDisplay? = {
                                         guard let effectiveRunID,
@@ -1658,10 +1644,12 @@ struct CloudTaskDetailView: View {
                     .foregroundColor(LobsterTheme.Colors.accent)
                 Spacer()
             }
-            Text(row.item.prompt ?? L10n.text("cloud.history.questions"))
-                .lobsterFont(.cardTitle)
-                .foregroundColor(LobsterTheme.Colors.titleText)
-                .fixedSize(horizontal: false, vertical: true)
+            RemoteReadableText(
+                source: row.item.prompt ?? L10n.text("cloud.history.questions"),
+                markdown: true,
+                foregroundColor: LobsterTheme.Colors.titleText,
+                typography: .body
+            )
             if snapshot.canAnswer(row.item) {
                 Button {
                     LobsterHaptics.play(.primaryAction)
@@ -1715,7 +1703,7 @@ struct CloudTaskDetailView: View {
 
     private func cloudDeliverableItem(for file: CloudTaskSnapshot.Item) -> ConversationDeliverableItem {
         let canOpen = file.downloadSize != nil && file.artifactId.map(CloudWorkspace.validID) == true
-        let name = file.fileName ?? file.artifactId ?? L10n.text("cloud.history.artifacts")
+        let name = file.resolvedFileName ?? file.artifactId ?? L10n.text("cloud.history.artifacts")
         return ConversationDeliverableItem(
             id: file.artifactVersionID,
             fileName: name,
@@ -1724,7 +1712,8 @@ struct CloudTaskDetailView: View {
             availability: canOpen ? .ready : .unavailable,
             statusText: nil,
             canOpen: canOpen,
-            transferState: cloud.artifactDownloadStates[file.artifactVersionID]
+            transferState: cloud.artifactDownloadStates[file.artifactVersionID],
+            isDownloadOnly: file.isDownloadOnly
         )
     }
 
@@ -1738,14 +1727,14 @@ struct CloudTaskDetailView: View {
             let key = file.artifactVersionID
             guard seen.insert(key).inserted else { continue }
             let canOpen = file.downloadSize != nil && file.artifactId.map(CloudWorkspace.validID) == true
-            let name = file.fileName ?? file.artifactId ?? ""
-            guard !name.isEmpty else { continue }
-            entries.append(.init(
-                id: key,
-                fileName: name,
-                availability: canOpen ? .ready : .unavailable,
-                canOpen: canOpen
-            ))
+            for name in file.artifactLinkNames {
+                entries.append(.init(
+                    id: key,
+                    fileName: name,
+                    availability: canOpen ? .ready : .unavailable,
+                    canOpen: canOpen
+                ))
+            }
         }
         return RemoteMarkdownArtifactLinkContext(entries: entries)
     }
@@ -1769,7 +1758,7 @@ struct CloudTaskDetailView: View {
         exportingArtifactID = key
         let analytics = AppAnalytics.beginUserAction(.file, [.operation: "export", .page: "cloud_conversation", .entry: "message",
             .resourceSource: messageID == nil ? "artifact" : "input_attachment"])
-        let name = file.fileName ?? file.artifactId ?? file.assetId ?? L10n.source("文件")
+        let name = file.resolvedFileName ?? file.artifactId ?? file.assetId ?? L10n.source("文件")
         cloud.fetchFile(file, messageID: messageID) { result in
             switch result {
             case .failure(let error):
@@ -1816,12 +1805,15 @@ struct CloudTaskDetailView: View {
                 exportCloudArtifact(file)
             },
             loadImageThumbnail: { item, completion in
-                guard let file = byID[item.id] else { completion(nil); return }
+                guard let file = byID[item.id] else { completion(.failure(RemoteArtifactFileError.unavailable)); return }
                 cloud.fetchInlineImageData(for: file) { data in
-                    guard let data else { completion(nil); return }
+                    guard let data else { completion(.failure(RemoteArtifactFileError.unavailable)); return }
                     DispatchQueue.global(qos: .userInitiated).async {
                         let image = UIImage(data: data)
-                        DispatchQueue.main.async { completion(image) }
+                        DispatchQueue.main.async {
+                            if let image { completion(.success(image)) }
+                            else { completion(.failure(RemoteArtifactFileError.invalidResponse)) }
+                        }
                     }
                 }
             }
@@ -1883,22 +1875,17 @@ struct CloudTaskDetailView: View {
         if let id = item.messageId, item.assets?.isEmpty == false,
            cloud.capabilities?.features.inputAttachmentHistory == true {
             if let files = cloud.originalFiles[id] {
+                let groups = ConversationAttachmentLayout.groups(files) { file in
+                    item.role == "user" && file.canShowInputThumbnail
+                }
                 VStack(spacing: 8) {
-                    ForEach(files, id: \.assetId) { file in
+                    ConversationAttachmentRows(groups: groups) { file in
                         let isDownloading: Bool = {
                             if case .downloading = cloud.artifactDownloadStates[file.artifactVersionID] { return true }
                             return false
                         }()
-                        ConversationArtifactCard(
-                            fileName: WrappedVideoFile.messageCardName(file.fileName ?? L10n.text("cloud.files.originals"),
-                                key: WrappedVideoFile.historyKey(["cloud", cloud.preferenceKey, file.sha256])),
-                            sizeBytes: file.sizeBytes.flatMap(Int64.init),
-                            disabled: cloud.transferring && !isDownloading,
-                            isDownloading: isDownloading,
-                            onExport: { exportCloudArtifact(file, messageID: id) }
-                        ) {
-                            cloud.download(file, messageID: id)
-                        }
+                        CloudInputAttachment(cloud: cloud, file: file, messageID: id, isDownloading: isDownloading)
+                            .id([cloud.preferenceKey, cloud.openedTask?.id, id, file.artifactVersionID, file.sha256])
                     }
                 }
             } else {
@@ -1917,6 +1904,79 @@ struct CloudTaskDetailView: View {
                 .buttonStyle(LobsterScalePressStyle())
                 .frame(minHeight: 40)
                 .task(id: id) { cloud.loadOriginals(message: id, reportError: false) }
+            }
+        }
+    }
+}
+
+private struct CloudInputAttachment: View {
+    let cloud: CloudWorkspace
+    let file: CloudTaskSnapshot.Item
+    let messageID: String
+    let isDownloading: Bool
+    @State private var thumbnail: UIImage?
+
+    private var cacheKey: String {
+        ["input", cloud.preferenceKey, cloud.openedTask?.id, messageID, file.artifactVersionID, file.sha256]
+            .compactMap { $0 }.joined(separator: "/")
+    }
+
+    var body: some View {
+        let name = WrappedVideoFile.messageCardName(file.resolvedFileName ?? L10n.text("cloud.files.originals"),
+            key: WrappedVideoFile.historyKey(["cloud", cloud.preferenceKey, file.sha256]))
+        Button {
+            cloud.download(file, messageID: messageID)
+        } label: {
+            if let thumbnail {
+                Image(uiImage: thumbnail)
+                    .resizable().scaledToFit()
+                    .frame(maxWidth: 240, maxHeight: 260)
+                    .cornerRadius(10)
+                    .accessibilityLabel(Text(name))
+                    .overlay { if isDownloading { LobsterActivityIndicator(size: 18) } }
+            } else {
+                let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+                HStack(spacing: 8) {
+                    ArtifactFoldedSheetIcon(style: ConversationArtifactDescriptor.describe(
+                        fileName: name, mimeType: file.mimeType).iconStyle, size: 18)
+                    Text(name).lobsterFont(.secondaryBody).foregroundColor(LobsterTheme.Colors.primaryText)
+                        .lineLimit(2)
+                    if isDownloading { LobsterActivityIndicator(size: 16) }
+                }
+                .padding(10)
+                .frame(minHeight: 44)
+                .background(shape.fill(Color(dynamicLight: 0xFFFFFF, dark: 0x383C49)))
+                .overlay(shape.strokeBorder(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+                .contentShape(shape)
+            }
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(cloud.transferring)
+        .onAppear(perform: loadThumbnail)
+    }
+
+    private func loadThumbnail() {
+        guard thumbnail == nil, file.canShowInputThumbnail else { return }
+        let key = cacheKey
+        if let cached = ConversationInlineImageCache.shared.image(forKey: key) {
+            thumbnail = cached
+            return
+        }
+        cloud.fetchInlineImageData(for: file, messageID: messageID) { data in
+            guard let data else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+                      let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                          kCGImageSourceCreateThumbnailFromImageAlways: true,
+                          kCGImageSourceCreateThumbnailWithTransform: true,
+                          kCGImageSourceThumbnailMaxPixelSize: 720
+                      ] as CFDictionary) else { return }
+                DispatchQueue.main.async {
+                    guard cacheKey == key else { return }
+                    let preview = UIImage(cgImage: image)
+                    ConversationInlineImageCache.shared.store(preview, forKey: key)
+                    thumbnail = preview
+                }
             }
         }
     }
@@ -2266,11 +2326,12 @@ private struct CloudAnswerView: View {
             VStack(alignment: .leading, spacing: 0) {
                 ConversationAdaptiveQuestionBody(maxHeight: maxBodyHeight) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(question.prompt ?? L10n.text("cloud.history.questions"))
-                            .lobsterFont(size: 17, weight: .semibold)
-                            .foregroundColor(LobsterTheme.Colors.titleText)
-                            .lineSpacing(3)
-                            .fixedSize(horizontal: false, vertical: true)
+                        RemoteReadableText(
+                            source: question.prompt ?? L10n.text("cloud.history.questions"),
+                            markdown: true,
+                            foregroundColor: LobsterTheme.Colors.titleText,
+                            typography: .body
+                        )
                             .frame(maxWidth: .infinity, alignment: .leading)
                         if !options.isEmpty {
                             VStack(spacing: 0) {
@@ -2386,28 +2447,41 @@ private struct CloudAnswerView: View {
 }
 
 struct CloudFailureNotice: View {
-    let failure: CloudFailure
+    let failure: CloudFailure?
+    let runID: String?
     let diagnostics: [String?]
-    var historical = false
+    let historical: Bool
 
-    init(failure: CloudFailure, diagnostics: [String?]) {
-        self.failure = failure
-        self.diagnostics = diagnostics
-    }
-
-    init(failure: CloudFailure, run: CloudTaskSnapshot.Run, taskID: String, historical: Bool = false) {
-        self.init(failure: failure, diagnostics: [failure.code, failure.businessCode.map(String.init), taskID, run.id, run.attemptId])
+    init(run: CloudTaskSnapshot.Run, taskID: String, historical: Bool = false) {
+        failure = run.displayFailure
+        runID = CloudWorkspace.validID(run.id) ? run.id : nil
+        diagnostics = [failure?.code, failure?.businessCode.map(String.init), taskID, run.id, run.attemptId]
         self.historical = historical
     }
 
     init(rejection: CloudWorkspace.RejectedTurn) {
-        self.init(failure: rejection.failure, diagnostics: [rejection.failure.code,
-            rejection.failure.businessCode.map(String.init), rejection.taskID, rejection.diagnosticID])
+        failure = rejection.failure
+        runID = nil
+        diagnostics = [rejection.failure.code, rejection.failure.businessCode.map(String.init),
+                       rejection.taskID, rejection.diagnosticID]
+        historical = false
     }
 
     var body: some View {
+        VStack(alignment: .leading, spacing: MessageFooterLayout.contentSpacing) {
+            message
+                .accessibilityAction(named: Text(L10n.text("cloud.error.copyDiagnostics"))) {
+                    copyDiagnostics()
+                }
+            if let runID {
+                runFooter(runID)
+            }
+        }
+    }
+
+    private var message: some View {
         Group {
-            if failure.isPersonalCreditLimit {
+            if let failure, failure.isPersonalCreditLimit {
                 if historical {
                     RemoteCreditsExhaustedCard(message: failure.message, isHistorical: true)
                         .overlay(
@@ -2420,7 +2494,7 @@ struct CloudFailureNotice: View {
                     RemoteCreditsExhaustedCard(message: failure.message, isHistorical: false)
                 }
             } else {
-                Text(failure.message)
+                Text(failure?.message ?? L10n.source("执行失败"))
                     .lobsterFont(.secondaryBody)
                     .foregroundColor(LobsterTheme.Colors.conversationText)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2432,9 +2506,32 @@ struct CloudFailureNotice: View {
                     )
             }
         }
-        .accessibilityAction(named: Text(L10n.text("cloud.error.copyDiagnostics"))) {
-            copyDiagnostics()
+    }
+
+    private func runFooter(_ id: String) -> some View {
+        HStack(spacing: MessageFooterLayout.spacing) {
+            Text(verbatim: L10n.text("cloud.error.runID", id))
+                .lobsterFont(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("cloud.error.runID")
+            Menu {
+                Button { copy(id) } label: {
+                    Label(L10n.text("cloud.error.copyRunID"), systemImage: "number")
+                }
+                Button { copyDiagnostics() } label: {
+                    Label(L10n.text("cloud.error.copyDiagnostics"), systemImage: "doc.on.doc")
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: MessageFooterLayout.iconSize, weight: .medium))
+                    .frame(width: MessageFooterLayout.buttonWidth, height: MessageFooterLayout.buttonHeight)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.text("conversation.footer.more"))
+            .accessibilityIdentifier("cloud.error.more")
         }
+        .foregroundColor(LobsterTheme.Colors.secondaryText)
     }
 
     private var diagnosticMenuActions: [ConversationScopedContextMenuAction] {
@@ -2449,7 +2546,11 @@ struct CloudFailureNotice: View {
     }
 
     private func copyDiagnostics() {
-        UIPasteboard.general.string = diagnostics.compactMap { $0 }.joined(separator: "\n")
+        copy(diagnostics.compactMap { $0 }.joined(separator: "\n"))
+    }
+
+    private func copy(_ text: String) {
+        UIPasteboard.general.string = text
         LobsterHaptics.play(.copied)
         Toast(text: L10n.source("已复制"), duration: 1.5).show()
     }

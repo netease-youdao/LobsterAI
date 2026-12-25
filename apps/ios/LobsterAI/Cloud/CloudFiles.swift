@@ -278,26 +278,17 @@ extension CloudWorkspace {
         }
         if downloadInProgress { transferring = false; downloadInProgress = false }
         partialDownload = nil
-        previewFile = nil
         previewTarget = nil
     }
 
     func download(_ item: CloudTaskSnapshot.Item, messageID: String? = nil, entry: String = "message") {
         let analytics = AppAnalytics.beginUserAction(.file, [.operation: "preview", .page: "cloud_conversation",
             .entry: entry, .resourceSource: messageID == nil ? "artifact" : "input_attachment"])
-        let name = item.fileName ?? item.artifactId ?? item.assetId ?? L10n.source("文件")
         fetchFile(item, messageID: messageID) { result in
             analytics.finish(result, success: "ready")
             switch result {
             case .success(let url):
-                self.previewFile = url
-                self.previewTarget = CloudPreviewTarget(
-                    videoHistoryKey: WrappedVideoFile.historyKey(["cloud", self.preferenceKey, item.sha256]),
-                    url: url,
-                    name: name,
-                    mimeType: item.mimeType,
-                    sizeBytes: item.sizeBytes.flatMap(Int64.init)
-                )
+                self.previewTarget = item.previewItem(url: url, namespace: self.preferenceKey)
             case .failure(let error):
                 self.writeError = cloudUserMessage(error)
             }
@@ -309,7 +300,7 @@ extension CloudWorkspace {
         guard let task = openedTask, let asset = messageID == nil ? item.artifactId : item.assetId,
               Self.validID(asset), let version = item.version, let bytes = item.downloadSize,
               let hash = item.sha256 else { completion(.failure(RemoteArtifactFileError.invalidMetadata)); return }
-        let name = item.fileName ?? asset
+        let name = item.resolvedFileName ?? asset
         let stateKey = item.artifactVersionID
 
         // Fast-path: already verified and persisted in ArtifactCache for this task artifact.
@@ -444,21 +435,33 @@ extension CloudWorkspace {
         part()
     }
 
-    /// Background image fetch for inline image deliverables; writes into ArtifactCache
+    /// Only generated files belong in ArtifactCache. Fetch input thumbnails in memory
     /// without blocking interactive card downloads (`transferring`).
     func fetchInlineImageData(
-        for item: CloudTaskSnapshot.Item,
+        for item: CloudTaskSnapshot.Item, messageID: String? = nil,
         completion: @escaping (Data?) -> Void
     ) {
-        guard let task = openedTask, let asset = item.artifactId, Self.validID(asset),
+        guard !item.isDownloadOnly, let task = openedTask,
+              let asset = messageID == nil ? item.artifactId : item.assetId, Self.validID(asset),
               let version = item.version, let bytes = item.downloadSize,
               bytes > 0, Int64(bytes) <= ConversationArtifactDescriptor.maxInlineImageBytes,
               let hash = item.sha256, let namespace = preferenceKey else {
             completion(nil)
             return
         }
-        let name = item.fileName ?? asset
-        if let cached = artifactStore.cachedCloudArtifactURL(
+        let name = item.resolvedFileName ?? asset
+        var route = "/api/cloud/v1/tasks/" + task.id
+        if let messageID {
+            guard Self.validID(messageID), capabilities?.features.inputAttachmentHistory == true else {
+                completion(nil)
+                return
+            }
+            route += "/messages/" + messageID + "/attachments/" + asset
+        } else {
+            route += "/artifacts/" + asset
+        }
+        route += "/versions/" + version + "/content"
+        if messageID == nil, let cached = artifactStore.cachedCloudArtifactURL(
             namespace: namespace, taskId: task.id, artifactId: asset,
             version: version, fileName: name, sizeBytes: Int64(bytes), sha256: hash
         ) {
@@ -468,20 +471,24 @@ extension CloudWorkspace {
             }
             return
         }
-        let downloadKey = task.id + "/" + item.artifactVersionID
-        guard activeThumbnailDownloads.insert(downloadKey).inserted else {
-            completion(nil)
+        // A recycled cell can request the same thumbnail before the first load completes.
+        let downloadKey = route + "/" + hash
+        if activeThumbnailDownloads[downloadKey] != nil {
+            activeThumbnailDownloads[downloadKey]?.completions.append(completion)
             return
         }
+        let download = ThumbnailDownload(completions: [completion])
+        activeThumbnailDownloads[downloadKey] = download
+        let downloadID = download.id
         let stamp = identityGeneration
-        let route = "/api/cloud/v1/tasks/" + task.id + "/artifacts/" + asset + "/versions/" + version + "/content"
         let etag = "\"" + hash + "\""
         var accumulated = Data()
         accumulated.reserveCapacity(bytes)
 
         func finish(_ data: Data?) {
-            activeThumbnailDownloads.remove(downloadKey)
-            completion(data)
+            guard activeThumbnailDownloads[downloadKey]?.id == downloadID,
+                  let current = activeThumbnailDownloads.removeValue(forKey: downloadKey) else { return }
+            for callback in current.completions { callback(data) }
         }
 
         func fetchChunk(offset: Int) {
@@ -517,6 +524,10 @@ extension CloudWorkspace {
                     finish(nil)
                     return
                 }
+                if messageID != nil {
+                    finish(accumulated)
+                    return
+                }
                 let verifiedData = accumulated
                 DispatchQueue.global(qos: .utility).async {
                     if var prep = try? self.artifactStore.prepareCloudArtifact(
@@ -540,12 +551,59 @@ extension CloudWorkspace {
 
 
 extension CloudTaskSnapshot.Item {
+    var canShowInputThumbnail: Bool {
+        guard !isDownloadOnly, let bytes = downloadSize, bytes > 0 else { return false }
+        return ConversationArtifactDescriptor.isInlinePreviewableImage(
+            fileName: resolvedFileName ?? "", mimeType: mimeType, sizeBytes: Int64(bytes)
+        )
+    }
+
+    var isDownloadOnly: Bool { previewMode == "downloadOnly" }
+
+    var resolvedFileName: String? {
+        if let original = originalFileName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           Self.isValidFileName(original) {
+            return original
+        }
+        // Older cloud artifacts may only carry the transport name. Limit inference to archives.
+        let suffix = ".download.txt"
+        if artifactId != nil, previewMode == nil || isDownloadOnly,
+           let fileName, fileName.lowercased().hasSuffix(suffix) {
+            let candidate = String(fileName.dropLast(suffix.count))
+            if Self.isValidFileName(candidate), ConversationArtifactDescriptor.describe(fileName: candidate).iconStyle == .archive {
+                return candidate
+            }
+        }
+        return fileName
+    }
+
+    var artifactLinkNames: [String] {
+        guard let name = resolvedFileName ?? artifactId, !name.isEmpty else { return [] }
+        guard let fileName, !fileName.isEmpty, fileName.lowercased() != name.lowercased() else { return [name] }
+        return [name, fileName]
+    }
+
+    private static func isValidFileName(_ name: String) -> Bool {
+        !["", ".", ".."].contains(name) && name == (name as NSString).lastPathComponent
+            && !name.contains("\\") && !name.contains("\0")
+    }
+
+    func previewItem(url: URL, namespace: String?) -> ConversationArtifactPreviewItem {
+        var item = ConversationArtifactPreviewItem(
+            url: url, name: resolvedFileName ?? artifactId ?? assetId ?? L10n.source("文件"),
+            mimeType: mimeType, sizeBytes: sizeBytes.flatMap(Int64.init),
+            videoHistoryKey: WrappedVideoFile.historyKey(["cloud", namespace, sha256])
+        )
+        item.isDownloadOnly = isDownloadOnly
+        return item
+    }
+
     var downloadSize: Int? {
-        let name = fileName ?? artifactId ?? assetId ?? ""
+        let name = resolvedFileName ?? artifactId ?? assetId ?? ""
         guard let version, UInt64(version) != nil, let bytes = sizeBytes.flatMap(Int.init),
               (0...52_428_800).contains(bytes), let sha256, sha256.count == 64,
               sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              name == (name as NSString).lastPathComponent, !["", ".", ".."].contains(name) else { return nil }
+              Self.isValidFileName(name) else { return nil }
         return bytes
     }
 }

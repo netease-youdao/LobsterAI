@@ -17,8 +17,23 @@ internal fun validatedAvatarUrl(raw: String?): String? =
 
 internal data class ProfileCredentials(val sessionCookie: String, val loginCookie: String)
 
-internal data class ProfileSubscription(val status: String, val name: String?, val nameEn: String?, val planId: String? = null) {
+internal data class ProfileSubscription(
+    val status: String,
+    val name: String?,
+    val nameEn: String?,
+    val planId: String? = null,
+    val employeeSubscriptionRate: BigDecimal? = null,
+) {
     val isTrial: Boolean get() = status == "free" || status == "expired" || status == "cancelled"
+    fun employeeDiscountLabel(language: AppLanguage): String? {
+        val rate = employeeSubscriptionRate?.takeIf { it > BigDecimal.ZERO && it < BigDecimal.ONE } ?: return null
+        return if (language == AppLanguage.ENGLISH) {
+            val off = BigDecimal.ONE.subtract(rate).movePointRight(2).stripTrailingZeros().toPlainString()
+            "Staff save $off%"
+        } else {
+            "员工${rate.movePointRight(1).stripTrailingZeros().toPlainString()}折"
+        }
+    }
     fun displayName(language: AppLanguage): String? {
         if (status != "active") return null
         val localized = if (language == AppLanguage.ENGLISH) nameEn else name
@@ -41,7 +56,16 @@ internal fun interface ProfileSubscriptionApi {
     fun fetchSubscription(accessToken: String): ProfileSubscription
 }
 
-internal data class TeamProfile(val team: WorkspaceTeam, val canManage: Boolean, val remaining: BigDecimal, val limit: BigDecimal)
+internal data class TeamProfile(val team: WorkspaceTeam, val canManage: Boolean, val remaining: BigDecimal, val limit: BigDecimal) {
+    val remainingFraction: Float
+        get() = if (limit.signum() <= 0) 0f else remaining.coerceIn(BigDecimal.ZERO, limit)
+            .divide(limit, 6, RoundingMode.HALF_UP).toFloat()
+
+    fun formattedQuota(): String {
+        val format = java.text.DecimalFormat("#,##0.##", java.text.DecimalFormatSymbols(java.util.Locale.US))
+        return format.format(remaining.max(BigDecimal.ZERO)) + " / " + format.format(limit.max(BigDecimal.ZERO))
+    }
+}
 
 internal data class ProfileSummary(val nickname: String?, val totalCreditsRemaining: BigDecimal?,
                                    val avatarUrl: String? = null, val team: TeamProfile? = null)
@@ -75,8 +99,13 @@ internal data class ProfileContent(
 
 internal class ProfileHttpException(val status: Int, message: String, val code: Int? = null) : Exception(message)
 
+internal enum class ProfileEndpoint(val path: String) {
+    PERSONAL("/api/user/profile-summary"),
+    TEAM("/api/user/profile"),
+}
+
 internal fun interface ProfileSummaryApi {
-    fun fetch(accessToken: String): ProfileSummary
+    fun fetch(accessToken: String, endpoint: ProfileEndpoint): ProfileSummary
 }
 
 internal fun interface ProfileTokenProvider {
@@ -92,15 +121,16 @@ internal class ProfileContentProvider(
     private val subscriptions: ProfileSubscriptionApi? = null,
 ) {
     fun fetch(user: LoginUser, credentials: ProfileCredentials): ProfileContent {
+        val endpoint = if (user.enterpriseId == null) ProfileEndpoint.PERSONAL else ProfileEndpoint.TEAM
         var token = tokens.accessToken(user, credentials, forceRefresh = false)
         var refreshed = false
         val summary = try {
-            api.fetch(token)
+            api.fetch(token, endpoint)
         } catch (error: ProfileHttpException) {
             if (!isBusinessAuthenticationRejected(error)) throw error
             token = tokens.refreshAccessToken(user, credentials, token)
             refreshed = true
-            api.fetch(token)
+            api.fetch(token, endpoint)
         }
         if (user.enterpriseId != null) return ProfileContent.from(summary, user)
         // Subscription availability must not prevent the original profile/credit balance from loading.
@@ -132,11 +162,8 @@ internal class HttpProfileService(
         return tokenProvider(user, credentials, true, rejectedToken).also { environmentScope.requireCurrent() }
     }
 
-    override fun fetch(accessToken: String): ProfileSummary {
-        val data = request(
-            path = "/api/user/profile-summary",
-            accessToken = accessToken,
-        )
+    override fun fetch(accessToken: String, endpoint: ProfileEndpoint): ProfileSummary {
+        val data = request(path = endpoint.path, accessToken = accessToken)
         val credits = if (!data.has("totalCreditsRemaining") || data.isNull("totalCreditsRemaining")) null
         else runCatching { BigDecimal(data.get("totalCreditsRemaining").toString()) }
             .getOrElse { error("个人资料响应中的积分余额无效") }
@@ -158,7 +185,14 @@ internal class HttpProfileService(
         val status = data.optString("subscriptionStatus").takeIf(String::isNotBlank)
             ?: throw ProfileHttpException(200, "Subscription response has no status")
         fun text(key: String): String? = if (data.isNull(key)) null else data.optString(key).trim().take(120).takeIf(String::isNotBlank)
-        val subscription = ProfileSubscription(status, text("planName"), text("planNameEn"), text("planId"))
+        val employeeRate = data.optJSONObject("employeeDiscount")
+            ?.takeIf { it.optBoolean("enabled") }
+            ?.takeUnless { it.isNull("subscriptionRate") }
+            ?.opt("subscriptionRate")
+            ?.toString()
+            ?.toBigDecimalOrNull()
+            ?.takeIf { it > BigDecimal.ZERO && it < BigDecimal.ONE }
+        val subscription = ProfileSubscription(status, text("planName"), text("planNameEn"), text("planId"), employeeRate)
         android.util.Log.i("LobsterProfile", "Subscription loaded status=${JSONObject.quote(status)} " +
             "planName=${subscription.name?.let(JSONObject::quote) ?: "null"} " +
             "planNameEn=${subscription.nameEn?.let(JSONObject::quote) ?: "null"}")

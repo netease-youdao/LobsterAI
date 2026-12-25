@@ -323,6 +323,10 @@ private struct HomeMainContent: View {
 
     var body: some View {
         GeometryReader { geometry in
+            let contentReady = !self.viewModel.isLoading && self.viewModel.errorMessage == nil
+            let desktopAgent = contentReady && !cloud.isCloud ? self.headerAgent : nil
+            let customAgent = desktopAgent.flatMap { $0.isMain ? nil : $0 }
+            let showsRecommendations = contentReady && activeSchedule == nil && self.dockedKeyboardFrame.isNull
             VStack(spacing: 0) {
 
                 if self.viewModel.isLoading {
@@ -332,8 +336,6 @@ private struct HomeMainContent: View {
                     HomeErrorView(message: errorMessage, retry: self.viewModel.load)
                         .modifier(HomeKeyboardDismissArea())
                 } else {
-                    let desktopAgent = cloud.isCloud ? nil : self.headerAgent
-                    let customAgent = desktopAgent.flatMap { $0.isMain ? nil : $0 }
                     let selectedDevice = remoteSessionsViewModel.selectedCreateDevice
                     let isRefreshingAgent = selectedDevice.map {
                         remoteSessionsViewModel.loadingAgentCatalogDeviceIds.contains($0.deviceId)
@@ -369,7 +371,7 @@ private struct HomeMainContent: View {
                     } else if !duo || self.dockedKeyboardFrame.isNull {
                     HomeWorkspace(
                         content: self.viewModel.content,
-                        showsRecommendations: self.dockedKeyboardFrame.isNull,
+                        showsRecommendations: showsRecommendations,
                         dailyCheckInBanner: self.dailyCheckInBanner,
                         customAgent: customAgent,
                         isRefreshingAgent: isRefreshingAgent,
@@ -428,7 +430,7 @@ private struct HomeMainContent: View {
             .lobsterTopBar {
                 VStack(spacing: 0) {
                     self.header
-                    if self.dockedKeyboardFrame.isNull { MobileTopBanner() }
+                    if showsRecommendations, customAgent == nil { MobileTopBanner() }
                 }
             }
             .lobsterDuoPageInset()
@@ -5241,56 +5243,60 @@ private struct AttachmentPreviewStrip: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
+            HStack(spacing: 8) {
                 ForEach(attachments) { attachment in
                     preview(for: attachment)
                 }
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
+            .padding(.horizontal, 16)
         }
-        .frame(height: 80)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
+    @ViewBuilder
     private func preview(for attachment: HomeAttachment) -> some View {
-        ZStack(alignment: .topTrailing) {
-            Group {
-                switch attachment {
-                case .image(_, let image):
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 64, height: 64)
-                        .clipped()
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                case .file(_, let url, _, _, _):
-                    HStack(spacing: 8) {
-                        LobsterIcon(fileIcon(for: url), size: 22)
-                            .foregroundColor(fileColor(for: url))
-                        Text(attachment.displayName)
-                            .lobsterFont(.badge)
-                            .foregroundColor(LobsterTheme.Colors.primaryText)
-                            .lineLimit(2)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(width: 132, height: 64, alignment: .leading)
-                    .background(LobsterTheme.Colors.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        switch attachment {
+        case .image(_, let image):
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 64, height: 64)
+                .clipShape(shape)
+                .overlay(alignment: .topTrailing) {
+                    removeButton(for: attachment, overImage: true)
                 }
+        case .file(_, let url, _, _, _):
+            HStack(spacing: 0) {
+                LobsterIcon(fileIcon(for: url), size: 20)
+                    .foregroundColor(fileColor(for: url))
+                    .padding(.trailing, 8)
+                Text(verbatim: attachment.displayName)
+                    .lobsterFont(.emphasis)
+                    .foregroundColor(LobsterTheme.Colors.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 176, alignment: .leading)
+                removeButton(for: attachment)
             }
-            .padding(.top, 14)
-            .padding(.trailing, 14)
-
-            Button(action: { self.remove(attachment) }) {
-                LobsterIcon(.closeCircleFilled, size: 18)
-                    .foregroundColor(LobsterTheme.Colors.supportingIcon)
-                    .background(Circle().fill(LobsterTheme.Colors.elevatedSurface).padding(1))
-                    .frame(width: 34, height: 34)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(HomeRecentTaskButtonStyle())
-            .accessibility(label: Text(L10n.source("删除%@", attachment.displayName)))
+            .padding(.leading, 12)
+            .frame(minHeight: 48)
+            .background(shape.fill(LobsterTheme.Colors.composerAttachmentSurface))
         }
+    }
+
+    private func removeButton(for attachment: HomeAttachment, overImage: Bool = false) -> some View {
+        Button(action: { remove(attachment) }) {
+            LobsterIcon(.close, size: overImage ? 14 : 16)
+                .foregroundColor(overImage ? .white : LobsterTheme.Colors.supportingIcon)
+                .frame(width: 20, height: 20)
+                .background(Circle().fill(overImage ? Color.black.opacity(0.55) : Color.clear))
+                .padding(5)
+                .frame(width: 44, height: 44, alignment: overImage ? .topTrailing : .center)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(HomeRecentTaskButtonStyle())
+        .accessibilityLabel(Text(L10n.source("删除%@", attachment.displayName)))
     }
 
     private func fileIcon(for url: URL) -> LobsterIconName {

@@ -87,7 +87,7 @@ import {
   type ModelThinkingLevel,
   parseModelThinkingLevel,
 } from '../shared/providers/modelThinking';
-import type { RemoteOwner } from '../shared/remote/constants';
+import { RemoteHistoryRestore, type RemoteOwner } from '../shared/remote/constants';
 import { RemoteTelemetryEvent } from '../shared/remote/telemetry';
 import { AgentAccessError, AgentOwnerStore, scopedSessionVisibilitySql } from './agentOwnership';
 import { t } from './i18n';
@@ -716,6 +716,7 @@ export interface CoworkSessionSummary {
   forkGitBranch?: string | null;
   goal?: CoworkGoal | null;
   source?: CoworkSessionSource | null;
+  readOnlyHistory?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -926,6 +927,7 @@ interface CoworkSessionSummaryRow {
   fork_mode?: string | null;
   fork_git_branch?: string | null;
   goal_json?: string | null;
+  is_read_only_history?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -970,6 +972,7 @@ export interface CreateCoworkSessionOptions {
 
 export class CoworkStore {
   private db: Database.Database;
+  private sessionExistsStmt?: Database.Statement;
   private readonly dshDeletions: LocalDshSessionDeletions;
   readonly remote: RemoteStore;
   readonly agentOwnership: AgentOwnerStore;
@@ -1117,12 +1120,22 @@ export class CoworkStore {
     const sourceColumn = this.hasCoworkSessionColumn('source')
       ? `${sessionAlias}.source`
       : 'NULL AS source';
+    const readOnlyHistoryColumn = this.db
+      .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'cowork_session_ownership'")
+      .get()
+      ? `(
+          SELECT CASE WHEN o.ownership_status = '${RemoteHistoryRestore.ReadOnly}' THEN 1 ELSE 0 END
+          FROM cowork_session_ownership o
+          WHERE o.session_id = ${sessionAlias}.id
+          LIMIT 1
+        ) AS is_read_only_history`
+      : '0 AS is_read_only_history';
 
     return `${sessionAlias}.id, ${sessionAlias}.title, ${sessionAlias}.scheduled_task_id,
       ${sessionAlias}.status, ${sessionAlias}.pinned, ${sessionAlias}.pin_order,
       ${sessionAlias}.cwd, ${sessionAlias}.agent_id, ${imPlatformColumn}, ${sourceColumn},
       ${sessionAlias}.parent_session_id, ${parentSessionTitleColumn}, ${sessionAlias}.forked_at, ${sessionAlias}.fork_mode,
-      ${forkGitBranchColumn}, ${sessionAlias}.goal_json,
+      ${forkGitBranchColumn}, ${sessionAlias}.goal_json, ${readOnlyHistoryColumn},
       ${sessionAlias}.created_at, ${sessionAlias}.updated_at`;
   }
 
@@ -1173,6 +1186,7 @@ export class CoworkStore {
       forkMode: (row.fork_mode as CoworkForkModeType | undefined) ?? CoworkForkMode.None,
       forkGitBranch: row.fork_git_branch?.trim() || null,
       goal: this.parseGoalJson(row.goal_json),
+      ...(row.is_read_only_history ? { readOnlyHistory: true } : {}),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -1314,7 +1328,8 @@ export class CoworkStore {
 
   /** Existence check for polling loops; getSession also loads a page of messages. */
   sessionExists(id: string): boolean {
-    return this.getOne<{ found: number }>('SELECT 1 AS found FROM cowork_sessions WHERE id = ?', [id]) !== undefined;
+    this.sessionExistsStmt ??= this.db.prepare('SELECT 1 AS found FROM cowork_sessions WHERE id = ?');
+    return this.sessionExistsStmt.get(id) !== undefined;
   }
 
   getSession(id: string, messageLimit = COWORK_MESSAGE_PAGE_SIZE): CoworkSession | null {

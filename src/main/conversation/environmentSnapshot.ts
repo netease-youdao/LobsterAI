@@ -4,6 +4,7 @@ import { lstat, open, readlink } from 'fs/promises';
 import path from 'path';
 import { promisify } from 'util';
 
+import { withReadOnlyGitKeychain } from '../libs/macGitKeychain';
 
 const exec = promisify(execFile);
 const MAX_FILES = 500;
@@ -115,7 +116,8 @@ export async function inspectNewFile(root: string, entry: StatusEntry): Promise<
 
 export async function readEnvironmentSnapshot(cwd: string): Promise<EnvironmentSnapshot> {
   const empty: EnvironmentSnapshot = { isGitRepository: false, cwd, branch: null, added: 0, removed: 0, changedFiles: [], totalChangedFiles: 0, statsIncomplete: false, diff: '', truncated: false };
-  const git = async (...args: string[]) => (await exec('git', ['--no-optional-locks', '-C', cwd, ...args], { timeout: 5000, maxBuffer: 2 * 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat' } })).stdout;
+  const env = await withReadOnlyGitKeychain({ ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat' });
+  const git = async (...args: string[]) => (await exec('git', ['--no-optional-locks', '-C', cwd, ...args], { timeout: 5000, maxBuffer: 2 * 1024 * 1024, env })).stdout;
   try { if ((await git('rev-parse', '--is-inside-work-tree')).trim() !== 'true') return empty; } catch { return empty; }
   const root = (await git('rev-parse', '--show-toplevel')).trim();
   const branch = (await git('rev-parse', '--abbrev-ref', 'HEAD').catch(() => git('symbolic-ref', '--short', 'HEAD'))).trim();

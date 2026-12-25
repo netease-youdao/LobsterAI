@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {mergeSearchResults} from '../entry/src/main/ets/model/TaskSearch.ts';
 import {once} from 'node:events';
 import {fixture} from './fixtures/business-forms.mjs';
+import {cloudArtifact,cloudShareRows} from '../entry/src/main/ets/model/CloudShare.ts';
 import {cloudAccess,CloudTaskPages,CloudTaskDetail,cloudToolPath,cloudToolRef,cloudToolTitle,cloudToolDetails} from '../entry/src/main/ets/model/CloudTasks.ts';
 test('cloud discovery, activity pages, mixed-source search and pinned older messages',async t=>{
   const server=fixture().listen(0,'127.0.0.1'); await once(server,'listening'); t.after(()=>server.close());
@@ -215,6 +216,38 @@ test('completion badge requires observing the same active run and fires once',as
   assert.equal(sample('b','waiting_user'),false);assert.equal(sample('b','succeeded'),true);
   assert.equal(sample('b','succeeded'),false);
   assert.equal(cloudHeader({id:'a',status:'running'},[],[],true).kind,'waiting');
+});
+
+test('cloud replies show the latest same-name file even when linked to an earlier message',()=>{
+  const detail=new CloudTaskDetail();
+  detail.messages=[{role:'assistant',messageId:'answer',runId:'r',firstSeq:'180',text:'done'}];
+  detail.artifacts=[
+    {artifactId:'final',assetId:'new',messageId:'answer',firstSeq:'205',version:'1',fileName:'年度总结.docx',sizeBytes:'81920'},
+    {artifactId:'draft',assetId:'old',runId:'r',firstSeq:'190',version:'1',fileName:'年度总结.docx',sizeBytes:'81920'},
+    {artifactId:'pdf',runId:'r',firstSeq:'200',version:'1',fileName:'年度总结.pdf',sizeBytes:'81920'}
+  ];
+  const files=detail.timeline()[0].files;
+  assert.deepEqual(files.map(file=>file.artifactId),['final','pdf']);
+  assert.equal(files[0].assetId,'new');
+  assert.equal(detail.artifacts.length,3);
+  detail.artifacts.push({artifactId:'legacy',runId:'r',version:'1',fileName:'年度总结.docx'});
+  assert.deepEqual(detail.timeline()[0].files,files);
+  assert.equal(cloudArtifact(files[0]).artifactId,'final');
+  assert.equal(cloudArtifact({assetId:'input',version:'1'}).artifactId,'input');
+  const shared=cloudShareRows(detail.timeline(),new Map(),{id:'r',status:'succeeded'},new Map());
+  assert.deepEqual(shared[0].blocks.filter(b=>b.fileKey).map(b=>JSON.parse(b.fileKey)[0]),['final','pdf']);
+});
+
+test('cloud file-only replies keep runs separate and compare versions numerically',()=>{
+  const detail=new CloudTaskDetail();
+  detail.artifacts=[
+    {artifactId:'a',runId:'r',version:'10',fileName:'report.docx'},
+    {artifactId:'a',runId:'r',version:'9',fileName:'report.docx'},
+    {artifactId:'b',runId:'other',version:'1',fileName:'report.docx'},
+    {artifactId:'c',runId:'other',version:'1'},
+    {artifactId:'d',runId:'other',version:'1'}
+  ];
+  assert.deepEqual(detail.timeline().map(row=>row.key),['artifact/a/10','artifact/b/1','artifact/c/1','artifact/d/1']);
 });
 
 test('unassigned outputs appear once and move to their reply when older messages arrive',()=>{

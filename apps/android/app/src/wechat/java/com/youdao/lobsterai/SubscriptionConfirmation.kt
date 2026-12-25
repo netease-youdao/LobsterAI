@@ -168,6 +168,7 @@ internal fun SubscriptionConfirmation(
     credits: JSONObject? = null,
     trial: JSONObject? = null,
     discount: EmployeeSubscriptionDiscount? = null,
+    cancelIsTrialUpgrade: Boolean = true,
     onCancelUpgrade: (() -> Unit)? = null,
     agreement: MutableState<Boolean> = remember(agreementKey) { mutableStateOf(false) },
 ) {
@@ -273,7 +274,8 @@ internal fun SubscriptionConfirmation(
             }
             if (onCancelUpgrade != null) {
                 TextButton(onClick = { cancelPrompt = true }, enabled = !loading, modifier = Modifier.fillMaxWidth()) {
-                    Text(checkoutLabel("放弃本次升级", "Cancel this upgrade"), color = muted)
+                    Text(if (cancelIsTrialUpgrade) checkoutLabel("放弃本次升级", "Cancel this upgrade")
+                        else checkoutLabel("取消订单", "Cancel order"), color = muted)
                 }
             }
             if (!existingOrder || agreementKey != null) {
@@ -283,11 +285,15 @@ internal fun SubscriptionConfirmation(
     }
     if (cancelPrompt && onCancelUpgrade != null) {
         LobsterConfirmationDialog(
-            title = checkoutLabel("放弃本次升级？", "Cancel this upgrade?"),
-            message = checkoutLabel("将关闭这笔未支付的订单。体验到期日不变，已关闭的自动续费不会恢复。",
-                "This closes the unpaid order. Your trial end date stays the same. Canceled renewals stay off."),
+            title = if (cancelIsTrialUpgrade) checkoutLabel("放弃本次升级？", "Cancel this upgrade?")
+                else checkoutLabel("取消未支付订单？", "Cancel unpaid order?"),
+            message = if (cancelIsTrialUpgrade) checkoutLabel("将关闭这笔未支付的订单。体验到期日不变，已关闭的自动续费不会恢复。",
+                "This closes the unpaid order. Your trial end date stays the same. Canceled renewals stay off.")
+                else checkoutLabel("将关闭这笔未支付的订单，关闭后可重新订阅。",
+                "This closes the unpaid order. You can subscribe again once it closes."),
             cancelTitle = checkoutLabel("返回", "Back"),
-            confirmTitle = checkoutLabel("放弃升级", "Cancel upgrade"),
+            confirmTitle = if (cancelIsTrialUpgrade) checkoutLabel("放弃升级", "Cancel upgrade")
+                else checkoutLabel("确认取消", "Cancel order"),
             onCancel = { cancelPrompt = false },
             onConfirm = { cancelPrompt = false; onCancelUpgrade() },
         )

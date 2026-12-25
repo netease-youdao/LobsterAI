@@ -51,7 +51,7 @@ internal data class MediaConfirmation(val video: Boolean, val body: String, val 
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun MediaConfirmationCard(media: MediaConfirmation, question: RemoteQuestion, status: String?, collapse: () -> Unit,
+internal fun MediaConfirmationCard(media: MediaConfirmation, question: RemoteQuestion, status: String?, collapse: () -> Unit, stop: (() -> Unit)?,
     answer: (String) -> Unit, cancel: () -> Unit) {
     val item = question.items.single()
     fun recordDecision(value: String) {
@@ -60,7 +60,7 @@ internal fun MediaConfirmationCard(media: MediaConfirmation, question: RemoteQue
     }
     var expanded by remember(question.id) { mutableStateOf(false) }
     val secondary = MaterialTheme.colorScheme.onSurfaceVariant
-    ConversationPrompt(media.title(question), media.icon, later = collapse, collapseLabel = L10n.source("收起确认"), header = {
+    ConversationPrompt(media.title(question), media.icon, later = collapse, collapseLabel = L10n.source("收起确认"), notice = status, header = {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(Modifier.size(36.dp).background(LobsterColors.SwitchOn.copy(alpha = .12f), RoundedCornerShape(11.dp)),
                 contentAlignment = Alignment.Center) { LobsterIcon(media.icon, 17.dp, tint = LobsterColors.SwitchOn) }
@@ -73,8 +73,8 @@ internal fun MediaConfirmationCard(media: MediaConfirmation, question: RemoteQue
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             HorizontalDivider(thickness = .5.dp, color = drawerPalette().separator)
             media.cost?.let { Text(it, style = LobsterTypography.SecondaryBody, color = if (media.video) titleTextColor() else secondary) }
-            if (status != null) Text(status, style = LobsterTypography.Caption)
-            else FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            if (stop != null) PromptAction(L10n.source("停止本轮"), false, onClick = stop)
+            if (status == null) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (question.allowCancel) PromptAction(L10n.source("取消"), false) { recordDecision("cancel"); cancel() }
                 item.options.take(2).reversed().forEach { option ->

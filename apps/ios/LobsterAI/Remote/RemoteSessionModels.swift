@@ -725,6 +725,11 @@ struct RemoteContentBlock: Codable, Equatable, Identifiable {
         mimeType?.lowercased() == Self.directoryMIMEType
     }
 
+    var canLoadAttachmentImage: Bool {
+        type == "attachment" && availability == "ready" && mimeType?.hasPrefix("image/") == true &&
+            assetId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+    }
+
     var userAttachmentIconStyle: ConversationArtifactIconStyle? {
         if isDirectoryAttachment { return nil }
         return ConversationArtifactDescriptor.describe(fileName: name ?? "", mimeType: mimeType).iconStyle
@@ -788,6 +793,12 @@ struct RemoteArtifactVersion: Codable, Equatable, Identifiable {
         guard let copy = compatiblePreview, !isPreviewOnly else { return nil }
         let ext: String
         switch (mimeType.lowercased(), copy.mimeType.lowercased()) {
+        case ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/pdf"),
+             ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/pdf"),
+             ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "application/pdf"):
+            guard originalAvailable != false, let size = Int64(copy.sizeBytes), (1...30 * 1024 * 1024).contains(size),
+                  copy.sha256.utf8.count == 64, copy.sha256.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+            ext = "pdf"
         case ("image/bmp", "image/png"), ("image/avif", "image/png"): ext = "png"
         case ("video/mp4", "video/mp4"), ("video/quicktime", "video/mp4"), ("video/webm", "video/mp4"): ext = "mp4"
         default: return nil
@@ -808,6 +819,71 @@ struct RemoteArtifactVersion: Codable, Equatable, Identifiable {
         sha256.count == 64 && sha256.unicodeScalars.allSatisfy {
             CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0)
         }
+    }
+}
+
+struct ConversationArtifactPreviewItem: Identifiable, Equatable {
+    let id = UUID()
+    let url: URL
+    let name: String
+    let mimeType: String?
+    let sizeBytes: Int64?
+
+    var videoHistoryKey: String?
+    var previewKind: String?
+    var isPreviewOnly = false
+    var isDownloadOnly = false
+    var representationName: String?
+    var loadOriginal: ((@escaping (Result<URL, Error>) -> Void) -> Void)?
+
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
+
+    init(file: RemoteDownloadedArtifact) {
+        let copy = file.loadOriginal == nil ? nil : file.version.compatibleVersion
+        self.init(url: file.url, name: file.name, mimeType: copy?.mimeType ?? file.version.mimeType,
+                  sizeBytes: copy?.validatedSize ?? file.version.validatedSize)
+        representationName = copy?.fileName
+        previewKind = file.version.previewKind
+        isPreviewOnly = file.version.isPreviewOnly
+        loadOriginal = file.loadOriginal
+    }
+
+    func prepareExport(_ completion: @escaping (Result<ConversationPreparedArtifactExport, Error>) -> Void) {
+        let fileName = isPreviewOnly ? ConversationArtifactFileExporter.previewCopyName(name) : name
+        let prepare: (URL) -> Void = { ConversationArtifactFileExporter.prepare(url: $0, name: fileName, completion: completion) }
+        if let loadOriginal {
+            loadOriginal { result in
+                switch result {
+                case .success(let original): prepare(original)
+                case .failure(let error): completion(.failure(error))
+                }
+            }
+        } else {
+            prepare(url)
+        }
+    }
+
+    init(url: URL, name: String, mimeType: String? = nil, sizeBytes: Int64? = nil, videoHistoryKey: String? = nil) {
+        self.videoHistoryKey = videoHistoryKey
+        self.url = url
+        self.name = name
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+    }
+
+    var descriptor: ConversationArtifactDescriptor {
+        var result = ConversationArtifactDescriptor.describe(fileName: representationName ?? name,
+                                                             mimeType: mimeType, previewKind: previewKind)
+        if isDownloadOnly { result.previewMode = .exportOnly }
+        return result
+    }
+
+    var resolvedFileSize: Int64? {
+        if let sizeBytes, sizeBytes > 0 { return sizeBytes }
+        if let value = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, value > 0 {
+            return Int64(value)
+        }
+        return nil
     }
 }
 
@@ -964,6 +1040,24 @@ enum RemoteArtifactTransferState: Equatable {
     case failed(String)
 }
 
+enum ConversationAttachmentLayout {
+    // Group by preview eligibility so images keep their slots as downloads finish out of order.
+    static func groups<Item>(_ files: [Item], isImage: (Item) -> Bool) -> [ArraySlice<Item>] {
+        var remaining = files[...]
+        var groups: [ArraySlice<Item>] = []
+        while let first = remaining.first {
+            let group = isImage(first) ? remaining.prefix(while: isImage) : remaining.prefix(1)
+            groups.append(group)
+            remaining = remaining.dropFirst(group.count)
+        }
+        return groups
+    }
+
+    static func columns(for count: Int) -> Int {
+        count == 2 || count == 4 ? 2 : 3
+    }
+}
+
 struct RemoteMessage: Codable, Equatable, Identifiable {
     let messageId: String
     let ordinal: String
@@ -986,6 +1080,11 @@ struct RemoteMessage: Codable, Equatable, Identifiable {
 
     var id: String { messageId }
     var effectiveDisplayOrdinal: String { displayOrdinal ?? ordinal }
+
+    var userAttachmentGroups: [ArraySlice<RemoteContentBlock>] {
+        let attachments = blocks.filter { $0.type == "attachment" || $0.type == "artifact" }
+        return ConversationAttachmentLayout.groups(attachments, isImage: \.canLoadAttachmentImage)
+    }
 
     func applying(delta: RemoteMessageDelta, blocks: [RemoteContentBlock]) -> RemoteMessage {
         RemoteMessage(
@@ -1443,6 +1542,8 @@ enum RemoteInputSelectionError: LocalizedError {
 }
 
 enum RemoteInputPreparationFailure {
+    static let versionConflict = "INPUT_VERSION_CONFLICT"
+
     static func message(for reason: String?) -> String {
         switch reason {
         case "AGENT_UNAVAILABLE":
@@ -1459,8 +1560,8 @@ enum RemoteInputPreparationFailure {
             return L10n.source("附件格式或内容无法处理，请更换附件后重试。")
         case "WORKSPACE_UNAVAILABLE":
             return L10n.source("电脑上的工作区当前不可用，请回电脑检查后重试。")
-        case "INPUT_VERSION_CONFLICT":
-            return L10n.source("会话内容已更新，请刷新后重新发送。")
+        case versionConflict:
+            return L10n.source("会话内容已更新，正在同步最新状态，请稍后重试。")
         case "PREPARATION_FAILED":
             return L10n.source("电脑端准备输入失败，请检查电脑状态后重试。")
         case .some(let value) where !value.isEmpty:
@@ -2959,7 +3060,7 @@ struct ConversationArtifactDescriptor: Equatable {
     let fileExtension: String
     let iconStyle: ConversationArtifactIconStyle
     let kindLocalizationKey: String
-    let previewMode: ConversationArtifactPreviewMode
+    var previewMode: ConversationArtifactPreviewMode
     let isRichFinishedDeliverable: Bool
     let isAuxiliaryFile: Bool
 
@@ -3487,6 +3588,42 @@ final class RemoteDetailRefreshScheduler {
     }
 }
 
+/// Tracks background refresh separately from the user's ability to send.
+/// The desktop can publish input changes independently of messages and runs.
+struct RemoteInputVersionConflict {
+    let sessionId: String
+    let deviceId: String
+    let inputVersion: String
+    let controlVersion: String
+    private var retryIndex = 0
+    private static let retryDelays: [TimeInterval] = [1, 3, 6, 10]
+
+    init(sessionId: String, deviceId: String, inputVersion: String, controlVersion: String) {
+        self.sessionId = sessionId
+        self.deviceId = deviceId
+        self.inputVersion = inputVersion
+        self.controlVersion = controlVersion
+    }
+
+    func resolved(by session: RemoteSessionSummary) -> Bool {
+        guard session.sessionId == sessionId, session.deviceId == deviceId,
+              let input = RemoteDecimalString.compare(session.inputVersion ?? "0", inputVersion),
+              let control = RemoteDecimalString.compare(session.controlVersion, controlVersion),
+              input != .orderedAscending, control != .orderedAscending else { return false }
+        return input == .orderedDescending || control == .orderedDescending
+    }
+
+    var needsManualRetry: Bool { retryIndex > Self.retryDelays.count }
+
+    mutating func nextRetryDelay() -> TimeInterval? {
+        guard !needsManualRetry else { return nil }
+        defer { retryIndex += 1 }
+        return retryIndex < Self.retryDelays.count ? Self.retryDelays[retryIndex] : nil
+    }
+
+    mutating func restart() { retryIndex = 0 }
+}
+
 enum RemoteDetailRefreshPolicy {
     /// A completed tool step can precede the answer, even after a terminal run event.
     /// Only a current full snapshot ending in a visible reply can retire the fallback.
@@ -3525,6 +3662,7 @@ enum RemoteDetailRefreshPolicy {
         guard summary.sessionId == cache.session.sessionId,
               summary.deviceId == cache.session.deviceId else { return false }
         if RemoteDecimalString.compare(summary.latestSeq, cache.lastAppliedSeq) == .orderedDescending
+            || RemoteDecimalString.compare(summary.inputVersion ?? "0", cache.session.inputVersion ?? "0") == .orderedDescending
             || RemoteDecimalString.compare(summary.controlVersion, cache.session.controlVersion) == .orderedDescending {
             return true
         }
@@ -4278,6 +4416,12 @@ enum RemoteActivityPresentation {
         if syncInterrupted { return "消息同步中断，任务状态暂未更新。" }
         if runStatus == "reconciling" { return "任务状态暂未更新，请稍后查看。" }
         return nil
+    }
+
+    // A restored message may still carry the last streaming delta after the run ended.
+    static func canAnimateReply(_ message: RemoteMessage, run: RemoteSessionRun?) -> Bool {
+        guard let run, !isTerminal(run.status), message.role != "user" else { return false }
+        return message.runId == run.runId || message.runId == nil
     }
 
     static func showsStreamingIndicator(
@@ -5298,6 +5442,33 @@ struct RemoteQuestion: Codable, Equatable, Identifiable {
             guard let values = answers[item.questionId] else { return false }
             return item.accepts(values)
         }
+    }
+}
+
+enum RemoteQuestionResponseState: Equatable {
+    case ready, expired, desktopOnly, phoneOffline, desktopOffline, syncing, unsupported, verifying, stopping
+
+    static func resolve(
+        question: RemoteQuestion, now: Date, networkAvailable: Bool,
+        controlReady: Bool, currentRunId: String?, device: RemoteDesktopDevice?,
+        serverSupportsAnswers: Bool?, hasPendingAnswer: Bool, isSubmittingCommand: Bool
+    ) -> Self {
+        // A submitted answer may still win after the deadline. Never invite a second response.
+        if hasPendingAnswer || question.resolution.phase == .submitting || question.resolution.phase == .unknown {
+            return .verifying
+        }
+        guard let deadline = RemoteCommandDate.date(question.expiresAt) else { return .unsupported }
+        if now >= deadline { return .expired }
+        if question.requiresLocalAction || !question.remoteAllowed { return .desktopOnly }
+        if !networkAvailable { return .phoneOffline }
+        if device?.isOnline == false { return .desktopOffline }
+        guard controlReady, let device, let serverSupportsAnswers,
+              question.runId == currentRunId, !isSubmittingCommand else { return .syncing }
+        guard serverSupportsAnswers, device.isReadyForControl,
+              device.capabilities.contains("question_response_v1"),
+              question.status == "pending", question.resolution.phase == .idle,
+              question.isValidForRemoteResponse else { return .unsupported }
+        return .ready
     }
 }
 

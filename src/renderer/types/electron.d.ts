@@ -249,6 +249,8 @@ import type {
   ProviderConnectionTestResult,
   ProviderModelDiscoveryRequest,
   ProviderModelDiscoveryResult,
+  ProviderModelMetadataLookupRequest,
+  ProviderModelMetadataLookupResult,
 } from '../../shared/providers/modelDiscovery';
 import type { ModelThinkingLevel } from '../../shared/providers/modelThinking';
 import type {
@@ -328,6 +330,7 @@ interface ShellActionResponse {
 // Cowork types for IPC
 interface CoworkSession {
   readOnlyHistory?: boolean;
+  readOnlyRestoreToken?: string;
   legacyContinuationToken?: string;
   historyRecoveryToken?: string;
   id: string;
@@ -381,6 +384,7 @@ interface CoworkSessionSummary {
   forkedAt?: number | null;
   forkMode?: 'none' | 'conversation' | 'worktree';
   forkGitBranch?: string | null;
+  readOnlyHistory?: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -516,6 +520,7 @@ type OpenClawEnginePhase = SharedOpenClawEnginePhase;
 
 interface OpenClawEngineStatus {
   profileRecovery?: import('../../shared/dshEngine/pluginRecovery').DshProfileRecoveryState;
+  channelsUnavailable?: boolean;
   phase: OpenClawEnginePhase;
   version: string | null;
   progressPercent?: number;
@@ -1076,6 +1081,9 @@ interface IElectronAPI {
   };
   providerModels: {
     discover: (request: ProviderModelDiscoveryRequest) => Promise<ProviderModelDiscoveryResult>;
+    lookupModelMetadata: (
+      request: ProviderModelMetadataLookupRequest,
+    ) => Promise<ProviderModelMetadataLookupResult>;
     testConnection: (request: ProviderConnectionTestRequest) => Promise<ProviderConnectionTestResult>;
   };
   openclaw: {
@@ -1305,7 +1313,10 @@ interface IElectronAPI {
       error?: string;
     }>;
     refreshTurnUsage?: (options: { sessionId: string; messageId: string }) => Promise<CoworkTurnUsage | null>;
-    stopSession: (sessionId: string) => Promise<{ success: boolean; pending?: boolean; error?: string }>;
+    stopSession: (sessionId: string, target?: import('../../shared/cowork/desktopStop').DesktopStopTarget) =>
+      Promise<{ success: boolean; pending?: boolean; stale?: boolean; error?: string }>;
+    desktopStopControl: (input: import('../../shared/cowork/desktopStop').DesktopStopControl) =>
+      Promise<import('../../shared/cowork/desktopStop').DesktopStopSnapshot>;
     deleteSession: (sessionId: string) => Promise<{ success: boolean; error?: string }>;
     deleteSessions: (sessionIds: string[]) => Promise<{ success: boolean; error?: string }>;
     setSessionPinned: (options: {
@@ -1325,6 +1336,7 @@ interface IElectronAPI {
     deleteRecoveredSteer: (sessionId: string, id: string) => Promise<void>;
     onRecoveredSteersChanged: (callback: (id: string, clientIds: string[]) => void) => () => void;
     createFromHistory: (id: string, token: string) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
+    restoreReadOnlySession: (id: string, token: string) => Promise<{ success: boolean; error?: string }>;
     forkSession: (options: {
       sessionId: string;
       forkedFromMessageId?: string | null;

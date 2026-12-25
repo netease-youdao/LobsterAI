@@ -16,6 +16,23 @@ function render(source, fileNames = []) {
   return runInContext('md.render(source,{fileNames})',context);
 }
 
+test('quoted strong emphasis keeps Chinese punctuation inside the bold span', () => {
+  const source = '属于**“赛博朋克程序员猫”**风格';
+  const expected = '属于<strong>“赛博朋克程序员猫”</strong>风格';
+  assert.equal(render(source).trim(), '<p>' + expected + '</p>');
+  assert.equal(render('**「猫」**和**『狗』**都叫**‘小白’**。').trim(),
+    '<p><strong>「猫」</strong>和<strong>『狗』</strong>都叫<strong>‘小白’</strong>。</p>');
+  assert.ok(render('|类别|风格|\n|---|---|\n|图|' + source + '|').includes('<td>' + expected + '</td>'));
+  assert.equal(render('属于**“猫”').trim(), '<p>属于**“猫”</p>');
+  assert.equal(render('如**“猫”*').trim(), '<p>如**“猫”*</p>');
+  assert.equal(render('前**“猫”**粗体**').trim(), '<p>前**“猫”<strong>粗体</strong></p>');
+  assert.equal(render('如**“未完，后面**粗体**').trim(), '<p>如**“未完，后面<strong>粗体</strong></p>');
+  assert.equal(render('前**“测试**加粗**结束”**后').trim(), '<p>前**“测试<strong>加粗</strong>结束”**后</p>');
+  assert.equal(render('`' + source + '`').trim(), '<p><code>' + source + '</code></p>');
+  assert.equal(render('属于\\*\\*“猫”\\*\\*风格').trim(), '<p>属于**“猫”**风格</p>');
+  assert.equal(render('**普通**“猫”**加粗**').trim(), '<p><strong>普通</strong>“猫”<strong>加粗</strong></p>');
+});
+
 test('Android disclosures parse inline, nested and boolean-open forms and flatten titles',()=>{
   const html = render('before<details title="open" onclick="bad()"><summary style="color:red">**Title** &amp; `code`</summary>'+
     '<details open="false"><summary>Inner</summary>**body**</details></details>after');

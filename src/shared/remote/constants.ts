@@ -17,6 +17,12 @@ export const RemoteSettingsError = {
   ActiveWorkloads: 'remoteResetIdentityActiveWorkloads',
   IdentityProbeIncomplete: 'remoteResetIdentityProbeIncomplete',
 } as const;
+export const RemoteSyncErrorCode = {
+  ArchiveDamaged: 'REMOTE_SYNC_ARCHIVE_DAMAGED',
+} as const;
+export const RemoteSyncErrorMessage = {
+  ArchiveDamaged: 'Synchronization recovery archive is missing or damaged',
+} as const;
 export const REMOTE_DEVICE_RETIRED_CODE = 47023;
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const REMOTE_TEXT_BYTES = 16 * 1024;
@@ -28,7 +34,7 @@ export const RemoteRunStatus = {
 } as const;
 export type RemoteRunStatusValue = typeof RemoteRunStatus[keyof typeof RemoteRunStatus];
 export const RemoteSecurityJournalFile = { Current: 'security-journal.json', Previous: 'security-journal.previous.json' } as const;
-export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace', NewTasksOnly: 'remoteRecoveryNewTasksOnly', StartupHistoryRecovered: 'remoteStartupHistoryRecovered', PendingDetach: 'remoteIdentityDetachPending' } as const;
+export const RemoteHistoryRestore = { ReadOnly: 'restored_readonly', NamespaceKey: 'restoredHistoryNamespace', OriginsPreserved: 'remoteHistoryOriginsPreserved', NewTasksOnly: 'remoteRecoveryNewTasksOnly', StartupHistoryRecovered: 'remoteStartupHistoryRecovered', PendingDetach: 'remoteIdentityDetachPending' } as const;
 export const CloudSyncDefaultPolicy = {
   FreshDefaultOn: 'fresh_default_on',
   LegacyDefaultOff: 'legacy_default_off',

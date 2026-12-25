@@ -10,8 +10,9 @@ import {
   CoworkSteerStatus,
   CoworkStopPhase,
 } from '../../shared/cowork/steer';
+import { MediaPreferenceMode, MediaSelectionMode } from '../../shared/media/defaultPolicy';
 import type { AppDispatch, RootState } from '../store';
-import coworkReducer, { addMessage, addPendingSteer, setCurrentSession } from '../store/slices/coworkSlice';
+import coworkReducer, { addMessage, addPendingSteer, setCurrentSession, updateSessionStatus } from '../store/slices/coworkSlice';
 import {
   type CoworkContinueOptions,
   type CoworkSession,
@@ -78,7 +79,9 @@ const createHarness = (
     return action;
   }) as unknown as AppDispatch;
   const getState = () => ({ cowork: coworkState, auth: authState }) as RootState;
+  const stopSession = vi.fn(async (_sessionId: string, _id: number) => true);
   const coordinator = new CoworkQueuedFollowUpCoordinator({
+    stopSession,
     getState,
     dispatch,
     continueSession,
@@ -89,6 +92,8 @@ const createHarness = (
 
   return {
     coordinator,
+    stopSession,
+    dispatch,
     continueSession,
     submitSteer,
     getCoworkState: () => coworkState,
@@ -113,6 +118,142 @@ const createHarness = (
 };
 
 describe('CoworkQueuedFollowUpCoordinator', () => {
+  const interruptHarness = () => {
+    const h = createHarness();
+    h.openSession('session-a', CoworkSessionStatusValue.Running);
+    h.dispatch(addMessage({ sessionId: 'session-a', message: { type: 'user', id: 'turn', timestamp: 1, content: 'run' } }));
+    h.enqueue(makeSteer('first'));
+    h.enqueue({ ...makeSteer('chosen'), activeSkillIds: ['sheet'] });
+    const idle = () => {
+      h.dispatch(updateSessionStatus({ sessionId: 'session-a', status: CoworkSessionStatusValue.Idle }));
+      h.coordinator.handleSessionIdle('session-a');
+    };
+    return { ...h, idle, click: () => h.coordinator.submitSelected('session-a', 'chosen', 'turn') };
+  };
+
+  test.each([true, false])('waits for both stop signals, idle arrives first = %s', async idleFirst => {
+    const h = interruptHarness();
+    h.dispatch(addMessage({
+      sessionId: 'session-a',
+      message: { type: 'assistant', id: 'response', timestamp: 2, content: 'running', metadata: { remoteRunId: 'run-a' } },
+    }));
+    if (idleFirst) h.stopSession.mockImplementation(async () => { h.idle(); return true; });
+    const sent = h.click();
+    expect(await h.click()).toBe(false);
+    if (!idleFirst) {
+      await vi.waitFor(() => expect(h.stopSession).toHaveBeenCalledTimes(1));
+      expect(h.getCoworkState().stopRequests['session-a'].runId).toBe('run-a');
+      expect(h.continueSession).not.toHaveBeenCalled();
+      h.idle();
+    }
+    expect(await sent).toBe(true);
+    expect(h.submitSteer).not.toHaveBeenCalled();
+    expect(h.continueSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: 'message-chosen', activeSkillIds: ['sheet'],
+    }));
+    expect(h.getCoworkState().pendingSteers['session-a'].map(item => item.id)).toEqual(['first']);
+  });
+
+  test('unconfirmed stops keep all items even if completion arrives late', async () => {
+    const h = interruptHarness();
+    h.stopSession.mockImplementation(async (sessionId, id) => {
+      h.coordinator.handleStopUnconfirmed(sessionId, id);
+      return false;
+    });
+    expect(await h.click()).toBe(false);
+    h.idle();
+    h.coordinator.handleSessionCompleted('session-a');
+    expect(h.continueSession).not.toHaveBeenCalled();
+    expect(h.getCoworkState().pendingSteers['session-a'].map(item => item.delivery)).toEqual([undefined, undefined]);
+  });
+
+  test('an acknowledgement without a terminal stream event leaves the message available to retry', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = interruptHarness();
+      const sent = h.click();
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(await sent).toBe(false);
+      expect(h.getCoworkState().stopRequests['session-a'].phase).toBe(CoworkStopPhase.Unconfirmed);
+      h.idle();
+      expect(h.continueSession).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('a media reference uses the prepared attachment after stopping', async () => {
+    const h = interruptHarness();
+    h.enqueue({ ...makeSteer('reference'), text: 'Use @图片1', hasMediaReferences: true,
+      attachments: [{ name: 'map.png', path: '/map.png', isImage: true }] });
+    h.stopSession.mockImplementation(async () => { h.idle(); return true; });
+    expect(await h.coordinator.submitSelected('session-a', 'reference', 'turn')).toBe(true);
+    expect(h.continueSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      mediaReferences: [expect.objectContaining({ localPath: '/map.png' })],
+    }));
+  });
+
+  test('a lost stop reply releases the queue and ignores a late response', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = interruptHarness();
+      let reply!: (ok: boolean) => void;
+      h.stopSession.mockImplementation(() => new Promise(resolve => { reply = resolve; }));
+      const sent = h.click();
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(await sent).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(h.getCoworkState().stopRequests['session-a'].phase).toBe(CoworkStopPhase.Unconfirmed);
+      expect(h.getCoworkState().pendingSteers['session-a'][1].delivery).toBeUndefined();
+      h.idle();
+      reply(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.continueSession).not.toHaveBeenCalled();
+      expect(await h.click()).toBe(true);
+      expect(h.continueSession).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test('clearing the session cancels an outstanding stop wait immediately', async () => {
+    const h = interruptHarness();
+    h.stopSession.mockImplementation(() => new Promise(() => {}));
+    const sent = h.click();
+    await vi.waitFor(() => expect(h.stopSession).toHaveBeenCalledTimes(1));
+    h.coordinator.clearSession('session-a');
+    expect(await sent).toBe(false);
+    expect(h.continueSession).not.toHaveBeenCalled();
+  });
+
+  test('a thrown stop error preserves the selected message and allows retry', async () => {
+    const h = interruptHarness();
+    h.stopSession.mockRejectedValueOnce(new Error('disconnected'));
+    expect(await h.click()).toBe(false);
+    expect(h.getCoworkState().stopRequests['session-a'].phase).toBe(CoworkStopPhase.Unconfirmed);
+    expect(h.getCoworkState().pendingSteers['session-a'][1].delivery).toBeUndefined();
+    expect(h.continueSession).not.toHaveBeenCalled();
+  });
+
+  test('a successor turn or changed account prevents stale continuation', async () => {
+    const h = interruptHarness();
+    h.stopSession.mockImplementation(async () => {
+      h.idle();
+      h.coordinator.handleSessionRunning('session-a', true);
+      return true;
+    });
+    expect(await h.click()).toBe(false);
+    expect(h.continueSession).not.toHaveBeenCalled();
+    const other = interruptHarness();
+    other.stopSession.mockImplementation(async () => {
+      other.idle();
+      other.setAuthScope('other', 2);
+      return true;
+    });
+    expect(await other.click()).toBe(false);
+    expect(other.continueSession).not.toHaveBeenCalled();
+  });
+
   test('keeps the mode of a queued plan request without restoring the slash prefix', async () => {
     const harness = createHarness();
     harness.enqueue({ ...makeSteer('plan-1'), text: 'review deployment', collaborationMode: CoworkCollaborationMode.Plan });
@@ -187,6 +328,28 @@ describe('CoworkQueuedFollowUpCoordinator', () => {
     expect(await h.coordinator.submitSelected('session-a', 'b')).toBe(false);
     h.consume('b');
     expect(h.getCoworkState().pendingSteers['session-a'].map(item => item.id)).toEqual(['a', 'c']);
+  });
+
+  test('steers only text with the current models and keeps media settings for queued turns', async () => {
+    const h = createHarness();
+    const sessionId = 'session-a';
+    const mediaSelection = {
+      mode: MediaSelectionMode.Image, imageModelId: 'gpt-image-2', imagePreference: MediaPreferenceMode.Selected,
+    };
+    h.openSession(sessionId, CoworkSessionStatusValue.Running);
+    h.enqueue({ ...makeSteer('later'), mediaSelection, hasMediaReferences: true });
+    h.enqueue({ ...makeSteer('now'), mediaSelection, text: '12.17日买的' });
+    expect(await h.coordinator.submitSelected(sessionId, 'later')).toBe(false);
+    expect(await h.coordinator.submitSelected(sessionId, 'now')).toBe(true);
+    expect(h.submitSteer).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      sessionId, clientSteerId: 'now', text: '12.17日买的', activeOnly: true,
+    }));
+    expect(h.submitSteer.mock.calls[0][0]).not.toHaveProperty('mediaSelection');
+    expect(h.continueSession).not.toHaveBeenCalled();
+    h.coordinator.handleSessionCompleted(sessionId);
+    await vi.waitFor(() => expect(h.continueSession).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      prompt: 'message-later', mediaSelection,
+    })));
   });
 
   test('allows a selected idle follow-up to start a regular turn', async () => {

@@ -14,7 +14,7 @@ import {
   type MediaConfirmationState,
   MediaConfirmationStatus,
 } from '../../shared/media/confirmation';
-import type { AskUserRequest } from './mcpBridgeServer';
+import type { AskUserRequest } from './hostBridgeTypes';
 
 export interface RecoverableMediaConfirmation {
   kind?: MediaConfirmationKind;

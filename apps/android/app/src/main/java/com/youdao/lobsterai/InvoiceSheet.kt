@@ -192,16 +192,13 @@ private enum class InvoiceAction(val key: String) { SUBMIT("submit"), VERIFY("ve
         }
         BillCard(spacing = 16.dp, horizontalInset = cardInset) {
             InvoiceChoice(t("headerType"), t("personal"), t("enterprise"), draft.enterprise, enabled) { enterprise ->
-                draft = draft.copy(enterprise = enterprise, special = enterprise && draft.special, tax = if (enterprise) draft.tax else "")
+                draft = draft.copy(enterprise = enterprise, tax = if (enterprise) draft.tax else "")
                 if (!enterprise) errors = errors - "tax"
                 if ("header" in errors) errors = errors - "header" + draft.errors().filterKeys { it == "header" }
                 notice = null
                 focus.clearFocus()
             }
-            if (draft.enterprise) InvoiceChoice(t("invoiceType"), t("ordinary"), t("special"), draft.special, enabled) {
-                draft = draft.copy(special = it)
-                notice = null
-            } else {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Box(Modifier.fillMaxWidth().heightIn(min = 44.dp), contentAlignment = Alignment.CenterStart) {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(t("invoiceType"), Modifier.weight(1f).alignByBaseline(), style = LobsterTypography.Emphasis)
@@ -209,6 +206,7 @@ private enum class InvoiceAction(val key: String) { SUBMIT("submit"), VERIFY("ve
                     }
                     HorizontalDivider(Modifier.align(Alignment.BottomCenter), thickness = .5.dp, color = drawerPalette().separator)
                 }
+                Text(t("specialInvoiceHint"), color = billSecondaryColor(), style = LobsterTypography.Caption)
             }
             val visibleFields = if (draft.enterprise) listOf("header", "tax", "email") else listOf("header", "email")
             visibleFields.forEachIndexed { index, field ->

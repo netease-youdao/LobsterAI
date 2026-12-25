@@ -41,21 +41,34 @@ export class SessionDeletionService {
     const accountEpoch = this.getAccountEpoch?.();
     const telemetry = captureRemoteTelemetry({ lane: 'control', operation_kind: 'deletion', remote_owner_id: actor?.userId, owner_scope_id: actor?.scopeKey });
     const targets = new Map(ids.map(id => {
-      this.store.remote.assertActor(id, actor);
-      return [id, { guardVersion: this.store.remote.deletionGuard(id).version, runId: this.store.remote.run(id)?.runId ?? null }];
+      const readOnly = this.store.remote.assertHistoryReader(id, actor);
+      return [id, {
+        readOnly,
+        guardVersion: readOnly ? null : this.store.remote.deletionGuard(id).version,
+        runId: readOnly ? null : this.store.remote.run(id)?.runId ?? null,
+      }];
     }));
     const assertCurrentTargets = (): void => {
       const currentActor = this.getOwner();
       if (accountEpoch !== this.getAccountEpoch?.()
         || (actor ? !sameOwner(actor, currentActor) : currentActor !== null)) throw new Error(t('sessionDeletionTargetChanged'));
       for (const [id, target] of targets) {
-        this.store.remote.assertActor(id, currentActor);
-        if (this.store.remote.deletionGuard(id).version !== target.guardVersion
-          || (this.store.remote.run(id)?.runId ?? null) !== target.runId) throw new Error(t('sessionDeletionTargetChanged'));
+        const readOnly = this.store.remote.assertHistoryReader(id, currentActor);
+        if (readOnly !== target.readOnly) throw new Error(t('sessionDeletionTargetChanged'));
+        if (!readOnly && (this.store.remote.deletionGuard(id).version !== target.guardVersion
+          || (this.store.remote.run(id)?.runId ?? null) !== target.runId)) throw new Error(t('sessionDeletionTargetChanged'));
       }
     };
     for (const sessionId of ids) {
       assertCurrentTargets();
+      if (targets.get(sessionId)?.readOnly) {
+        if (this.runtime.isSessionActive?.(sessionId) === true) {
+          const confirmed = await this.runtime.cancelSessionConfirmed?.(sessionId);
+          assertCurrentTargets();
+          if (!confirmed) throw new Error(t('sessionDeletionStopUnconfirmed'));
+        }
+        continue;
+      }
       let run = this.store.remote.run(sessionId);
       const bindingKindFor = (targetRun: typeof run) => targetRun
         ? classifyPersistedRunBinding(
