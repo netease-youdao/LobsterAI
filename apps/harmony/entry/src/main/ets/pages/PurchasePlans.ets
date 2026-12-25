@@ -12,7 +12,7 @@ import { ActivityIndicator } from '../components/ActivityIndicator';
 import { ProfileNavigationButton } from '../components/ProfileNavigationButton';
 import { wechatAvailability } from '../auth/WechatAvailability';
 import { InputConnection } from '../model/RemoteInputFile';
-import { CheckoutChoice, pricedPlans, CheckoutAvailability, PlanBenefit,PlanCard } from '../model/PurchasePlans';
+import { checkedAt, CheckoutChoice, pricedPlans, CheckoutAvailability, PlanBenefit,PlanCard } from '../model/PurchasePlans';
 import { loadPurchasePlans } from '../model/PurchaseCatalogRequest';
 
 interface Params { planId?:string }
@@ -32,6 +32,8 @@ struct PurchasePlans {
   @State failed:boolean = false;
   @StorageProp('businessConnection') @Watch('availabilityChanged') account?:InputConnection = undefined;
   @State availability?:CheckoutAvailability = undefined;
+  @State checkingEntry:boolean = false;
+  @State checkTime:string = '';
   private availabilityEpoch:number = 0;
   private visible:boolean = false;
   private currentId:string = '';
@@ -85,27 +87,50 @@ struct PurchasePlans {
     const preferred = this.preferred.size ? previous : samePlan || previous;
     this.selected = (preferred || fallback)?.id || '';
   }
-  private async availabilityChanged():Promise<void> {
+  private availabilityChanged():void { this.loadAvailability(false); }
+  private async loadAvailability(manual:boolean):Promise<void> {
     const generation = ++this.availabilityEpoch;
     if (!wechatCheckoutAvailable || !this.visible) return;
-    this.availability = undefined;
-    this.updatePrices();
+    const selected = this.selected;
+    this.checkingEntry = manual;
+    this.checkTime = '';
+    if (!manual) {
+      this.availability = undefined;
+      this.updatePrices();
+    }
     const current = ():boolean => this.visible && generation === this.availabilityEpoch;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
     const info = await wechatAvailability(context,this.language === 'en',current);
-    if (current()) { this.availability = info; this.updatePrices(); }
+    if (!current()) return;
+    this.checkingEntry = false;
+    this.availability = info;
+    this.updatePrices();
+    if (manual && this.selected === selected && !info.pending && !info.error && this.accountPrice(selected)?.notice) {
+      this.checkTime = checkedAt(this.language === 'en');
+    }
+  }
+  private canRecheck():boolean {
+    return !!this.availability && !this.availability.pending &&
+      (!!this.availability.error || !!this.accountPrice(this.selected)?.canRecheck);
+  }
+  private checkoutTitle():string {
+    if (this.checkingEntry) return this.t('正在核对…','Checking…');
+    if (this.canRecheck()) return this.t('重新核对','Check again');
+    return this.accountPrice(this.selected)?.action || this.t('订阅套餐','Subscribe');
   }
   private availabilityNotice():string {
+    if (this.checkingEntry) return this.t('正在核对购买资格…','Checking availability…');
     if (!this.availability) return this.t('正在读取购买资格…','Checking availability…');
     if (this.availability.pending) return '';
     if (this.availability.error) return this.availability.error;
     if (!this.selected) return '';
     const selected = this.availability.choices.find(choice => choice.id === this.selected);
-    return selected ? selected.notice : this.t('该套餐暂不可订阅','This plan is currently unavailable');
+    if (!selected) return this.t('该套餐暂不可订阅','This plan is currently unavailable');
+    return selected.notice && this.checkTime ? selected.notice+'\n'+this.checkTime : selected.notice;
   }
   private checkoutEnabled():boolean {
-    if (!this.availability) return false;
-    if (this.availability.pending) return true;
+    if (!this.availability || this.checkingEntry) return false;
+    if (this.availability.pending || this.canRecheck()) return true;
     return !!this.chosen() && !this.failed && !this.accountPrice(this.selected)?.blocked;
   }
   onPageShow():void {
@@ -154,6 +179,7 @@ struct PurchasePlans {
     return result;
   }
   private pick(plan:PlanCard):void {
+    this.checkTime = '';
     if (plan.id !== this.selected) playTapFeedback();
     analytics.record('purchase_action',{operation:'select_plan',plan_id:plan.id});
     const next = new Map(this.preferred);
@@ -283,10 +309,14 @@ struct PurchasePlans {
       }
       if (wechatCheckoutAvailable) {
         if (this.availabilityNotice()) { Text(this.availabilityNotice()).id('plan-checkout-status').width('100%').fontSize(14).fontColor($r('app.color.secondary')) }
-        Button(this.availability?.choices.find(item => item.id === this.selected)?.action || this.t('订阅套餐','Subscribe'),{stateEffect:false}).width('100%').height(48).borderRadius(13)
+        Button(this.checkoutTitle(),{stateEffect:false}).width('100%').height(48).borderRadius(13)
           .fontColor($r('app.color.primary_action_text')).backgroundColor($r('app.color.primary_action_surface'))
           .enabled(this.checkoutEnabled()).id('plan-subscribe')
-          .onClick(() => router.pushUrl({url:'pages/WechatOrder',params:{planId:this.selected,planName:this.chosen()?.title,displayPrice:this.chosen()?.displayPrice}}))
+          .onClick(() => {
+            if (!this.checkoutEnabled()) return;
+            if (this.canRecheck()) this.loadAvailability(true);
+            else router.pushUrl({url:'pages/WechatOrder',params:{planId:this.selected,planName:this.chosen()?.title,displayPrice:this.chosen()?.displayPrice}});
+          })
       } else {
         Row() {
           Text(this.t('订阅套餐','Subscribe')).fontSize(16).fontWeight(600).fontColor($r('app.color.purchase_muted'))
