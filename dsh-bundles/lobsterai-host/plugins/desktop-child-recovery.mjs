@@ -8,6 +8,14 @@ const settlement = 'subagent-settled';
 const localModes = new Set(['continuable', 'one-shot']);
 const closedReasons = new Set(['completed', 'max-tokens', 'aborted', 'interrupted', 'error', 'blocked']);
 
+// A sibling can wake a previous child without a parent send_message event.
+// These reasons allow a read-only idle check, never attribution or cancellation.
+export const CHILD_RETURN_REASON = {
+  ForeignInput: 'foreign_input',
+  AmbiguousChildren: 'ambiguous_children',
+};
+const childReturnReasons = new Set(Object.values(CHILD_RETURN_REASON));
+
 function closed(events, inherited, analyzeIdle) {
   if (!Number.isSafeInteger(inherited) || inherited < 0 || inherited >= events.length) return false;
   const state = analyzeIdle(events, inherited);
@@ -158,7 +166,7 @@ export async function confirmDesktopChildren(ctx, payload, cancel, inspect, anal
     const prior = rechecking ? inspect(events.slice(0, discardSeq), inherited, requestId, undefined, undefined, undefined, true) : before;
     const items = stopped ? prior._stoppedNotices : undefined;
     if (stopped ? !items || prior.turn !== turn : before.status !== 'unknown' || before.hasActiveRun !== false
-      || before.unknownReason !== 'foreign_input' || !before.foreignSourceKinds?.length
+      || !childReturnReasons.has(before.unknownReason) || !before.foreignSourceKinds?.length
       || !before.foreignSourceKinds.every(kind => kind === relay || kind === settlement)) return unknown;
     const discard = { type: splice, seq: events.length, time: events.at(-1).time,
       data: { target: 'next-step', start: 0, inserted: [], removedCount: items?.length, outcome: 'canceled' } };
