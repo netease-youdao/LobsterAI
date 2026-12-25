@@ -3214,6 +3214,10 @@ private struct RemoteConversationDetail: View {
         } else {
             transferState = viewModel.artifactState(for: artifact)
         }
+        let version = artifact.referenceMode == "pinned" ? artifact.artifactVersion
+            : (manifest?.latest?.artifactVersion ?? artifact.artifactVersion)
+        let thumbnailKey = viewModel.thumbnailKey(sessionId: currentSession.sessionId,
+            artifactId: artifact.artifactId ?? artifact.id, version: version ?? "latest")
         return ConversationDeliverableItem(
             id: artifact.artifactId ?? artifact.id,
             fileName: fileName,
@@ -3226,7 +3230,9 @@ private struct RemoteConversationDetail: View {
             ),
             statusText: promoted != nil ? nil : deliverableStatusOverride(for: artifact, manifest: manifest),
             canOpen: canOpen,
-            transferState: transferState
+            transferState: transferState,
+            thumbnailKey: thumbnailKey,
+            imageUnavailable: effectiveAvailability == "missing" || effectiveAvailability == "deleted"
         )
     }
 
@@ -3270,27 +3276,13 @@ private struct RemoteConversationDetail: View {
             },
             loadImageThumbnail: { item, completion in
                 guard let block = byID[item.id] else {
-                    completion(nil)
+                    completion(.failure(RemoteArtifactFileError.unavailable))
                     return
                 }
-                let decodeThumbnail: (Result<RemoteDownloadedArtifact, Error>) -> Void = { result in
-                    guard case .success(let file) = result else {
-                        completion(nil)
-                        return
-                    }
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        let image = UIImage(contentsOfFile: file.url.path)
-                        DispatchQueue.main.async { completion(image) }
-                    }
-                }
-                if canReadArtifactBlockDirectly(block) {
-                    viewModel.openArtifact(block, sessionId: currentSession.sessionId, latest: false, completion: decodeThumbnail)
-                } else if let manifest = promotedReadyManifest(for: block, messageIDs: messageIDs),
-                          viewModel.supportsArtifactDownload(for: currentSession) {
-                    viewModel.openArtifact(manifest, purpose: .content, completion: decodeThumbnail)
-                } else {
-                    completion(nil)
-                }
+                let promoted = canReadArtifactBlockDirectly(block) ? nil
+                    : promotedReadyManifest(for: block, messageIDs: messageIDs)
+                viewModel.loadThumbnail(key: item.imageKey, sessionId: currentSession.sessionId,
+                                        block: block, promoted: promoted, completion: completion)
             }
         )
     }

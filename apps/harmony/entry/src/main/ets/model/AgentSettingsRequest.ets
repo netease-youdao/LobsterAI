@@ -1,4 +1,5 @@
 import { retireChangedTarget } from './RemoteSyncTarget';
+import { ArtifactHttpError } from './ThumbnailQueue';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { UnknownStopRun } from './RemoteStop';
 import { requestRemoteJson } from './RemoteJsonRequest';
@@ -23,6 +24,7 @@ export function settingsRequest(conn:InputConnection,current:() => boolean,proje
         retireChangedTarget(conn,response.responseCode,envelope.code);
         const reason = envelope.reason || envelope.error?.reason || envelope.message || 'UNKNOWN';
         if (response.responseCode >= 400 && response.responseCode < 500 && response.responseCode !== 408) { throw new SettingsRejected(reason,envelope.code,response.responseCode); }
+        if (response.responseCode >= 500 && path.includes('/artifacts/')) throw new ArtifactHttpError(response.responseCode,reason);
         throw new Error(reason);
       }
       return JSON.stringify(envelope.data);

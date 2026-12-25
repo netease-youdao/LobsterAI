@@ -1806,12 +1806,15 @@ struct CloudTaskDetailView: View {
                 exportCloudArtifact(file)
             },
             loadImageThumbnail: { item, completion in
-                guard let file = byID[item.id] else { completion(nil); return }
+                guard let file = byID[item.id] else { completion(.failure(RemoteArtifactFileError.unavailable)); return }
                 cloud.fetchInlineImageData(for: file) { data in
-                    guard let data else { completion(nil); return }
+                    guard let data else { completion(.failure(RemoteArtifactFileError.unavailable)); return }
                     DispatchQueue.global(qos: .userInitiated).async {
                         let image = UIImage(data: data)
-                        DispatchQueue.main.async { completion(image) }
+                        DispatchQueue.main.async {
+                            if let image { completion(.success(image)) }
+                            else { completion(.failure(RemoteArtifactFileError.invalidResponse)) }
+                        }
                     }
                 }
             }

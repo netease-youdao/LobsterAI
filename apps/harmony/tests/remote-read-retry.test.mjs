@@ -81,6 +81,25 @@ function desktop(...responses){
   return {view,reads,tick,hint:()=>{view.hintReads.add('detail');view.scheduleHints();}};
 }
 
+test('foreground preserves older pages only for the verified completed snapshot',async()=>{
+  for (const changed of [{},{sequence:'5'},{route:'legacy'},{viewVersion:'v2'},
+    {control:{...target,status:'running'}},{control:{...target,version:'2'}}]) {
+    const {view,reads}=desktop({...snapshot,route:'view',viewVersion:'v1',before:'latest',...changed});
+    const messages=[{...answer,messageId:'older'},answer];
+    view.current().messages=messages;
+    Object.assign(view,{historyScope:JSON.stringify(['local','me']),historyRoute:'view',liveViewVersion:'v1',
+      olderCursors:new Set(['latest','earlier']),beforeMessage:'earlier',liveControl:undefined});
+    await view.restoreHistory('a','',0,target);
+    assert.equal(reads.length,1);
+    assert.equal(view.messageReadFailed,false);
+    assert.equal(view.liveControl,changed.control ?? target);
+    const stable=Object.keys(changed).length===0;
+    assert.equal(view.current().messages===messages,stable);
+    assert.equal(view.beforeMessage,stable?'earlier':'latest');
+    assert.equal(view.olderCursors.has('earlier'),stable);
+  }
+});
+
 test('completed replies survive 2/4/8s backoff, then require one explicit read even under repeated socket hints',async()=>{
   const {view,reads,hint,tick}=desktop(limit(),limit(),limit(),limit(),snapshot);
   await view.readLive(target,1,6000);

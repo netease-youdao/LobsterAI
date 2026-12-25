@@ -1,5 +1,6 @@
 import { glassPanel, glassBackFace, navigationBackdrop, navigationHeight } from '../components/GlassSurface';
 import { discoveryRead } from '../model/RemoteDiscovery';
+import { terminalRunStatuses } from '../model/DesktopRunPresentation';
 import { analytics } from '../model/AppAnalytics';
 import { DetailPlaceholder, emptyDetail, detailControlNotice, recoverDetail } from '../model/DesktopDetailState';
 import { DesktopOfflineStatus } from '../components/DesktopDetailState';
@@ -1478,14 +1479,15 @@ struct Index {
     await this.restoreHistory(id,this.beforeMessage,remaining);
   }
 
-  private async restoreHistory(id:string, before:string = '', remaining:number = this.activityPageLimit): Promise<void> {
+  private resumeTarget?:StopTarget;
+  private async restoreHistory(id:string, before:string = '', remaining:number = this.activityPageLimit, resume?:StopTarget): Promise<void> {
     const session = this.current();
     const connection = AppStorage.get<InputConnection>('remoteInputConnection');
     if (!connection || !session?.deviceId || !this.remoteIds.has(id) || this.readingMessages) { return; }
     if (!before && (this.snapshotRetry.manual || this.snapshotDelay())) { this.scheduleLive(); return; }
     this.cancelLive();
     const baseline = this.realtime.baselineVersion;
-    if (!before) { this.olderCursors.clear(); this.liveControl = undefined; }
+    if (!before) { this.liveControl = undefined; }
     const epoch = ++this.historyEpoch;
     const generation = cacheGeneration();
     const scope = JSON.stringify([connection.origin,connection.owner]);
@@ -1506,15 +1508,23 @@ struct Index {
         connection !== AppStorage.get<InputConnection>('remoteInputConnection')) { return; }
       if (!before) this.clearSnapshotRetry();
       if (page.partial) { this.showPartial(id,page,page.partial); return; }
+      // Revalidate controls on every return. Keep paged messages only for the same completed snapshot.
+      const unchanged = !!resume && resume.session === id && resume.device === session.deviceId &&
+        this.historyScope === scope && !!this.historyRoute && this.historyRoute === page.route &&
+        !!this.liveSequence && this.liveSequence === page.sequence && this.liveViewVersion === page.viewVersion &&
+        !!page.control && resume.run === page.control.run && resume.status === page.control.status &&
+        resume.version === page.control.version && resume.inputVersion === page.control.inputVersion &&
+        session.runStatus === resume.status && session.messages.length > 0;
+      if (!before && !unchanged) this.olderCursors.clear();
       this.historyRoute = page.route;
       this.partialHistory = undefined;
       if (id === this.awaitingCreatedSnapshot && !before) {
         if (!createdSnapshotReady(page)) return;
         this.awaitingCreatedSnapshot = '';
       }
-      if (page.before && this.olderCursors.has(page.before)) { throw new HistoryBaselineRequired('会话消息游标重复'); }
+      if (!unchanged && page.before && this.olderCursors.has(page.before)) { throw new HistoryBaselineRequired('会话消息游标重复'); }
       if (page.before) { this.olderCursors.add(page.before); }
-      if (!before) {
+      if (!before && !unchanged) {
         try {
           this.snapshotStore?.save(scope,session.deviceId,id,page,generation);
           const newest = this.snapshotStore?.read(scope,session.deviceId,id);
@@ -1535,12 +1545,12 @@ struct Index {
           recorded === 'applied' && control.status === 'reconciling')) { this.recordStop(key,''); }
         else if (recorded && recorded !== 'submitting') { this.pollStoppedRun(control); }
       }
-      this.showHistory(id,page,!!before);
+      if (!unchanged) this.showHistory(id,page,!!before);
       if (!before && page.control) { this.refreshManifests(); this.reconcileModel(); this.loadDetailModels(connection,page.control); }
       if (!before && page.fact) this.recordFacts([page.fact],page.serverTime);
-      this.beforeMessage = page.before;
+      if (!unchanged) this.beforeMessage = page.before;
       if (!before) { this.recoverText(); }
-      if (!before || (this.current()?.messages.length ?? 0) > session.messages.length) {
+      if (!unchanged && (!before || (this.current()?.messages.length ?? 0) > session.messages.length)) {
         this.continueActivityHistory(id,remaining);
       }
     } catch (e) {
@@ -2159,6 +2169,11 @@ struct Index {
     this.stopPickerMonitor();
     clearTimeout(this.awardTimer); this.awardCredits = ''; this.awardFailed = false; clearInterval(this.giftTimer); this.giftEpoch++; this.giftClaiming = false; this.giftBusy = false; this.gift = undefined;
     this.editorGeneration++;
+    const target = this.liveControl;
+    const session = this.current();
+    this.resumeTarget = target && session && terminalRunStatuses.includes(target.status) &&
+      !this.liveStale && !this.messageReadFailed && !this.snapshotUnverified && !this.partialHistory &&
+      !this.readingMessages && !this.pendingText && !this.sendingText && !detailHasStreaming(session) ? target : undefined;
     this.leaveTextSend(); this.pageVisible = false; clearTimeout(this.stopPoll);
     this.historyEpoch++; this.liveControl = undefined; this.readingMessages = false;
     this.flushDraft();
@@ -4022,6 +4037,8 @@ struct Index {
     this.pageVisible = true; this.syncShellBars(); this.startRealtime(); this.syncPickerMonitor(); this.discoverLocation(); this.restoreAgentPicker();
     clearInterval(this.giftTimer); this.refreshVisibleGift();
     this.giftTimer = setInterval(() => this.refreshVisibleGift(),60000);
+    const resume = this.displayedGeneration === cacheGeneration() ? this.resumeTarget : undefined;
+    this.resumeTarget = undefined;
     if (this.displayedGeneration !== cacheGeneration()) {
       this.displayedGeneration = cacheGeneration(); this.historyEpoch++; this.clearManifests();
       this.cancelLive(); this.clearSnapshotRetry(); this.liveControl = undefined; this.liveSequence = ''; this.liveViewVersion = undefined; this.partialHistory = undefined; this.historyRoute = undefined; this.liveStale = false;
@@ -4032,7 +4049,10 @@ struct Index {
           updatedAt:s.updatedAt,runStatus:s.runStatus,messages:[],tools:[]};
       });
     }
-    if (this.remoteIds.has(this.currentId) && !this.readingMessages) { this.refreshCatalog(); this.restoreHistory(this.currentId); }
+    if (this.remoteIds.has(this.currentId) && !this.readingMessages) {
+      this.refreshCatalog();
+      this.restoreHistory(this.currentId,'',this.activityPageLimit,resume);
+    }
     this.syncHistory(); this.recoverHome();
     if (localPreview) { this.accountLabel = '本地调试账号'; this.setDraftOwner('preview:local'); return; }
     const request = ++this.draftAccountRequest;

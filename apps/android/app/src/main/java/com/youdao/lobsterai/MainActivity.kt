@@ -8898,8 +8898,9 @@ class MainActivity : AdaptiveOrientationActivity() {
             val client = remoteClient
             val files = RemoteArtifactPolicy.resolveForReply(artifacts, sessionId, remoteArtifacts, messageIds)
             DeliverableRows(files, reply, { it.name.orEmpty() },
-                { session != null && canReadRemoteArtifactBlock(session, it, allowWhileBusy = true) && inlineDeliverable(it.name, it.mimeType, it.sizeBytes?.toLongOrNull()) },
-                { block -> InlineArtifactImage(listOf(user?.userId, sessionId, block), block.name.orEmpty(),
+                { session != null && supportsRemoteArtifact(session, it) && inlineDeliverable(it.name, it.mimeType, it.sizeBytes?.toLongOrNull()) },
+                { block -> InlineArtifactImage(listOf(client, user?.userId, sessionId, remoteReadBaselineGeneration, block), block.name.orEmpty(),
+                    remoteReadable = session != null && canReadRemoteArtifactBlock(session, block, allowWhileBusy = true),
                     load = { withContext(Dispatchers.IO) { downloadConversationBlock(requireNotNull(client), sessionId, block, purpose = ArtifactPurpose.CONTENT).second.file } },
                     open = { session?.let { openRemoteArtifactBlock(it, block) } },
                     share = { session?.let { openRemoteArtifactBlock(it, block, share = true) } }) }) { block ->
@@ -10444,11 +10445,15 @@ class MainActivity : AdaptiveOrientationActivity() {
         session: RemoteSessionSummary,
         block: RemoteContentBlock,
         allowWhileBusy: Boolean = false,
-    ): Boolean {
+    ): Boolean = supportsRemoteArtifact(session, block) && !remoteControlStateStale &&
+        (allowWhileBusy || remoteArtifactBusyId == null)
+
+    // A foreground refresh temporarily suspends actions, but can keep the verified grid mounted.
+    private fun supportsRemoteArtifact(session: RemoteSessionSummary, block: RemoteContentBlock): Boolean {
         val capabilities = remoteClient?.controlCapabilities ?: return false
         val desktop = remoteSnapshot?.items?.firstOrNull { it.id == session.deviceId } ?: return false
-        return (allowWhileBusy || remoteArtifactBusyId == null) && remoteDetailStaleSessionId != session.id && hasCurrentRemoteReadBaseline() &&
-            !remoteControlStateStale && block.type == "artifact" && block.availability == "ready" &&
+        return remoteDetailStaleSessionId != session.id && hasCurrentRemoteReadBaseline() &&
+            block.type == "artifact" && block.availability == "ready" &&
             RemoteArtifactPresentation.metadataReadable(
                 block.artifactId, block.artifactVersion, block.referenceMode,
             ) && RemoteArtifactPolicy.enabled(capabilities, desktop)
@@ -10469,14 +10474,18 @@ class MainActivity : AdaptiveOrientationActivity() {
     @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     @Composable
     internal fun InlineArtifactImage(identity: Any, name: String, load: suspend () -> File, open: () -> Unit,
-        share: (() -> Unit)? = null, fallback: (@Composable () -> Unit)? = null) {
+        share: (() -> Unit)? = null, fallback: (@Composable () -> Unit)? = null, remoteReadable: Boolean? = null) {
         val grid = LocalImageGridTile.current
         val shape = RoundedCornerShape(if (grid) 12.dp else 16.dp)
         var failed by remember(identity) { mutableStateOf(false) }
         var thumbnail by remember(identity) { mutableStateOf<Bitmap?>(null) }
-        LaunchedEffect(identity) {
+        var unavailable by remember(identity) { mutableStateOf(false) }
+        var retry by remember(identity) { mutableStateOf(0) }
+        LaunchedEffect(identity, remoteReadable, retry) {
+            if (remoteReadable == false || thumbnail != null || unavailable) return@LaunchedEffect
+            failed = false
             try {
-                val file = load()
+                val file = if (remoteReadable == true) loadRemoteThumbnail(load) else load()
                 thumbnail = withContext(Dispatchers.IO) {
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeFile(file.path, bounds)
@@ -10486,28 +10495,47 @@ class MainActivity : AdaptiveOrientationActivity() {
                 }
                 failed = thumbnail == null
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (_: Exception) { failed = true }
+            catch (error: Exception) {
+                failed = true
+                unavailable = error is RemoteApiException && error.httpStatus in listOf(403, 404, 410)
+            }
         }
         val image = thumbnail
+        var menu by remember(identity) { mutableStateOf(false) }
+        val showMenu: (() -> Unit)? = if (share == null) null else ({ menu = true })
         if (image != null) {
             val ratio = image.width.toFloat() / image.height
             val frame = if (grid) Modifier.fillMaxSize() else Modifier.widthIn(max = 280.dp * ratio).aspectRatio(ratio)
-            var menu by remember(identity) { mutableStateOf(false) }
             Box {
                 Image(image.asImageBitmap(), name, frame.clip(shape)
                     .border(.5.dp, drawerPalette().separator, shape)
-                    .combinedClickable(onClick = open, onLongClick = if (share == null) null else ({ menu = true })),
+                    .combinedClickable(enabled = remoteReadable != false, onClick = open, onLongClick = showMenu),
                     contentScale = if (grid) ContentScale.Crop else ContentScale.Fit)
-                if (share != null) LobsterActionMenu(menu, { menu = false }) {
-                    LobsterActionMenuItem(t("预览文件"), LobsterIconName.DocumentText) { menu = false; open() }
-                    LobsterActionMenuItem(t("分享文件"), LobsterIconName.Share) { menu = false; share() }
-                }
+                if (share != null) ThumbnailMenu(menu, { menu = false }, open, share)
             }
         } else if (failed && fallback != null) fallback()
-        else if (failed) ConversationFileCard(name, null, onShare = share, onOpen = open)
+        else if (failed && remoteReadable == null) ConversationFileCard(name, null, onShare = share, onOpen = open)
         else Box((if (grid) Modifier.fillMaxSize() else Modifier.width(260.dp).aspectRatio(260f / 176f))
-            .background(MaterialTheme.colorScheme.surfaceVariant, shape).clip(shape).clickable(onClick = open),
-            contentAlignment = Alignment.Center) { LobsterActivityIndicator(Modifier.size(18.dp)) }
+            .background(MaterialTheme.colorScheme.surfaceVariant, shape).clip(shape)
+            .combinedClickable(enabled = remoteReadable != false && !unavailable,
+                onClick = { if (failed) retry++ else open() }, onLongClick = showMenu),
+            contentAlignment = Alignment.Center) {
+            if (failed) Column(Modifier.padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (!unavailable) LobsterIcon(LobsterIconName.Refresh, 18.dp)
+                Text(if (unavailable) t("文件已不可用") else t("加载失败，点击重试"),
+                    style = LobsterTypography.Caption, textAlign = TextAlign.Center)
+            } else LobsterActivityIndicator(Modifier.size(18.dp))
+            if (share != null && !unavailable) ThumbnailMenu(menu, { menu = false }, open, share)
+        }
+    }
+
+    @Composable
+    private fun ThumbnailMenu(visible: Boolean, dismiss: () -> Unit, open: () -> Unit, share: () -> Unit) {
+        LobsterActionMenu(visible, dismiss) {
+            LobsterActionMenuItem(t("预览文件"), LobsterIconName.DocumentText) { dismiss(); open() }
+            LobsterActionMenuItem(t("分享文件"), LobsterIconName.Share) { dismiss(); share() }
+        }
     }
 
     private fun openRemoteArtifactBlock(session: RemoteSessionSummary, block: RemoteContentBlock, share: Boolean = false, entry: String = "message") {

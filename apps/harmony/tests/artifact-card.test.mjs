@@ -7,6 +7,7 @@ import {stripTypeScriptTypes} from 'node:module';
 import {setImmediate} from 'node:timers/promises';
 import {ArtifactPages} from '../entry/src/main/ets/model/ArtifactPages.ts';
 import * as artifacts from '../entry/src/main/ets/model/Artifacts.ts';
+import {thumbnailQueue,thumbnailUnavailable,thumbnailDelay,ArtifactHttpError} from '../entry/src/main/ets/model/ThumbnailQueue.ts';
 
 const source=name=>readFileSync(new URL('../entry/src/main/ets/components/'+name+'.ets',import.meta.url),'utf8');
 const cardCode=source('ArtifactCard').split('export struct ArtifactCard')[1].split('  @Builder')[0]
@@ -20,7 +21,7 @@ function fixture(file=origin) {
   const state={transfers:[],shares:[],toasts:[],loads:0};
   const analytics=recordingAnalytics();
   state.tracked=analytics.events;
-  const card=runInNewContext(cardJS,{playTapFeedback(){},analytics,
+  const card=runInNewContext(cardJS,{playTapFeedback(){},analytics,thumbnailQueue,thumbnailUnavailable,
     fileUri:{getUriFromPath:path=>'file://'+path},
     decodeArtifactImage:async (path,current,maxEdge)=>{
       assert.equal(maxEdge,720);
@@ -133,6 +134,34 @@ test('cloud images and animated formats keep the file source, list rows skip aut
     await card.loadThumbnail();
     assert.equal(card.thumbnail,'file:///sample');
   }
+});
+
+test('thumbnail retries are bounded and permanent failures keep their tile',async()=>{
+  for (const status of [408,429,500,503]) {
+    const failure = new ArtifactHttpError(status,'server');
+    assert.deepEqual([0,1,2,3].map(n=>thumbnailDelay(failure,n)),[1000,3000,5000,0]);
+  }
+  for (const status of [403,404,410]) {
+    const {card}=fixture({...origin,name:'photo.jpg'});
+    card.loader=async()=>{throw new ArtifactHttpError(status,'unavailable');};
+    await card.loadThumbnail();
+    assert.equal(card.thumbnailFailed,true);
+    assert.equal(card.unavailable,true);
+    assert.equal(card.loadingThumbnail,false);
+  }
+});
+
+test('two active image reads leave queued cards cancellable on session switch',async()=>{
+  const gate=Promise.withResolvers();
+  let count=0,visible=true;
+  const load=async()=>{count++;return gate.promise;};
+  const tasks=[thumbnailQueue.load(()=>true,load),thumbnailQueue.load(()=>true,load),
+    thumbnailQueue.load(()=>visible,load)];
+  assert.equal(count,2);
+  visible=false;
+  gate.resolve('/image');
+  assert.deepEqual(await Promise.all(tasks),['/image','/image','']);
+  assert.equal(count,2);
 });
 
 test('automatic image failures leave preview and share usable after a retry',async()=>{
