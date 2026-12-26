@@ -13,6 +13,8 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 
 import {
+  COWORK_LOCAL_BRANCH_REF_PREFIX,
+  COWORK_REMOTE_BRANCH_REF_PREFIX,
   COWORK_WORKTREE_BRANCH_PREFIX,
   COWORK_WORKTREE_POOL_DIR,
   CoworkWorktreeBlockReason,
@@ -166,19 +168,19 @@ async function refResolvesToCommit(repositoryRoot: string, ref: string): Promise
 async function branchExists(repositoryRoot: string, branch: string): Promise<boolean> {
   const result = await runGit(
     repositoryRoot,
-    ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`],
+    ['show-ref', '--verify', '--quiet', `${COWORK_LOCAL_BRANCH_REF_PREFIX}${branch}`],
     GIT_PROBE_TIMEOUT_MS,
   );
   return result.ok;
 }
 
 function toBranchListEntry(ref: string): CoworkWorktreeBranch | null {
-  if (ref.startsWith('refs/heads/')) {
-    const name = ref.slice('refs/heads/'.length);
+  if (ref.startsWith(COWORK_LOCAL_BRANCH_REF_PREFIX)) {
+    const name = ref.slice(COWORK_LOCAL_BRANCH_REF_PREFIX.length);
     return name ? { ref, name, scope: 'local' } : null;
   }
-  if (ref.startsWith('refs/remotes/')) {
-    const rest = ref.slice('refs/remotes/'.length);
+  if (ref.startsWith(COWORK_REMOTE_BRANCH_REF_PREFIX)) {
+    const rest = ref.slice(COWORK_REMOTE_BRANCH_REF_PREFIX.length);
     const slash = rest.indexOf('/');
     if (slash <= 0) return null;
     const remote = rest.slice(0, slash);
@@ -210,7 +212,7 @@ export async function listCoworkWorktreeBranches(cwd: string): Promise<CoworkWor
     const [ref, symref = ''] = line.split('\0');
     if (!ref) continue;
     const remoteHead = /^refs\/remotes\/([^/]+)\/HEAD$/.exec(ref);
-    if (remoteHead?.[1] && symref.startsWith('refs/remotes/')) {
+    if (remoteHead?.[1] && symref.startsWith(COWORK_REMOTE_BRANCH_REF_PREFIX)) {
       remoteDefaults.set(remoteHead[1], symref);
       continue;
     }

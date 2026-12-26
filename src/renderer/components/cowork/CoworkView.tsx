@@ -14,7 +14,12 @@ import {
 } from '../../../shared/cowork/imageAttachments';
 import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
-import type { CoworkWorktreeBranch, CoworkWorktreeProbeResult } from '../../../shared/cowork/worktree';
+import {
+  COWORK_LOCAL_BRANCH_REF_PREFIX,
+  COWORK_REMOTE_BRANCH_REF_PREFIX,
+  type CoworkWorktreeBranch,
+  type CoworkWorktreeProbeResult,
+} from '../../../shared/cowork/worktree';
 import { DEFAULT_DSH_AGENT_PRESET_ID, DSH_FORGE_BUNDLE_NAME } from '../../../shared/dshEngine/hostConstants';
 import {
   HOME_SHOWCASE_EXPLORE_MORE_ID,
@@ -304,7 +309,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       if (!active) return;
       setWorktreeCapability(result);
       if (!result.eligible) return;
-      setWorktreeBaseRef(result.branch ? `refs/heads/${result.branch}` : null);
+      setWorktreeBaseRef(result.branch ? `${COWORK_LOCAL_BRANCH_REF_PREFIX}${result.branch}` : null);
       setWorktreeBranchesLoading(true);
       void listCoworkWorktreeBranches(homeWorktreeDirectory).then((list) => {
         if (!active) return;
@@ -321,8 +326,12 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     if (worktreeBaseRef) {
       const branch = worktreeBranches.find((item) => item.ref === worktreeBaseRef);
       if (branch) return branch.name;
-      if (worktreeBaseRef.startsWith('refs/heads/')) return worktreeBaseRef.slice('refs/heads/'.length);
-      if (worktreeBaseRef.startsWith('refs/remotes/')) return worktreeBaseRef.slice('refs/remotes/'.length);
+      if (worktreeBaseRef.startsWith(COWORK_LOCAL_BRANCH_REF_PREFIX)) {
+        return worktreeBaseRef.slice(COWORK_LOCAL_BRANCH_REF_PREFIX.length);
+      }
+      if (worktreeBaseRef.startsWith(COWORK_REMOTE_BRANCH_REF_PREFIX)) {
+        return worktreeBaseRef.slice(COWORK_REMOTE_BRANCH_REF_PREFIX.length);
+      }
     }
     return worktreeCapability?.branch ?? i18nService.t('coworkWorktreeDetached');
   }, [worktreeBaseRef, worktreeBranches, worktreeCapability?.branch]);
@@ -336,7 +345,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     loadingBranches: worktreeBranchesLoading,
     onChangeEnabled: (enabled) => {
       if (enabled && !worktreeBaseRef && worktreeCapability?.branch) {
-        setWorktreeBaseRef(`refs/heads/${worktreeCapability.branch}`);
+        setWorktreeBaseRef(`${COWORK_LOCAL_BRANCH_REF_PREFIX}${worktreeCapability.branch}`);
       }
       setWorktreeEnabled(enabled);
     },

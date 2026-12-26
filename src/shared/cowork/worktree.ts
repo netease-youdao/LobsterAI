@@ -70,3 +70,6 @@ export type CoworkWorktreeCreateFailure = typeof CoworkWorktreeCreateFailure[key
 export const COWORK_WORKTREE_POOL_DIR = '.agents/worktrees';
 /** Branch and checkout name prefix for worktrees created by LobsterAI. */
 export const COWORK_WORKTREE_BRANCH_PREFIX = 'lobsterai-';
+/** Git ref namespace prefixes accepted as worktree bases. */
+export const COWORK_LOCAL_BRANCH_REF_PREFIX = 'refs/heads/';
+export const COWORK_REMOTE_BRANCH_REF_PREFIX = 'refs/remotes/';
