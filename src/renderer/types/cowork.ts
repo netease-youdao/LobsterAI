@@ -488,6 +488,10 @@ export interface CoworkStartOptions {
   analytics?: UsageContext;
   prompt: string;
   cwd?: string;
+  /** Start this new session in a freshly created Git worktree of `cwd`. */
+  worktree?: boolean;
+  /** Full Git ref to branch the new worktree from; defaults to the current HEAD. */
+  worktreeBaseRef?: string;
   systemPrompt?: string;
   collaborationMode?: CoworkCollaborationMode;
   title?: string;

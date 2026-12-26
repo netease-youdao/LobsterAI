@@ -1,5 +1,5 @@
 import type { CoworkBrowserAnnotationMessageBatch } from '@shared/cowork/browserAnnotations';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
@@ -14,7 +14,13 @@ import {
 } from '../../../shared/cowork/imageAttachments';
 import type { CoworkLocalInput } from '../../../shared/cowork/inputAttachments';
 import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
-import { DEFAULT_DSH_AGENT_PRESET_ID } from '../../../shared/dshEngine/hostConstants';
+import {
+  COWORK_LOCAL_BRANCH_REF_PREFIX,
+  COWORK_REMOTE_BRANCH_REF_PREFIX,
+  type CoworkWorktreeBranch,
+  type CoworkWorktreeProbeResult,
+} from '../../../shared/cowork/worktree';
+import { DEFAULT_DSH_AGENT_PRESET_ID, DSH_FORGE_BUNDLE_NAME } from '../../../shared/dshEngine/hostConstants';
 import {
   HOME_SHOWCASE_EXPLORE_MORE_ID,
   HomeShowcaseCategoryId,
@@ -33,6 +39,7 @@ import { agentService } from '../../services/agent';
 import { openWorkspaceDirectoryInSystem } from '../../services/artifactWorkspace';
 import { coworkService } from '../../services/cowork';
 import { buildCoworkCapabilitySelection } from '../../services/coworkCapabilitySelection';
+import { listCoworkWorktreeBranches, probeCoworkWorktree } from '../../services/coworkWorktree';
 import {
   DEFAULT_DSH_AGENT_PRESET_SETTINGS,
   DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT,
@@ -112,6 +119,7 @@ import {
   isOpenClawReadyForSession,
   resolveCoworkStartBlock,
 } from './coworkStartRequest';
+import type { CoworkWorktreeControl } from './coworkWorktreeControl';
 import DelegatedRunDetailView from './DelegatedRunDetailView';
 import { resolveEffectiveNewSessionDshAgentPresetId } from './dshAgentPresetViewModel';
 import HomeArtifactPanelHeader from './HomeArtifactPanelHeader';
@@ -122,6 +130,7 @@ import {
 import { reportPromptTemplateAction } from './promptAnalytics';
 import SessionSwipeNavigator from './SessionSwipeNavigator';
 import { buildCoworkContinuationSystemPrompt } from './skillSystemPrompt';
+import { useDshPluginEnabled } from './useDshPluginEnabled';
 import { useHomeArtifactPanel } from './useHomeArtifactPanel';
 import { useHomeStartContext } from './useHomeStartContext';
 
@@ -278,6 +287,74 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     thinkingLevel: currentAgentThinkingLevel,
   } = useHomeStartContext();
 
+  const worktreePluginEnabled = useDshPluginEnabled(DSH_FORGE_BUNDLE_NAME);
+  const [worktreeCapability, setWorktreeCapability] = useState<CoworkWorktreeProbeResult | null>(null);
+  const [worktreeBranches, setWorktreeBranches] = useState<CoworkWorktreeBranch[]>([]);
+  const [worktreeBranchesLoading, setWorktreeBranchesLoading] = useState(false);
+  const [worktreeEnabled, setWorktreeEnabled] = useState(false);
+  const [worktreeBaseRef, setWorktreeBaseRef] = useState<string | null>(null);
+  const homeWorktreeDirectory = currentAgentWorkingDirectory.trim();
+  useEffect(() => {
+    setWorktreeEnabled(false);
+    setWorktreeBaseRef(null);
+    setWorktreeBranches([]);
+    setWorktreeBranchesLoading(false);
+    if (!isHomeView || !homeWorktreeDirectory || !worktreePluginEnabled) {
+      setWorktreeCapability(null);
+      return undefined;
+    }
+    let active = true;
+    setWorktreeCapability(null);
+    void probeCoworkWorktree(homeWorktreeDirectory).then((result) => {
+      if (!active) return;
+      setWorktreeCapability(result);
+      if (!result.eligible) return;
+      setWorktreeBaseRef(result.branch ? `${COWORK_LOCAL_BRANCH_REF_PREFIX}${result.branch}` : null);
+      setWorktreeBranchesLoading(true);
+      void listCoworkWorktreeBranches(homeWorktreeDirectory).then((list) => {
+        if (!active) return;
+        setWorktreeBranches(list.branches);
+        setWorktreeBranchesLoading(false);
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [homeWorktreeDirectory, isHomeView, worktreePluginEnabled]);
+
+  const worktreeBaseLabel = useMemo(() => {
+    if (worktreeBaseRef) {
+      const branch = worktreeBranches.find((item) => item.ref === worktreeBaseRef);
+      if (branch) return branch.name;
+      if (worktreeBaseRef.startsWith(COWORK_LOCAL_BRANCH_REF_PREFIX)) {
+        return worktreeBaseRef.slice(COWORK_LOCAL_BRANCH_REF_PREFIX.length);
+      }
+      if (worktreeBaseRef.startsWith(COWORK_REMOTE_BRANCH_REF_PREFIX)) {
+        return worktreeBaseRef.slice(COWORK_REMOTE_BRANCH_REF_PREFIX.length);
+      }
+    }
+    return worktreeCapability?.branch ?? i18nService.t('coworkWorktreeDetached');
+  }, [worktreeBaseRef, worktreeBranches, worktreeCapability?.branch]);
+
+  const worktreeControl: CoworkWorktreeControl = {
+    available: worktreePluginEnabled && worktreeCapability?.eligible === true,
+    enabled: worktreeEnabled,
+    baseRef: worktreeBaseRef,
+    baseLabel: worktreeBaseLabel,
+    branches: worktreeBranches,
+    loadingBranches: worktreeBranchesLoading,
+    onChangeEnabled: (enabled) => {
+      if (enabled && !worktreeBaseRef && worktreeCapability?.branch) {
+        setWorktreeBaseRef(`${COWORK_LOCAL_BRANCH_REF_PREFIX}${worktreeCapability.branch}`);
+      }
+      setWorktreeEnabled(enabled);
+    },
+    onChangeBase: (ref) => {
+      setWorktreeBaseRef(ref);
+      setWorktreeEnabled(true);
+    },
+  };
+
   const homePanel = useHomeArtifactPanel({
     isActive: isHomeView,
     workingDirectory: currentAgentWorkingDirectory,
@@ -432,6 +509,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     titleInput: string = buildSessionTitleInput(prompt),
     stagedAttachments?: CoworkStagedAttachmentInput[],
   ): Promise<boolean | void> => {
+    const useWorktree = worktreePluginEnabled && worktreeEnabled && worktreeCapability?.eligible === true;
+    const selectedWorktreeBaseRef = useWorktree ? (worktreeBaseRef ?? undefined) : undefined;
     console.log('[CoworkView] handleStartSession: imageAttachments diagnosis', {
       hasImageAttachments: !!imageAttachments,
       count: imageAttachments?.length ?? 0,
@@ -548,6 +627,8 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         inheritedSkillIds,
         collaborationMode,
         cwd: currentAgentWorkingDirectory,
+        worktree: useWorktree,
+        worktreeBaseRef: selectedWorktreeBaseRef,
         agentId: currentAgentId,
         modelRef: currentAgentSelectedModelRef,
         modelPresetId: currentAgentSelectedModel?.presetId,
@@ -1360,6 +1441,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                         }
                       }}
                       showFolderSelector={true}
+                      worktreeControl={worktreeControl}
                       showModelSelector={true}
                       showAgentSelector={true}
                       dshAgentPreset={selectedDshAgentPreset}

@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>方案 B · “+” 菜单入口</title>
+<style>
+  :root {
+    --bg: #17181a;
+    --panel: #1d1e21;
+    --surface: #232428;
+    --surface-hi: #2b2d32;
+    --popover: #2a2b2f;
+    --hover: #34363c;
+    --line: rgba(255,255,255,.07);
+    --line-strong: rgba(255,255,255,.12);
+    --text: #ececef;
+    --text-2: #a2a5ad;
+    --text-3: #6f727a;
+    --accent: #6ea8ff;
+    --accent-soft: rgba(110,168,255,.13);
+    --accent-line: rgba(110,168,255,.45);
+    --amber: #f0b232;
+    --green: #5fbf8c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    width: 1280px;
+    padding: 40px 48px 44px;
+    color: var(--text);
+    background:
+      radial-gradient(900px 520px at 78% -12%, rgba(88,132,255,.14), transparent 62%),
+      radial-gradient(700px 420px at 0% 108%, rgba(70,150,130,.07), transparent 60%),
+      var(--bg);
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
+
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 26px; }
+  .eyebrow { font-size: 11px; letter-spacing: .2em; color: var(--accent); font-weight: 700; margin-bottom: 8px; }
+  h1 { font-size: 30px; line-height: 1.2; margin: 0 0 8px; font-weight: 650; letter-spacing: -.01em; }
+  .sub { margin: 0; color: var(--text-2); font-size: 13.5px; line-height: 1.6; max-width: 780px; }
+  .tag { font-size: 11.5px; color: var(--text-2); border: 1px solid var(--line-strong); border-radius: 999px; padding: 6px 12px; white-space: nowrap; background: rgba(255,255,255,.02); }
+
+  .layout { display: grid; grid-template-columns: 760px 1fr; gap: 30px; align-items: start; }
+  .stage {
+    position: relative;
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: linear-gradient(180deg, rgba(255,255,255,.025), transparent 38%), var(--panel);
+    padding: 18px 20px 22px;
+    overflow: hidden;
+  }
+  .stage + .stage { margin-top: 18px; }
+  .stage.stage-tall .composer { margin-top: 370px; }
+  .stage-head { display: flex; align-items: center; gap: 9px; margin-bottom: 14px; color: var(--text-2); font-size: 12px; }
+  .stage-head b { color: var(--text); font-weight: 600; font-size: 12.5px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+
+  /* composer */
+  .composer {
+    position: relative;
+    border: 1px solid rgba(255,255,255,.09);
+    border-radius: 20px;
+    background: linear-gradient(180deg, #24262a 0%, #202226 100%);
+    box-shadow: 0 22px 50px rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.04);
+    padding: 18px 16px 12px;
+  }
+  .placeholder { color: #858992; font-size: 15px; line-height: 1.5; min-height: 46px; padding: 0 4px; }
+  .composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
+  .left, .right { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .plus {
+    width: 34px; height: 34px; border-radius: 11px; border: 1px solid var(--line);
+    background: #2a2c30; color: #d9dbe0; display: inline-flex; align-items: center; justify-content: center;
+    margin-right: 4px; position: relative;
+  }
+  .plus.open { background: #34363c; border-color: var(--line-strong); color: #fff; }
+  .plus .dotmark { position: absolute; right: 4px; top: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px #2a2c30; }
+  .chip {
+    height: 32px; display: inline-flex; align-items: center; gap: 7px;
+    padding: 0 9px; border-radius: 10px; border: 1px solid transparent;
+    background: transparent; color: var(--text-2); font-size: 13px; white-space: nowrap;
+    font-family: inherit;
+  }
+  .chip svg { flex: none; }
+  .chip .chev { opacity: .7; }
+  .chip.folder { color: #c9cbd1; }
+  .chip.agent { color: #c9cbd1; }
+  .chip.worktree-flag.active {
+    background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line);
+    padding-right: 4px;
+  }
+  .chip.worktree-flag .sep { color: rgba(255,255,255,.22); margin: 0 -1px; }
+  .chip.worktree-flag .base { font-weight: 600; }
+  .chip.worktree-flag .remove {
+    width: 22px; height: 22px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center;
+    color: rgba(255,255,255,.55); margin-left: 1px;
+  }
+  .chip.worktree-flag .remove:hover { background: rgba(255,255,255,.1); color: #fff; }
+  .avatar {
+    width: 18px; height: 18px; border-radius: 50%; flex: none;
+    background: conic-gradient(from 210deg, #7dc4ff, #a58cff, #ffb68a, #7dc4ff);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.25);
+  }
+  .right { gap: 8px; }
+  .perm { display: inline-flex; align-items: center; gap: 6px; color: var(--amber); font-size: 12.5px; white-space: nowrap; padding: 0 4px; }
+  .send {
+    width: 32px; height: 32px; border-radius: 50%; background: #3b3d43; color: #9a9da5;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+
+  /* + menu (matches the screenshot) */
+  .plus-menu {
+    position: absolute; z-index: 6;
+    width: 236px;
+    background: linear-gradient(180deg, #2e3035 0%, #28292d 100%);
+    border: 1px solid rgba(255,255,255,.085);
+    border-radius: 16px;
+    box-shadow: 0 24px 64px rgba(0,0,0,.55), 0 0 0 1px rgba(0,0,0,.25);
+    padding: 8px 7px;
+  }
+  .menu-item {
+    display: flex; align-items: center; gap: 11px; padding: 9px 10px; border-radius: 10px;
+    font-size: 13.5px; color: #e6e7ea; line-height: 1.2;
+  }
+  .menu-item svg.ico { color: #b8bbc3; }
+  .menu-item .chev { margin-left: auto; color: #8e929b; }
+  .menu-item.hover { background: var(--hover); }
+  .menu-item.active {
+    background: rgba(110,168,255,.13);
+    color: #cfe1ff;
+    box-shadow: inset 0 0 0 1px rgba(110,168,255,.28);
+  }
+  .menu-item.active svg.ico { color: var(--accent); }
+  .menu-item.active .chev { color: var(--accent); }
+  .menu-divider { height: 1px; background: var(--line); margin: 6px 6px; }
+
+  /* worktree submenu */
+  .submenu {
+    position: absolute; z-index: 7;
+    width: 322px;
+    background: linear-gradient(180deg, #2e3035 0%, #292a2e 100%);
+    border: 1px solid rgba(255,255,255,.09);
+    border-radius: 16px;
+    box-shadow: 0 24px 64px rgba(0,0,0,.55), 0 0 0 1px rgba(0,0,0,.25);
+    padding: 10px 8px 8px;
+  }
+  .submenu::before {
+    content: ""; position: absolute; left: -6px; top: 284px; width: 10px; height: 10px;
+    background: #303237; border-left: 1px solid rgba(255,255,255,.09); border-bottom: 1px solid rgba(255,255,255,.09);
+    transform: rotate(45deg); border-radius: 2px;
+  }
+  .sw-row { display: flex; align-items: center; gap: 10px; padding: 6px 8px 10px; }
+  .sw-text { flex: 1; min-width: 0; }
+  .sw-title { font-size: 13px; font-weight: 600; color: var(--text); }
+  .sw-desc { margin-top: 2px; font-size: 11px; color: var(--text-3); line-height: 1.45; }
+  .switch { width: 34px; height: 20px; border-radius: 999px; background: #454850; position: relative; flex: none; }
+  .switch::after { content: ""; position: absolute; left: 2px; top: 2px; width: 16px; height: 16px; border-radius: 50%; background: #c9ccd3; box-shadow: 0 1px 3px rgba(0,0,0,.4); }
+  .switch.on { background: var(--accent); }
+  .switch.on::after { left: 16px; background: #fff; }
+  .sub-sep { height: 1px; background: var(--line); margin: 2px 6px 6px; }
+  .sub-label { padding: 2px 9px 5px; font-size: 11px; color: var(--text-3); font-weight: 600; letter-spacing: .03em; }
+  .search {
+    display: flex; align-items: center; gap: 8px; height: 32px; margin: 0 4px 4px;
+    border-radius: 10px; background: #222428; border: 1px solid var(--line); padding: 0 10px; color: var(--text-3); font-size: 12px;
+  }
+  .item {
+    display: flex; align-items: center; gap: 9px; padding: 6px 9px; border-radius: 9px;
+    font-size: 12.5px; color: #d6d8dd; line-height: 1.35;
+  }
+  .item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .meta { font-size: 11px; color: var(--text-3); white-space: nowrap; }
+  .item.selected { background: rgba(110,168,255,.1); color: var(--accent); }
+  .item.selected .meta { color: rgba(110,168,255,.7); }
+  .item.hover { background: var(--hover); }
+  .group-label { padding: 6px 9px 2px; font-size: 10.5px; color: var(--text-3); font-weight: 600; }
+  .sub-divider { height: 1px; background: var(--line); margin: 5px 6px; }
+  .new-branch { display: flex; align-items: center; gap: 8px; color: #d6d8dd; padding: 6px 9px; font-size: 12.5px; }
+  .new-branch .badge { margin-left: auto; font-size: 10.5px; color: var(--text-3); border: 1px solid var(--line-strong); border-radius: 6px; padding: 2px 6px; }
+  .disabled-list { opacity: .42; pointer-events: none; }
+
+  .hint-line {
+    display: flex; align-items: center; gap: 8px; margin-top: 10px; padding: 8px 11px;
+    background: rgba(110,168,255,.07); border: 1px solid rgba(110,168,255,.16); border-radius: 11px;
+    color: #a9c6f7; font-size: 11.5px; line-height: 1.5;
+  }
+  .hint-line .arrow { color: var(--text-3); }
+  .hint-line code { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; font-size: 11px; color: #cfe1ff; background: rgba(255,255,255,.05); padding: 1px 5px; border-radius: 5px; }
+
+  .badge-num {
+    position: absolute; z-index: 9; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--accent); color: #0e1a2e; font-weight: 800; font-size: 11px;
+    display: inline-flex; align-items: center; justify-content: center;
+    box-shadow: 0 0 0 3px rgba(110,168,255,.18), 0 4px 12px rgba(0,0,0,.45);
+  }
+  .ring { box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px rgba(110,168,255,.14); }
+
+  /* side notes */
+  .notes { padding-top: 4px; }
+  .note { display: flex; gap: 12px; padding: 14px 0; border-bottom: 1px dashed var(--line); }
+  .note:first-child { padding-top: 2px; }
+  .note:last-child { border-bottom: 0; }
+  .note-num {
+    flex: none; width: 21px; height: 21px; border-radius: 50%;
+    background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--accent);
+    font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; margin-top: 1px;
+  }
+  .note h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+  .note p { margin: 0; font-size: 12.5px; color: var(--text-2); line-height: 1.65; }
+  .note code { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; font-size: 11.5px; color: #c1c5ce; background: rgba(255,255,255,.05); padding: 1px 5px; border-radius: 5px; }
+
+  .tradeoff { margin-top: 22px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .tradeoff > div { border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; background: rgba(255,255,255,.018); }
+  .tradeoff h4 { margin: 0 0 8px; font-size: 12px; letter-spacing: .04em; font-weight: 700; }
+  .tradeoff .pro h4 { color: var(--green); }
+  .tradeoff .con h4 { color: var(--amber); }
+  .tradeoff ul { margin: 0; padding-left: 16px; color: var(--text-2); font-size: 12.5px; line-height: 1.75; }
+  .footer-note { margin-top: 16px; color: var(--text-3); font-size: 11.5px; }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="eyebrow">PROTOTYPE B · “+” MENU ENTRY</div>
+      <h1>方案 B：收进 “+” 菜单，激活后显示状态 Chip</h1>
+      <p class="sub">未开启时工具栏不出现工作树入口；在 “+” 菜单里与“目标 / 计划模式”并列，悬停展开子弹层完成开关与基准分支选择。开启后工具栏出现可移除的状态 Chip。</p>
+    </div>
+    <div class="tag">建议对比对象：方案 A · 工具栏常驻入口</div>
+  </header>
+
+  <div class="layout">
+    <div>
+      <!-- Stage 1 -->
+      <div class="stage stage-tall" style="padding-bottom: 26px;">
+        <div class="stage-head"><span class="dot"></span><b>状态 1</b> · 打开 “+” 菜单，悬停“工作树”展开子弹层</div>
+        <div class="composer" style="position: relative;">
+          <div class="placeholder">分配一个任务或提问任何问题</div>
+          <div class="composer-foot">
+            <div class="left">
+              <span class="plus open ring">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              </span>
+              <span class="chip folder">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+                LobsterAI
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="chip agent">
+                <span class="avatar"></span>
+                LobsterAI
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+            </div>
+            <div class="right">
+              <span class="perm">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6z"/><path d="m9.5 12 1.8 1.8 3.4-3.6"/></svg>
+                完全权限
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="send">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+              </span>
+            </div>
+          </div>
+
+          <!-- + menu -->
+          <div class="plus-menu" style="left: 6px; bottom: 48px;">
+            <div class="menu-item">
+              <svg class="ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 11.5 12 20l-8.5-8.5V4h7.5z"/><circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/></svg>
+              添加文件
+            </div>
+            <div class="menu-divider"></div>
+            <div class="menu-item">
+              <svg class="ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><path d="M16.75 13.5v6.5M13.5 16.75H20"/></svg>
+              使用套件
+              <svg class="chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+            </div>
+            <div class="menu-item">
+              <svg class="ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.5a2 2 0 0 1 4 0v.6a1 1 0 0 0 1.5.85l.5-.3a2 2 0 0 1 2 3.45l-.5.3a1 1 0 0 0 0 1.74l.5.3a2 2 0 0 1-2 3.45l-.5-.3a1 1 0 0 0-1.5.85v.6a2 2 0 0 1-4 0v-.6a1 1 0 0 0-1.5-.85l-.5.3a2 2 0 0 1-2-3.45l.5-.3a1 1 0 0 0 0-1.74l-.5-.3a2 2 0 0 1 2-3.45l.5.3a1 1 0 0 0 1.5-.85z"/></svg>
+              使用技能
+              <svg class="chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+            </div>
+            <div class="menu-item">
+              <svg class="ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 13.8 9l5.7 1.5-4.3 3.8 1.2 5.7-4.4-2.8-4.4 2.8 1.2-5.7L4.5 10.5 10.2 9z"/></svg>
+              图片/视频生成
+              <svg class="chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+            </div>
+            <div class="menu-item active">
+              <svg class="ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5" r="2"/><circle cx="6.5" cy="19" r="2"/><circle cx="17.5" cy="7" r="2"/><path d="M6.5 7v10M17.5 9c0 4-4 5.5-7.5 5.5"/></svg>
+              工作树
+              <svg class="chev" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>
+            </div>
+            <span class="badge-num" style="left: -11px; top: 165px;">1</span>
+            <div class="menu-divider"></div>
+            <div class="menu-item">
+              <svg class="ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.2"/><path d="M12 4V2M20 12h2M12 20v2M4 12H2"/></svg>
+              目标
+            </div>
+            <div class="menu-item">
+              <svg class="ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m5 7 1.5 1.5L9 6M5 12.5l1.5 1.5L9 11.5M5 18l1.5 1.5L9 17M12 7.5h7M12 13h7M12 18.5h7"/></svg>
+              计划模式
+            </div>
+          </div>
+
+          <!-- worktree submenu -->
+          <div class="submenu" style="left: 248px; bottom: 48px;">
+            <div class="sw-row">
+              <div class="sw-text">
+                <div class="sw-title">在独立工作树中运行</div>
+                <div class="sw-desc">发送后基于所选分支创建 worktree，修改不影响原目录</div>
+              </div>
+              <span class="switch on"></span>
+            </div>
+            <div class="sub-sep"></div>
+            <div class="sub-label">基准分支</div>
+            <div class="search">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+              搜索分支…
+            </div>
+            <div class="group-label">当前分支</div>
+            <div class="item selected">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.2 4L19 7"/></svg>
+              <span class="name mono">main</span><span class="meta">当前分支</span>
+            </div>
+            <div class="group-label">远程默认分支</div>
+            <div class="item"><span class="name mono">origin/main</span><span class="meta">远程默认</span></div>
+            <div class="group-label">本地分支</div>
+            <div class="item"><span class="name mono">develop</span></div>
+            <div class="group-label">远程 · origin</div>
+            <div class="item"><span class="name mono">origin/feature/pay-refund</span></div>
+            <span class="badge-num" style="right: -9px; top: 26px;">2</span>
+          </div>
+        </div>
+        <div class="hint-line"><span>菜单里新增「工作树」一行，与「目标 / 计划模式」并列；“+” 菜单保持单一入口。</span></div>
+      </div>
+
+      <!-- Stage 2 -->
+      <div class="stage">
+        <div class="stage-head"><span class="dot"></span><b>状态 2</b> · 开启后：工具栏出现状态 Chip，“+” 菜单关闭</div>
+        <div class="composer">
+          <div class="placeholder">分配一个任务或提问任何问题</div>
+          <div class="composer-foot">
+            <div class="left">
+              <span class="plus">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                <span class="dotmark"></span>
+              </span>
+              <span class="chip folder">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+                LobsterAI
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="chip worktree-flag active ring" style="position: relative;">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5" r="2"/><circle cx="6.5" cy="19" r="2"/><circle cx="17.5" cy="7" r="2"/><path d="M6.5 7v10M17.5 9c0 4-4 5.5-7.5 5.5"/></svg>
+                工作树 <span class="sep">·</span> <span class="base">main</span>
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+                <span class="remove" title="关闭工作树">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </span>
+                <span class="badge-num" style="left: -10px; top: -10px;">3</span>
+              </span>
+              <span class="chip agent">
+                <span class="avatar"></span>
+                LobsterAI
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+            </div>
+            <div class="right">
+              <span class="perm">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6z"/><path d="m9.5 12 1.8 1.8 3.4-3.6"/></svg>
+                完全权限
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="send">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+              </span>
+            </div>
+          </div>
+        </div>
+        <div class="hint-line">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5" r="2"/><circle cx="6.5" cy="19" r="2"/><circle cx="17.5" cy="7" r="2"/><path d="M6.5 7v10M17.5 9c0 4-4 5.5-7.5 5.5"/></svg>
+          <span>未开启时工具栏无工作树入口；开启后出现 Chip（点它换基准分支，点 × 关闭），“+” 上显示小圆点表示菜单里有已启用项。</span>
+        </div>
+      </div>
+    </div>
+
+    <aside class="notes">
+      <div class="note">
+        <span class="note-num">1</span>
+        <div>
+          <h3>收进 “+” 菜单，工具栏保持干净</h3>
+          <p>“工作树”与“目标 / 计划模式”同属“这次会话怎么跑”的选项，放在一起符合心智；不选 Git 仓库根目录时这一行也可以直接隐藏，工具栏不用为它让步。</p>
+        </div>
+      </div>
+      <div class="note">
+        <span class="note-num">2</span>
+        <div>
+          <h3>子弹层一次完成开关 + 选基准分支</h3>
+          <p>悬停“工作树”展开右侧子弹层：顶部是开关 <code>在独立工作树中运行</code>，下方是基准分支搜索列表（当前分支 → 远程默认 → 本地 → 各远程）。新分支由系统自动命名，不提供自定义名称输入。与方案 A 共用同一套分支数据和创建逻辑。</p>
+        </div>
+      </div>
+      <div class="note">
+        <span class="note-num">3</span>
+        <div>
+          <h3>开启后必须有状态 Chip</h3>
+          <p>“+” 菜单关闭后，需要让用户知道会话将进工作树：工具栏出现 <code>工作树 · main ▾ ×</code>（仅开启时存在）。点 Chip 改基准分支，点 × 直接关闭并彻底移除入口；窄屏可只保留图标 + 分支名。</p>
+        </div>
+      </div>
+      <div class="note">
+        <span class="note-num">4</span>
+        <div>
+          <h3>发现性的补偿</h3>
+          <p>首次选中 Git 仓库根目录时，可让 “+” 上的小圆点或一次轻提示（“可在 + 中启用工作树”）承担发现职责；之后收进菜单不再打扰。发送后关掉 Chip，回到无入口状态。</p>
+        </div>
+      </div>
+
+      <div class="tradeoff">
+        <div class="pro">
+          <h4>优点</h4>
+          <ul>
+            <li>工具栏更干净，不挤文件夹/Agent</li>
+            <li>与目标/计划模式同属会话级选项</li>
+            <li>默认无入口，开启后状态 Chip 承接</li>
+            <li>后续可扩展更多会话选项</li>
+          </ul>
+        </div>
+        <div class="con">
+          <h4>代价</h4>
+          <ul>
+            <li>发现性弱：要两次点击才看到</li>
+            <li>多一层子弹层，实现更复杂</li>
+            <li>仍需状态 Chip，否则容易忘记已开启</li>
+            <li>“+” 菜单与右上角菜单职责需保持一致</li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-note">原型 B · 1280 × 1100 · 实际配色以应用主题为准</div>
+    </aside>
+  </div>
+</body>
+</html>

@@ -8,6 +8,7 @@ export const PromptFoldedTool = {
   Kits: 'kits',
   Media: 'media',
   AgentPreset: 'agentPreset',
+  Worktree: 'worktree',
 } as const;
 export type PromptFoldedTool = typeof PromptFoldedTool[keyof typeof PromptFoldedTool];
 

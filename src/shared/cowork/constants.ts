@@ -143,6 +143,8 @@ export const CoworkIpcChannel = {
   StreamPermission: 'cowork:stream:permission',
   PermissionList: 'cowork:permission:list',
   SessionStart: 'cowork:session:start',
+  WorktreeProbe: 'cowork:worktree:probe',
+  WorktreeBranches: 'cowork:worktree:branches',
   SessionContinue: 'cowork:session:continue',
   EditMessage: 'cowork:message:edit',
   CheckMessageEdit: 'cowork:message:checkEdit',

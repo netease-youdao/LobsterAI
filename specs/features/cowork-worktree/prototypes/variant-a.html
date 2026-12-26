@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>方案 A · 工具栏常驻入口</title>
+<style>
+  :root {
+    --bg: #17181a;
+    --panel: #1d1e21;
+    --surface: #232428;
+    --surface-hi: #2b2d32;
+    --popover: #2a2b2f;
+    --hover: #34363c;
+    --line: rgba(255,255,255,.07);
+    --line-strong: rgba(255,255,255,.12);
+    --text: #ececef;
+    --text-2: #a2a5ad;
+    --text-3: #6f727a;
+    --accent: #6ea8ff;
+    --accent-soft: rgba(110,168,255,.13);
+    --accent-line: rgba(110,168,255,.45);
+    --amber: #f0b232;
+    --green: #5fbf8c;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    width: 1280px;
+    padding: 40px 48px 44px;
+    color: var(--text);
+    background:
+      radial-gradient(900px 520px at 78% -12%, rgba(88,132,255,.14), transparent 62%),
+      radial-gradient(700px 420px at 0% 108%, rgba(70,150,130,.07), transparent 60%),
+      var(--bg);
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
+
+  header { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 26px; }
+  .eyebrow { font-size: 11px; letter-spacing: .2em; color: var(--accent); font-weight: 700; margin-bottom: 8px; }
+  h1 { font-size: 30px; line-height: 1.2; margin: 0 0 8px; font-weight: 650; letter-spacing: -.01em; }
+  .sub { margin: 0; color: var(--text-2); font-size: 13.5px; line-height: 1.6; max-width: 760px; }
+  .tag { font-size: 11.5px; color: var(--text-2); border: 1px solid var(--line-strong); border-radius: 999px; padding: 6px 12px; white-space: nowrap; background: rgba(255,255,255,.02); }
+
+  .layout { display: grid; grid-template-columns: 760px 1fr; gap: 30px; align-items: start; }
+  .stage {
+    position: relative;
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: linear-gradient(180deg, rgba(255,255,255,.025), transparent 38%), var(--panel);
+    padding: 18px 20px 22px;
+    overflow: hidden;
+  }
+  .stage + .stage { margin-top: 18px; }
+  .stage.stage-tall .composer { margin-top: 360px; }
+  .stage-head { display: flex; align-items: center; gap: 9px; margin-bottom: 14px; color: var(--text-2); font-size: 12px; }
+  .stage-head b { color: var(--text); font-weight: 600; font-size: 12.5px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+
+  /* composer */
+  .composer {
+    position: relative;
+    border: 1px solid rgba(255,255,255,.09);
+    border-radius: 20px;
+    background: linear-gradient(180deg, #24262a 0%, #202226 100%);
+    box-shadow: 0 22px 50px rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.04);
+    padding: 18px 16px 12px;
+  }
+  .placeholder { color: #858992; font-size: 15px; line-height: 1.5; min-height: 46px; padding: 0 4px; }
+  .composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 8px; }
+  .left, .right { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .plus {
+    width: 34px; height: 34px; border-radius: 11px; border: 1px solid var(--line);
+    background: #2a2c30; color: #d9dbe0; display: inline-flex; align-items: center; justify-content: center;
+    margin-right: 4px;
+  }
+  .chip {
+    height: 32px; display: inline-flex; align-items: center; gap: 7px;
+    padding: 0 9px; border-radius: 10px; border: 1px solid transparent;
+    background: transparent; color: var(--text-2); font-size: 13px; white-space: nowrap;
+    font-family: inherit;
+  }
+  .chip svg { flex: none; }
+  .chip .chev { opacity: .7; }
+  .chip.folder { color: #c9cbd1; }
+  .chip.worktree { color: #c9cbd1; position: relative; }
+  .chip.worktree:hover { background: rgba(255,255,255,.05); }
+  .chip.worktree.active {
+    background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line);
+  }
+  .chip.worktree .sep { color: rgba(255,255,255,.22); margin: 0 -1px; }
+  .chip.worktree .base { font-weight: 600; }
+  .chip.worktree .ww { opacity: .8; font-size: 12px; }
+  .avatar {
+    width: 18px; height: 18px; border-radius: 50%; flex: none;
+    background: conic-gradient(from 210deg, #7dc4ff, #a58cff, #ffb68a, #7dc4ff);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,.25);
+  }
+  .right { gap: 8px; }
+  .perm { display: inline-flex; align-items: center; gap: 6px; color: var(--amber); font-size: 12.5px; white-space: nowrap; padding: 0 4px; }
+  .send {
+    width: 32px; height: 32px; border-radius: 50%; background: #3b3d43; color: #9a9da5;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+
+  /* popover */
+  .popover {
+    position: absolute; z-index: 5;
+    width: 336px;
+    background: linear-gradient(180deg, #2e3035 0%, #292a2e 100%);
+    border: 1px solid rgba(255,255,255,.09);
+    border-radius: 16px;
+    box-shadow: 0 24px 64px rgba(0,0,0,.55), 0 0 0 1px rgba(0,0,0,.25);
+    padding: 8px;
+  }
+  .pop-title { padding: 8px 10px 6px; font-size: 11px; letter-spacing: .08em; color: var(--text-3); font-weight: 600; }
+  .search {
+    display: flex; align-items: center; gap: 8px; height: 34px; margin: 0 4px 6px;
+    border-radius: 10px; background: #222428; border: 1px solid var(--line); padding: 0 10px; color: var(--text-3); font-size: 12.5px;
+  }
+  .group-label { padding: 9px 10px 4px; font-size: 11px; color: var(--text-3); font-weight: 600; letter-spacing: .03em; }
+  .item {
+    display: flex; align-items: center; gap: 9px; padding: 7px 10px; border-radius: 9px;
+    font-size: 12.5px; color: #d6d8dd; line-height: 1.35;
+  }
+  .item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .meta { font-size: 11px; color: var(--text-3); white-space: nowrap; }
+  .item.selected { background: rgba(110,168,255,.1); color: var(--accent); }
+  .item.selected .meta { color: rgba(110,168,255,.7); }
+  .item.hover { background: var(--hover); }
+  .divider { height: 1px; background: var(--line); margin: 6px 6px; }
+  .new-branch { display: flex; align-items: center; gap: 8px; color: #d6d8dd; padding: 8px 10px; font-size: 12.5px; letter-spacing: 0; }
+  .new-branch .badge { margin-left: auto; font-size: 10.5px; color: var(--text-3); border: 1px solid var(--line-strong); border-radius: 6px; padding: 2px 6px; }
+
+  .hint-line {
+    display: flex; align-items: center; gap: 8px; margin-top: 10px; padding: 8px 11px;
+    background: rgba(110,168,255,.07); border: 1px solid rgba(110,168,255,.16); border-radius: 11px;
+    color: #a9c6f7; font-size: 11.5px; line-height: 1.5;
+  }
+  .hint-line .arrow { color: var(--text-3); }
+
+  /* badges */
+  .badge-num {
+    position: absolute; z-index: 9; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--accent); color: #0e1a2e; font-weight: 800; font-size: 11px;
+    display: inline-flex; align-items: center; justify-content: center;
+    box-shadow: 0 0 0 3px rgba(110,168,255,.18), 0 4px 12px rgba(0,0,0,.45);
+  }
+  .ring { box-shadow: 0 0 0 2px var(--accent), 0 0 0 6px rgba(110,168,255,.14); }
+
+  /* side notes */
+  .notes { padding-top: 4px; }
+  .note { display: flex; gap: 12px; padding: 14px 0; border-bottom: 1px dashed var(--line); }
+  .note:first-child { padding-top: 2px; }
+  .note:last-child { border-bottom: 0; }
+  .note-num {
+    flex: none; width: 21px; height: 21px; border-radius: 50%;
+    background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--accent);
+    font-size: 11px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; margin-top: 1px;
+  }
+  .note h3 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
+  .note p { margin: 0; font-size: 12.5px; color: var(--text-2); line-height: 1.65; }
+  .note code { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; font-size: 11.5px; color: #c1c5ce; background: rgba(255,255,255,.05); padding: 1px 5px; border-radius: 5px; }
+
+  .tradeoff { margin-top: 22px; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .tradeoff > div { border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; background: rgba(255,255,255,.018); }
+  .tradeoff h4 { margin: 0 0 8px; font-size: 12px; letter-spacing: .04em; font-weight: 700; }
+  .tradeoff .pro h4 { color: var(--green); }
+  .tradeoff .con h4 { color: var(--amber); }
+  .tradeoff ul { margin: 0; padding-left: 16px; color: var(--text-2); font-size: 12.5px; line-height: 1.75; }
+
+  .footer-note { margin-top: 16px; color: var(--text-3); font-size: 11.5px; display: flex; align-items: center; gap: 8px; }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="eyebrow">PROTOTYPE A · TOOLBAR ENTRY</div>
+      <h1>方案 A：工具栏常驻入口</h1>
+      <p class="sub">沿用当前已上线的「工作树」按钮，但把“开启 / 选基准分支 / 状态反馈”收进同一个胶囊。按钮只在当前工作目录是 Git 仓库根目录时出现。</p>
+    </div>
+    <div class="tag">建议对比对象：方案 B · “+” 菜单入口</div>
+  </header>
+
+  <div class="layout">
+    <div>
+      <!-- Stage 1 -->
+      <div class="stage">
+        <div class="stage-head"><span class="dot"></span><b>状态 1</b> · 未开启（默认）</div>
+        <div class="composer">
+          <div class="placeholder">分配一个任务或提问任何问题</div>
+          <div class="composer-foot">
+            <div class="left">
+              <span class="plus">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              </span>
+              <span class="chip folder">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+                LobsterAI
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="chip worktree ring" style="position: relative;">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5" r="2"/><circle cx="6.5" cy="19" r="2"/><circle cx="17.5" cy="7" r="2"/><path d="M6.5 7v10M17.5 9c0 4-4 5.5-7.5 5.5"/></svg>
+                工作树
+                <span class="badge-num" style="left: -10px; top: -10px;">1</span>
+              </span>
+              <span class="chip agent">
+                <span class="avatar"></span>
+                LobsterAI
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+            </div>
+            <div class="right">
+              <span class="perm">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6z"/><path d="m9.5 12 1.8 1.8 3.4-3.6"/></svg>
+                完全权限
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="send">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+              </span>
+            </div>
+          </div>
+        </div>
+        <div class="hint-line"><span>提示</span><span class="arrow">·</span><span>非 Git 仓库、仓库子目录、已链接 worktree 或尚无提交时，这个按钮不显示。</span></div>
+      </div>
+
+      <!-- Stage 2 -->
+      <div class="stage stage-tall" style="padding-bottom: 26px;">
+        <div class="stage-head"><span class="dot"></span><b>状态 2</b> · 已开启，展开基准分支菜单</div>
+        <div class="composer" style="position: relative;">
+          <div class="placeholder">分配一个任务或提问任何问题</div>
+          <div class="composer-foot">
+            <div class="left">
+              <span class="plus">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              </span>
+              <span class="chip folder">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+                LobsterAI
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="chip worktree active">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5" r="2"/><circle cx="6.5" cy="19" r="2"/><circle cx="17.5" cy="7" r="2"/><path d="M6.5 7v10M17.5 9c0 4-4 5.5-7.5 5.5"/></svg>
+                工作树 <span class="sep">·</span> <span class="base">main</span>
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="transform: rotate(180deg);"><path d="m6 9 6 6 6-6"/></svg>
+                <span class="badge-num" style="left: -10px; top: -10px;">2</span>
+              </span>
+              <span class="chip agent">
+                <span class="avatar"></span>
+                LobsterAI
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+            </div>
+            <div class="right">
+              <span class="perm">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6z"/><path d="m9.5 12 1.8 1.8 3.4-3.6"/></svg>
+                完全权限
+                <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="send">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+              </span>
+            </div>
+          </div>
+
+          <!-- branch popover anchored above worktree pill -->
+          <div class="popover" style="left: 186px; bottom: 48px;">
+            <div class="pop-title">选择基准分支</div>
+            <div class="search">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/></svg>
+              搜索分支…
+            </div>
+            <div class="group-label">当前分支</div>
+            <div class="item selected">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12.5 4.2 4L19 7"/></svg>
+              <span class="name mono">main</span><span class="meta">当前分支</span>
+            </div>
+            <div class="group-label">远程默认分支</div>
+            <div class="item hover">
+              <span class="name mono">origin/main</span><span class="meta">远程默认</span>
+            </div>
+            <div class="group-label">本地分支</div>
+            <div class="item"><span class="name mono">develop</span></div>
+            <div class="item"><span class="name mono">fix/login-retry</span></div>
+            <div class="group-label">远程 · origin</div>
+            <div class="item"><span class="name mono">origin/feature/pay-refund</span></div>
+            <span class="badge-num" style="right: -10px; top: 26px;">3</span>
+          </div>
+        </div>
+        <div class="hint-line">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5" r="2"/><circle cx="6.5" cy="19" r="2"/><circle cx="17.5" cy="7" r="2"/><path d="M6.5 7v10M17.5 9c0 4-4 5.5-7.5 5.5"/></svg>
+          <span>将基于 <b class="mono" style="color:#d6e4ff;font-weight:600;">main</b> 新建分支，工作树位置 <code>.agents/worktrees/</code>；发送首条消息后生效。</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- notes -->
+    <aside class="notes">
+      <div class="note">
+        <span class="note-num">1</span>
+        <div>
+          <h3>常驻入口，一眼可见</h3>
+          <p>和“工作目录 / Agent”同一排。进入首页、选中 Git 仓库根目录后出现，用户不用翻菜单就能发现能力；不满足条件时直接隐藏。</p>
+        </div>
+      </div>
+      <div class="note">
+        <span class="note-num">2</span>
+        <div>
+          <h3>一个控件承载开关 + 当前基准分支</h3>
+          <p>未开启：<code>工作树</code>；开启后变成高亮胶囊 <code>工作树 · main ▾</code>。点击胶囊主体切换开关，点箭头或分支文字展开基准分支菜单；关闭后回到未开启态。</p>
+        </div>
+      </div>
+      <div class="note">
+        <span class="note-num">3</span>
+        <div>
+          <h3>基准分支菜单（与方案 B 相同）</h3>
+          <p>可搜索；顺序为当前分支 → 远程默认分支 → 本地分支 → 各远程分支。新分支由系统自动命名 <code>lobsterai-xxxxxxxx-xxxx</code>，不提供自定义名称输入。</p>
+        </div>
+      </div>
+      <div class="note">
+        <span class="note-num">4</span>
+        <div>
+          <h3>发送即生效，状态持续可见</h3>
+          <p>发送首条消息前创建 worktree；发送后会话 cwd 指向 worktree。在首页时胶囊保持高亮，提示当前已启用；“工作树 + Agent + 权限”若过挤，窄屏只保留图标和分支名。</p>
+        </div>
+      </div>
+
+      <div class="tradeoff">
+        <div class="pro">
+          <h4>优点</h4>
+          <ul>
+            <li>发现性最好：不用展开菜单</li>
+            <li>开启/关闭一步完成</li>
+            <li>状态始终在眼前，不易忘关</li>
+          </ul>
+        </div>
+        <div class="con">
+          <h4>代价</h4>
+          <ul>
+            <li>常驻占用工具栏宽度</li>
+            <li>与文件夹/Agent/权限/模型同排偏挤</li>
+            <li>窄屏需要折叠成图标</li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-note">原型 A · 1280 × 1050 · 实际配色以应用主题为准</div>
+    </aside>
+  </div>
+</body>
+</html>
