@@ -273,6 +273,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
       '工作目录不可用：{path}。外接磁盘可能未连接，或文件夹已被移动、重命名或删除。请重新连接磁盘或恢复该文件夹，或改用其他文件夹。',
     coworkWorkingDirectoryNotFolder: '所选工作目录是文件而不是文件夹：{path}。请选择其他文件夹。',
     coworkWorkingDirectoryDriveRoot: '不能将磁盘根目录用作工作目录（{path}）。请选择其中的子文件夹，例如：{example}',
+    coworkWorktreeNotEligible:
+      '当前文件夹无法创建 Git 工作树：需要是已有提交的 Git 仓库根目录，且不能是已链接的工作树。',
+    coworkWorktreeCreateFailed: '创建 Git 工作树失败：{error}',
+    coworkWorktreeUnknownError: '未知错误',
+    coworkWorktreeInvalidBaseRef: '所选基准分支不存在或不是本地/远程分支：{branch}',
 
     // Cowork error messages (shared with renderer via classifyErrorKey)
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请检查配置。',
@@ -939,6 +944,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     coworkWorkingDirectoryNotFolder: 'The selected working folder is a file, not a folder: {path}. Choose another folder.',
     coworkWorkingDirectoryDriveRoot:
       'A drive root cannot be used as the working folder ({path}). Choose a subfolder instead, for example: {example}',
+    coworkWorktreeNotEligible:
+      'This folder cannot start a Git worktree: it must be a Git repository root with at least one commit, and not a linked worktree itself.',
+    coworkWorktreeCreateFailed: 'Failed to create Git worktree: {error}',
+    coworkWorktreeUnknownError: 'unknown error',
+    coworkWorktreeInvalidBaseRef: 'The selected base branch does not exist or is not a local/remote branch: {branch}',
 
     // Cowork error messages
     coworkErrorAuthInvalid: 'Invalid or expired API key. Please check your configuration.',

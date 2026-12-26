@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>工作树入口 · 两版原型对比</title>
+<style>
+  :root {
+    --bg: #17181a;
+    --panel: #1d1e21;
+    --surface: #232428;
+    --text: #ececef;
+    --text-2: #a2a5ad;
+    --text-3: #6f727a;
+    --accent: #6ea8ff;
+    --accent-soft: rgba(110,168,255,.13);
+    --accent-line: rgba(110,168,255,.45);
+    --amber: #f0b232;
+    --green: #5fbf8c;
+    --line: rgba(255,255,255,.07);
+    --line-strong: rgba(255,255,255,.12);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    width: 1440px;
+    padding: 38px 48px 40px;
+    color: var(--text);
+    background:
+      radial-gradient(1000px 560px at 80% -15%, rgba(88,132,255,.14), transparent 62%),
+      radial-gradient(800px 480px at 0% 110%, rgba(70,150,130,.07), transparent 60%),
+      var(--bg);
+    font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
+  header { margin-bottom: 22px; display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
+  .eyebrow { font-size: 11px; letter-spacing: .2em; color: var(--accent); font-weight: 700; margin-bottom: 8px; }
+  h1 { font-size: 30px; line-height: 1.2; margin: 0 0 8px; font-weight: 650; letter-spacing: -.01em; }
+  .sub { margin: 0; color: var(--text-2); font-size: 13.5px; line-height: 1.6; max-width: 860px; }
+  .tag { font-size: 11.5px; color: var(--text-2); border: 1px solid var(--line-strong); border-radius: 999px; padding: 6px 12px; white-space: nowrap; background: rgba(255,255,255,.02); }
+
+  .cards { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+  .card {
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    background: linear-gradient(180deg, rgba(255,255,255,.025), transparent 34%), var(--panel);
+    padding: 20px 22px 22px;
+  }
+  .card.b { border-color: rgba(110,168,255,.22); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  .card-title { font-size: 17px; font-weight: 650; display: flex; align-items: center; gap: 9px; }
+  .letter { width: 24px; height: 24px; border-radius: 8px; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 800; background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
+  .pill-tag { font-size: 10.5px; color: var(--text-2); border: 1px solid var(--line-strong); border-radius: 999px; padding: 4px 9px; }
+  .card-desc { margin: 6px 0 16px; color: var(--text-2); font-size: 12.5px; line-height: 1.6; }
+  .state-label { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--text-3); margin: 0 0 8px 2px; letter-spacing: .04em; }
+  .state-label b { color: var(--text-2); font-weight: 600; font-size: 11.5px; }
+  .state-label .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); opacity: .85; }
+
+  .composer {
+    border: 1px solid rgba(255,255,255,.09);
+    border-radius: 17px;
+    background: linear-gradient(180deg, #24262a 0%, #202226 100%);
+    box-shadow: 0 16px 34px rgba(0,0,0,.3), inset 0 1px 0 rgba(255,255,255,.04);
+    padding: 13px 13px 9px;
+    margin-bottom: 16px;
+  }
+  .placeholder { color: #7e828b; font-size: 13px; line-height: 1.5; min-height: 28px; padding: 0 3px; }
+  .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; }
+  .left, .right { display: flex; align-items: center; gap: 3px; min-width: 0; }
+  .plus { width: 30px; height: 30px; border-radius: 10px; border: 1px solid var(--line); background: #2a2c30; color: #d9dbe0; display: inline-flex; align-items: center; justify-content: center; margin-right: 3px; position: relative; }
+  .plus .dotmark { position: absolute; right: 3px; top: 3px; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 2px #2a2c30; }
+  .chip { height: 28px; display: inline-flex; align-items: center; gap: 6px; padding: 0 8px; border-radius: 9px; border: 1px solid transparent; font-size: 12px; white-space: nowrap; color: #c9cbd1; }
+  .chip svg { flex: none; }
+  .chip .chev { opacity: .65; }
+  .chip.worktree { color: #b9bcc4; }
+  .chip.worktree.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-line); font-weight: 600; padding-right: 5px; }
+  .chip.worktree .sep { opacity: .4; }
+  .chip.worktree .x { width: 20px; height: 20px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: rgba(255,255,255,.55); margin-left: 1px; }
+  .placeholder-hint { font-size: 11.5px; color: var(--text-3); line-height: 1.55; margin: 0 2px 16px; min-height: 36px; }
+  .placeholder-hint b { color: #c6d8f7; font-weight: 600; }
+  .divider { height: 1px; background: var(--line); margin: 4px 0 14px; }
+
+  table { width: 100%; border-collapse: separate; border-spacing: 0; margin-top: 20px; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: rgba(255,255,255,.015); }
+  th, td { text-align: left; padding: 10px 14px; font-size: 12.5px; line-height: 1.45; vertical-align: middle; }
+  thead th { color: var(--text-3); font-size: 11px; font-weight: 600; letter-spacing: .05em; background: rgba(255,255,255,.025); }
+  tbody td { border-top: 1px solid var(--line); color: var(--text-2); }
+  tbody td:first-child { color: #d6d8dd; font-weight: 500; width: 150px; }
+  th.col-a, td.col-a, th.col-b, td.col-b { width: 36%; }
+  thead th.col-b { color: var(--accent); }
+  .rate { display: inline-flex; align-items: center; gap: 7px; }
+  .dots { display: inline-flex; gap: 3px; }
+  .dots i { width: 5px; height: 5px; border-radius: 50%; background: rgba(255,255,255,.14); }
+  .dots i.on { background: var(--accent); }
+  .b-badge { display: inline-block; font-size: 10px; font-weight: 700; color: #0e1a2e; background: var(--accent); border-radius: 5px; padding: 1px 5px; margin-left: 6px; vertical-align: 1px; }
+
+  .recommend { margin-top: 18px; display: flex; align-items: flex-start; gap: 12px; border: 1px solid rgba(110,168,255,.25); background: linear-gradient(90deg, rgba(110,168,255,.1), rgba(110,168,255,.03)); border-radius: 14px; padding: 14px 16px; }
+  .recommend .spark { flex: none; width: 24px; height: 24px; border-radius: 8px; background: var(--accent); color: #10213b; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 12px; }
+  .recommend h3 { margin: 0 0 3px; font-size: 13px; font-weight: 650; }
+  .recommend p { margin: 0; font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
+  .footnote { margin-top: 14px; font-size: 11.5px; color: var(--text-3); }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="eyebrow">WORKTREE ENTRY · DESIGN COMPARISON</div>
+      <h1>两版入口方案对比</h1>
+      <p class="sub">同一个能力（新建会话时在独立 Git worktree 中运行），两种放置方式。两版共用同一套基准分支选择与创建逻辑，差别只在入口位置和开启后的状态呈现。</p>
+    </div>
+    <div class="tag">配套原型：variant-a.png / variant-b.png</div>
+  </header>
+
+  <div class="cards">
+    <!-- A -->
+    <div class="card a">
+      <div class="card-head">
+        <div class="card-title"><span class="letter">A</span> 工具栏常驻入口</div>
+        <span class="pill-tag">发现性优先</span>
+      </div>
+      <p class="card-desc">按钮与“工作目录 / Agent”并排，选中 Git 仓库根目录后出现；点击胶囊开启，展开基准分支菜单。</p>
+
+      <div class="state-label"><span class="dot"></span><b>默认态</b> · 未开启</div>
+      <div class="composer">
+        <div class="placeholder">分配一个任务或提问任何问题</div>
+        <div class="foot">
+          <div class="left">
+            <span class="plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
+            <span class="chip">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+              LobsterAI
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+            <span class="chip worktree" style="box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 4px rgba(110,168,255,.12);">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5" r="2"/><circle cx="6.5" cy="19" r="2"/><circle cx="17.5" cy="7" r="2"/><path d="M6.5 7v10M17.5 9c0 4-4 5.5-7.5 5.5"/></svg>
+              工作树
+            </span>
+            <span class="chip">
+              <span style="width:16px;height:16px;border-radius:50%;background:conic-gradient(from 210deg,#7dc4ff,#a58cff,#ffb68a,#7dc4ff);"></span>
+              LobsterAI
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+          </div>
+          <div class="right">
+            <span class="chip" style="color:var(--amber);">完全权限</span>
+            <span style="width:28px;height:28px;border-radius:50%;background:#3b3d43;color:#9a9da5;display:inline-flex;align-items:center;justify-content:center;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V6M6 12l6-6 6 6"/></svg></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="state-label"><span class="dot"></span><b>开启态</b> · 已选基准分支</div>
+      <div class="composer">
+        <div class="placeholder">分配一个任务或提问任何问题</div>
+        <div class="foot">
+          <div class="left">
+            <span class="plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
+            <span class="chip">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+              LobsterAI
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+            <span class="chip worktree active">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5" r="2"/><circle cx="6.5" cy="19" r="2"/><circle cx="17.5" cy="7" r="2"/><path d="M6.5 7v10M17.5 9c0 4-4 5.5-7.5 5.5"/></svg>
+              工作树 <span class="sep">·</span> <span class="mono">main</span>
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+            <span class="chip">
+              <span style="width:16px;height:16px;border-radius:50%;background:conic-gradient(from 210deg,#7dc4ff,#a58cff,#ffb68a,#7dc4ff);"></span>
+              LobsterAI
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+          </div>
+          <div class="right">
+            <span class="chip" style="color:var(--amber);">完全权限</span>
+            <span style="width:28px;height:28px;border-radius:50%;background:#3b3d43;color:#9a9da5;display:inline-flex;align-items:center;justify-content:center;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V6M6 12l6-6 6 6"/></svg></span>
+          </div>
+        </div>
+      </div>
+      <p class="placeholder-hint"><b>入口：</b>文件夹按钮与 Agent 之间，一个常驻胶囊承载“开关 + 当前基准分支”。分支菜单从胶囊上方展开，选完后胶囊保持高亮。</p>
+      <div class="divider"></div>
+      <p class="placeholder-hint" style="min-height:0;margin-bottom:0;"><b>适合：</b>希望用户一眼发现工作树能力、且一两次点击就能完成开关的场景。</p>
+    </div>
+
+    <!-- B -->
+    <div class="card b">
+      <div class="card-head">
+        <div class="card-title"><span class="letter">B</span> “+” 菜单入口 + 激活态 Chip</div>
+        <span class="pill-tag">工具栏干净</span>
+      </div>
+      <p class="card-desc">未开启时工具栏无工作树入口；在 “+” 菜单与“目标 / 计划模式”并列，悬停展开子弹层完成开关与选分支。</p>
+
+      <div class="state-label"><span class="dot"></span><b>默认态</b> · 未开启（工具栏无入口）</div>
+      <div class="composer">
+        <div class="placeholder">分配一个任务或提问任何问题</div>
+        <div class="foot">
+          <div class="left">
+            <span class="plus" style="box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 4px rgba(110,168,255,.12);"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
+            <span class="chip">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+              LobsterAI
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+            <span class="chip">
+              <span style="width:16px;height:16px;border-radius:50%;background:conic-gradient(from 210deg,#7dc4ff,#a58cff,#ffb68a,#7dc4ff);"></span>
+              LobsterAI
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+          </div>
+          <div class="right">
+            <span class="chip" style="color:var(--amber);">完全权限</span>
+            <span style="width:28px;height:28px;border-radius:50%;background:#3b3d43;color:#9a9da5;display:inline-flex;align-items:center;justify-content:center;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V6M6 12l6-6 6 6"/></svg></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="state-label"><span class="dot"></span><b>开启态</b> · “+” 菜单关闭，工具栏出现状态 Chip</div>
+      <div class="composer">
+        <div class="placeholder">分配一个任务或提问任何问题</div>
+        <div class="foot">
+          <div class="left">
+            <span class="plus"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><span class="dotmark"></span></span>
+            <span class="chip">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>
+              LobsterAI
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+            <span class="chip worktree active">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="5" r="2"/><circle cx="6.5" cy="19" r="2"/><circle cx="17.5" cy="7" r="2"/><path d="M6.5 7v10M17.5 9c0 4-4 5.5-7.5 5.5"/></svg>
+              工作树 <span class="sep">·</span> <span class="mono">main</span>
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              <span class="x"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg></span>
+            </span>
+            <span class="chip">
+              <span style="width:16px;height:16px;border-radius:50%;background:conic-gradient(from 210deg,#7dc4ff,#a58cff,#ffb68a,#7dc4ff);"></span>
+              LobsterAI
+              <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+            </span>
+          </div>
+          <div class="right">
+            <span class="chip" style="color:var(--amber);">完全权限</span>
+            <span style="width:28px;height:28px;border-radius:50%;background:#3b3d43;color:#9a9da5;display:inline-flex;align-items:center;justify-content:center;"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V6M6 12l6-6 6 6"/></svg></span>
+          </div>
+        </div>
+      </div>
+      <p class="placeholder-hint"><b>入口：</b>“+” 菜单新增「工作树」行（与目标/计划模式同组）；悬停展开子弹层：开关 + 基准分支搜索列表。开启后工具栏出现 <span class="mono" style="color:#c6d8f7;">工作树 · main ▾ ×</span>，点 × 关闭并移除。</p>
+      <div class="divider"></div>
+      <p class="placeholder-hint" style="min-height:0;margin-bottom:0;"><b>适合：</b>希望工具栏保持干净、并愿意用“开关 + 激活态 Chip”来表达状态的场景。</p>
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>维度</th>
+        <th class="col-a">方案 A · 工具栏常驻入口</th>
+        <th class="col-b">方案 B · “+” 菜单入口 + 激活态 Chip</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>发现性</td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span>进入首页即看到</span></td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i></i><i></i></span>需要打开 “+” 才知道</span></td>
+      </tr>
+      <tr>
+        <td>工具栏占用</td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span>常驻一个胶囊，窄屏偏挤</span></td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i></i><i></i><i></i></span>默认无入口，仅开启后出现 Chip</span></td>
+      </tr>
+      <tr>
+        <td>开启 / 关闭操作</td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span>一步点击 / 再点关闭</span></td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i></i><i></i></span>“+” → 工作树 → 开关；关闭点 Chip ×</span></td>
+      </tr>
+      <tr>
+        <td>开启后的状态可见性</td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span>胶囊高亮，状态一直可见</span></td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span>靠 Chip 补足；“+” 小圆点提示</span></td>
+      </tr>
+      <tr>
+        <td>实现与交互复杂度</td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i></i><i></i></span>较低（当前实现上直接扩展）</span></td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span>较高（菜单 + 子弹层 + Chip）</span></td>
+      </tr>
+      <tr>
+        <td>后续扩展性</td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i></i><i></i></span>工具栏位置容易被更多选项挤占</span></td>
+        <td><span class="rate"><span class="dots"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></span>菜单天然容纳更多会话级选项</span></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="recommend">
+    <span class="spark">→</span>
+    <div>
+      <h3>推荐：方案 B（“+” 菜单入口 + 激活态 Chip）</h3>
+      <p>工作树是“这次会话怎么运行”的一次性选项，与“目标 / 计划模式”同类；收进 “+” 能让工具栏保持干净，同时激活态 Chip 解决“忘记已开启”的问题。代价是首次发现性较弱，可在首次选中 Git 仓库根目录时用 “+” 上的小圆点或一条轻提示引导一次。若更看重“一眼可见”，则选 A。</p>
+    </div>
+  </div>
+  <div class="footnote">对比图 · 1440 × ~1050 · 分支菜单与子弹层交互细节见 variant-a.png / variant-b.png</div>
+</body>
+</html>

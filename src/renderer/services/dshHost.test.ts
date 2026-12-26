@@ -114,6 +114,27 @@ describe('dshHostService.setPermissionPreset', () => {
 });
 
 describe('dshHostService plugin operations', () => {
+  test('reports whether a DSH bundle is enabled from the plugin list', async () => {
+    const listPlugins = vi.fn(async () => ({
+      ok: true,
+      plugins: [
+        { name: '@deepseek-ai/dsh-experimental-forge-bundle', specifier: 'bundled', managed: false, enabled: true },
+        { name: '@acme/disabled', specifier: 'bundled', managed: false, enabled: false },
+      ],
+    }));
+    vi.stubGlobal('window', { electron: { dshHost: { listPlugins } } });
+
+    await expect(dshHostService.isPluginEnabled('@deepseek-ai/dsh-experimental-forge-bundle')).resolves.toBe(true);
+    await expect(dshHostService.isPluginEnabled('@acme/disabled')).resolves.toBe(false);
+    await expect(dshHostService.isPluginEnabled('@acme/missing')).resolves.toBe(false);
+
+    listPlugins.mockResolvedValue({ ok: false, plugins: [] });
+    await expect(dshHostService.isPluginEnabled('@deepseek-ai/dsh-experimental-forge-bundle')).resolves.toBe(false);
+
+    listPlugins.mockRejectedValue(new Error('unavailable'));
+    await expect(dshHostService.isPluginEnabled('@deepseek-ai/dsh-experimental-forge-bundle')).resolves.toBe(false);
+  });
+
   test('forwards inspect, install, cancel, registries, local dir picker, and copy CLI calls', async () => {
     const inspectPlugin = vi.fn(async () => ({ ok: true, status: 'accepted' as const }));
     const installPlugin = vi.fn(async () => ({ ok: true, restartRequired: false }));

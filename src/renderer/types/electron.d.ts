@@ -1217,6 +1217,8 @@ interface IElectronAPI {
       stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection;
       mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
+      worktree?: boolean;
+      worktreeBaseRef?: string;
     }) => Promise<{
       success: boolean;
       session?: CoworkSession;
@@ -1224,6 +1226,8 @@ interface IElectronAPI {
       code?: string;
       engineStatus?: OpenClawEngineStatus;
     }>;
+    probeWorktree: (cwd: string) => Promise<import('../../shared/cowork/worktree').CoworkWorktreeProbeResult>;
+    listWorktreeBranches: (cwd: string) => Promise<import('../../shared/cowork/worktree').CoworkWorktreeBranchListResult>;
     editMessage: (request: import('../../shared/cowork/messageEdit').CoworkMessageEditRequest) => Promise<import('../../shared/cowork/messageEdit').CoworkMessageEditResult>;
     getMessageEdit: (sessionId: string) => Promise<import('../../shared/cowork/messageEdit').CoworkMessageEditResult>;
     checkMessageEdit: (request: { sessionId: string; messageId: string }) => Promise<{ success: boolean; error?: string }>;

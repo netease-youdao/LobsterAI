@@ -73,6 +73,10 @@ export interface CoworkStartRequestInput {
   inheritedSkillIds?: string[];
   collaborationMode: CoworkCollaborationMode;
   cwd: string;
+  /** Start the session in a fresh Git worktree of `cwd`. */
+  worktree?: boolean;
+  /** Full Git ref the worktree's new branch starts from. */
+  worktreeBaseRef?: string;
   agentId: string;
   modelRef: string;
   modelPresetId?: CoworkStartOptions['modelPresetId'];
@@ -122,6 +126,10 @@ export function buildCoworkStartPlan(input: CoworkStartRequestInput): CoworkStar
       prompt: input.prompt,
       title: input.title,
       cwd: input.cwd || undefined,
+      ...(input.worktree === true ? { worktree: true } : {}),
+      ...(input.worktree === true && input.worktreeBaseRef?.trim()
+        ? { worktreeBaseRef: input.worktreeBaseRef.trim() }
+        : {}),
       // OpenClaw loads skills natively via skills.load.extraDirs, so only the
       // selected skills' prompt is combined with the configured system prompt.
       systemPrompt: buildCoworkSystemPrompt(input.skillPrompt, input.configSystemPrompt),

@@ -172,6 +172,7 @@ import Modal from '../common/Modal';
 import { PromptFoldedTool, PromptSubmenuSide, resolvePromptSubmenuSide } from '../common/promptSubmenu';
 import AgentPickerPopover, { type AgentPickerOption } from '../experts/AgentPickerPopover';
 import EditIcon from '../icons/EditIcon';
+import ForkBranchIcon from '../icons/ForkBranchIcon';
 import GoalIcon from '../icons/GoalIcon';
 import MagicIcon from '../icons/MagicIcon';
 import PaperClipIcon from '../icons/PaperClipIcon';
@@ -216,6 +217,8 @@ import { getClipboardAttachmentFiles, getCopiedMessageImageFiles } from './clipb
 import { CoworkUiEvent } from './constants';
 import { ContextChipTone } from './ContextChip';
 import CoworkPageFileDropOverlay from './CoworkPageFileDropOverlay';
+import { type CoworkWorktreeControl } from './coworkWorktreeControl';
+import CoworkWorktreeMenuItem from './CoworkWorktreeMenuItem';
 import { DesktopStopStatus } from './DesktopStopStatus';
 import { DshAgentPresetMenuItem, DshAgentPresetPill } from './DshAgentPresetControl';
 import FolderSelectorPopover from './FolderSelectorPopover';
@@ -507,6 +510,8 @@ interface CoworkPromptInputProps {
   workingDirectory?: string;
   onWorkingDirectoryChange?: (dir: string) => void;
   showFolderSelector?: boolean;
+  /** Worktree state and callbacks for the home composer's add menu; omitted on other composers. */
+  worktreeControl?: CoworkWorktreeControl;
   showModelSelector?: boolean;
   showAgentSelector?: boolean;
   dshAgentPreset?: string;
@@ -567,6 +572,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       workingDirectory = '',
       onWorkingDirectoryChange,
       showFolderSelector = false,
+      worktreeControl,
       showModelSelector = false,
       showAgentSelector = false,
       dshAgentPreset,
@@ -736,6 +742,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     const agentButtonRef = useRef<HTMLButtonElement>(null);
     const mediaOverridePillRef = useRef<HTMLDivElement>(null);
     const agentPresetPillRef = useRef<HTMLDivElement>(null);
+    const worktreeChipRef = useRef<HTMLDivElement>(null);
     const largeToolbarRef = useRef<HTMLDivElement>(null);
     const dragDepthRef = useRef(0);
     const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1329,6 +1336,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         && !addMenuRef.current?.contains(target)
         && !mediaOverridePillRef.current?.contains(target)
         && !agentPresetPillRef.current?.contains(target)
+        && !worktreeChipRef.current?.contains(target)
       ) {
         setShowAddMenu(false);
         setShowSkillsPopover(false);
@@ -2799,6 +2807,20 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const handleAgentPresetMenuItemChange = useCallback((open: boolean) => {
     handleFoldedToolChange(PromptFoldedTool.AgentPreset, open);
   }, [handleFoldedToolChange]);
+  const handleWorktreeMenuItemChange = useCallback((open: boolean) => {
+    handleFoldedToolChange(PromptFoldedTool.Worktree, open);
+  }, [handleFoldedToolChange]);
+  const handleOpenWorktreePickerFromChip = useCallback(() => {
+    if (disabled || voiceInputLocksEditing) return;
+    if (showAddMenu && foldedTool === PromptFoldedTool.Worktree) {
+      setShowAddMenu(false);
+      setFoldedTool(null);
+      return;
+    }
+    setShowSkillsPopover(false);
+    setShowAddMenu(true);
+    setFoldedTool(PromptFoldedTool.Worktree);
+  }, [disabled, foldedTool, showAddMenu, voiceInputLocksEditing]);
   const handleSelectDshAgentPreset = useCallback((presetId: string) => {
     onDshAgentPresetChange?.(presetId);
     setFoldedTool(null);
@@ -3451,13 +3473,48 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     </div>
   ) : null;
 
+  const worktreeMenuAvailable = Boolean(
+    showFolderSelector && !sessionId && !remoteManaged && worktreeControl?.available,
+  );
+  const worktreeChip = worktreeMenuAvailable && worktreeControl?.enabled ? (
+    <div ref={worktreeChipRef} className="inline-flex h-7 max-w-[220px] shrink-0 items-center overflow-hidden rounded-lg border border-border/80 bg-surface-raised/70 text-xs text-foreground transition-colors hover:bg-surface-raised">
+      <button
+        type="button"
+        disabled={disabled || voiceInputLocksEditing}
+        onClick={handleOpenWorktreePickerFromChip}
+        title={`${i18nService.t('coworkWorktreeChipSwitch')}: ${worktreeControl.baseLabel}`}
+        aria-label={`${i18nService.t('coworkWorktreeLabel')}: ${worktreeControl.baseLabel}`}
+        className="flex min-w-0 flex-1 items-center gap-1 py-1 pl-2 pr-1 text-left transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+      >
+        <ForkBranchIcon className="h-3.5 w-3.5 shrink-0 text-primary" />
+        <span className="min-w-0 truncate">
+          {i18nService.t('coworkWorktreeLabel')} · {worktreeControl.baseLabel}
+        </span>
+        <ChevronDownIcon className="h-3 w-3 shrink-0 text-secondary" />
+      </button>
+      <button
+        type="button"
+        disabled={disabled || voiceInputLocksEditing}
+        onClick={(event) => {
+          event.stopPropagation();
+          worktreeControl.onChangeEnabled(false);
+        }}
+        className="flex h-full shrink-0 items-center justify-center rounded-r-lg px-1 text-secondary transition-colors hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+        title={i18nService.t('coworkWorktreeChipRemove')}
+        aria-label={i18nService.t('coworkWorktreeChipRemove')}
+      >
+        <XMarkIcon className="h-3 w-3" />
+      </button>
+    </div>
+  ) : null;
+
   const addMenuAction = !remoteManaged ? (
     <div className="relative">
       <button
         ref={addMenuButtonRef}
         type="button"
         onClick={handleOpenAddMenu}
-        className={`flex h-[34px] w-[34px] items-center justify-center rounded-lg transition-colors ${
+        className={`relative flex h-[34px] w-[34px] items-center justify-center rounded-lg transition-colors ${
           showAddMenu ? 'bg-surface-raised text-foreground' : 'text-secondary hover:bg-surface-raised hover:text-foreground'
         }`}
         title={i18nService.t('add')}
@@ -3466,6 +3523,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         aria-expanded={showAddMenu || showSkillsPopover}
       >
         <PromptAddIcon className="h-5 w-5" />
+        {worktreeMenuAvailable && worktreeControl?.enabled && (
+          <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary" aria-hidden="true" />
+        )}
       </button>
 
       {/* A narrow prompt keeps the menu mounted: its media picker restores the saved models. */}
@@ -3528,6 +3588,17 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                 open: foldedTool === PromptFoldedTool.AgentPreset,
                 side: submenuSide,
                 onOpenChange: handleAgentPresetMenuItemChange,
+              }}
+            />
+          )}
+          {worktreeMenuAvailable && worktreeControl && (
+            <CoworkWorktreeMenuItem
+              control={worktreeControl}
+              disabled={disabled || voiceInputLocksEditing}
+              menuItem={{
+                open: foldedTool === PromptFoldedTool.Worktree,
+                side: submenuSide,
+                onOpenChange: handleWorktreeMenuItemChange,
               }}
             />
           )}
@@ -4228,6 +4299,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
           )}
         </div>
       )}
+      {!narrow && worktreeChip}
       <div className="relative min-w-0 shrink">
         <Tooltip
           content={`${i18nService.t('coworkCurrentAgent')}: ${currentAgentName}`}
@@ -4603,6 +4675,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
                       )}
                     </>
                   )}
+                  {voiceRecordingUiState.showLargeInputControls && worktreeChip}
                   {voiceRecordingUiState.showLargeInputControls && largeInputToolActions}
                   {voiceRecordingUiState.showLargeInputControls && (
                     <PermissionModeSelector

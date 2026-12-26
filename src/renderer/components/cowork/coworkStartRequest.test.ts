@@ -101,6 +101,30 @@ describe('cowork start plan', () => {
     expect(options.cwd).toBeUndefined();
     expect(options.mediaSelection).toEqual({ mode: 'none' });
   });
+
+  test('forwards the worktree option only when the home composer enabled it', () => {
+    expect(buildCoworkStartPlan(base).options.worktree).toBeUndefined();
+    expect(buildCoworkStartPlan({ ...base, worktree: true }).options.worktree).toBe(true);
+    const disabled = buildCoworkStartPlan({
+      ...base,
+      worktree: false,
+      worktreeBaseRef: 'refs/heads/main',
+    }).options;
+    expect(disabled.worktree).toBeUndefined();
+    expect(disabled.worktreeBaseRef).toBeUndefined();
+  });
+
+  test('forwards the selected worktree base branch', () => {
+    const plan = buildCoworkStartPlan({
+      ...base,
+      worktree: true,
+      worktreeBaseRef: '  refs/remotes/origin/main  ',
+    });
+    expect(plan.options).toMatchObject({
+      worktree: true,
+      worktreeBaseRef: 'refs/remotes/origin/main',
+    });
+  });
 });
 
 describe('cowork start blocks', () => {

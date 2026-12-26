@@ -161,6 +161,7 @@ import {
   CoworkSteerStatus,
 } from '../shared/cowork/steer';
 import { stripNullChars } from '../shared/cowork/text';
+import { CoworkWorktreeBlockReason, CoworkWorktreeCreateFailure } from '../shared/cowork/worktree';
 import type { DataMigrationLastRestoreResult } from '../shared/dataMigration/constants';
 import { DECISION_MODEL_CONFIG_STORE_KEY } from '../shared/decisionModel/constants';
 import { CompanionAnalyticsSource } from '../shared/desktopCompanion/analytics';
@@ -386,6 +387,7 @@ import { registerCoworkModeHandlers } from './ipcHandlers/cowork/modes';
 import { registerCoworkPermissionHandlers } from './ipcHandlers/cowork/permissions';
 import { registerRecoveredSteers } from './ipcHandlers/cowork/recoveredSteers';
 import { registerSubmissionReceipt } from './ipcHandlers/cowork/submissionReceipt';
+import { registerCoworkWorktree } from './ipcHandlers/cowork/worktree';
 import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEdit/handlers';
 import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
 import { registerCoworkSideChatHandlers, wireCoworkSideChatEvents } from './ipcHandlers/coworkSideChat';
@@ -540,6 +542,7 @@ import {
   type CoworkWorkingDirectoryProblem,
   getDefaultCoworkProjectDirectory,
 } from './libs/coworkWorkingDirectory';
+import { createCoworkWorktree } from './libs/coworkWorktree/worktreeService';
 import { hasUnrestoredRemoteSidecars } from './libs/dataMigration/archiveWhitelist';
 import { performPendingDataMigrationRestoreSync } from './libs/dataMigration/dataMigrationService';
 import { isDecisionModelActive } from './libs/decisionModelConfig';
@@ -11490,6 +11493,8 @@ if (!gotTheLock) {
         mediaReferences?: MediaAttachmentRefMain[];
         selectedTextSnippets?: CoworkSelectedTextSnippet[];
         browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
+        worktree?: boolean;
+        worktreeBaseRef?: string;
       },
       senderId?: number,
     ) => {
@@ -11616,9 +11621,46 @@ if (!gotTheLock) {
         if (execution?.owner && !sameOwner(execution.owner, getCurrentRemoteOwner())) throw new Error('Account changed');
         const preparedSession = execution?.preparedSessionId ? coworkStoreInstance.getSession(execution.preparedSessionId, 0) : null;
         if (execution?.preparedSessionId && !preparedSession) throw new Error('Remote session unavailable');
+        let sessionWorkingDirectory = taskWorkingDirectory;
+        if (options.worktree === true && !preparedSession) {
+          const createdWorktree = await createCoworkWorktree(taskWorkingDirectory, {
+            ...(typeof options.worktreeBaseRef === 'string' && options.worktreeBaseRef.trim()
+              ? { baseRef: options.worktreeBaseRef.trim() }
+              : {}),
+          });
+          if (!createdWorktree.ok || !createdWorktree.worktreePath) {
+            const failure = createdWorktree.reason;
+            let error: string;
+            if (failure === CoworkWorktreeCreateFailure.GitFailed
+              || failure === CoworkWorktreeCreateFailure.AlreadyExists) {
+              error = t('coworkWorktreeCreateFailed', {
+                error: createdWorktree.error || t('coworkWorktreeUnknownError'),
+              });
+            } else if (failure === CoworkWorktreeCreateFailure.InvalidBaseRef) {
+              error = t('coworkWorktreeInvalidBaseRef', { branch: createdWorktree.error || '' });
+            } else if (failure === CoworkWorktreeBlockReason.NotGit
+              || failure === CoworkWorktreeBlockReason.NotRepositoryRoot
+              || failure === CoworkWorktreeBlockReason.LinkedWorktree
+              || failure === CoworkWorktreeBlockReason.NoCommits) {
+              error = t('coworkWorktreeNotEligible');
+            } else {
+              error = t('coworkWorktreeCreateFailed', {
+                error: createdWorktree.error || t('coworkWorktreeUnknownError'),
+              });
+            }
+            return { success: false, error };
+          }
+          sessionWorkingDirectory = createdWorktree.worktreePath;
+          console.log('[Cowork:StartSession] created Git worktree for new session', {
+            branch: createdWorktree.branch,
+            baseRef: createdWorktree.baseRef,
+            repositoryRoot: createdWorktree.repositoryRoot,
+            worktreePath: createdWorktree.worktreePath,
+          });
+        }
         let session = preparedSession || coworkStoreInstance.createSession(
           title,
-          taskWorkingDirectory,
+          sessionWorkingDirectory,
           persistedSystemPrompt,
           config.executionMode || 'local',
           runtimeSkillIds || [],
@@ -11709,7 +11751,7 @@ if (!gotTheLock) {
             checkSubmissionAccount(requestAccountScope);
           },
         );
-        if (reservation.tracksPrompt && remoteBridge?.canCaptureRemoteFiles()) await prepareRemoteFileRun?.(session.id, taskWorkingDirectory);
+        if (reservation.tracksPrompt && remoteBridge?.canCaptureRemoteFiles()) await prepareRemoteFileRun?.(session.id, sessionWorkingDirectory);
         assertDispatchCurrent();
         const imageAttachments = getCoworkImageOriginals().retain(session.id, options.imageAttachments);
         const legacyStartPreviews = buildCoworkImageAttachmentPreviews(imageAttachments) ?? [];
@@ -11774,7 +11816,7 @@ if (!gotTheLock) {
             kitIds: options.kitIds,
             kitReferences: options.kitReferences,
             resolvedKitCapabilities: options.resolvedKitCapabilities,
-            workspaceRoot: taskWorkingDirectory,
+            workspaceRoot: sessionWorkingDirectory,
             confirmationMode: 'modal',
             imageAttachments,
             stagedAttachments: options.stagedAttachments,
@@ -11836,6 +11878,7 @@ if (!gotTheLock) {
     };
 
   const preparingContinuations = new Map<string, AbortController>();
+  registerCoworkWorktree(ipcMain);
   registerSubmissionReceipt(ipcMain, {
     canRead: canViewCoworkSession, epoch: getRemoteAccountEpoch,
     getMessage: (id, messageId) => getCoworkStore().getMessage(id, messageId),

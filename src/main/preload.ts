@@ -981,7 +981,11 @@ contextBridge.exposeInMainWorld('electron', {
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
       stagedAttachments?: CoworkStagedAttachmentInput[];
       mediaSelection?: MediaSelection; mediaReferences?: Array<{ token: string; mediaType: string; index: number; fileId: string; fileName: string; mimeType: string; localPath?: string; remoteUrl?: string; dataUrl?: string; role?: string }>;
+      worktree?: boolean;
+      worktreeBaseRef?: string;
     }) => ipcRenderer.invoke(CoworkIpcChannel.SessionStart, options),
+    probeWorktree: (cwd: string) => ipcRenderer.invoke(CoworkIpcChannel.WorktreeProbe, cwd),
+    listWorktreeBranches: (cwd: string) => ipcRenderer.invoke(CoworkIpcChannel.WorktreeBranches, cwd),
     editMessage: (request: import('../shared/cowork/messageEdit').CoworkMessageEditRequest) => ipcRenderer.invoke(CoworkIpcChannel.EditMessage, request),
     getMessageEdit: (sessionId: string) => ipcRenderer.invoke(CoworkIpcChannel.GetMessageEdit, sessionId),
     checkMessageEdit: (request: { sessionId: string; messageId: string }) => ipcRenderer.invoke(CoworkIpcChannel.CheckMessageEdit, request),

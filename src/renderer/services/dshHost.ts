@@ -758,6 +758,17 @@ export const dshHostService = {
     return window.electron.dshHost.listPlugins();
   },
 
+  /** Whether a DSH bundle is installed and currently enabled (absent/disabled/unavailable → false). */
+  async isPluginEnabled(packageName: string): Promise<boolean> {
+    try {
+      const res = await window.electron?.dshHost?.listPlugins?.();
+      if (!res?.ok) return false;
+      return Boolean(res.plugins?.some((plugin) => plugin.name === packageName && plugin.enabled));
+    } catch {
+      return false;
+    }
+  },
+
   listPluginModels(options?: { forceRefresh?: boolean }): Promise<DshPluginModelsResult> {
     const invoke = window.electron?.dshHost?.listPluginModels;
     if (typeof invoke !== 'function') {
