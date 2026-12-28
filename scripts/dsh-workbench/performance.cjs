@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { until, launch, setEmergencyDisabled } = require('./desktop.cjs');
-const { session, button, currentTask } = require('./sessions.cjs');
+const { session, button, currentTask, waitMounted } = require('./sessions.cjs');
 
 const original = 'classic';
 const preview = 'workbench';
@@ -14,7 +14,7 @@ const summary = values => {
   return { n: values.length, p50: p(0.5), p95: p(0.95), values };
 };
 
-async function seed({ desktop, model }) {
+async function seed({ desktop, model }, { mountFirstTurn = false } = {}) {
   for (const title of titles) {
     if (title !== titles[0]) {
       await button(desktop.page.getByRole('complementary'), '新建任务').first().click();
@@ -39,6 +39,13 @@ async function seed({ desktop, model }) {
       const stored = desktop.rows('SELECT count(*) n FROM cowork_messages WHERE session_id=? AND type=? AND content=?',
         currentTask(desktop, title).id, 'assistant', answer);
       assert.equal(stored[0].n, 1, 'Missing or duplicate reply for ' + prompt);
+      if (mountFirstTurn && turn === 0) {
+        // Ensure the preview opens the session while turn 1 is still within
+        // the initial two-turn page so subsequent turns stream live without
+        // leaving early turns unloaded on slower CI cold starts.
+        const client = await waitMounted(desktop, title);
+        await client.getByText(title + ' 第 1 轮', { exact: false }).first().waitFor();
+      }
     }
   }
 }
