@@ -2478,7 +2478,6 @@ struct CloudFailureNotice: View {
     private var notice: some View {
         VStack(alignment: .leading, spacing: MessageFooterLayout.contentSpacing) {
             message
-                .contextMenu { copyActions(runID) }
                 .accessibilityAction(named: Text(L10n.text("cloud.error.copyDiagnostics"))) {
                     copyDiagnostics()
                 }
@@ -2490,24 +2489,26 @@ struct CloudFailureNotice: View {
 
     @ViewBuilder private var message: some View {
         if let failure, failure.isPersonalCreditLimit {
-            RemoteCreditsExhaustedCard(message: failure.message, isHistorical: historical)
+            RemoteCreditsExhaustedCard(message: failure.message, isHistorical: historical, diagnosticActions: copyActions)
         } else {
             Text(failure?.message ?? L10n.source("执行失败"))
                 .lobsterFont(.secondaryBody)
                 .foregroundColor(LobsterTheme.Colors.conversationText)
                 .fixedSize(horizontal: false, vertical: true)
+                .overlay {
+                    ConversationScopedContextMenuOverlay(actions: copyActions, fixedOrder: true, cornerRadius: 8)
+                }
         }
     }
 
-    @ViewBuilder private func copyActions(_ id: String?) -> some View {
-        if let id {
-            Button { copy(id) } label: {
-                Label(L10n.text("cloud.error.copyRunID"), image: LobsterIconName.copy.rawValue)
-            }
+    private var copyActions: [ConversationScopedContextMenuAction] {
+        let image = UIImage(named: LobsterIconName.copy.rawValue)
+        var actions: [ConversationScopedContextMenuAction] = []
+        if let runID {
+            actions.append(.init(title: L10n.text("cloud.error.copyRunID"), image: image) { copy(runID) })
         }
-        Button { copyDiagnostics() } label: {
-            Label(L10n.text("cloud.error.copyDiagnostics"), image: LobsterIconName.copy.rawValue)
-        }
+        actions.append(.init(title: L10n.text("cloud.error.copyDiagnostics"), image: image, handler: copyDiagnostics))
+        return actions
     }
 
     @ScaledMetric(relativeTo: .body) private var captionSize = LobsterTypography.caption.pointSize
@@ -2519,7 +2520,11 @@ struct CloudFailureNotice: View {
             .fixedSize(horizontal: false, vertical: true)
             .accessibilityIdentifier("cloud.error.runID")
         let menu = Menu {
-            copyActions(id)
+            ForEach(copyActions, id: \.title) { action in
+                Button(action: action.handler) {
+                    Label(action.title, image: LobsterIconName.copy.rawValue)
+                }
+            }
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: MessageFooterLayout.iconSize, weight: .medium))
