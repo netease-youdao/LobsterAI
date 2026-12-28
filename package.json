@@ -79,6 +79,7 @@
     "generate:tray-icons": "node scripts/generate-tray-icons.js",
     "setup:mingit": "node scripts/setup-mingit.js",
     "setup:python-runtime": "node scripts/setup-python-runtime.js",
+    "setup:darkline": "node scripts/setup-darkline.cjs",
     "verify:installer-patches": "node scripts/verify-installer-patches.cjs",
     "build:selection-hook": "node scripts/build-selection-hook.cjs",
     "dsh:runtime:host": "node scripts/dsh-runtime-host.cjs",

@@ -10,6 +10,8 @@ export const CoworkSelectedTextSource = {
   ArtifactWord: 'artifact_word',
   /** Text of a presentation open in the PowerPoint editor; the title names the slide and shape. */
   ArtifactSlides: 'artifact_slides',
+  /** Text selected in a PDF open in the PDF reader; the title names the file and page number. */
+  ArtifactPdf: 'artifact_pdf',
 } as const;
 
 export type CoworkSelectedTextSource =
@@ -109,6 +111,7 @@ const normalizeSnippet = (value: unknown): CoworkSelectedTextSnippet | null => {
     || sourceType === CoworkSelectedTextSource.ArtifactSheet
     || sourceType === CoworkSelectedTextSource.ArtifactWord
     || sourceType === CoworkSelectedTextSource.ArtifactSlides
+    || sourceType === CoworkSelectedTextSource.ArtifactPdf
   ) {
     const normalizedSourceId = explicitSourceId || artifactId;
     if (!normalizedSourceId) return null;
@@ -192,6 +195,10 @@ const getSnippetHeading = (snippet: CoworkSelectedTextSnippet, index: number): s
   if (sourceType === CoworkSelectedTextSource.ArtifactSlides) {
     const title = snippet.sourceTitle?.trim() || 'presentation';
     return `[Excerpt ${index + 1} from presentation ${title} (ppt_read gives its slides and shape ids)]`;
+  }
+  if (sourceType === CoworkSelectedTextSource.ArtifactPdf) {
+    const title = snippet.sourceTitle?.trim() || 'PDF document';
+    return `[Excerpt ${index + 1} from PDF document ${title} (pdf_read / pdf_search / pdf_show provide verified page text and live viewer highlights)]`;
   }
   return `[Excerpt ${index + 1} from assistant message]`;
 };

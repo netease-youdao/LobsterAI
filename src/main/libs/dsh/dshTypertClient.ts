@@ -1023,6 +1023,33 @@ export class DshTypertClient extends EventEmitter {
   }
 
   /**
+   * Invoke an owner-authenticated JSON RPC route exposed by a standalone DSH
+   * plugin (e.g. `POST /api/dsh-pdf/rpc` from `dsh-darkline-pdf`).
+   */
+  async callPluginRpc<TResult = Record<string, unknown>>(
+    routePath: string,
+    action: string,
+    payload?: unknown,
+    signal?: AbortSignal,
+  ): Promise<TResult> {
+    const res = await this.postWithPeer(routePath, JSON.stringify({ action, payload }), signal);
+
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(res.body) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+    if (res.status < 200 || res.status >= 300 || !parsed || parsed.ok !== true) {
+      const msg = typeof parsed?.error === 'string'
+        ? parsed.error
+        : `DSH plugin RPC "${routePath}:${action}" failed with HTTP ${res.status}`;
+      throw new DshRemoteError(`http/${res.status}`, msg);
+    }
+    return (parsed.result !== undefined ? parsed.result : parsed) as TResult;
+  }
+
+  /**
    * Open a multiplexed Typert Remote stream on `/api/remote.mux`.
    */
   async *openStream<TItem = unknown>(
