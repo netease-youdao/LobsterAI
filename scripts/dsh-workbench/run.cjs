@@ -33,6 +33,11 @@ async function main() {
     const files = require('../../package.json').scripts['wait:electron:dev'].split(/\s+/)
       .filter(file => file.startsWith('dist-electron/'));
     assert(files.includes('dist-electron/dshWorkbenchPreload.js'));
+    // In Actions, wait for all Vite writeBundle hooks as well as the files.
+    // Local runs may attach to an existing dev server.
+    const ready = process.env.WORKBENCH_BUILD_READY;
+    if (process.env.GITHUB_ACTIONS) assert(ready, 'Missing workbench build signal');
+    if (ready) files.push(ready);
     await require('wait-on')({
       resources: ['http-get://127.0.0.1:' + port + '/', ...files],
       timeout: 180_000, httpTimeout: 5000, simultaneous: 1, proxy: false,

@@ -1,8 +1,13 @@
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
+import { build } from 'vite';
 import { describe, expect, test } from 'vitest';
 import { parse } from 'yaml';
+
+import { withWorkbenchReady } from '../vite.build-options';
 
 const workflow = parse(readFileSync('.github/workflows/dsh-workbench.yml', 'utf8'));
 const { changes, suites, desktop } = workflow.jobs;
@@ -39,6 +44,32 @@ function gate(outputs: Record<string, unknown>, options: {
 }
 
 describe('DSH desktop CI', () => {
+  test('waits for every Electron bundle even when a preload builds twice', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'workbench-vite-'));
+    try {
+      const ready = join(root, 'ready');
+      const entries = withWorkbenchReady([{}, {}], ready);
+      const compile = (index: number) => build({
+        root, configFile: false, logLevel: 'silent', plugins: entries[index].vite?.plugins,
+        build: {
+          emptyOutDir: false, lib: { entry: join(root, 'entry.js'), formats: ['cjs'], fileName: () => index + '.js' },
+        },
+      });
+      writeFileSync(join(root, 'entry.js'), 'export const version = 1;');
+      await compile(1);
+      await compile(1);
+      expect(existsSync(ready)).toBe(false);
+      await compile(0);
+      expect(readFileSync(ready, 'utf8')).toBe('ready\n');
+      for (const id of ['windows', 'exercise']) {
+        const step = suites.steps.find((item: { id?: string }) => item.id === id);
+        expect(step.env.WORKBENCH_BUILD_READY).toContain('runner.temp');
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('queues both native targets alongside either Mac plan', () => {
     expect(workflow.on.pull_request).toBeNull();
     expect(suites.needs).toBe('changes');

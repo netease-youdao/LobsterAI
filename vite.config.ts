@@ -7,7 +7,7 @@ import electron from 'vite-plugin-electron';
 import renderer from 'vite-plugin-electron-renderer';
 
 import { remoteWorkerBuilds } from './remote-workers.config';
-import { buildDiagnostics } from './vite.build-options';
+import { buildDiagnostics, withWorkbenchReady } from './vite.build-options';
 
 function buildRevision(): string {
   try {
@@ -112,7 +112,7 @@ export default defineConfig(({ command }) => {
   plugins: [
     react(),
     pdfJsStaticAssetsPlugin(),
-    electron([
+    electron(withWorkbenchReady([
       {
         // 主进程入口文件
         entry: 'src/main/main.ts',
@@ -225,7 +225,7 @@ export default defineConfig(({ command }) => {
         onstart() {},
       },
       ...remoteWorkerBuilds(),
-    ]),
+    ])),
     renderer(),
     {
       name: 'word-panel-dev-refresh',

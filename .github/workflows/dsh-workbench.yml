@@ -216,6 +216,7 @@ jobs:
         if: runner.os == 'Windows'
         id: windows
         env:
+          WORKBENCH_BUILD_READY: ${{ runner.temp }}/dsh-workbench.ready
           WORKBENCH_CI_SHARD: ${{ needs.changes.outputs.extended == 'true' && 'all' || 'smoke' }}
         run: >-
           npx concurrently --kill-others --success first --names Vite,Electron
@@ -224,6 +225,8 @@ jobs:
       - name: Exercise Electron against the pinned DSH runtime
         if: runner.os == 'macOS'
         id: exercise
+        env:
+          WORKBENCH_BUILD_READY: ${{ runner.temp }}/dsh-workbench.ready
         run: |
           # GitHub's macos-15 virtual display defaults to 1024x768, clamping the
           # 1280x800 acceptance window to 976x684 and collapsing toolbars/turn rails.
