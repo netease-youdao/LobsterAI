@@ -239,3 +239,24 @@ test('keeps presentation snippets and points the agent at ppt_read', () => {
   expect(prompt).toContain('[Excerpt 1 from presentation 季度汇报.pptx · 第 2 张幻灯片 · 内容占位符 2 #3 (ppt_read gives its slides and shape ids)]');
   expect(prompt).toContain('> 测试覆盖率 85%');
 });
+
+test('keeps PDF snippets and points the agent at lobster_pdf tools', () => {
+  const result = normalizeCoworkSelectedTextSnippets([
+    {
+      id: 'artifact-pdf',
+      text: 'BERT Large achieves 93.2 F1 on SQuAD 1.1',
+      sourceType: CoworkSelectedTextSource.ArtifactPdf,
+      sourceId: 'artifact-6',
+      artifactId: 'artifact-6',
+      sourceTitle: 'bert.pdf · P.7',
+      sourcePath: '/tmp/project/bert.pdf',
+      createdAt: 6,
+    },
+  ]);
+  expect(result.success).toBe(true);
+  if (result.success === false) return;
+  const prompt = buildSelectedTextPromptSection(result.snippets);
+  expect(prompt).toContain('[Excerpt 1 from PDF document bert.pdf · P.7 (pdf_read / pdf_search / pdf_show provide verified page text and live viewer highlights)]');
+  expect(prompt).toContain('Source path: /tmp/project/bert.pdf');
+  expect(prompt).toContain('> BERT Large achieves 93.2 F1 on SQuAD 1.1');
+});

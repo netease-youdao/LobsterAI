@@ -1,9 +1,11 @@
 import 'katex/dist/katex.min.css';
 
 import { ChevronRightIcon } from '@heroicons/react/24/outline';
+import { parsePdfCitationHref } from '@shared/pdf/citation';
 import React, { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import { i18nService } from '../services/i18n';
+import { emitPdfNavigate } from '../services/pdf/pdfNavigationBus';
 import { normalizeShellFilePath } from '../services/shellAppsCache';
 import { getCachedImageSize, rememberImageSize } from '../utils/imageDisplaySize';
 import { showShellFailureToast, showToast } from '../utils/localFileActions';
@@ -771,8 +773,29 @@ const MarkdownHr: React.FC<any> = ({ node: _node, ...props }) => {
 
 const MarkdownLink: React.FC<any> = ({ node: _node, href, className: _className, children, ...props }) => {
   const { resolveLocalFilePath } = useContext(MarkdownRenderContext);
+  const linkOpener = useMarkdownLinkOpener();
   if (typeof href === 'string' && href.startsWith('#artifact-')) {
     return null;
+  }
+
+  const pdfCitation = typeof href === 'string' ? parsePdfCitationHref(href) : null;
+  if (pdfCitation) {
+    return (
+      <button
+        type="button"
+        onClick={event => {
+          event.preventDefault();
+          const delivered = emitPdfNavigate(pdfCitation);
+          if (!delivered && pdfCitation.filePath && linkOpener) {
+            void openLocalFileInApp(linkOpener, pdfCitation.filePath);
+          }
+        }}
+        className="mx-0.5 inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.2 text-[0.88em] font-medium text-emerald-700 transition-colors hover:bg-emerald-500/20 dark:text-emerald-300 align-baseline"
+        title={pdfCitation.quote || pdfCitation.label || `P.${pdfCitation.page}`}
+      >
+        <span>{children}</span>
+      </button>
+    );
   }
 
   const hrefValue = typeof href === 'string' ? href.trim() : '';

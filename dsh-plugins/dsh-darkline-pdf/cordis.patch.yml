@@ -1,0 +1,7 @@
+# Standalone Darkline PDF Reader & Paper Analysis Plugin (dsh-darkline-pdf)
+# Mounts the Cordis host service (Darkline CLI engine, 6 PDF tools, HTTP RPC,
+# real-time citation events, and client UI workbench anchor).
+
+- insert:
+    - id: darkline-pdf-service
+      name: './plugins/pdf-service.mjs'

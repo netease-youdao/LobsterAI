@@ -411,6 +411,7 @@ import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment, sy
 import { registerMigrationV2Handlers } from './ipcHandlers/migrationV2/handlers';
 import { registerNetworkStatusHandler } from './ipcHandlers/network/handlers';
 import { registerOwnershipHandlers } from './ipcHandlers/ownership';
+import { type PdfPanelBridge, registerPdfHandlers } from './ipcHandlers/pdf';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
 import { registerPptCreationHandlers } from './ipcHandlers/pptCreation';
 import { registerProviderModelDiscoveryHandlers } from './ipcHandlers/providerModelDiscovery';
@@ -836,6 +837,7 @@ import {
 import { OwnershipAssociationService } from './ownershipAssociation';
 import { OwnershipBatchAssociationService } from './ownershipBatchAssociation';
 import { ownershipOperationGate } from './ownershipOperationGate';
+import { DshPdfPluginClient } from './pdf/dshPdfPluginClient';
 import { registerRendererPermissionHandler } from './permissions/rendererPermission';
 import {
   assertImCommandSessionActor,
@@ -2437,6 +2439,16 @@ let browserCredentialApprovalService: BrowserCredentialApprovalService | null = 
 let skillManager: SkillManager | null = null;
 let mcpRuntime: McpRuntime | null = null;
 const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
+let pdfPanelBridge: PdfPanelBridge | null = null;
+let dshPdfPluginClient: DshPdfPluginClient | null = null;
+const getDshPdfPluginClient = (): DshPdfPluginClient => {
+  if (!dshPdfPluginClient) {
+    dshPdfPluginClient = new DshPdfPluginClient({
+      getTransport: () => dshBootstrap?.hostManager ?? null,
+    });
+  }
+  return dshPdfPluginClient;
+};
 let skinRuntimeController: SkinRuntimeController | null = null;
 let imGatewayManager: IMGatewayManager | null = null;
 let imInboundHandler: DshImInboundHandler | undefined;
@@ -16048,6 +16060,16 @@ if (!gotTheLock) {
     pageUrl: isDev ? new URL('word-panel.html', DEV_SERVER_URL).href : pathToFileURL(path.join(__dirname, '../dist/word-panel.html')).href,
   });
   officeEditing.register(() => mainWindow, wordPanel, captureLibraryFileAccess);
+  const pdfClient = getDshPdfPluginClient();
+  pdfPanelBridge = registerPdfHandlers({
+    getWindow: () => mainWindow,
+    pluginClient: pdfClient,
+    capture: captureLibraryFileAccess,
+  });
+  pdfClient.startEventLoop({
+    onNavigate: payload => pdfPanelBridge?.notifyNavigate(payload),
+    onDocumentUpdated: payload => pdfPanelBridge?.notifyDocumentUpdated(payload),
+  });
 
   // ---- artifact file watching ----
   const artifactFileWatcher = new ArtifactFileWatcher<WebContents>({
@@ -17050,6 +17072,7 @@ if (!gotTheLock) {
     const browserHost = agentBrowserHost;
     agentBrowserHost = null;
     await finishRemoteShutdown().catch(error => console.warn('[RemoteControl] Shutdown reconciliation deferred', error));
+    dshPdfPluginClient?.stopEventLoop();
     // Stop the primary DSH host child process in parallel with local cleanup.
     const dshStopped = dshBootstrap?.stop().then((): null => null, error => {
       console.error('[DSH] Failed to stop DSH host:', error);

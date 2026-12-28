@@ -180,7 +180,14 @@ function planGroups({ pluginSource, counter, shard } = {}) {
   run('performance', false, 'performance-empty');
   if (pluginSource) run('performance', true, 'performance-installed');
   if (shard === undefined || shard === 'all') return groups;
-  assert(shard === '1' || shard === '2', 'WORKBENCH_CI_SHARD must be 1, 2 or all');
+  if (shard === 'smoke') {
+    // Exercise real Electron sessions on Windows without repeating the Mac matrix on every PR.
+    const smoke = ['sessions', 'recovery', 'boundaries', 'office-recovery'];
+    const selected = groups.filter(group => smoke.includes(group.name));
+    assert.deepEqual(selected.map(group => group.name), smoke);
+    return selected;
+  }
+  assert(shard === '1' || shard === '2', 'WORKBENCH_CI_SHARD must be 1, 2, smoke or all');
   return shard === '1' ? groups.slice(0, pivot) : groups.slice(pivot);
 }
 

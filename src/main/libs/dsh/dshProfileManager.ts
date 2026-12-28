@@ -4,7 +4,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { pathToFileURL } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 import {
   DSH_BASE_BUNDLE_NAME,
@@ -351,22 +351,41 @@ const ALL_MANAGED_BUNDLE_NAMES = new Set<string>([
   DSH_CHANNELS_BUNDLE_NAME,
 ]);
 
+function fromFileSpecifier(specifier: string): string | null {
+  if (!specifier.startsWith('file:')) return null;
+  if (specifier.startsWith('file://')) {
+    try {
+      return fileURLToPath(specifier);
+    } catch {
+      return null;
+    }
+  }
+  const raw = specifier.slice('file:'.length).trim();
+  return raw.length > 0 ? raw : null;
+}
+
 /**
  * Pure merge of LobsterAI's required bundle stack with any existing profile
  * manifest. Always keeps core bundles first in deterministic order while
  * preserving every user-installed third-party or official optional bundle and
  * its dependency specifier across app upgrades.
+ *
+ * Also prunes any legacy app-seeded `file:` plugin entry (recorded in
+ * `dsh.seededPlugins`) whose target directory no longer exists on disk so DSH
+ * never fails to resolve a dangling local plugin link.
  */
 export function mergeAppOwnedProfileManifest(
   existing: Record<string, unknown> | null,
   options: {
     hostBundleDir: string;
     channelsBundleDir?: string | null;
+    isSeededFileTargetMissing?: (localPath: string) => boolean;
   }
 ): {
   manifest: DshProfileManifest;
   bundles: string[];
   preservedUserBundles: string[];
+  prunedSeededPlugins: string[];
 } {
   const base = existing && typeof existing === 'object' && !Array.isArray(existing) ? existing : {};
   const existingDsh = isRecord(base.dsh) ? base.dsh : {};
@@ -374,20 +393,10 @@ export function mergeAppOwnedProfileManifest(
   const existingBundles = Array.isArray(existingProfile.bundles)
     ? existingProfile.bundles.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
     : [];
-
-  const preservedUserBundles: string[] = [];
-  const seen = new Set<string>();
-  for (const name of existingBundles) {
-    if (ALL_MANAGED_BUNDLE_NAMES.has(name) || seen.has(name)) continue;
-    seen.add(name);
-    preservedUserBundles.push(name);
-  }
-
-  const managedBundles: string[] = [...CORE_MANAGED_BUNDLES];
-  if (options.channelsBundleDir) {
-    managedBundles.push(DSH_CHANNELS_BUNDLE_NAME);
-  }
-  const bundles = [...managedBundles, ...preservedUserBundles];
+  const existingSeeded = Array.isArray(existingDsh.seededPlugins)
+    ? existingDsh.seededPlugins.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+  const seededSet = new Set<string>(existingSeeded);
 
   const existingDeps = isRecord(base.dependencies)
     ? Object.fromEntries(
@@ -407,22 +416,59 @@ export function mergeAppOwnedProfileManifest(
     delete dependencies[DSH_CHANNELS_BUNDLE_NAME];
   }
 
+  const prunedSet = new Set<string>();
+  const prunedSeededPlugins: string[] = [];
+  if (options.isSeededFileTargetMissing && seededSet.size > 0) {
+    for (const pluginName of [...seededSet]) {
+      if (ALL_MANAGED_BUNDLE_NAMES.has(pluginName)) continue;
+      const spec = dependencies[pluginName];
+      const localPath = typeof spec === 'string' ? fromFileSpecifier(spec) : null;
+      if (localPath && options.isSeededFileTargetMissing(localPath)) {
+        prunedSet.add(pluginName);
+        prunedSeededPlugins.push(pluginName);
+        delete dependencies[pluginName];
+        seededSet.delete(pluginName);
+      }
+    }
+  }
+
+  const preservedUserBundles: string[] = [];
+  const seen = new Set<string>();
+  for (const name of existingBundles) {
+    if (ALL_MANAGED_BUNDLE_NAMES.has(name) || prunedSet.has(name) || seen.has(name)) continue;
+    seen.add(name);
+    preservedUserBundles.push(name);
+  }
+
+  const managedBundles: string[] = [...CORE_MANAGED_BUNDLES];
+  if (options.channelsBundleDir) {
+    managedBundles.push(DSH_CHANNELS_BUNDLE_NAME);
+  }
+  const bundles = [...managedBundles, ...preservedUserBundles];
+
+  const nextDsh: NonNullable<DshProfileManifest['dsh']> = {
+    ...existingDsh,
+    profile: {
+      ...existingProfile,
+      bundles,
+    },
+  };
+  if (seededSet.size > 0) {
+    nextDsh.seededPlugins = [...seededSet];
+  } else {
+    delete nextDsh.seededPlugins;
+  }
+
   const manifest: DshProfileManifest = {
     ...base,
     name: typeof base.name === 'string' && base.name.trim() ? base.name : 'lobsterai-dsh-profile',
     private: true,
     type: 'module',
     dependencies,
-    dsh: {
-      ...existingDsh,
-      profile: {
-        ...existingProfile,
-        bundles,
-      },
-    },
+    dsh: nextDsh,
   };
 
-  return { manifest, bundles, preservedUserBundles };
+  return { manifest, bundles, preservedUserBundles, prunedSeededPlugins };
 }
 
 /**
@@ -450,9 +496,10 @@ export function ensureAppOwnedProfile(options: EnsureAppOwnedProfileOptions): En
     existing = parsed;
   }
 
-  const { manifest, bundles, preservedUserBundles } = mergeAppOwnedProfileManifest(existing, {
+  const { manifest, bundles, preservedUserBundles, prunedSeededPlugins } = mergeAppOwnedProfileManifest(existing, {
     hostBundleDir,
     channelsBundleDir,
+    isSeededFileTargetMissing: (localPath) => !fs.existsSync(localPath),
   });
 
   const nextManifestText = `${JSON.stringify(manifest, null, 2)}\n`;
@@ -476,6 +523,10 @@ export function ensureAppOwnedProfile(options: EnsureAppOwnedProfileOptions): En
   // `dsh-app-boot` resolves them immediately without invoking pnpm or network.
   ensureScopedBundleLink(profileDir, DSH_HOST_BUNDLE_NAME, hostBundleDir);
   ensureScopedBundleLink(profileDir, DSH_CHANNELS_BUNDLE_NAME, channelsBundleDir);
+
+  for (const prunedName of prunedSeededPlugins) {
+    removeTreeNoFollowSync(resolveNodeModulesTarget(profileDir, prunedName));
+  }
 
   return { manifestPath, patchPath, bundles, preservedUserBundles };
 }

@@ -17,6 +17,7 @@ vendor/openclaw-runtime/
 vendor/openclaw-plugins/
 vendor/dsh-runtime/
 vendor/dsh-dist/
+vendor/darkline/
 
 # Tar archives generated during Windows packaging
 build-tar/

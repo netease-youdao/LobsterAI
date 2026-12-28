@@ -13,11 +13,6 @@ on:
         required: true
         default: true
         type: boolean
-      build_linux:
-        description: 'Build Linux'
-        required: true
-        default: true
-        type: boolean
   push:
     tags:
       - 'v*'
@@ -26,6 +21,13 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  dsh-regression:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/dsh-workbench.yml
+
   # ========== macOS 构建 ==========
   build-macos:
     if: ${{ github.event_name == 'push' || inputs.build_macos }}
@@ -66,6 +68,7 @@ jobs:
         with:
           name: macos-build
           path: release/*.dmg
+          if-no-files-found: error
           retention-days: 7
 
   # ========== Windows 构建 ==========
@@ -101,61 +104,30 @@ jobs:
         with:
           name: windows-build
           path: release/*.exe
-          retention-days: 7
-
-  # ========== Linux 构建 ==========
-  build-linux:
-    if: ${{ github.event_name == 'push' || inputs.build_linux }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.x'
-      - uses: actions/cache@v4
-        with:
-          path: ~/.npm
-          key: npm-${{ runner.os }}-${{ hashFiles('package.json') }}
-          restore-keys: npm-${{ runner.os }}-
-      
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils libatspi2.0-0 libuuid1 libsecret-1-0
-      
-      - run: npm install
-      
-      - name: Build Linux
-        run: npm run dist:linux
-      
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-build
-          path: |
-            release/*.AppImage
-            release/*.deb
+          if-no-files-found: error
           retention-days: 7
 
   # ========== 创建 Release ==========
   create-release:
-    needs: [build-macos, build-windows, build-linux]
+    needs: [build-macos, build-windows, dsh-regression]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.dsh-regression.result == 'success'
     steps:
       - uses: actions/checkout@v4
       
-      - name: Download All Artifacts
+      - name: Download installer artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: '*-build'
           path: artifacts
       
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: |
             artifacts/macos-build/*.dmg
             artifacts/windows-build/*.exe
-            artifacts/linux-build/*
+          fail_on_unmatched_files: true
           draft: true
           prerelease: ${{ contains(github.ref, '-beta') || contains(github.ref, '-alpha') || contains(github.ref, '-rc') }}
           generate_release_notes: true

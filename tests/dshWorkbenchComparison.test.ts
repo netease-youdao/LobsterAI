@@ -19,6 +19,7 @@ test('CI shards preserve all groups, order, and both original comparisons', () =
     'media', 'appearance', 'panels-original', 'panels', 'rollback', 'performance-empty',
   ]);
   expect(names('all')).toEqual(names());
+  expect(names('smoke')).toEqual(['sessions', 'recovery', 'boundaries', 'office-recovery']);
   expect([...first, ...second]).toEqual(names());
   expect(first).toHaveLength(13);
   expect(second).toHaveLength(14);
