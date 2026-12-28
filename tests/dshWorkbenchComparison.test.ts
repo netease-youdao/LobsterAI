@@ -5,7 +5,38 @@ import { expect, test } from 'vitest';
 
 const require = createRequire(import.meta.url);
 const { compare, metrics, restingCounters } = require('../scripts/dsh-workbench/compare.cjs');
+const { planGroups } = require('../scripts/dsh-workbench/full.cjs');
 const { waitForScrollFrame } = require('../scripts/dsh-workbench/performance.cjs');
+
+test('CI shards preserve all groups, order, and both original comparisons', () => {
+  const names = (shard?: string) => planGroups({ shard }).map(({ name }: { name: string }) => name);
+  const first = names('1');
+  const second = names('2');
+  expect(names()).toEqual([
+    'plugins', 'lifecycle', 'sessions', 'conversation-original', 'conversation', 'history-pages',
+    'daily', 'stability', 'business', 'plan', 'byok', 'accounts', 'recovery', 'companion',
+    'boundaries', 'word', 'office-original', 'office', 'office-recovery', 'documents', 'delivery',
+    'media', 'appearance', 'panels-original', 'panels', 'rollback', 'performance-empty',
+  ]);
+  expect(names('all')).toEqual(names());
+  expect([...first, ...second]).toEqual(names());
+  expect(first).toHaveLength(13);
+  expect(second).toHaveLength(14);
+  expect(first).toContain('conversation-original');
+  expect(first.indexOf('conversation')).toBeGreaterThan(first.indexOf('conversation-original'));
+  expect(second).toContain('panels-original');
+  expect(second.indexOf('panels')).toBeGreaterThan(second.indexOf('panels-original'));
+  expect(() => names('3')).toThrow();
+});
+
+test('local full runs still include installed plugins, CUA, soak and both performance groups', () => {
+  const groups = planGroups({ pluginSource: 'fixtures', counter: true });
+  expect(groups).toHaveLength(31);
+  expect(groups[0]).toEqual({ name: 'views', suite: 'views', plugins: true });
+  expect(groups.slice(-6).map(({ name }: { name: string }) => name)).toEqual([
+    'panels-plugins', 'rollback', 'cua', 'soak', 'performance-empty', 'performance-installed',
+  ]);
+});
 
 function run(id: number, classic: number, workbench: number) {
   return {

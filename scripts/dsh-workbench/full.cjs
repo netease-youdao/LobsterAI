@@ -13,10 +13,12 @@ function full({ ci = false } = {}) {
   const pluginSource = !ci && process.env.WORKBENCH_PLUGIN_SOURCE;
   const samples = !ci && process.env.WORKBENCH_SAMPLES;
   const counter = !ci && process.env.WORKBENCH_COUNT_LAB;
+  const shard = ci ? process.env.WORKBENCH_CI_SHARD : undefined;
+  const plan = planGroups({ pluginSource, counter, shard });
   const build = require('../../vendor/dsh-runtime/current/runtime-build-info.json');
   assert.equal(build.dshVersion, require('../../package.json').dsh.version);
   const report = {
-    scope, started: new Date().toISOString(), platform: process.platform, arch: process.arch,
+    scope, shard, started: new Date().toISOString(), platform: process.platform, arch: process.arch,
     environment: { cpu: os.cpus()[0]?.model, os: os.release(), electron: require('electron/package.json').version,
       conversation: 'eight-verified-turns', scrollInput: 'wheel', window: [1280, 800], patchHash: build.patchHash },
     app: require('../../package.json').version, runtime: require('../../package.json').dsh.version,
@@ -30,6 +32,7 @@ function full({ ci = false } = {}) {
   let originalPanels;
   let conversation;
   const run = (suite, plugins = false, name = suite) => {
+    const started = performance.now();
     const env = {
       ...process.env, WORKBENCH_GROUP: name,
       WORKBENCH_PLUGIN_SOURCE: plugins ? pluginSource : '',
@@ -89,8 +92,9 @@ function full({ ci = false } = {}) {
       const layout = { ...creation.data, ...business.data };
       if (suite === 'panels-original') {
         originalPanels = { layout, artifact: artifact.data };
-      } else if (originalPanels) {
+      } else {
         try {
+          assert(originalPanels, 'Missing panels-original baseline');
           assert.equal(Object.keys(layout).length, 11);
           assert.deepEqual(layout, originalPanels.layout);
           // Installed extensions intentionally add a launcher to Artifact.
@@ -105,7 +109,8 @@ function full({ ci = false } = {}) {
         }
       }
     }
-    report.groups.push({ name, passed, ok, evidence: leaf, calls: details?.model?.calls });
+    const ms = Math.round(performance.now() - started);
+    report.groups.push({ name, passed, ok, ms, evidence: leaf, calls: details?.model?.calls });
     report.passed += passed;
     if (blocked) report.blocked.push(...details.blocked);
     else if (!ok) {
@@ -113,9 +118,33 @@ function full({ ci = false } = {}) {
       console.error(result.stderr?.slice(-1100) || result.error?.message || 'No report');
     }
     write();
-    console.log(name, ok ? 'PASS' : blocked ? 'BLOCKED' : 'FAIL', passed, leaf || '');
+    console.log(name, ok ? 'PASS' : blocked ? 'BLOCKED' : 'FAIL', passed, leaf || '', ms + 'ms');
   };
 
+  for (const { suite, plugins, name } of plan) run(suite, plugins, name);
+  assert.deepEqual(report.groups.map(group => group.name), plan.map(group => group.name));
+  report.finished = new Date().toISOString();
+  report.performance = { status: ci ? 'smoke' : 'needs-pair' };
+  write();
+  assert.deepEqual(report.failures, []);
+  console.log('Passed', report.passed, 'Skipped groups', report.skipped.length, 'Blocked', report.blocked.length);
+  if (report.blocked.length || report.skipped.length) process.exitCode = 2;
+  if (shard && process.env.GITHUB_OUTPUT && !process.exitCode) {
+    // Only a completed, passing suite can publish the matrix result.
+    assert(build.patchHash && build.target);
+    const signature = [build.target, build.dshVersion, build.patchHash].join('-');
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, 'shard_' + shard + '=' + signature + '\n');
+  }
+  if (!ci && process.env.WORKBENCH_BASELINE) {
+    const result = require('./compare.cjs').assess(process.env.WORKBENCH_BASELINE, directory);
+    report.performance = { status: result.passed ? 'passed' : 'regression', ...result };
+    write();
+  }
+}
+
+function planGroups({ pluginSource, counter, shard } = {}) {
+  const groups = [];
+  const run = (suite, plugins = false, name = suite) => groups.push({ suite, plugins, name });
   run(pluginSource ? 'views' : 'plugins', !!pluginSource);
   run('lifecycle');
   run('sessions', !!pluginSource);
@@ -129,6 +158,9 @@ function full({ ci = false } = {}) {
   run('byok');
   run('accounts');
   run('recovery', !!pluginSource);
+  // Balance measured group times, keeping both pairs of original/Workbench
+  // comparisons on their respective machines (conversation and panels).
+  const pivot = groups.length;
   run('companion');
   run('boundaries', !!pluginSource);
   run('word', !!pluginSource);
@@ -147,17 +179,9 @@ function full({ ci = false } = {}) {
   if (pluginSource) run('soak', true);
   run('performance', false, 'performance-empty');
   if (pluginSource) run('performance', true, 'performance-installed');
-  report.finished = new Date().toISOString();
-  report.performance = { status: ci ? 'smoke' : 'needs-pair' };
-  write();
-  assert.deepEqual(report.failures, []);
-  console.log('Passed', report.passed, 'Skipped groups', report.skipped.length, 'Blocked', report.blocked.length);
-  if (report.blocked.length || report.skipped.length) process.exitCode = 2;
-  if (!ci && process.env.WORKBENCH_BASELINE) {
-    const result = require('./compare.cjs').assess(process.env.WORKBENCH_BASELINE, directory);
-    report.performance = { status: result.passed ? 'passed' : 'regression', ...result };
-    write();
-  }
+  if (shard === undefined || shard === 'all') return groups;
+  assert(shard === '1' || shard === '2', 'WORKBENCH_CI_SHARD must be 1, 2 or all');
+  return shard === '1' ? groups.slice(0, pivot) : groups.slice(pivot);
 }
 
-module.exports = { full };
+module.exports = { full, planGroups };

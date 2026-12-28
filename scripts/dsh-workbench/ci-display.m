@@ -206,7 +206,10 @@ int main(int argc, const char *argv[]) {
       }
     }
 
-    waitForLargeMainDisplay(&bounds);
+    if (!waitForLargeMainDisplay(&bounds)) {
+      fprintf(stderr, "[ci-display] Virtual display not available as the main display\n");
+      return 1;
+    }
     writeReady(readyPath, [NSString stringWithFormat:@"ready virtual %u %.0fx%.0f",
                                                      virtualID, bounds.size.width, bounds.size.height]);
 

@@ -229,8 +229,17 @@ async function verifyPages({ desktop, step, capture, model }) {
       }
       const beforeManual = await headings(client).count();
       let loaded = beforeManual;
+      const loadButton = client.locator('[data-chat-history] button');
       while (loaded < n) {
-        await client.locator('[data-chat-history] button').click();
+        // Scrolling the history button into view can trigger DSH's near-top
+        // auto-loader and load the remaining turns (disabling the button with
+        // "已到会话开头") before a subsequent click lands.
+        await loadButton.scrollIntoViewIfNeeded();
+        if (await loadButton.isEnabled()) {
+          await loadButton.click({ timeout: 2000 }).catch(error => {
+            if (!String(error?.message || '').includes('Timeout')) throw error;
+          });
+        }
         await until(async () => (await headings(client).count()) > loaded, 'older turns in ' + title);
         loaded = await headings(client).count();
       }

@@ -35,7 +35,13 @@
 
 ## 升级回归
 
-[工作台工作流](../../.github/workflows/dsh-workbench.yml) 使用 macOS 15 和 Node 24。测试依次核验固定版本、补丁、Host 与桌面交互。本地复现时先运行 `npm run dsh:runtime:verify`、`npm run dsh:upgrade-check` 和 `npm run dsh:e2e`。启动 Vite 后运行 `npm run dsh:workbench:e2e -- ci`。脚本等桌面入口的全部构建文件就绪后串行运行 27 组检查。`ci` 和 `full` 均使用独立 DSH 客户端核对 `session/list` 按任务筛选的返回条数。在现版和工作台之间对比 11 个控件的位置和大小，并对无插件的 Artifact 右栏截图解码后比较 RGBA 摘要，差异会使对应组失败。汇总在 `output/playwright/workbench-ci-<时间戳>/summary.json`。工作流归档各组 JSON 和截图 7 天。
+[工作台工作流](../../.github/workflows/dsh-workbench.yml) 使用 macOS 15 和 Node 24。两个 macOS 任务同时申请机器，每台按顺序启动各组独立的 Electron 实例，以免窗口争抢焦点。按历史用时在 `recovery` 后切分，第一片运行前 13 组和专项 Vitest，第二片运行后 14 组和 `dsh:e2e`。后者会编译桌面模块，第一片单独执行 `compile:electron`。会话对照和面板对照各自保留在同一台机器上。两片都验证运行时、升级兼容性并构建预览页。只有 push 可以写入已校验的平台运行时缓存，命中后仍会校验补丁、固定版本和 Host。
+
+`desktop` 汇总检查要求全部分片通过，且运行时版本、目标平台与补丁哈希一致。Actions 摘要分别列出各 macOS 任务从创建到开工的等待时间及实际运行时间。若可用的 Mac 并发名额只有一个，可将仓库 Actions 变量 `DSH_WORKBENCH_MAC_JOBS` 设为 `1`，在一台机器上执行全部 27 组和两项专项检查，只做一次环境准备。删除该变量即可恢复双机模式。
+
+本地复现时先运行 `npm run dsh:runtime:verify`、`npm run dsh:upgrade-check` 和 `npm run dsh:e2e`。启动 Vite 后运行 `npm run dsh:workbench:e2e -- ci`。脚本等桌面入口的全部构建文件就绪。本机默认串行运行全部 27 组，设置 `WORKBENCH_CI_SHARD=1` 或 `2` 可单独复现对应分片。`full` 不受该变量影响。
+
+`ci` 和 `full` 均使用独立 DSH 客户端核对 `session/list` 按任务筛选的返回条数。在现版和工作台之间对比 11 个控件的位置和大小，并对无插件的 Artifact 右栏截图解码后比较 RGBA 摘要，差异会使对应组失败。汇总在 `output/playwright/workbench-ci-<时间戳>/summary.json`。工作流归档各组 JSON 和截图 7 天。
 
 `panels-original`、`panels` 和 `delivery` 在临时 Electron 进程内将 PPT 和图像示例、专家清单和目录文件、连接器、套件和技能列表定向到本轮回环服务。数据来自工程内的专家测试样本、连接器注册表和内置项目。专家加载时仍会验证清单、内容摘要和版本，交付组实际加载文档技能，核对专属技能和任务归属。各组 `report.json` 的 `catalogs` 记录收到的目录请求。
 
