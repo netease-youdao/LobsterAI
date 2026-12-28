@@ -179,6 +179,9 @@ import os.log
                             TrialCampaignBanner(compact: compact)
                         } else if let offer = selectedOffer {
                             trialDetails(offer)
+                        } else if model.syncingPurchasedSubscription {
+                            Text(L10n.text("iap.purchase.sync_notice")).foregroundColor(ink)
+                                .accessibilityIdentifier("purchase.checkout.notice")
                         } else if model.refreshing || model.checkoutStage.showsProgress {
                             loadingSkeleton
                         } else {
@@ -1002,6 +1005,7 @@ import os.log
     }
 
     private var checkoutNoticeKey: String? {
+        if model.syncingPurchasedSubscription { return model.checkoutNoticeKey }
         if model.needsCheckoutHistoryCheck(for: selectedPlanID) { return "iap.preflight.incomplete_notice" }
         if model.checkoutStage == .idle, model.purchaseHistorySyncProductID == selectedPlanID,
            model.canPurchase(selectedPlanID) { return "iap.preflight.sync_notice" }

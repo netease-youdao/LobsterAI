@@ -540,6 +540,20 @@ struct IAPSyncResult: Decodable {
 }
 
 struct IAPEntitlements: Decodable {
+    func renewalAfterTrial(environment: String, originalID: String?, planID: String?, productID: String?,
+                           trialEnd: Date?, now: Date = Date()) -> Source? {
+        guard self.environment == environment, membership.active,
+              let originalID, !originalID.isEmpty, let planID, !planID.isEmpty,
+              let productID, !productID.isEmpty, let trialEnd, trialEnd <= now else { return nil }
+        return membership.sources.first { source in
+            guard source.provider == "apple", source.active, source.originalTransactionId == originalID,
+                  source.planId == planID, source.currentProductId == productID,
+                  let start = source.currentPeriodStart.flatMap(IAPPurchaseContext.date),
+                  let end = source.entitlementExpiresAt.flatMap(IAPPurchaseContext.date) else { return false }
+            return start >= trialEnd.addingTimeInterval(-1) && start <= now && end > now
+        }
+    }
+
     struct Credits: Decodable { let remaining: String }
     struct Membership: Decodable {
         let active: Bool
