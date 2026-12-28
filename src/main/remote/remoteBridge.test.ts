@@ -1343,6 +1343,27 @@ describe('dual approval command evidence', () => {
     expect(execute).toHaveBeenCalledTimes(1); bridge.stop();
   });
 });
+it('uses long approvals only with both server byte limits and resets on downgrade', async () => {
+  const { bridge, requestApi } = fixture();
+  bridge.deps.supportsDualApproval = () => true;
+  const configure = vi.fn();
+  bridge.deps.configureDualApproval = configure;
+  for (const limits of [
+    { maxApprovalSummaryBytes: 24576, maxApprovalBytes: 32768 },
+    { maxApprovalSummaryBytes: 24576, maxApprovalBytes: 8192 },
+    { maxApprovalSummaryBytes: 4096, maxApprovalBytes: 32768 },
+    {},
+  ]) {
+    requestApi.mockImplementation(async () => new Response(JSON.stringify({ code: 0, data: {
+      enabled: true, protocolVersions: [1], capabilities: [RemoteCapability.SameAccountAccess, RemoteCapability.DualApproval], limits,
+    } })));
+    await bridge.refreshCapabilities();
+    expect(configure.mock.calls.at(-1)?.[0].extendedApprovals === true)
+      .toBe(limits.maxApprovalSummaryBytes === 24576 && limits.maxApprovalBytes === 32768);
+  }
+  bridge.stop();
+});
+
 it('advertises verified dual approval support once and preserves projection/recovery when admission turns off', async () => {
   const { bridge, requestApi, store } = fixture();
   let enabled = true;

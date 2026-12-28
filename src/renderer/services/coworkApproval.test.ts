@@ -281,6 +281,7 @@ test('destroy cancels native question recovery and removes the account change su
 
 test('permission receive and dismiss diagnostics persist correlation IDs without form content', () => {
   let receive!: (event: { sessionId: string; request: CoworkPermissionRequest }) => void;
+  let update!: (event: { state: ApprovalState }) => void;
   const dismiss = new Set<(event: { requestId: string }) => void>();
   const noop = () => () => undefined;
   const fromRenderer = vi.fn();
@@ -288,6 +289,7 @@ test('permission receive and dismiss diagnostics persist correlation IDs without
     onStreamMessage: noop, onStreamMessageUpdate: noop, onStreamComplete: noop,
     onStreamError: noop, onSessionsChanged: noop,
     onStreamPermission: (listener: typeof receive) => { receive = listener; return () => undefined; },
+    onStreamPermissionState: (listener: typeof update) => { update = listener; return () => undefined; },
     onStreamPermissionDismiss: (listener: (event: { requestId: string }) => void) => {
       dismiss.add(listener); return () => { dismiss.delete(listener); };
     },
@@ -298,7 +300,15 @@ test('permission receive and dismiss diagnostics persist correlation IDs without
   expect(store.getState().cowork.pendingPermissions).toHaveLength(1);
   dismiss.forEach(listener => listener({ requestId: request.requestId }));
   expect(store.getState().cowork.pendingPermissions).toEqual([]);
+  const approval = { ...pending(), summary: 'private-command' };
+  receive({ sessionId: approval.sessionId, request: { ...request, requestId: approval.requestId, approval } });
+  const final = confirmed();
+  update({ state: { ...final, resolution: { ...final.resolution, source: 'mobile' } } });
   const logs = JSON.stringify(fromRenderer.mock.calls);
+  expect(logs).toContain('remoteAllowed=true requiresLocalAction=false');
+  expect(logs).toContain('status=approved phase=finished source=mobile');
+  expect(logs).not.toContain('private-command');
+  expect(logs).not.toContain(approval.operationDigest);
   expect(logs).toContain('permission received'); expect(logs).toContain('permission dismissed');
   expect(logs).toContain(request.requestId);
   expect(logs).not.toContain('private-question'); expect(logs).not.toContain('private-password');

@@ -675,7 +675,11 @@ class CoworkService {
 
     // Permission request listener
     const permissionCleanup = cowork.onStreamPermission(({ sessionId, request }) => {
-      this.logDiagnostic('debug', `permission received requestId=${request.requestId} sessionId=${sessionId}`);
+      const approval = request.approval;
+      const flags = approval
+        ? ` version=${approval.approvalVersion} remoteAllowed=${approval.remoteAllowed} requiresLocalAction=${approval.requiresLocalAction}`
+        : '';
+      this.logDiagnostic('debug', `permission received requestId=${request.requestId} sessionId=${sessionId}${flags}`);
       store.dispatch(enqueuePendingPermission({
         sessionId,
         toolName: request.toolName,
@@ -688,6 +692,9 @@ class CoworkService {
     this.streamListenerCleanups.push(permissionCleanup);
 
     const permissionStateCleanup = cowork.onStreamPermissionState?.(({ state: approval }) => {
+      this.logDiagnostic('debug', `approval updated requestId=${approval.requestId} version=${approval.approvalVersion}`
+        + ` status=${approval.status} phase=${approval.resolution.phase} source=${approval.resolution.source}`
+        + ` remoteAllowed=${approval.remoteAllowed} requiresLocalAction=${approval.requiresLocalAction}`);
       store.dispatch(updatePendingPermissionState(approval));
     });
     if (permissionStateCleanup) this.streamListenerCleanups.push(permissionStateCleanup);

@@ -5,7 +5,7 @@ import { resolve } from 'path';
 
 import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
 import { AuthAccessPolicy } from '../../shared/auth/constants';
-import type { ApprovalDecisionOutcome, RemoteInteractionConfiguration } from '../../shared/cowork/approval';
+import { type ApprovalDecisionOutcome, RemoteApprovalBytes, type RemoteInteractionConfiguration } from '../../shared/cowork/approval';
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
 import type { OwnershipTarget, OwnershipTaskSync } from '../../shared/ownership/types';
 import { RemoteAgentSettings } from '../../shared/remote/agentSettings';
@@ -2087,8 +2087,12 @@ export class RemoteBridge {
     if (this.registration && (commandChanged || previous !== this.projectionCapabilitySignature())) this.queueControl(this.settings());
   }
   private configureRuntimeInteractions(): void {
+    const limits = this.capabilitySnapshot?.limits;
+    const extendedApprovals = this.dualApprovalSupported
+      && Number.isSafeInteger(limits?.maxApprovalSummaryBytes) && limits.maxApprovalSummaryBytes >= RemoteApprovalBytes.Summary
+      && Number.isSafeInteger(limits?.maxApprovalBytes) && limits.maxApprovalBytes >= RemoteApprovalBytes.Record;
     this.deps.configureDualApproval?.({ enabled: this.dualApprovalSupported, projectionSupported: this.declaredDualApproval,
-      questionsEnabled: this.questionsSupported });
+      questionsEnabled: this.questionsSupported, ...(extendedApprovals ? { extendedApprovals } : {}) });
   }
   private applyProjectionCapabilities(): void {
     if (!this.capabilitiesKnown || !this.owner || !this.registration) return;
