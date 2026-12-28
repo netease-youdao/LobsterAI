@@ -10,7 +10,7 @@ import QuestionDock, { QuestionDockCard } from './QuestionDock';
 import { permissionDockRequest } from './questionDockModel';
 
 vi.mock('../../../services/cowork', () => ({ coworkService: { respondToPermission: vi.fn() } }));
-vi.mock('../../../services/i18n', () => ({ i18nService: { t: (key: string) => key } }));
+vi.mock('../../../services/i18n', () => ({ i18nService: { t: (key: string) => key, getLanguage: () => 'en' } }));
 vi.mock('./questionDock.css', () => ({}));
 
 const options = [{ label: 'A (Recommended)' }, { label: 'B', description: 'second' }];
