@@ -393,8 +393,10 @@ describe('lobster-embed-shell client.js', () => {
     expect(harness.selectPanel).toHaveBeenCalledWith('media-desk');
     expect(harness.dataset.lobsterEmbedReady).toBe('true');
 
-    // Switch back to settings-section (`dsh-pocket` fuzzy-matches `pocket`).
+    // A similar package name is not the registered settings id.
     harness.setHash('#lobster-embed=1&panel=dsh-pocket&panelKind=settings-section&theme=dark&lang=zh');
+    expect(settingsShell.instance.getSnapshot().open).toBe(false);
+    harness.setHash('#lobster-embed=1&panel=pocket&panelKind=settings-section&theme=dark&lang=zh');
     expect(harness.dataset.lobsterEmbedMode).toBe('settings');
     expect(settingsShell.instance.getSnapshot()).toEqual({ open: true, activeId: 'pocket' });
     expect(harness.dataset.lobsterEmbedReady).toBe('true');
@@ -442,7 +444,18 @@ describe('lobster-embed-shell client.js', () => {
     harness.cleanup();
   });
 
-  test('falls back from main panel to plugins.tab when main slot is gated off (dshmarket default)', () => {
+  test('requires an exact entry in the requested slot even when another plugin uses the same id', () => {
+    const harness = createEmbedShellHarness('#lobster-embed=1&panel=board&panelModule=example');
+    harness.setSlotEntries('main', [{ module: 'example-pro', options: { key: 'board' } }]);
+    harness.apply();
+    expect(harness.selectPanel).not.toHaveBeenCalledWith('board');
+    harness.setSlotEntries('main', [{ module: 'example', options: { key: 'board' } }]);
+    expect(harness.selectPanel).toHaveBeenCalledWith('board');
+    expect(harness.dataset.lobsterEmbedTarget).toBe('main:board|example');
+    harness.cleanup();
+  });
+
+  test('only opens a plugins.tab with its registered kind', () => {
     const harness = createEmbedShellHarness(
       '#lobster-embed=1&panel=dsh-market&theme=dark&lang=zh',
     );
@@ -452,6 +465,8 @@ describe('lobster-embed-shell client.js', () => {
     harness.setSlotEntries('plugins.tab', [{ options: { id: 'dsh-market' } }]);
 
     harness.apply();
+    expect(harness.selectPanel).not.toHaveBeenCalledWith('plugins');
+    harness.setHash('#lobster-embed=1&panel=dsh-market&panelKind=plugins-tab&theme=dark&lang=zh');
     expect(harness.selectPanel).toHaveBeenCalledWith('plugins');
     expect(pluginsNav.instance.getSnapshot()).toEqual({ tab: 'dsh-market', view: { kind: 'list' } });
     expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');

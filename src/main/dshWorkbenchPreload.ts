@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, sharedTexture, webUtils } from 'electron';
 
 import { userAttachmentBlock } from '../shared/cowork/userAttachmentLines';
+import { sanitizePluginSlots } from '../shared/dshEngine/pluginSlots';
 import { SessionExtensionIpc } from '../shared/dshEngine/sessionExtensions';
 import {
   CUA_TEXTURE_ARGUMENT,
@@ -165,6 +166,7 @@ if (process.isMainFrame) {
         tabs,
         headerActionCount: typeof data.headerActionCount === 'number' ? data.headerActionCount : 0,
         hasTabsInfo: data.hasTabsInfo === true,
+        pluginSlots: sanitizePluginSlots(data.pluginSlots),
       });
     }
   });

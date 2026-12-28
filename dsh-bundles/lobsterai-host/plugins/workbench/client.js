@@ -39,9 +39,7 @@ window.__ModuleLoader__.load({
 
     function readSlotEntries(ctx, slotName) {
       if (!ctx?.slots) return [];
-      const entries = typeof ctx.slots.entriesOfSlot === 'function'
-        ? ctx.slots.entriesOfSlot(slotName)
-        : (typeof ctx.slots.entries === 'function' ? ctx.slots.entries(slotName) : []);
+      const entries = ctx.slots.entriesOfSlot?.(slotName);
       return Array.isArray(entries) ? entries : [];
     }
 
@@ -53,11 +51,65 @@ window.__ModuleLoader__.load({
       return fallback;
     }
 
+    // Read the same winning registrations as the native sidebar, settings
+    // and plugin manager. Registrant labels and row ids need not be packages.
+    const panelSlots = { main: 'main', 'plugins.tab': 'plugins-tab', 'settings.section': 'settings-section' };
+    const headerSlots = ['conversation.session.header.actions', 'conversation.session.header.utilities'];
+    const featureSlots = [
+      'tool.call.toolview', 'conversation.input.left', 'conversation.input.right',
+      'conversation.chat.assistant-actions', 'conversation.chat.user-actions', 'conversation.chat.selection-actions',
+    ];
+    const watchedSlots = [
+      ...Object.keys(panelSlots), 'sidebar.panellist', 'conversation.view', 'sidebar.right.pane.tab',
+      ...headerSlots, ...featureSlots,
+    ];
+
+    function collectPluginSlots(ctx, tabs) {
+      const slots = [];
+      const append = (entry, kind, id, options, sidebar) => {
+        const module = entry?.module;
+        if (!module || typeof module !== 'string' || module.startsWith('@lobsterai/') || !id) return;
+        const label = resolveLabel(options?.label, undefined);
+        slots.push({ module, kind, id, ...(label ? { label } : {}),
+          ...(Number.isFinite(options?.order) ? { order: options.order } : {}), ...(sidebar ? { sidebar } : {}) });
+      };
+      const sidebar = new Map(readSlotEntries(ctx, 'sidebar.panellist').map(e => [e.options.id, e.options]));
+      for (const [name, kind] of Object.entries(panelSlots)) {
+        for (const entry of readSlotEntries(ctx, name)) {
+          const id = name === 'main' ? entry.options.key : entry.options.id;
+          const nav = name === 'main' && sidebar.get(id);
+          append(entry, kind, id, nav || entry.options, !!nav);
+        }
+      }
+      for (const entry of readSlotEntries(ctx, 'conversation.view')) {
+        append(entry, 'conversation-view', entry.options.id, entry.options);
+      }
+      const guides = new Map(tabs.map(tab => [tab.id, tab.title]));
+      for (const entry of readSlotEntries(ctx, 'sidebar.right.pane.tab')) {
+        const id = entry.options.key;
+        if (guides.has(id)) append(entry, 'right-sidebar-tab', id, { label: guides.get(id) });
+        else append(entry, 'workbench', 'resource');
+      }
+      for (const name of headerSlots) {
+        for (const entry of readSlotEntries(ctx, name)) {
+          if (!BUILTIN_HEADER_ACTION_IDS.has(entry.options.id)) append(entry, 'header-action-group', name);
+        }
+      }
+      for (const name of featureSlots) {
+        const modules = new Set();
+        for (const entry of readSlotEntries(ctx, name)) {
+          if (!modules.has(entry.module)) append(entry, 'workbench', name);
+          modules.add(entry.module);
+        }
+      }
+      return slots;
+    }
+
     function collectCatalog(ctx, activeLocale) {
       const views = [];
       const seen = new Set();
-      if (typeof ctx.slots?.entries === 'function') {
-        const rawViews = ctx.slots.entries('conversation.view');
+      if (typeof ctx.slots?.entriesOfSlot === 'function') {
+        const rawViews = readSlotEntries(ctx, 'conversation.view');
         if (Array.isArray(rawViews)) {
           for (const entry of rawViews) {
             const id = typeof entry?.options?.id === 'string' ? entry.options.id.trim() : '';
@@ -73,11 +125,11 @@ window.__ModuleLoader__.load({
       let tabs = [];
       try { tabs = pages(ctx).map(({ id, kind, title }) => ({ id, kind, title })); } catch { /* Optional UI. */ }
       let headerActionCount = 0;
-      for (const slotName of ['conversation.session.header.actions', 'conversation.session.header.utilities']) {
+      for (const slotName of headerSlots) {
         for (const entry of readSlotEntries(ctx, slotName)) {
           const id = typeof entry?.options?.id === 'string' ? entry.options.id.trim() : '';
           if (!id || BUILTIN_HEADER_ACTION_IDS.has(id) || id.startsWith('@lobsterai/')) continue;
-          const pkg = typeof entry?.plugin === 'string' ? entry.plugin : '';
+          const pkg = typeof entry?.module === 'string' ? entry.module : '';
           if (pkg.startsWith('@lobsterai/')) continue;
           headerActionCount += 1;
         }
@@ -89,6 +141,7 @@ window.__ModuleLoader__.load({
         tabs,
         headerActionCount,
         hasTabsInfo: true,
+        pluginSlots: collectPluginSlots(ctx, tabs),
       };
     }
 
@@ -140,7 +193,7 @@ window.__ModuleLoader__.load({
       }
 
       function publishCatalog() {
-        if (typeof ctx.slots?.entries !== 'function') return;
+        if (typeof ctx.slots?.entriesOfSlot !== 'function') return;
         try {
           const payload = collectCatalog(ctx, readLocale());
           const signature = JSON.stringify(payload);
@@ -264,12 +317,7 @@ window.__ModuleLoader__.load({
         const stopTabs = ctx.sidebarRightTabs.subscribe?.(scheduleCatalog);
         if (typeof stopTabs === 'function') unsubs.push(stopTabs);
         if (typeof ctx.slots?.subscribe === 'function') {
-          for (const slotName of [
-            'conversation.view',
-            'sidebar.right.pane.tab',
-            'conversation.session.header.actions',
-            'conversation.session.header.utilities',
-          ]) {
+          for (const slotName of watchedSlots) {
             const off = ctx.slots.subscribe(slotName, scheduleCatalog);
             if (typeof off === 'function') unsubs.push(off);
           }

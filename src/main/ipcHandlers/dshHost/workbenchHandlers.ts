@@ -26,7 +26,7 @@ import type { WorkbenchRollout } from '../../libs/dsh/workbenchRollout';
 import type { SubmitWorkbenchTurn } from '../../libs/dsh/workbenchSubmission';
 
 interface WorkbenchDeps {
-  rollout: Pick<WorkbenchRollout, 'preferences' | 'capture'>;
+  rollout: Pick<WorkbenchRollout, 'preferences' | 'capture' | 'canReadPluginCatalog'>;
   submit: SubmitWorkbenchTurn;
   commandStages?: () => CoworkAttachmentStageService;
   defaultCwd?: () => string;
@@ -38,7 +38,7 @@ interface WorkbenchDeps {
   canView: (id: string) => boolean;
 }
 
-export function registerWorkbenchHandlers(deps: WorkbenchDeps): () => boolean {
+export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
   const sender = (event: IpcMainEvent | IpcMainInvokeEvent) => {
     const owner = deps.getWindow();
     return owner && !owner.isDestroyed() && event.sender === owner.webContents
@@ -190,20 +190,22 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps): () => boolean {
     if (!sender(event) || typeof viewId !== 'string' || typeof covered !== 'boolean') return null;
     return deps.getBootstrap()?.previewWorkbench?.cover(viewId, covered) ?? null;
   });
-  const warm = (owner: BrowserWindow | null): boolean => {
+  const warm = (owner: BrowserWindow | null, catalogOnly = false): boolean => {
     const store = deps.previewStore?.();
     const bootstrap = deps.getBootstrap();
     if (!owner || !store || !bootstrap) return false;
-    const grant = deps.rollout.capture();
-    if (!grant) return false;
+    const grant = catalogOnly ? null : deps.rollout.capture();
+    if (!grant && !catalogOnly) return false;
     const { hostManager, previewWorkbench } = bootstrap;
     const url = hostManager.getAuthenticatedWebUrl();
     if (!url || !hostManager.isReady()) return false;
     const accountCurrent = deps.captureAccount();
-    const current = () => grant.current() && !owner.isDestroyed() && owner === deps.getWindow() && accountCurrent()
+    const current = () => (grant ? grant.current() : deps.rollout.canReadPluginCatalog())
+      && !owner.isDestroyed() && owner === deps.getWindow() && accountCurrent()
       && store === deps.previewStore?.() && bootstrap === deps.getBootstrap()
       && hostManager.isReady() && url === hostManager.getAuthenticatedWebUrl();
     try {
+      if (catalogOnly) return current() && bootstrap.ensurePluginCatalog(owner, url, current);
       return previewWorkbench.warm(owner, url, current);
     } catch {
       return false;
@@ -347,7 +349,7 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps): () => boolean {
   });
 
   // Prewarm only under the same version, device and account rules as the UI.
-  return () => {
+  const warmDefaultWorkbench = () => {
     try {
       const owner = deps.getWindow();
       if (!owner || owner.isDestroyed() || !deps.previewStore?.() || !deps.rollout.preferences()) return false;
@@ -359,4 +361,5 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps): () => boolean {
       return false;
     }
   };
+  return { warmDefaultWorkbench, ensurePluginCatalog: () => warm(deps.getWindow(), true) };
 }

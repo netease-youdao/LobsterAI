@@ -112,6 +112,7 @@ import {
   getSidebarOrderablePlugins,
   hasEmbeddablePluginPanel,
   hasPluginIssue,
+  hasSessionExtension,
   isHostPhaseHealthy,
   matchesPluginSearch,
   MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
@@ -124,6 +125,7 @@ import {
   resolvePluginDisplayTitle,
   resolveSidebarPluginPlacement,
   SIDEBAR_SEARCH_THRESHOLD,
+  sidebarPanelCount,
   SidebarPluginPlacement,
   sortPluginsByDisplayOrder,
 } from './pluginViewModel';
@@ -230,7 +232,7 @@ export const DshPluginEcosystemView: React.FC = () => {
         dshHostService.pluginRecovery(RecoveryAction.Status),
         loadDismissedDshRecoveryId(),
       ]);
-      if (!mountedRef.current) return [];
+      if (!mountedRef.current || verifyRestoreSeqRef.current !== verifySeq) return [];
       const nextPlugins = pluginRes.plugins ?? [];
       setStatus(nextStatus);
       latestRecoveryRef.current = recoveryStatus;
@@ -368,9 +370,9 @@ export const DshPluginEcosystemView: React.FC = () => {
     () => resolveSidebarPluginPlacement(userPlugins),
     [userPlugins],
   );
-  const sidebarPanelCount = sidebarOrderablePlugins.length;
-  const hasSidebarOverflow = sidebarPanelCount > MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS;
-  const canReorderSidebarPanels = sidebarPanelCount > 1;
+  const totalPanels = sidebarOrderablePlugins.reduce((count, plugin) => count + sidebarPanelCount(plugin), 0);
+  const hasSidebarOverflow = totalPanels > MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS;
+  const canReorderSidebarPanels = sidebarOrderablePlugins.length > 1;
   const isReorderDisabled =
     !canReorderSidebarPanels || busyPlugin !== null || restarting || recoveryBusy || updateTarget !== null;
 
@@ -562,6 +564,7 @@ export const DshPluginEcosystemView: React.FC = () => {
     dispatchOpenEmbeddedPlugin({
       name: plugin.name,
       panelId: plugin.panelId,
+      panelModule: plugin.panelModule,
       ...(plugin.panelKind ? { panelKind: plugin.panelKind } : {}),
       title,
       ...(plugin.icon ? { icon: plugin.icon } : {}),
@@ -820,7 +823,7 @@ export const DshPluginEcosystemView: React.FC = () => {
     const versionLabel = formatPluginVersion(plugin.version);
     const isWebOnly = plugin.surface === DshPluginSurface.WebOnly;
     const hasEmbeddedPanel = hasEmbeddablePluginPanel(plugin);
-    const showWebOnlyBadge = isWebOnly && !hasEmbeddedPanel;
+    const showWebOnlyBadge = isWebOnly && !plugin.catalogPending && !hasEmbeddedPanel && !hasSessionExtension(plugin);
     const canOpenPanel = canOpenEmbeddedPluginPanel(plugin);
     const canOpenFull = canOpenInFullDshView(plugin);
     const sidebarPlacement = sidebarPlacementByName[plugin.name];
@@ -1453,8 +1456,8 @@ export const DshPluginEcosystemView: React.FC = () => {
         removeTitle={safeModeExitHint ?? t('dshEcosystemRemoveBtn')}
         pinDisabled={isReorderDisabled}
         onClose={() => setSelectedPluginName(null)}
-        onOpenPanel={() => {
-          if (selectedPlugin) handleOpenEmbeddedPanel(selectedPlugin);
+        onOpenPanel={panel => {
+          if (selectedPlugin) handleOpenEmbeddedPanel({ ...selectedPlugin, ...panel });
         }}
         onOpenFullDshView={handleOpenFullDshView}
         onPinToSidebar={() => {
@@ -1501,6 +1504,7 @@ export const DshPluginEcosystemView: React.FC = () => {
 
       {/* Install Modal */}
       <DshPluginInstallModal
+        plugins={plugins}
         isOpen={installModalOpen}
         onClose={() => setInstallModalOpen(false)}
         onInstalled={handleInstalled}
