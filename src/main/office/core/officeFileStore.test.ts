@@ -114,6 +114,26 @@ describe.each(Object.entries(KITS))('%s file store', (_name, kit) => {
     expect((await fs.readdir(directory)).some(name => name.endsWith('.tmp'))).toBe(false);
   });
 
+  test('surfaces an original retained by an external replacement on the next read', async () => {
+    const originalPath = path.join(drafts(), 'originals', hash(filePath) + extension);
+    const originalBytes = await fs.readFile(filePath);
+    await fs.mkdir(path.dirname(originalPath), { recursive: true });
+    await fs.writeFile(originalPath, originalBytes);
+    const external = await kit.variant('外部交付后的版本');
+    await fs.writeFile(filePath, external);
+
+    const read = unwrap(await store.read(1, opened.sessionId));
+    expect(read.originalCopyPath).toBe(originalPath);
+    const edited = await kit.variant('外部交付后的再次编辑');
+    unwrap(await store.save(1, {
+      sessionId: opened.sessionId,
+      bytes: edited,
+      baseVersion: hash(external),
+      revision: 1,
+    }));
+    expect(await fs.readFile(originalPath)).toEqual(originalBytes);
+  });
+
   test('updates the original copy when a new editing session starts from the saved file', async () => {
     const firstEdit = await kit.variant('第一轮编辑');
     const firstReceipt = unwrap(await store.save(1, write(firstEdit, 1)));

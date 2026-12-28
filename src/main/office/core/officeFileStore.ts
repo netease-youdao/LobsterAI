@@ -8,6 +8,7 @@ import {
   type OfficeResult, type OfficeSaveReceipt, type OfficeWriteRequest,
 } from '../../../shared/office/core/officeFile';
 import type { LibraryFileAccessLease, LibraryFileAccessPolicy } from '../../library/libraryFileAccess';
+import { officeOriginalCopyPath } from './officeOriginalBackup';
 import { OfficePackageException } from './officeZip';
 
 /**
@@ -154,7 +155,31 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
   }
 
   private originalCopyPath(filePath: string): string {
-    return path.join(this.draftDirectory, 'originals', `${hash(filePath)}${this.format.extension}`);
+    return officeOriginalCopyPath(this.draftDirectory, filePath, this.format.extension);
+  }
+
+  private async existingOriginalCopyPath(filePath: string): Promise<string | undefined> {
+    const originalCopyPath = this.originalCopyPath(filePath);
+    try {
+      const stat = await fs.stat(originalCopyPath);
+      return stat.isFile() ? originalCopyPath : undefined;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      console.warn(`${this.format.logTag} Could not inspect the retained original:`, error);
+      return undefined;
+    }
+  }
+
+  private async readOriginalCopy(filePath: string): Promise<{ path: string; version: string } | undefined> {
+    const originalCopyPath = this.originalCopyPath(filePath);
+    try {
+      const bytes = await this.readBounded(originalCopyPath, this.format.maxFileBytes);
+      return { path: originalCopyPath, version: hash(bytes) };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      console.warn(`${this.format.logTag} Could not inspect the retained original:`, error);
+      return undefined;
+    }
   }
 
   /**
@@ -258,9 +283,9 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
         if (recovery && hash(recovery.bytes) === file.version) {
           await fs.unlink(this.draftPath(filePath));
           access?.assertAllowed(filePath);
-          return { ...file, sessionId };
+          return { ...file, sessionId, originalCopyPath: await this.existingOriginalCopyPath(filePath) };
         }
-        return { ...file, sessionId, recovery };
+        return { ...file, sessionId, recovery, originalCopyPath: await this.existingOriginalCopyPath(filePath) };
       });
     });
   }
@@ -276,7 +301,12 @@ export class OfficeFileStore<TInfo extends OfficePackageInfo> {
         // The renderer shows exactly these bytes next, so writes follow their admission.
         session.access?.assertAllowed(session.filePath);
         session.editable = snapshot.readOnly.length === 0;
-        return snapshot;
+        const original = await this.readOriginalCopy(session.filePath);
+        if (original && !session.originalCopyPath) {
+          session.originalCopyPath = original.path;
+          session.originalCopyVersion = original.version;
+        }
+        return { ...snapshot, originalCopyPath: original?.path };
       });
     });
   }

@@ -2618,6 +2618,7 @@ const getDshBootstrap = (): DshBootstrap => {
           getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
           getPermissionPreset: id => dshBootstrap?.runtimeAdapter.getEffectivePermissionPreset(id),
           isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+          userDataDir,
           access: filePath => {
             if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
             return captureRemoteDeliveryFileAccess(filePath);
