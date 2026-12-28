@@ -55,6 +55,8 @@ jobs:
           node-version: '24.x'
       - name: Plan DSH coverage
         id: plan
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
         run: node scripts/dsh-workbench/ci-plan.cjs
 
   suites:

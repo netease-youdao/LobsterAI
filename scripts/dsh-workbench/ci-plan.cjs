@@ -1,7 +1,7 @@
 // Run on the Linux planning job. Read the PR merge tree, never execute its
 // package scripts or install dependencies to decide which runners to request.
 const { execFileSync } = require('node:child_process');
-const { appendFileSync, readFileSync } = require('node:fs');
+const { appendFileSync } = require('node:fs');
 const { matchesGlob } = require('node:path');
 const { isDeepStrictEqual } = require('node:util');
 
@@ -67,17 +67,21 @@ function git(...args) {
   return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
 }
 
-function changedTier(event) {
-  const pr = event.pull_request;
-  const base = pr ? pr.base.sha : event.before;
-  // The checkout has depth two. A multi-commit push may lack its old tip.
-  if (!/^[a-f0-9]{40}$/.test(base) || (pr && (!pr.changed_files || pr.changed_files >= 3000))) return Tier.Mac;
-  if (git('rev-parse', 'HEAD^1').trim() !== base) return Tier.Mac;
-  // Comparing the merge tree to its first parent avoids unrelated base changes.
+function changedTier(env, readGit = git) {
+  // Both parents come from the tested commit. A webhook can describe a
+  // different base, and the PR file count is not a limit on a local git diff.
+  const [head, base, source] = readGit('rev-list', '-1', '--parents', 'HEAD').trim().split(' ');
+  if (!base || head !== env.GITHUB_SHA) throw new Error('Missing revision or first parent');
+  if (env.GITHUB_EVENT_NAME === 'pull_request') {
+    if (!source || !/^refs\/pull\/\d+\/merge$/.test(env.GITHUB_REF)) throw new Error('Missing PR merge parents');
+  } else if (env.GITHUB_EVENT_NAME !== 'push' || base !== env.BEFORE_SHA) {
+    throw new Error('Previous push tip unavailable');
+  }
   // A rename out of a monitored directory must also match the deleted path.
-  const paths = git('diff', '--name-only', '--no-renames', '-z', base, 'HEAD', '--').split('\0').filter(Boolean);
-  if (!paths.length || (pr && paths.length < pr.changed_files)) return Tier.Mac;
-  return classify(paths, (file, before) => JSON.parse(git('show', (before ? base : 'HEAD') + ':' + file)));
+  const paths = readGit('diff', '--name-only', '--no-renames', '-z', base, 'HEAD', '--').split('\0').filter(Boolean);
+  if (!paths.length) throw new Error('Empty change list');
+  console.log('Comparing', paths.length, 'paths against', base);
+  return classify(paths, (file, before) => JSON.parse(readGit('show', (before ? base : 'HEAD') + ':' + file)));
 }
 
 function shards(tier, single) {
@@ -94,9 +98,10 @@ if (require.main === module) {
   if (env.EXTENDED === 'true') tier = Tier.Full;
   else if (env.GITHUB_EVENT_NAME !== 'workflow_dispatch') {
     try {
-      tier = changedTier(JSON.parse(readFileSync(env.GITHUB_EVENT_PATH, 'utf8')));
-    } catch {
+      tier = changedTier(env);
+    } catch (error) {
       console.warn('::warning::Unable to verify the complete diff. Running all three platforms.');
+      console.log('Reason:', error.name, error.message.split('\n')[0].slice(0, 120));
     }
   }
   const matrix = shards(tier, env.SINGLE === 'true');
@@ -104,4 +109,4 @@ if (require.main === module) {
   appendFileSync(env.GITHUB_OUTPUT, 'tier=' + tier + '\nshards=' + JSON.stringify(matrix) + '\n');
 }
 
-module.exports = { Tier, classify, shards };
+module.exports = { Tier, changedTier, classify, shards };

@@ -10,7 +10,7 @@ import { parse } from 'yaml';
 
 import { withWorkbenchReady } from '../vite.build-options';
 
-const { Tier, classify, shards } = createRequire(import.meta.url)('../scripts/dsh-workbench/ci-plan.cjs');
+const { Tier, changedTier, classify, shards } = createRequire(import.meta.url)('../scripts/dsh-workbench/ci-plan.cjs');
 const workflow = parse(readFileSync('.github/workflows/dsh-workbench.yml', 'utf8'));
 const { changes, suites, desktop } = workflow.jobs;
 const Result = { Passed: 'success', Skipped: 'skipped', Failed: 'failure', Cancelled: 'cancelled' } as const;
@@ -105,6 +105,20 @@ describe('DSH desktop CI', () => {
     expect(classify(['package-lock.json'], (_: string, before: boolean) => ({
       packages: { 'node_modules/electron': { version: before ? '43' : '44' } },
     }))).toBe(Tier.Mac);
+  });
+
+  test('uses the tested merge parents without requiring webhook file counts', () => {
+    const env = { GITHUB_SHA: 'merge', GITHUB_EVENT_NAME: 'pull_request', GITHUB_REF: 'refs/pull/42/merge' };
+    const readGit = (command: string, ...args: string[]) => {
+      if (command === 'rev-list') return 'merge base head\n';
+      expect(command).toBe('diff');
+      expect(args).toEqual(['--name-only', '--no-renames', '-z', 'base', 'HEAD', '--']);
+      return 'scripts/dsh-workbench/desktop.cjs\0README.md\0';
+    };
+    expect(changedTier(env, readGit)).toBe(Tier.Windows);
+    expect(() => changedTier(env, () => 'merge base')).toThrow('Missing PR merge parents');
+    expect(() => changedTier({ ...env, GITHUB_SHA: 'other' }, readGit)).toThrow('Missing revision');
+    expect(() => changedTier({ ...env, GITHUB_EVENT_NAME: 'push' }, readGit)).toThrow('Previous push tip');
   });
 
   test('keeps the release rehearsal on release PRs, tags, nightly and manual runs', () => {
