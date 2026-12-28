@@ -17,7 +17,7 @@ import { DELIVER_FILE_TOOL } from './delivery-witness-helpers.mjs';
 import { evaluateOfficeGuiGuard } from './office-gui-guard-helpers.mjs';
 import { planToolDenial } from './plan-execution.mjs';
 import { pluginApprovalProof, requiresPluginApproval } from './plugin-tool-groups.mjs';
-import { remoteToolDenied } from './remote-tool-scope.mjs';
+import { computerUseDenied, remoteToolDenied } from './remote-tool-scope.mjs';
 import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId, resolveSessionWorkspaceDir } from './shared-state.mjs';
 import { evaluateWebAccessGuard } from './web-access-guard-helpers.mjs';
 import { isWebSearchEnabledByPolicy } from './web-search-bridge-helpers.mjs';
@@ -132,7 +132,7 @@ export function apply(ctx) {
     const parent = state.sessionContexts.get(sessionId);
     if (exec.name === 'send_message' && parent?.traceId && parent.remoteRequestId === null
       && parent.remoteAllowedAgentIds === null) localRelays.set(exec, parent);
-    if (Array.isArray(bound?.remoteAllowedAgentIds)
+    if (computerUseDenied(bound, exec.name) || Array.isArray(bound?.remoteAllowedAgentIds)
       && (remoteToolDenied(bound, exec.name, exec.arguments, state.remoteBrowserInApp) || !bound.remoteRequestId || !state.bridgeUrl)) {
       return 'This tool requires a locally authorized session.';
     }
@@ -143,7 +143,7 @@ export function apply(ctx) {
     const bound = resolveSessionContext(ctx, state, sessionId);
 
     const remote = Array.isArray(bound?.remoteAllowedAgentIds);
-    if (remote && (remoteToolDenied(bound, exec.name, exec.arguments, state.remoteBrowserInApp) || !bound.remoteRequestId || !state.bridgeUrl)) {
+    if (computerUseDenied(bound, exec.name) || remote && (remoteToolDenied(bound, exec.name, exec.arguments, state.remoteBrowserInApp) || !bound.remoteRequestId || !state.bridgeUrl)) {
       return { kind: 'deny', reason: 'This tool requires a locally authorized session.' };
     }
     const sensitive = requiresPluginApproval(exec.name);

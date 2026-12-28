@@ -617,7 +617,6 @@ function assistantEventPosition(dshSessionId: string, seq?: number): { dshSessio
 }
 
 const SKILL_TO_PROGRESSIVE_CAPABILITY: Readonly<Record<string, DshProgressiveCapability>> = {
-  'computer-use': DshProgressiveCapability.ComputerUse,
   docx: DshProgressiveCapability.Word,
   xlsx: DshProgressiveCapability.Excel,
   pptx: DshProgressiveCapability.Ppt,
@@ -1267,8 +1266,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (desired && desired.nativeId !== context.sessionId) throw new Error(t('dshPermissionPending'));
     if (desired) Object.assign(context, { permissionPreset: desired.preset, permissionPresetExplicit: true });
     const session = this.store.getSession(coworkId, 0);
-    if (session?.title && !session.imPlatform && !session.scheduledTaskId
-      && (session.source ?? CoworkSessionSource.Desktop) === CoworkSessionSource.Desktop) {
+    context.desktopComputerUse = !!session && !session.imPlatform && !session.scheduledTaskId
+      && (session.source ?? CoworkSessionSource.Desktop) === CoworkSessionSource.Desktop;
+    if (session?.title && context.desktopComputerUse) {
       context.sessionTitle ??= { desktopTitle: dshSessionTitle(session.title) || t('coworkDefaultSessionTitle') };
     }
     if (context.activeRunId === undefined && this.store.remote) {

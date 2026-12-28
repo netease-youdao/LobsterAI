@@ -16,6 +16,7 @@ import { messageSpeechService } from '@/services/messageSpeech';
 import { type RootState, store } from '@/store';
 import { closePanel } from '@/store/slices/artifactSlice';
 
+import { OPEN_CUA_SETTINGS } from '../../../shared/computerUse/constants';
 import { CoworkUiEvent } from '../cowork/constants';
 import { revealFileAttachment } from '../cowork/fileAttachmentPresentation';
 import { getMessageSpeechText } from '../cowork/messageSpeech/text';
@@ -370,7 +371,7 @@ function PreviewFrame(props: FrameProps) {
           tab.id === value.tabs[index].id && tab.title === value.tabs[index].title)) return;
         tabs = value.tabs;
       } else if ('question' in value) {
-        if (question === value.question) return;
+        if (question === value.question || (question?.requestId && question.requestId === value.question?.requestId)) return;
         question = value.question;
       } else if ('chineseSlash' in value) {
         if (chineseSlash === value.chineseSlash) return;
@@ -391,6 +392,7 @@ function PreviewFrame(props: FrameProps) {
       const actions: Partial<Record<PreviewAction, () => void>> = {
         [PreviewAction.Artifacts]: () => sessionShortcut(CoworkUiEvent.ShortcutToggleArtifacts),
         [PreviewAction.ConversationSearch]: () => sessionShortcut(CoworkUiEvent.ShortcutConversationSearch),
+        [PreviewAction.ComputerUse]: () => window.dispatchEvent(new Event(OPEN_CUA_SETTINGS)),
         [PreviewAction.Settings]: current.onSettings,
         [PreviewAction.FocusInput]: () => {
           window.dispatchEvent(new CustomEvent(CoworkUiEvent.FocusInput, { detail: { clear: false } }));
@@ -536,7 +538,7 @@ function PreviewFrame(props: FrameProps) {
     <>
       <div ref={anchor} hidden={phase !== Phase.Ready}
         className={phase !== Phase.Ready ? 'hidden' : 'non-draggable absolute inset-x-0 top-0 z-[50] flex flex-col bg-background text-foreground'}>
-        {still && <img alt="" draggable={false} className="pointer-events-none h-full w-full" src={still} />}
+        {still && <img alt="" draggable={false} className="pointer-events-none h-full w-full object-contain object-top" src={still} />}
       </div>
       {editorVisible && (
         <div className="non-draggable absolute bottom-0 left-0 z-[61] flex h-9 items-center gap-2 px-4 text-xs text-secondary">

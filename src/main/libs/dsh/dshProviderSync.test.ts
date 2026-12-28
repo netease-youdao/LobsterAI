@@ -1,9 +1,5 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import {
-  COMPUTER_USE_MCP_TOOL_CALL_TIMEOUT_MS,
-  ComputerUseMcpServerName,
-} from '../../../shared/computerUse/constants';
 import { DshMcpTransport } from '../../../shared/dshEngine/hostConstants';
 import {
   KIMI_K3_RUNTIME_PROFILE,
@@ -1245,15 +1241,17 @@ describe('buildDshMcpServerSpecs', () => {
   });
 
   test('propagates requestTimeoutMs and connectionTimeoutMs for stdio and HTTP servers', async () => {
+    const slowServer = 'slow-stdio';
+    const timeoutMs = 180_000;
     const result = await buildDshMcpServerSpecs([
       {
-        id: ComputerUseMcpServerName.BuiltIn,
-        name: ComputerUseMcpServerName.BuiltIn,
+        id: slowServer,
+        name: slowServer,
         enabled: true,
         transportType: 'stdio',
         command: '/usr/local/bin/node',
-        args: ['computer-use-mcp-server.mjs'],
-        requestTimeoutMs: COMPUTER_USE_MCP_TOOL_CALL_TIMEOUT_MS,
+        args: ['slow-server.mjs'],
+        requestTimeoutMs: timeoutMs,
         connectionTimeoutMs: 45_000,
       },
       {
@@ -1279,9 +1277,9 @@ describe('buildDshMcpServerSpecs', () => {
 
     expect(result.servers).toHaveLength(3);
     expect(result.servers[0]).toMatchObject({
-      name: ComputerUseMcpServerName.BuiltIn,
+      name: slowServer,
       transport: 'stdio',
-      toolCallTimeoutMs: COMPUTER_USE_MCP_TOOL_CALL_TIMEOUT_MS,
+      toolCallTimeoutMs: timeoutMs,
       startupTimeoutMs: 45_000,
     });
     expect(result.servers[1]).toMatchObject({

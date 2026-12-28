@@ -21,7 +21,8 @@ export function workbenchQuestions(pending: CoworkPermissionRequest[], sessionId
   const request = local[0];
   const questions = request.toolInput.questions;
   const wait = request.toolInput.wait as { callId?: unknown } | undefined;
-  const native = (request.toolUseId ?? wait?.callId) === card.callId && Array.isArray(questions)
+  const native = (!card.requestId || card.requestId === request.requestId)
+    && (request.toolUseId ?? wait?.callId) === card.callId && Array.isArray(questions)
     && questions.length > 0 && questions.length === card.ids.length
     && questions.every((item, index) => item?.id === card.ids[index]);
   return { compatible, native };

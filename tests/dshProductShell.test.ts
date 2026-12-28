@@ -10,7 +10,7 @@ import { HOME_SHOWCASE_PRIMARY_ORDER } from '../src/shared/homeShowcase/constant
 const client = readFileSync('dsh-bundles/lobsterai-host/plugins/product-shell/client.js', 'utf8');
 const origin = 'http://127.0.0.1:8011';
 
-function fixture(preview = true) {
+function fixture(preview = true, observeQuestions = false) {
   const state = { allowed: true, ready: false, session: '', composer: true, sessions: { a: { id: 'a' }, b: { id: 'b' } } as Record<string, { id: string }> };
   let catalogChanged = () => {};
   let refreshing = false;
@@ -117,8 +117,16 @@ function fixture(preview = true) {
   const textRule = vi.fn();
   const registerFileViewer = vi.fn();
   const pager = vi.fn(() => null);
+  const questions = new Map<string, unknown>();
+  let syncQuestion = () => {};
   const ctx = {
     inject: (names: string[], apply: (scope: unknown) => void) => {
+      if (observeQuestions && names.includes('uiSession')) {
+        apply({ uiSession: { pendingInteractions: {
+          getSnapshot: () => questions,
+          subscribe: (listener: () => void) => { syncQuestion = listener; return () => {}; },
+        } } });
+      }
       if (names.includes('betterSidebar')) {
         apply({ betterSidebar: { registerFileViewer, getFileViewers: () => [{ id: 'code', component: pager }] } });
       }
@@ -191,6 +199,11 @@ function fixture(preview = true) {
     source: window, origin, data: { type: WorkbenchIpc.PreviewSidebar, collapsed: true, artifactsOpen },
   });
   return {
+    setQuestion: (item?: unknown) => {
+      if (item) questions.set(state.session, item);
+      else questions.delete(state.session);
+      syncQuestion();
+    },
     post, register, releaseSlot, render, collapse, openSession, startSession, refresh, styles, state, send, sendTurnMeta, flushSync, textRule,
     dispose, command, editor, hookStates, registerFileViewer, pager, resetHooks,
     drag: (types: string[], isTrusted = true, transcript = true) =>
@@ -248,6 +261,28 @@ describe('DSH product shell client', () => {
     f.send('other', 'b');
     expect(render()?.children[0]).toMatchObject({ type: 'span' });
     f.dispose();
+  });
+
+  test('repeats only the live blocking card identity and stops on withdrawal or a session switch', async () => {
+    const f = fixture(true, true);
+    f.state.ready = true;
+    f.send('product', 'a');
+    await vi.advanceTimersByTimeAsync(180);
+    f.collapse();
+    f.post.mockClear();
+    const announce = () => f.setQuestion({ kind: 'question', questions: [{ id: 'blocking', question: 'private' }] });
+    const cards = () => f.post.mock.calls.flatMap(([value]) => value.question ? [value.question] : []);
+    announce();
+    expect(cards()).toEqual([{ ids: ['blocking'] }]);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(cards()).toHaveLength(2);
+    f.setQuestion();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cards()).toHaveLength(2);
+    announce();
+    f.state.session = 'b';
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cards()).toHaveLength(3);
   });
 
   test('hands off the right pane only for the visible session and preserves native tabs on return', async () => {

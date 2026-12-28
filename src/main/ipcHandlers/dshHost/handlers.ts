@@ -392,6 +392,15 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
   };
   const registerChange = registerPluginRecovery(deps.getHostManager, event =>
     !deps.isAuthGateBlocked?.() && (!deps.getMainWindow || !!canReadDesktop(event)));
+  ipcMain.handle(DshHostIpc.ComputerUse, async (event, enabled?: boolean) => {
+    if (!canReadDesktop(event) || (enabled !== undefined && typeof enabled !== 'boolean')) return null;
+    const manager = deps.getHostManager();
+    if (!manager?.cuaSettings) return null;
+    const client = getLivePluginClient(manager);
+    if (!client) throw new Error('Computer Use unavailable');
+    return manager.cuaSettings.access(client, () => !!canReadDesktop(event)
+      && manager === deps.getHostManager() && client === getLivePluginClient(manager), enabled);
+  });
   ipcMain.handle(DshHostIpc.ListDesktopPlugins, async event => {
     const unavailable: DesktopPluginList = { ok: false, plugins: [] };
     if (!canReadDesktop(event)) return unavailable;

@@ -1,17 +1,15 @@
 /**
  * @lobsterai/dsh-bundle — Progressive On-Demand Tool Disclosure Plugin
  *
- * Keeps initial LLM turns slim by gating LobsterAI's 5 heavy built-in MCP tool
- * groups (`computer-use`, `browser`, `word`, `excel`, `ppt` — ~41 tools / 37k
- * chars) behind DSH's native per-agent `agent.ctx.tools.restrict({ deny })`
+ * Keeps the browser and Office MCP groups out of initial LLM turns
+ * behind DSH's native per-agent `agent.ctx.tools.restrict({ deny })`
  * until the task actually needs them.
  *
  * A capability group unlocks automatically (and stays unlocked for the session
  * to preserve prompt/KV cache stability) when ANY of these occur:
  * 1. The model calls `lobster_enable_tools({ capabilities: [...] })`.
  * 2. A matching skill is loaded via DSH's `skill` tool or `/skill` gesture
- *    (`docx` -> `word`, `xlsx` -> `excel`, `pptx` -> `ppt`,
- *     `computer-use` -> `computer-use`).
+ *    (`docx` -> `word`, `xlsx` -> `excel`, `pptx` -> `ppt`).
  * 3. LobsterAI pre-unlocks it via `bindSessionContext.unlockedCapabilities`
  *    (e.g. user selected a matching skill or attached browser annotations).
  * 4. A resumed session's logged `requestHeader().tools` already admitted tools

@@ -325,7 +325,11 @@ export class DshWorkbench {
       const value = previewInteraction(input);
       if (value && 'question' in value && value.question) {
         const card = value.question;
-        if (!mount.actions?.questions?.(id).some(item => matchesQuestion(item, card))) return;
+        // Blocking CUA prompts reuse the same question ID across applications.
+        // Only the main process may bind a card to a live local event.
+        const matches = mount.actions?.questions?.(id).filter(item => matchesQuestion(item, card));
+        if (matches?.length !== 1) return;
+        card.requestId = matches[0].requestId;
       }
       if (value && (('pluginPanelOpen' in value && value.pluginPanelOpen) || 'draft' in value
         || ('question' in value && value.question))) this.retainPreview = true;

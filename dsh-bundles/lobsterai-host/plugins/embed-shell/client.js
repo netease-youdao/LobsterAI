@@ -1,6 +1,6 @@
 window.__ModuleLoader__.load({
   id: '@lobsterai/dsh-embed-shell',
-  factory: () => {
+  factory: require => {
     const module = { exports: {} };
     const exports = module.exports;
 
@@ -495,6 +495,20 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
     };
 
     function mountEmbed(ctx, state) {
+      if (state.panel === 'lobster-cua' && state.panelKind === PANEL_KIND_MAIN && !state.panelModule) {
+        // Render the official permission slot directly. The product owns the
+        // outer page, including the switch and first-run onboarding.
+        const { createElement } = require('react');
+        ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
+          name: 'settings.onboarding', id: 'welcome-notice', priority: -100,
+        }, () => null));
+        ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main', key: state.panel,
+          children: { 'plugins.item': { kind: 'list', scope: 'root' } },
+        }, ({ renderSlot }) => createElement('div', {
+          style: { overflowY: 'auto', height: '100vh', width: '100vw', padding: '16px 20px', boxSizing: 'border-box' },
+        }, renderSlot('plugins.item', { view: 'page', desktopApp: true }, { only: 'ui-cua' }))));
+      }
       ctx.inject?.(['uiWorkspace', 'sidebarRight'], installDraftBridge);
 
       let readyTimer = null;

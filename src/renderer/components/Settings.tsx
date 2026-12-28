@@ -797,6 +797,7 @@ const FloatingOrbTabIcon: React.FC<{ className?: string }> = ({ className }) => 
 );
 
 export type SettingsOpenOptions = {
+  openComputerUse?: boolean;
   initialTab?: TabType;
   initialMemoryAgentId?: string;
   notice?: string;
@@ -1091,6 +1092,7 @@ const Settings: React.FC<SettingsProps> = ({
   onShowLogin,
   onStartAiSkin,
   initialTab,
+  openComputerUse,
   initialMemoryAgentId,
   initialTabRequestId,
   notice,
@@ -5181,7 +5183,7 @@ const Settings: React.FC<SettingsProps> = ({
         );
 
       case 'plugins':
-        return <DshPluginEcosystemView />;
+        return <DshPluginEcosystemView openComputerUse={openComputerUse} />;
 
       case 'help':
         return (

@@ -317,7 +317,6 @@ export const DshSearchPolicy = {
 export type DshSearchPolicy = typeof DshSearchPolicy[keyof typeof DshSearchPolicy];
 
 export const DshProgressiveCapability = {
-  ComputerUse: 'computer-use',
   Browser: 'browser',
   Word: 'word',
   Excel: 'excel',
@@ -425,6 +424,7 @@ export const DshHostIpc = {
   CloseEcosystemView: 'dshHost:closeEcosystemView',
   PluginRecovery: 'dshHost:pluginRecovery',
   ListPlugins: 'dshHost:listPlugins',
+  ComputerUse: 'dshHost:computerUse',
   ListDesktopPlugins: 'dshHost:listDesktopPlugins',
   ListPluginModels: 'dshHost:listPluginModels',
   ListAgentPresets: 'dshHost:listAgentPresets',

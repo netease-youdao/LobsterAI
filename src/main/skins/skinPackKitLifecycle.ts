@@ -1,3 +1,4 @@
+import { LEGACY_COMPUTER_USE_ID } from '../../shared/computerUse/constants';
 import type { InstalledKitRecord } from '../../shared/kit/constants';
 import { KitStoreKey } from '../../shared/kit/constants';
 import {
@@ -82,7 +83,7 @@ function appendToStoreResponse(
     buildSkinPackMarketplaceKit(),
     ...additionalBuiltInKits,
   ];
-  const builtInKitIds = new Set(builtInKits.map(kit => kit.id));
+  const builtInKitIds = new Set([LEGACY_COMPUTER_USE_ID, ...builtInKits.map(kit => kit.id)]);
   const withoutDuplicate = kits.filter((kit) => (
     !kit
     || typeof kit !== 'object'

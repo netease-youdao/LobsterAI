@@ -70,8 +70,11 @@ export function watchComposerMenus(dock: HTMLElement, viewId: string, show: (sti
   let covered = false;
   let revision = 0;
   const update = () => {
-    const open = Boolean(dock.querySelector('[aria-expanded="true"], [data-workbench-picker], [role="menu"]:not([hidden])')
-      || document.querySelector('body > [data-page-file-drop-overlay]'));
+    // An expanded inline question resizes the transcript. Its disclosure
+    // button does not open a popup over the native view.
+    const open = Boolean(dock.querySelector(
+      '[aria-expanded="true"]:not(.cowork-question-dock *), [data-workbench-picker], [role="menu"]:not([hidden])',
+    ) || document.querySelector('body > [data-page-file-drop-overlay]'));
     if (open === covered) return;
     covered = open;
     const current = ++revision;
