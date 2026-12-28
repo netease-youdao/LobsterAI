@@ -732,6 +732,7 @@ const english:Record<string,string> = {
   "企业": "Business",
   "发票类型": "Invoice type",
   "普通发票": "Standard invoice",
+  "当前仅支持在线申请普通发票，如需开具专用发票，请联系客服。": "Only standard invoices are available online. To request a special VAT invoice, please contact customer support.",
   "专用发票": "Special VAT invoice",
   "发票抬头": "Invoice title",
   "请输入姓名": "Full name",
