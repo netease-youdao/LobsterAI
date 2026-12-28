@@ -35,11 +35,21 @@
 
 ## 升级回归
 
-[工作台工作流](../../.github/workflows/dsh-workbench.yml) 使用 macOS 15 和 Node 24。两个 macOS 任务同时申请机器，每台按顺序启动各组独立的 Electron 实例，以免窗口争抢焦点。按历史用时在 `recovery` 后切分，第一片运行前 13 组和专项 Vitest，第二片运行后 14 组和 `dsh:e2e`。后者会编译桌面模块，第一片单独执行 `compile:electron`。会话对照和面板对照各自保留在同一台机器上。两片都验证运行时、升级兼容性并构建预览页。只有 push 可以写入已校验的平台运行时缓存，命中后仍会校验补丁、固定版本和 Host。
+[工作台工作流](../../.github/workflows/dsh-workbench.yml) 使用 Node 24。命中工作台路径的 PR 在三种系统上并行执行，未命中时由 `desktop` 确认计划跳过。无法取得完整文件列表时运行三平台检查。每个平台都构建或恢复对应的 DSH 运行时，验证固定版本、补丁、Host 和升级兼容性。只有 push 能保存已校验的运行时缓存。
 
-`desktop` 汇总检查要求全部分片通过，且运行时版本、目标平台与补丁哈希一致。Actions 摘要分别列出各 macOS 任务从创建到开工的等待时间及实际运行时间。若可用的 Mac 并发名额只有一个，可将仓库 Actions 变量 `DSH_WORKBENCH_MAC_JOBS` 设为 `1`，在一台机器上执行全部 27 组和两项专项检查，只做一次环境准备。删除该变量即可恢复双机模式。
+| 系统 | 普通 PR | 夜间、发版和手动运行 |
+| --- | --- | --- |
+| macOS 15 | 第一片执行前 13 组和专项 Vitest，第二片执行后 14 组和 `dsh:e2e` | 同左 |
+| Windows 2025 x64 | 准备内置 Git，运行 `dsh:e2e` 和 Windows 原生进程、控制台、取消及 ACL 测试。工作台执行会话、恢复、隔离边界和 Office 恢复 4 组 | 工作台改为 27 组，另起独立机器验证安装与覆盖升级 |
+| Ubuntu 24.04 x64 | 运行 `dsh:e2e`，使用实际运行时验证子任务恢复和工作区隔离 | 同左 |
 
-本地复现时先运行 `npm run dsh:runtime:verify`、`npm run dsh:upgrade-check` 和 `npm run dsh:e2e`。启动 Vite 后运行 `npm run dsh:workbench:e2e -- ci`。脚本等桌面入口的全部构建文件就绪。本机默认串行运行全部 27 组，设置 `WORKBENCH_CI_SHARD=1` 或 `2` 可单独复现对应分片。`full` 不受该变量影响。
+发版检查覆盖 `release/**` 到 `main` 的 PR 和 `v*` 标签。定时任务在工作流进入默认分支后每天北京时间 03:37 触发。Windows 安装任务在临时机器上使用同一份源码生成版本号为 0.0.1 的测试安装包，静默安装后用当前版本覆盖，最后通过 `dsh:e2e -- --resources` 检查安装目录。此过程不发布产物，历史签名包和真实用户数据升级仍需单独验收。
+
+每台 Mac 按顺序启动各组独立的 Electron 实例，避免窗口争抢焦点。两片以 `recovery` 为界，会话和面板的对照组分别留在同一台机器。两片都构建预览页，第一片显式编译桌面模块，第二片由 `dsh:e2e` 编译。只有一个 Mac 名额时，将 Actions 变量 `DSH_WORKBENCH_MAC_JOBS` 设为 `1`，单机执行 27 组和两项专项检查。删除变量即可恢复双机模式。Windows 和 Linux 的计划保持不变。
+
+`desktop` 汇总检查要求所有计划任务成功，每个平台的运行时目标匹配，DSH 版本与补丁哈希跨平台一致。Actions 摘要列出各任务从创建到开工的等待时间及实际运行时间。
+
+本地复现时先执行 `npm run dsh:runtime:host`。Windows 另需 `npm run setup:mingit -- --required`。然后运行 `npm run dsh:runtime:verify`、`npm run dsh:upgrade-check` 和 `npm run dsh:e2e`。启动 Vite 后运行 `npm run dsh:workbench:e2e -- ci`。脚本等桌面入口的全部构建文件就绪。本机默认串行运行全部 27 组，设置 `WORKBENCH_CI_SHARD=1` 或 `2` 可复现对应分片，设为 `smoke` 可复现 4 组 Windows 冒烟检查。`full` 不受该变量影响。
 
 `ci` 和 `full` 均使用独立 DSH 客户端核对 `session/list` 按任务筛选的返回条数。在现版和工作台之间对比 11 个控件的位置和大小，并对无插件的 Artifact 右栏截图解码后比较 RGBA 摘要，差异会使对应组失败。汇总在 `output/playwright/workbench-ci-<时间戳>/summary.json`。工作流归档各组 JSON 和截图 7 天。
 

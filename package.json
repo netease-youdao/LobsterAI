@@ -40,7 +40,8 @@
   "scripts": {
     "dev": "npm run build:previews && vite",
     "prebuild": "node scripts/generate-keyfrom-build-info.cjs && node scripts/word-third-party-notices.cjs && node scripts/sheet-third-party-notices.cjs",
-    "build": "tsc && cross-env NODE_OPTIONS=--max-old-space-size=6144 vite build && npm run build:previews",
+    "build": "tsc && npm run build:bundle",
+    "build:bundle": "cross-env NODE_OPTIONS=--max-old-space-size=6144 vite build && npm run build:previews",
     "build:previews": "vite build --config vite.thumbnail.config.ts",
     "lint": "eslint src/",
     "format": "prettier --write .",

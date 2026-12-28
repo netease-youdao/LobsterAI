@@ -1,11 +1,7 @@
 name: HarmonyOS open-source audit
 
 on:
-  pull_request:
-    paths:
-      - 'apps/harmony/**'
-      - '.husky/pre-commit'
-      - '.github/workflows/harmony-open-source-audit.yml'
+  workflow_call:
 
 permissions:
   contents: read
