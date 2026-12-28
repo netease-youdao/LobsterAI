@@ -154,6 +154,15 @@ async function verifyStartupComposition({ desktop, step, model, capture }) {
     const { page, input } = desktop;
     const calls = model.calls.length;
     const id = currentTask(desktop, title).id;
+    // On slower dev-server startups (e.g. CI), the background preview can finish
+    // warming before Home becomes interactive. Release any idle preview so
+    // opening the session exercises a genuine cold-preview handoff during IME.
+    if (desktop.native()) {
+      await until(async () => {
+        await page.evaluate(() => window.electron.dshHost.workbench.releaseIdlePreview());
+        return !desktop.native();
+      }, 'cold preview before startup composition', 10_000);
+    }
     await session(page, title).first().click();
     await page.waitForFunction(id =>
       document.querySelector('[data-workbench-composer]')?.dataset.workbenchComposer === id, id);

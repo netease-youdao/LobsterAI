@@ -87,6 +87,21 @@ jobs:
       - run: npm run build:previews
       - name: Exercise Electron against the pinned DSH runtime
         run: |
+          # GitHub's macos-15 virtual display defaults to 1024x768, clamping the
+          # 1280x800 acceptance window to 976x684 and collapsing toolbars/turn rails.
+          clang -fobjc-arc -framework Foundation -framework CoreGraphics \
+            scripts/dsh-workbench/ci-display.m -o "$RUNNER_TEMP/ci-display"
+          READY_FILE="$RUNNER_TEMP/ci-display.ready"
+          rm -f "$READY_FILE"
+          "$RUNNER_TEMP/ci-display" --ready-file "$READY_FILE" &
+          DISPLAY_PID=$!
+          trap 'kill "$DISPLAY_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 100); do
+            [ -f "$READY_FILE" ] && break
+            kill -0 "$DISPLAY_PID" 2>/dev/null || break
+            sleep 0.1
+          done
+          [ -f "$READY_FILE" ] && cat "$READY_FILE"
           npx concurrently --kill-others --success first --names Vite,Electron \
             "cross-env NODE_OPTIONS=--max-old-space-size=4096 vite --host 127.0.0.1 --port 5196 --strictPort" \
             "npm run dsh:workbench:e2e -- ci"
