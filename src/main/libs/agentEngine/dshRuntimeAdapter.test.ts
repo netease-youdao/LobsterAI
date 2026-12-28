@@ -52,6 +52,7 @@ import { CoworkMessageVersionStore } from '../coworkMessageVersionStore';
 import { inLocalGoalCommand } from '../dsh/dshGoalPrompt';
 import { DshHostStoppingError } from '../dsh/dshHostManager';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../dsh/dshRemoteTurnEvidence';
+import { DshChildEvent } from '../dsh/dshSubagentHistory';
 import {
   DshRemoteError,
   type DshSessionControlFrame,
@@ -286,6 +287,63 @@ describe('dshRuntimeAdapter helpers', () => {
 });
 
 describe('DshRuntimeAdapter', () => {
+  test('resolves current bindings without loading history or falling back after unbinding', () => {
+    const id = 'bound';
+    const { store } = createInMemoryStore({ id, cwd: '/tmp/work', claudeSessionId: formatStoredDshSessionId('old') });
+    const read = vi.spyOn(store, 'getSession');
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: async () => {}, isReady: () => true, getClient: () => { throw new Error('unexpected host access'); },
+      bindSessionContext: async () => ({}),
+      deleteSessionFiles: async () => ({}),
+    } });
+    expect(adapter.resolveExistingDshSessionId(id)).toBe('old');
+    expect(read).toHaveBeenCalledWith(id, 0);
+    read.mockClear();
+    const binding = vi.fn<(sessionId: string) => string | null>()
+      .mockReturnValueOnce(formatStoredDshSessionId('current'))
+      .mockReturnValueOnce(null)
+      .mockReturnValueOnce('legacy');
+    store.getClaudeSessionId = binding;
+    expect(adapter.resolveExistingDshSessionId(id)).toBe('current');
+    expect(adapter.resolveExistingDshSessionId(id)).toBeNull();
+    expect(adapter.resolveExistingDshSessionId(id)).toBeNull();
+    expect(binding.mock.calls).toEqual([[id], [id], [id]]);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  test('skips pruned history on follow while persisting and emitting a fresh tool result', async () => {
+    const { store, messages } = createInMemoryStore({
+      id: 'prune', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native',
+    });
+    const client = {
+      promptSession: async () => ({ accepted: true }),
+      onWaterfall: () => () => {},
+      followSession: async function* () {
+        yield { type: 'event', event: {
+          type: DshChildEvent.ToolResult, seq: 10, surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 },
+          sourceEventSeqs: [2], data: { callId: 'old', content: 'pruned' },
+        } };
+        yield { type: 'event', event: {
+          type: DshChildEvent.ToolCall, seq: 11, data: { callId: 'live', name: 'read' },
+        } };
+        yield { type: 'event', event: {
+          type: DshChildEvent.ToolResult, seq: 12, surfaceOp: 'append', data: { callId: 'live', content: 'original' },
+        } };
+        yield { type: 'event', event: { type: 'turn/end', seq: 13, data: { reason: { kind: 'completed' } } } };
+      },
+    } as unknown as DshTypertClient;
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: async () => {}, isReady: () => true, getClient: () => client, bindSessionContext: async () => ({}),
+      deleteSessionFiles: async () => ({}),
+    } });
+    const emitted: CoworkMessage[] = [];
+    adapter.on('message', (_id, message) => emitted.push(message));
+    await adapter.continueSession('prune', 'continue');
+    for (const rows of [messages, emitted]) {
+      expect(rows.filter(row => row.type === 'tool_result').map(row => row.content)).toEqual(['original']);
+    }
+  });
+
   test('prepares and stores a desktop follow-up while discovery runs, then activates DSH once the baseline is ready', async () => {
     const { store, messages } = createInMemoryStore({ id: 'existing', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
     const promptSession = vi.fn(async () => ({ accepted: true }));
@@ -4739,7 +4797,7 @@ describe('DshRuntimeAdapter', () => {
     });
     const piAdapter = new DshRuntimeAdapter({ store: piStore.store, hostManager });
     await piAdapter.startSession('cw-pi', 'hello pi');
-    expect(createSession).toHaveBeenNthCalledWith(1, { cwd: '/tmp/work', agentPreset: 'pi' });
+    expect(createSession).toHaveBeenNthCalledWith(1, { cwd: '/tmp/work', agentPreset: 'pi' }, expect.any(AbortSignal));
 
     const defaultStore = createInMemoryStore({
       id: 'cw-default',
@@ -4749,7 +4807,7 @@ describe('DshRuntimeAdapter', () => {
     });
     const defaultAdapter = new DshRuntimeAdapter({ store: defaultStore.store, hostManager });
     await defaultAdapter.startSession('cw-default', 'hello lobster');
-    expect(createSession).toHaveBeenNthCalledWith(2, { cwd: '/tmp/work' });
+    expect(createSession).toHaveBeenNthCalledWith(2, { cwd: '/tmp/work' }, expect.any(AbortSignal));
   });
 
   test('persists structured context-overflow error detail distinguishing compaction failure vs still-too-large input', async () => {
@@ -6489,5 +6547,127 @@ describe('DshRuntimeAdapter', () => {
     } finally {
       db.close();
     }
+  });
+
+  test('retries selectModel once when sessionController recovers after transient unavailability', async () => {
+    const { store } = createInMemoryStore({
+      id: 'transient-sc',
+      cwd: '/tmp/work',
+      claudeSessionId: DSH_SESSION_ID_PREFIX + 'native-sc',
+      messages: [],
+    });
+    const selectModel = vi.fn()
+      .mockRejectedValueOnce(new Error('typert gateway: session/selectModel: active Service "sessionController" is unavailable'))
+      .mockResolvedValueOnce({ selected: {} });
+    const verifySessionServicesHealth = vi.fn(async () => true);
+    const promptSession = vi.fn(async () => ({ accepted: true }));
+    const client = {
+      selectModel,
+      promptSession,
+      onWaterfall: () => () => {},
+      followSession: async function* () {
+        yield { type: 'event', event: { type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: 'ok' }] } } } };
+        yield { type: 'event', event: { type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } } };
+      },
+    } as unknown as DshTypertClient;
+    const adapter = new DshRuntimeAdapter({
+      store,
+      resolveModelSelection: () => ({ provider: 'lobsterai-server', model: 'yd-fast' }),
+      hostManager: {
+        start: async () => {},
+        isReady: () => true,
+        getClient: () => client,
+        bindSessionContext: async () => ({}),
+        deleteSessionFiles: async () => ({}),
+        verifySessionServicesHealth,
+      },
+    });
+    const complete = vi.fn();
+    adapter.on('complete', complete);
+    await adapter.continueSession('transient-sc', 'hello');
+    expect(verifySessionServicesHealth).toHaveBeenCalledOnce();
+    expect(selectModel).toHaveBeenCalledTimes(2);
+    expect(complete).toHaveBeenCalledOnce();
+  });
+
+  test('marks desktop message unsent and suppresses raw typert gateway error when sessionController stays unavailable', async () => {
+    const { store, messages } = createInMemoryStore({
+      id: 'degraded-sc',
+      cwd: '/tmp/work',
+      claudeSessionId: DSH_SESSION_ID_PREFIX + 'native-sc-down',
+      messages: [
+        {
+          id: 'desktop-msg-1',
+          type: 'user',
+          content: 'summarize features',
+          timestamp: 1,
+          metadata: { submissionOwner: { kind: 'personal', accountId: 'acc-1' } },
+        },
+      ],
+    });
+    const selectModel = vi.fn(async () => {
+      throw new Error('typert gateway: session/selectModel: active Service "sessionController" is unavailable');
+    });
+    const verifySessionServicesHealth = vi.fn(async () => false);
+    const client = {
+      selectModel,
+      onWaterfall: () => () => {},
+    } as unknown as DshTypertClient;
+    const adapter = new DshRuntimeAdapter({
+      store,
+      resolveModelSelection: () => ({ provider: 'lobsterai-server', model: 'yd-fast' }),
+      hostManager: {
+        start: async () => {},
+        isReady: () => true,
+        getClient: () => client,
+        bindSessionContext: async () => ({}),
+        deleteSessionFiles: async () => ({}),
+        verifySessionServicesHealth,
+      },
+    });
+    const errorSpy = vi.fn();
+    const stoppedSpy = vi.fn();
+    adapter.on('error', errorSpy);
+    adapter.on('sessionStopped', stoppedSpy);
+    await adapter.continueSession('degraded-sc', 'summarize features', {
+      skipInitialUserMessage: true,
+      requestId: 'desktop-msg-1',
+    });
+
+    expect(verifySessionServicesHealth).toHaveBeenCalled();
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(stoppedSpy).toHaveBeenCalledOnce();
+    expect(messages.at(-1)?.metadata?.dshDelivery).toBe(DshDeliveryOutcome.Unsent);
+  });
+
+  test('translates raw typert gateway sessionController error to a friendly message for non-desktop turns', async () => {
+    const { store } = createInMemoryStore({
+      id: 'degraded-sc-im',
+      cwd: '/tmp/work',
+      claudeSessionId: DSH_SESSION_ID_PREFIX + 'native-sc-im',
+      messages: [],
+    });
+    const selectModel = vi.fn(async () => {
+      throw new Error('typert gateway: session/selectModel: active Service "sessionController" is unavailable');
+    });
+    const verifySessionServicesHealth = vi.fn(async () => false);
+    const client = {
+      selectModel,
+      onWaterfall: () => () => {},
+    } as unknown as DshTypertClient;
+    const adapter = new DshRuntimeAdapter({
+      store,
+      resolveModelSelection: () => ({ provider: 'lobsterai-server', model: 'yd-fast' }),
+      hostManager: {
+        start: async () => {},
+        isReady: () => true,
+        getClient: () => client,
+        bindSessionContext: async () => ({}),
+        deleteSessionFiles: async () => ({}),
+        verifySessionServicesHealth,
+      },
+    });
+    await expect(adapter.continueSession('degraded-sc-im', 'hello from IM')).rejects.toThrow(/本地对话服务暂时不可用|local chat service is temporarily unavailable/i);
+    expect(verifySessionServicesHealth).toHaveBeenCalled();
   });
 });

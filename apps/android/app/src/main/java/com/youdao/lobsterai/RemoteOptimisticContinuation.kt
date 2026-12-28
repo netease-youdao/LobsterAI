@@ -6,7 +6,7 @@ import com.youdao.lobsterai.RemoteMessageMerge.numericOrder
 internal data class RemoteOptimisticContinuation(
     val sessionId: String,
     val text: String,
-    val attachmentCount: Int,
+    val attachmentIds: Set<String>,
     val baselineUserMessageIds: Set<String>,
     val baselineResponseMessageIds: Set<String>,
     val baselineRunId: String?,

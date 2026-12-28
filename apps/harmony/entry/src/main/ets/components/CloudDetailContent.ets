@@ -33,8 +33,9 @@ import { ArtifactGroup } from './ArtifactGroup';
 import { ArtifactCard } from './ArtifactCard';
 import { ConversationShare } from './ConversationShare';
 import { ShareRow,selectedFor } from '../model/ConversationShare';
-import { cloudFileSize, CloudShareFile,cloudShareRows,cloudLinkedFile,matchingOriginals } from '../model/CloudShare';
-import { Artifact, validArtifactBytes } from '../model/Artifacts';
+import { cloudFileSize, CloudShareFile,cloudShareRows,cloudLinkedFile,matchingOriginals,cloudArtifact,cloudLinkNames } from '../model/CloudShare';
+import { Artifact, inlineImage } from '../model/Artifacts';
+import { inputImageColumns, userAttachmentGroups } from '../model/InputAttachment';
 import { downloadFailureMessage, OriginalVersion,httpFileSource,downloadOriginal } from '../model/ArtifactDownload';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { CloudReplyDetails } from './CloudReplyDetails';
@@ -62,6 +63,7 @@ import { CloudModelChoice,followModelRows,selectedFollowModel } from '../model/C
 import { CloudReadFailure,cloudRead,turnRejected,withCloudReadAuthorization } from '../model/CloudRequest';
 import { visibleText,cloudCopyText,conversationPageMaxWidth } from '../model/Conversation';
 import { ReplyMarkdown } from './ReplyMarkdown';
+import { QuestionMarkdown } from './QuestionMarkdown';
 import { interfaceText } from '../model/InterfaceText';
 
 
@@ -840,15 +842,15 @@ export struct CloudDetailContent {
       }.width('100%')
       Scroll(this.questionScroller) {
         Column({space:12}) {
-          Text(this.question?.prompt || this.tr('待回答')).fontSize(15.5).lineHeight('22fp').fontWeight(600).fontColor($r('app.color.ink'))
+          QuestionMarkdown({source:this.question?.prompt || this.tr('待回答'),textSize:15.5,lineHeight:'22fp',weight:400})
           Column() {
           ForEach(this.question?.options || [],(option:CloudChoice,index:number) => {
             if (index>0) { Divider() }
             Row({space:14}) {
               ConversationChoiceMark({multiple:this.question?.inputPolicy?.multiple!==false,checked:this.choices.includes(option.id)})
               Column({space:3}) {
-                Text(option.label || option.id).fontSize(16).lineHeight('24fp').fontColor($r('app.color.ink')).width('100%')
-                if (option.description?.trim()) { Text(option.description).fontSize(12.5).lineHeight('17fp').fontColor($r('app.color.secondary')).width('100%') }
+                QuestionMarkdown({source:option.label || option.id,textSize:16,lineHeight:'24fp',weight:400})
+                if (option.description?.trim()) { QuestionMarkdown({source:option.description,textSize:12.5,lineHeight:'17fp',weight:400,color:$r('app.color.secondary')}) }
               }.alignItems(HorizontalAlign.Start).layoutWeight(1)
             }.id('cloud-question-choice-'+index).width('100%').constraintSize({minHeight:44}).padding({top:11,bottom:11})
               .alignItems(option.description?.trim() ? VerticalAlign.Top : VerticalAlign.Center)
@@ -972,11 +974,14 @@ export struct CloudDetailContent {
     const rows = this.spaceTimeline(entries);
     amounts.forEach((amount,id) => {
       const index = rows.findIndex(row => row.key === hosts.get(id));
-      if (index>=0) rows[index].credits = amount;
+      if (index>=0) {
+        rows[index].credits = amount;
+        rows[index].details = this.usages.get(id)?.details;
+      }
     });
     for (let i=0;i<rows.length;i++) {
       const row = rows[i], m = row.message;
-      if (m?.role!=='assistant' || m.contentRef) continue;
+      if (row.processMessage || m?.role!=='assistant' || m.contentRef) continue;
       const owner = !m.runId || m.runId===run?.id ? run : this.pastRuns.get(m.runId);
       if (!cloudCopyText(m,!!m.contentRef,owner?.status)) continue;
       const label = cloudReplyModel(owner,m.modelLabel);
@@ -1126,8 +1131,7 @@ export struct CloudDetailContent {
     finally { this.attachmentLoading = this.attachmentLoading.filter(k => k!==key); }
   }
   private conversationFile(f:CloudShareFile,forList:boolean = false):Artifact {
-    return {artifactId:f.assetId || f.artifactId,artifactVersion:f.version,referenceMode:'pinned',sha256:f.sha256,name:f.fileName || '文件',
-      sizeBytes:f.sizeBytes,mimeType:f.mimeType,availability:forList && !validArtifactBytes(f.sizeBytes,f.sha256) ? 'unavailable' : 'ready'};
+    return cloudArtifact(f,forList);
   }
   private syncFileNames():void {
     if (this.namedArtifacts===this.detail.artifacts) return;
@@ -1135,7 +1139,7 @@ export struct CloudDetailContent {
     const names:string[] = [], seen = new Set<string>();
     for (const file of this.detail.artifacts) {
       const key = JSON.stringify([file.artifactId,file.version]);
-      if (!seen.has(key) && file.fileName) names.push(file.fileName);
+      if (!seen.has(key)) names.push(...cloudLinkNames(file));
       seen.add(key);
     }
     this.taskFileNames = names;
@@ -1237,13 +1241,27 @@ export struct CloudDetailContent {
       .onClick(() => action())
   }
   @Builder
+  originalFile(m:CloudMessage,f:CloudShareFile) {
+    ArtifactCard({cloud:true,inputAttachment:true,file:this.conversationFile(f),showShare:false,
+      thumbnailsEnabled:this.hostVisible && this.activeWindow,beginPresentation:() => this.beginFilePresentation(),
+      loader:(block,progress) => this.loadCloudFile(block,m.messageId,f.assetId || '',this.fileScope(true),progress)})
+  }
+  @Builder
   originalAttachments(m:CloudMessage) {
     if (this.access?.inputAttachmentHistory && m.assets?.length) {
       if (matchingOriginals(m,this.originals.get(m.messageId))) {
-        ForEach(matchingOriginals(m,this.originals.get(m.messageId)) || [],(f:CloudShareFile) => {
-          ArtifactCard({cloud:true,inputAttachment:true,file:this.conversationFile(f),listRow:true,beginPresentation:() => this.beginFilePresentation(),
-            loader:(block,progress) => this.loadCloudFile(block,m.messageId,f.assetId || '',this.fileScope(true),progress)})
-        },(f:CloudShareFile) => JSON.stringify(f))
+        ForEach(userAttachmentGroups(matchingOriginals(m,this.originals.get(m.messageId)) || [],
+          (f:CloudShareFile) => m.role === 'user' && inlineImage(this.conversationFile(f))), (group:CloudShareFile[]) => {
+          if (group.length > 1) {
+            GridRow({columns:inputImageColumns(group.length),gutter:6}) {
+              ForEach(group, (f:CloudShareFile) => {
+                GridCol() { this.originalFile(m,f) }
+              })
+            }.width('100%').constraintSize({maxWidth:260})
+          } else {
+            this.originalFile(m,group[0])
+          }
+        })
       } else if (this.attachmentFailures.has(this.attachmentKey(m))) {
         this.inlineRetry(this.tr(this.attachmentFailures.get(this.attachmentKey(m)) || '原始附件读取失败'),
           'cloud-attachments-retry-'+m.messageId,!this.attachmentLoading.includes(this.attachmentKey(m)),() => this.revealOriginals(m))
@@ -1296,7 +1314,7 @@ export struct CloudDetailContent {
     const id = cloudId((mid ? file.assetId : file.artifactId) || ''), version = cloudId(file.version);
     const path = '/api/cloud/v1/tasks/'+cloudId(p.id)+(mid ? '/messages/'+cloudId(mid)+'/attachments/' : '/artifacts/')+id+'/versions/'+version+'/content';
     const meta:OriginalVersion = {environment:JSON.stringify([p.origin,p.environment]),owner:p.owner,session:p.id,id,version,
-      inputMessage:mid || undefined,name:file.fileName || 'image',cloudContent:true,size:cloudFileSize(file.sizeBytes),sha256:file.sha256,mime:'application/octet-stream'};
+      inputMessage:mid || undefined,name:block.name || file.fileName || 'image',cloudContent:true,size:cloudFileSize(file.sizeBytes),sha256:file.sha256,mime:'application/octet-stream'};
     this.fileTransfers++;
     try {
       const result = await downloadOriginal(this.host(),{
@@ -1377,7 +1395,7 @@ export struct CloudDetailContent {
           .width(32).height(48).padding(0).backgroundColor(Color.Transparent).accessibilityText(this.tr('分享'))
           .onClick(() => { playTapFeedback(); this.showShare(row.message!.messageId); })
       }
-      if (row.credits || row.modelLabel) { CloudReplyDetails({model:row.modelLabel || '',credits:row.credits || ''}) }
+      if (row.credits || row.modelLabel) { CloudReplyDetails({model:row.modelLabel || '',credits:row.credits || '',details:row.details}) }
     }.width('100%').padding({top:2})
   }
   @Builder
@@ -1491,7 +1509,7 @@ export struct CloudDetailContent {
               if (before.height !== after.height) this.followLayout(!this.tail.canAnimate(Number(after.height) - Number(before.height)));
             })
           }
-        },(row:ActivityRow) => JSON.stringify([row.key,row.rowTop,row.rowBottom,row.activityTool,row.inlineNotice,row.message?.attachments?.map(f=>f.id),row.continuationHint,row.files,row.shareable,row.replyFooter,row.modelLabel,row.credits,row.noticeRun,row.question,row.header,row.open,row.revision,row.active,row.message?.revision,row.message?.assets,row.message?.contentRef?.url,row.message?.contentRef?.sha256,row.tool?.revision,(row.tool || row.earlier) ? this.detail.run?.status : '',row.earlier?.map(r => [r.key,r.tool?.revision,r.revision])]))
+        },(row:ActivityRow) => JSON.stringify([row.key,row.rowTop,row.rowBottom,row.activityTool,row.inlineNotice,row.message?.attachments?.map(f=>f.id),row.continuationHint,row.files,row.shareable,row.replyFooter,row.modelLabel,row.credits,row.details,row.noticeRun,row.question,row.header,row.open,row.revision,row.active,row.message?.revision,row.message?.assets,row.message?.contentRef?.url,row.message?.contentRef?.sha256,row.tool?.revision,(row.tool || row.earlier) ? this.detail.run?.status : '',row.earlier?.map(r => [r.key,r.tool?.revision,r.revision])]))
         if (this.snapshotReady && this.failed) {
           ListItem() { this.inlineRetry(this.readFailureMessage(),'cloud-history-page-retry',!this.busy,() => this.load(this.retryOlder)) }
             .padding({top:ConversationMessageSpacing.defaultTop,bottom:ConversationMessageSpacing.defaultBottom})

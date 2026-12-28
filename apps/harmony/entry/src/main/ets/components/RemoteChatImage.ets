@@ -82,7 +82,7 @@ export struct RemoteChatImage {
             this.opened = true;
           })
       } else if (this.loaded && !this.visible) {
-        Blank().width(220).height(180)
+        Blank().width(220).constraintSize({maxWidth:'100%'}).height(180)
       } else {
         MessageAttachmentLabel({file:this.file,busy:this.busy,failed:this.failed,interactive:this.failed,openFile:() => this.load()})
       }

@@ -148,6 +148,10 @@ internal object RemoteActivityPresentation {
         return correlatedRun == session.runId
     }
 
+    fun shouldStreamReply(message: RemoteMessageItem, session: RemoteSessionSummary): Boolean =
+        message.status == "streaming" && session.runStatus != null && session.runStatus !in terminalRunStatuses &&
+            (message.runId == null || message.runId == session.runId)
+
     fun showsStreamingIndicator(message: RemoteMessageItem, session: RemoteSessionSummary,
                                 latestUser: RemoteMessageItem? = null,
                                 continuation: RemoteOptimisticContinuation? = null): Boolean =

@@ -38,10 +38,16 @@ describe('Windows ACL child stdio', () => {
       fs.mkdirSync(path.dirname(pwsh), { recursive: true });
       fs.writeFileSync(file, 'const child = sandbox.spawn({});');
       fs.writeFileSync(pwsh, 'const note = "In both confined modes, programs cannot open named pipes, avoid capturing output.";\n'
-        + 'const standingPolicy = resolveSandboxPolicy(exec);');
+        + 'const standingPolicy = sandboxPolicy?.resolve({\n'
+        + '\t\t\t\t\t...exec.agent === void 0 ? {} : { session: exec.agent.session },\n'
+        + '\t\t\t\t\t...exec.parent === void 0 ? {} : { parent: exec.parent.token }\n'
+        + '\t\t\t\t});');
       patch.apply(dir);
       patch.apply(dir);
       expect(fs.readFileSync(file, 'utf8').split('prepareNodeOptions(process.env')).toHaveLength(2);
+      const tool = fs.readFileSync(pwsh, 'utf8');
+      expect(tool.match(/function electronLaunch\(/g)).toHaveLength(1);
+      expect(tool).toContain('parent: exec.parent.token');
       const boot = fs.readFileSync(path.join(lib, 'lobster-stdio.cjs'), 'utf8');
       const load = vi.fn(() => ({ installPipes: vi.fn(), installSync: vi.fn() }));
       const base = { platform: 'win32', versions: { node: '24.23.0', electron: '43' }, execArgv: [], env: {} };

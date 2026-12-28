@@ -8,6 +8,7 @@ import {
   BuiltinSessionViewId,
   type DshPluginSessionCapabilities,
   isValidSessionExtensionId,
+  isValidSidebarTabId,
   type LocalizedLabelMap,
   type StaticConversationViewMeta,
   type StaticRightSidebarTabMeta,
@@ -222,10 +223,10 @@ function extractManifestCapabilities(
   const seenTabs = new Set<string>();
   if (Array.isArray(slots.rightSidebarTabs)) {
     for (const raw of slots.rightSidebarTabs.slice(0, MAX_ENTRIES_PER_PLUGIN)) {
-      if (!isRecord(raw) || !isValidSessionExtensionId(raw.id)) continue;
+      if (!isRecord(raw) || !isValidSidebarTabId(raw.id)) continue;
       if (raw.id.startsWith(BUILTIN_PACKAGE_PREFIX) || seenTabs.has(raw.id)) continue;
       seenTabs.add(raw.id);
-      const kind = isValidSessionExtensionId(raw.kind) ? raw.kind : undefined;
+      const kind = isValidSidebarTabId(raw.kind) ? raw.kind : undefined;
       const label = normalizeManifestLabel(raw.label ?? raw.title);
       rightSidebarTabs.push({
         id: raw.id,
@@ -297,20 +298,20 @@ export function extractSessionCapabilitiesFromClientSource(
       const topLevel = extractTopLevelObjectText(source, openBrace);
       if (!topLevel || isResourceOrMultipleTab(topLevel)) continue;
       const id = extractStringProp(source, topLevel, 'id');
-      if (!id || !isValidSessionExtensionId(id) || id.startsWith(BUILTIN_PACKAGE_PREFIX)) continue;
+      if (!id || !isValidSidebarTabId(id) || id.startsWith(BUILTIN_PACKAGE_PREFIX)) continue;
       const kind = extractStringProp(source, topLevel, 'kind');
       const label = extractLabelProp(topLevel, 'title') ?? extractLabelProp(topLevel, 'label');
       const existing = tabsById.get(id);
       if (!existing) {
         tabsById.set(id, {
           id,
-          ...(kind && isValidSessionExtensionId(kind) ? { kind } : {}),
+          ...(kind && isValidSidebarTabId(kind) ? { kind } : {}),
           ...(label ? { label } : {}),
         });
       } else {
         tabsById.set(id, {
           ...existing,
-          ...(existing.kind ? {} : (kind && isValidSessionExtensionId(kind) ? { kind } : {})),
+          ...(existing.kind ? {} : (kind && isValidSidebarTabId(kind) ? { kind } : {})),
           ...(existing.label ? {} : (label ? { label } : {})),
         });
       }
@@ -324,7 +325,7 @@ export function extractSessionCapabilitiesFromClientSource(
       const topLevel = extractTopLevelObjectText(source, start);
       if (!topLevel || isResourceOrMultipleTab(topLevel)) continue;
       const id = extractStringProp(source, topLevel, 'key') ?? extractStringProp(source, topLevel, 'id');
-      if (!id || !isValidSessionExtensionId(id) || id.startsWith(BUILTIN_PACKAGE_PREFIX)) continue;
+      if (!id || !isValidSidebarTabId(id) || id.startsWith(BUILTIN_PACKAGE_PREFIX)) continue;
       // Skip if the same id was registered elsewhere as a resource/multiple tab.
       const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const resourceHint = new RegExp(

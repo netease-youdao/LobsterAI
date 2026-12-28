@@ -18,7 +18,7 @@ function usage(overrides: Record<string, unknown> = {}) {
     creditsUsed: 4.835, displayCreditsUsed: 4.84, requestCount: 2, failedRequestCount: 0,
     updatedAt: 1793854800000, ...overrides };
 }
-function fixture(enabled = true) {
+function fixture(enabled = true, details = false) {
   const db = new Database(':memory:'); databases.push(db);
   db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT,
     model_override TEXT,thinking_level TEXT,forked_at INTEGER);
@@ -30,18 +30,40 @@ function fixture(enabled = true) {
   });
   db.prepare("UPDATE remote_sync SET device_id='pc' WHERE local_id='s'").run();
   store.setProjectionIdentity('test', owner, 'pc');
-  store.setTaskCreditsProjectionSupported(enabled);
+  store.setTaskCreditsProjectionSupported(enabled, details);
   const add = (id: string, metadata: unknown, createdAt = 2, role = 'user') => store.transaction(() => {
     db.prepare("INSERT INTO cowork_messages VALUES(?,'s',?,'hello',?,?,?)").run(id, role, JSON.stringify(metadata), createdAt, createdAt);
   });
   const live = (id = 'u') => {
     const revision = db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' AND object_id=?").get(id) as { revision: number };
     return projectLiveMessage(db, { database: '', localId: 's', sessionId: store.sync('s')!.session_id, owner,
-      deviceId: 'pc', objectId: id, revision: String(revision.revision), taskCreditsSupported: enabled })!.payload;
+      deviceId: 'pc', objectId: id, revision: String(revision.revision), taskCreditsSupported: enabled, turnDetailsSupported: details })!.payload;
   };
   return { db, store, add, live };
 }
 describe('task credits public projection', () => {
+  it('upgrades existing usage without rewriting assistant revisions and tolerates a damaged mode on reopen', () => {
+    const f = fixture(true);
+    f.add('u', { turnUsage: usage({ uncachedInputTokens: 7, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 3 }) });
+    f.add('a', {}, 3, 'assistant');
+    const revision = (id: string) => f.db.prepare('SELECT revision FROM remote_live_revisions WHERE object_id=?').pluck().get(id);
+    const assistant = revision('a');
+    const user = revision('u');
+    const projected = (store: RemoteStore) => store.snapshot('s').records
+      .find(row => row.payload.message?.messageId === 'u')!.payload.message.turnUsage;
+    expect(projected(f.store)).not.toHaveProperty('details');
+    f.store.setTaskCreditsProjectionSupported(true, true);
+    expect(revision('a')).toBe(assistant);
+    expect(revision('u')).not.toBe(user);
+    expect(projected(f.store).details.outputTokens).toBe(3);
+    f.db.prepare("UPDATE remote_state SET value='{' WHERE key LIKE 'turnDetailsMode:%'").run();
+    const reopened = new RemoteStore(f.db);
+    reopened.setEnabledOwner(owner);
+    reopened.setProjectionIdentity('test', owner, 'pc');
+    expect(projected(reopened)).not.toHaveProperty('details');
+    expect(projected(reopened).displayCreditsUsed).toBe('4.84');
+    expect(f.db.prepare("SELECT 1 FROM remote_corrupt_state WHERE key LIKE 'turnDetailsMode:%'").get()).toBeTruthy();
+  });
   it('uses server display rounding and strips private or unexpected metadata', () => {
     const result = remoteTurnUsage({ turnUsage: usage({ tokenCreditEstimate: { secret: 'sk-private' }, prompt: 'private' }) })!;
     expect(result.displayCreditsUsed).toBe('4.84');
@@ -88,6 +110,22 @@ describe('task credits public projection', () => {
     f.store.setTaskCreditsProjectionSupported(false);
     expect(f.store.taskCreditsBackfillEnabled('s')).toBe(true);
     expect(f.store.currentTaskUsage('s')).toBeUndefined();
+  });
+  it('gates numeric details and preserves identical live and history snapshots without trace data', () => {
+    const f = fixture(true, true);
+    const tokens = { uncachedInputTokens: 177, cacheReadTokens: 13800, cacheWriteTokens: 0,
+      outputTokens: 108, sessionTpsTenths: 1030 };
+    const metadata = { turnUsage: usage({ ...tokens, modelUsage: [{ type: 'text', model: 'private',
+      tokenCreditEstimate: { uncachedInput: 0.02, cacheRead: 0.03, cacheWrite: 0, output: 0.04,
+        cacheSavings: 1.35, pricingPeriod: 'off_peak', secret: 'private' } }] }) };
+    f.add('u', metadata);
+    const historical = f.store.snapshot('s').records.find(row => row.payload.message?.messageId === 'u')!.payload.message;
+    expect(f.live().turnUsage).toEqual(historical.turnUsage);
+    expect(historical.turnUsage.details).toEqual({ ...tokens, estimates: { uncachedInput: '0.02', cacheRead: '0.03',
+      cacheWrite: '0.00', output: '0.04', cacheSavings: '1.35', pricingPeriod: 'off_peak' } });
+    expect(JSON.stringify(historical.turnUsage)).not.toMatch(/private|traceId/);
+    expect(remoteTurnUsage(metadata)).not.toHaveProperty('details');
+    expect(remoteTurnUsage({ turnUsage: usage({ ...tokens, outputTokens: -1 }) }, true)).not.toHaveProperty('details');
   });
   it('uses the same safe usage in live and history and recalculates control totals after delayed metadata', () => {
     const f = fixture(); f.add('u', {});

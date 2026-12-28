@@ -1423,7 +1423,7 @@ private struct RemoteConversationDetail: View {
                     self.previewExportDirectory = nil
                 }
             }) { item in
-                RemoteArtifactActivityView(url: item.url, done: { self.previewExport = nil })
+                FileShareSheet(item: item.url) { self.previewExport = nil }
             }
         }
         // Apply the parent's page transition to one visual group, including the
@@ -2800,7 +2800,7 @@ private struct RemoteConversationDetail: View {
                     } else if !text.isEmpty {
                         ConversationUserMessageText(source: text)
                     }
-                    ForEach(userAttachments(value)) { attachment in
+                    ConversationAttachmentRows(groups: value.userAttachmentGroups) { attachment in
                         userAttachmentRow(attachment, messageId: value.messageId)
                     }
                     if showsStreamingIndicator && !suppressStreamingIndicator { streamingLabel }
@@ -2841,7 +2841,7 @@ private struct RemoteConversationDetail: View {
                                 : responseBlocks
                             let isHistoricalTurn = RemoteActivityPresentation.isSuperseded(value, latestUser: latestUser)
                                 || (matchingOptimisticContinuation?.isPreviousResponse(value) == true)
-                            let smoothReveal = shouldSmoothRevealMessage(value)
+                            let smoothReveal = allowsLiveActivity && !isHistoricalTurn && shouldSmoothRevealMessage(value)
                             ForEach(displayBlocks) { item in
                                 renderBlock(
                                     item,
@@ -2991,10 +2991,6 @@ private struct RemoteConversationDetail: View {
         return (!respectsConnection || allowsLiveActivity) && RemoteActivityPresentation.isActive(messages: messages, run: currentSession.run, latestUser: latestUser, continuation: matchingOptimisticContinuation)
     }
 
-    private func userAttachments(_ message: RemoteMessage) -> [RemoteContentBlock] {
-        message.blocks.filter { $0.type == "attachment" || $0.type == "artifact" }
-    }
-
     private func renderableBlocks(_ message: RemoteMessage) -> [RemoteContentBlock] {
         message.blocks.filter { !isLegacyUpgradePlaceholder($0) }
     }
@@ -3087,7 +3083,7 @@ private struct RemoteConversationDetail: View {
                     label
                 }
             }
-            .onAppear {
+            .task(id: attachment) {
                 viewModel.loadAttachmentImage(
                     attachment,
                     sessionId: currentSession.sessionId,
@@ -3215,6 +3211,10 @@ private struct RemoteConversationDetail: View {
         } else {
             transferState = viewModel.artifactState(for: artifact)
         }
+        let version = artifact.referenceMode == "pinned" ? artifact.artifactVersion
+            : (manifest?.latest?.artifactVersion ?? artifact.artifactVersion)
+        let thumbnailKey = viewModel.thumbnailKey(sessionId: currentSession.sessionId,
+            artifactId: artifact.artifactId ?? artifact.id, version: version ?? "latest")
         return ConversationDeliverableItem(
             id: artifact.artifactId ?? artifact.id,
             fileName: fileName,
@@ -3227,7 +3227,9 @@ private struct RemoteConversationDetail: View {
             ),
             statusText: promoted != nil ? nil : deliverableStatusOverride(for: artifact, manifest: manifest),
             canOpen: canOpen,
-            transferState: transferState
+            transferState: transferState,
+            thumbnailKey: thumbnailKey,
+            imageUnavailable: effectiveAvailability == "missing" || effectiveAvailability == "deleted"
         )
     }
 
@@ -3271,27 +3273,13 @@ private struct RemoteConversationDetail: View {
             },
             loadImageThumbnail: { item, completion in
                 guard let block = byID[item.id] else {
-                    completion(nil)
+                    completion(.failure(RemoteArtifactFileError.unavailable))
                     return
                 }
-                let decodeThumbnail: (Result<RemoteDownloadedArtifact, Error>) -> Void = { result in
-                    guard case .success(let file) = result else {
-                        completion(nil)
-                        return
-                    }
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        let image = UIImage(contentsOfFile: file.url.path)
-                        DispatchQueue.main.async { completion(image) }
-                    }
-                }
-                if canReadArtifactBlockDirectly(block) {
-                    viewModel.openArtifact(block, sessionId: currentSession.sessionId, latest: false, completion: decodeThumbnail)
-                } else if let manifest = promotedReadyManifest(for: block, messageIDs: messageIDs),
-                          viewModel.supportsArtifactDownload(for: currentSession) {
-                    viewModel.openArtifact(manifest, purpose: .content, completion: decodeThumbnail)
-                } else {
-                    completion(nil)
-                }
+                let promoted = canReadArtifactBlockDirectly(block) ? nil
+                    : promotedReadyManifest(for: block, messageIDs: messageIDs)
+                viewModel.loadThumbnail(key: item.imageKey, sessionId: currentSession.sessionId,
+                                        block: block, promoted: promoted, completion: completion)
             }
         )
     }
@@ -4244,6 +4232,20 @@ private struct RemoteConversationDetail: View {
         if let cache = viewModel.detail, cache.session.sessionId == session.sessionId {
             captureContinuationRevealBaseline(for: cache)
         }
+        // Move only this turn's attachments out of the draft with the optimistic bubble.
+        var submittedAttachments = attachments.filter { attachmentIds.contains($0.id) }
+        if !submittedAttachments.isEmpty {
+            attachments.removeAll { attachmentIds.contains($0.id) }
+        }
+        func rollbackSubmission() {
+            guard optimisticContinuation?.id == submission.id else { return }
+            optimisticContinuation = nil
+            continuationRefreshKey = nil
+            if !submittedAttachments.isEmpty {
+                attachments.insert(contentsOf: submittedAttachments, at: 0)
+                submittedAttachments = []
+            }
+        }
         let started = viewModel.sendCurrentMessage(
             text: text,
             attachments: uploads, analytics: analytics,
@@ -4253,26 +4255,20 @@ private struct RemoteConversationDetail: View {
                 }
             },
             onAccepted: { command in
+                submittedAttachments = []
                 self.localModelChanges.seal()
                 if self.optimisticContinuation?.id == submission.id {
                     self.optimisticContinuation?.commandId = command.commandId
                     self.optimisticContinuation?.runId = command.runId ?? self.optimisticContinuation?.runId
                 }
-                self.attachments.removeAll { attachmentIds.contains($0.id) }
             },
             onError: { message in
-                if self.optimisticContinuation?.id == submission.id {
-                    self.optimisticContinuation = nil
-                    self.continuationRefreshKey = nil
-                }
+                rollbackSubmission()
                 guard self.viewModel.inputVersionConflict == nil else { return }
                 self.reportAttachmentError(title: L10n.source("消息未发送"), message: message)
             }
         )
-        if !started, optimisticContinuation?.id == submission.id {
-            optimisticContinuation = nil
-            continuationRefreshKey = nil
-        }
+        if !started { rollbackSubmission() }
         if !started && attachmentErrorMessage == nil {
             reportAttachmentError(
                 title: L10n.source("消息未发送"),
@@ -4445,9 +4441,9 @@ private struct RemoteConversationDetail: View {
     }
 
     private func shouldSmoothRevealMessage(_ message: RemoteMessage) -> Bool {
-        guard message.role != "user" else { return false }
+        guard let cache = matchingDetail,
+              RemoteActivityPresentation.canAnimateReply(message, run: cache.session.run) else { return false }
         if message.status == "streaming" { return true }
-        guard let cache = matchingDetail else { return false }
         if liveRevealSessionID == cache.session.sessionId {
             guard hasObservedLiveTurn else { return false }
             if baselineAssistantMessageIDs.contains(message.messageId) { return false }
@@ -5173,7 +5169,7 @@ struct ConversationArtifactListSheet: View {
                 exportDirectory = nil
             }
         }) { item in
-            RemoteArtifactActivityView(url: item.url, done: { export = nil })
+            FileShareSheet(item: item.url) { export = nil }
         }
         .lobsterAlert(isPresented: Binding(
             get: { errorMessage != nil },
@@ -5343,21 +5339,6 @@ private struct RemoteArtifactExport: Identifiable {
     let url: URL
 }
 
-struct RemoteArtifactActivityView: UIViewControllerRepresentable {
-    let url: URL
-    let done: () -> Void
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-        controller.completionWithItemsHandler = { _, _, _, _ in
-            DispatchQueue.main.async(execute: done)
-        }
-        return controller
-    }
-
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
-}
-
 private enum RemoteConversationEntry: Identifiable {
     case modelChange(RemoteLocalModelChanges.Notice)
     case message(RemoteMessageItem, [RemoteContentBlock])
@@ -5395,7 +5376,7 @@ private enum RemoteConversationEntry: Identifiable {
     }
 }
 
-private struct RemoteReadableText: View {
+struct RemoteReadableText: View {
     let source: String
     let markdown: Bool
     var foregroundColor = LobsterTheme.Colors.conversationText
@@ -5407,26 +5388,40 @@ private struct RemoteReadableText: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @ScaledMetric(relativeTo: .body) private var bodySize = LobsterTypography.body.pointSize
     @ScaledMetric(relativeTo: .body) private var secondarySize = LobsterTypography.secondaryBody.pointSize
+    @ScaledMetric(relativeTo: .body) private var captionSize = LobsterTypography.caption.pointSize
     @State private var baseCount = 0
     @State private var targetCount = 0
     @State private var anchorDate = Date()
     @State private var revealDuration: TimeInterval = 0
     @State private var isAnimating = false
     @State private var settleWork: DispatchWorkItem?
-    @State private var didObserveLive = false
     @State private var applicationActive = UIApplication.shared.applicationState == .active
 
     private var activeSize: CGFloat {
-        typography == .secondaryBody ? secondarySize : bodySize
+        switch typography {
+        case .secondaryBody:
+            return secondarySize
+        case .caption:
+            return captionSize
+        default:
+            return bodySize
+        }
     }
 
     private var lineSpacing: CGFloat {
-        typography == .secondaryBody ? 4.5 : 5.5
+        switch typography {
+        case .secondaryBody:
+            return 4.5
+        case .caption:
+            return 2.5
+        default:
+            return 5.5
+        }
     }
 
     private var shouldSmoothReveal: Bool {
         !reduceMotion && !voiceOverEnabled && applicationActive
-            && (isStreaming || didObserveLive || (prefersSmoothReveal && !RemoteMarkdownRevealTracker.hasCompleted(revealID)))
+            && (isStreaming || (prefersSmoothReveal && !RemoteMarkdownRevealTracker.hasCompleted(revealID)))
     }
 
     private func displayedSource(at now: Date) -> String {
@@ -5465,14 +5460,13 @@ private struct RemoteReadableText: View {
         }
         .onAppear {
             applicationActive = UIApplication.shared.applicationState == .active
-            syncTarget(source.count, initial: true)
+            finishImmediately(source.count)
         }
         .onChange(of: source.count) { next in
-            syncTarget(next, initial: false)
+            syncTarget(next)
         }
         .onChange(of: isStreaming) { streaming in
-            if streaming { didObserveLive = true }
-            else if !isAnimating { RemoteMarkdownRevealTracker.markCompleted(revealID) }
+            if !streaming { finishImmediately(source.count) }
         }
         .onDisappear {
             settleWork?.cancel()
@@ -5503,19 +5497,16 @@ private struct RemoteReadableText: View {
         }
     }
 
-    private func syncTarget(_ nextTotal: Int, initial: Bool) {
+    private func syncTarget(_ nextTotal: Int) {
         settleWork?.cancel()
         settleWork = nil
         guard shouldSmoothReveal, nextTotal > 0 else {
             finishImmediately(nextTotal)
             return
         }
-        didObserveLive = true
         let now = Date()
         let currentVisible: Int
-        if initial {
-            currentVisible = min(nextTotal, 4)
-        } else if nextTotal < baseCount {
+        if nextTotal < baseCount {
             finishImmediately(nextTotal)
             return
         } else if isAnimating {
@@ -6382,9 +6373,10 @@ private struct RemoteReplyBlockView: View {
     }
 
     private var isMessageStreaming: Bool {
-        guard let item = viewModel.detail?.messages.first(where: { $0.id == messageId }),
+        guard !isHistoricalTurn, let detail = viewModel.detail, detail.session.sessionId == sessionId,
+              let item = detail.messages.first(where: { $0.id == messageId }),
               case .message(let message) = item else { return false }
-        return message.status == "streaming"
+        return message.status == "streaming" && RemoteActivityPresentation.canAnimateReply(message, run: detail.session.run)
     }
 
     private var markdownArtifactLinkContext: RemoteMarkdownArtifactLinkContext {
@@ -6443,6 +6435,7 @@ private struct RemoteReplyBlockView: View {
                     tone: isProcess ? .process : .primary,
                     isStreaming: isMessageStreaming,
                     prefersSmoothReveal: prefersSmoothReveal,
+                    showsInitialStreamingSnapshot: true,
                     revealID: revealKey,
                     artifactLinks: markdownArtifactLinkContext,
                     onOpenArtifactLink: onOpenArtifactLink
@@ -6490,7 +6483,8 @@ private struct RemoteReplyBlockView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if !thinkingBody.isEmpty {
                         if markdown {
-                            RemoteMarkdownView(source: thinkingBody, tone: .process, isStreaming: isMessageStreaming)
+                            RemoteMarkdownView(source: thinkingBody, tone: .process, isStreaming: isMessageStreaming,
+                                               showsInitialStreamingSnapshot: true)
                         } else {
                             RemoteReadableText(source: thinkingBody, markdown: false, foregroundColor: LobsterTheme.Colors.processText, typography: .secondaryBody)
                         }
@@ -8560,14 +8554,10 @@ struct ConversationAdaptiveQuestionBody<Content: View>: View {
     var body: some View {
         if #available(iOS 16.0, *) {
             QuestionBodyHeightLimit(maxHeight: maxHeight) {
-                ViewThatFits(in: .vertical) {
+                ScrollView(.vertical, showsIndicators: true) {
                     content
                         .fixedSize(horizontal: false, vertical: true)
-                    ScrollView(.vertical, showsIndicators: true) {
-                        content
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.trailing, 2)
-                    }
+                        .padding(.trailing, 2)
                 }
             }
         } else {
@@ -8617,17 +8607,19 @@ private struct QuestionBodyHeightLimit: Layout {
                 .padding(.top, hasDescription ? 2 : 0)
         }
         VStack(alignment: .leading, spacing: 3) {
-            Text(label)
-                .lobsterFont(size: 16, weight: selected ? .medium : .regular)
-                .foregroundColor(LobsterTheme.Colors.primaryText)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
+            RemoteReadableText(
+                source: label,
+                markdown: true,
+                foregroundColor: LobsterTheme.Colors.primaryText,
+                typography: .body
+            )
             if let description, !description.isEmpty {
-                Text(description)
-                    .lobsterFont(.caption)
-                    .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                RemoteReadableText(
+                    source: description,
+                    markdown: true,
+                    foregroundColor: LobsterTheme.Colors.secondaryText,
+                    typography: .caption
+                )
             }
         }
         Spacer(minLength: 0)
@@ -9276,7 +9268,130 @@ struct ConversationAssistantFooter<Actions: View>: View {
     }
 }
 
+private struct TurnUsageActionKey: EnvironmentKey {
+    static let defaultValue: () -> Void = {}
+}
+
+extension EnvironmentValues {
+    var openTurnUsage: () -> Void {
+        get { self[TurnUsageActionKey.self] }
+        set { self[TurnUsageActionKey.self] = newValue }
+    }
+}
+
+@available(iOS 16.4, *)
+private struct TurnUsageCard: View {
+    let model: String?
+    let credits: TurnCreditsDisplay
+    let details: TurnTokenDetails
+    let openUsage: () -> Void
+    @State private var copied = false
+
+    private var displayModel: String? {
+        guard let model, let start = model.lastIndex(where: { $0 == "（" || $0 == "(" }),
+              model.hasSuffix("）") || model.hasSuffix(")") else { return model }
+        return String(model[model.index(after: start)...].dropLast())
+    }
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }
+        }
+        .frame(idealWidth: 286, maxWidth: 286)
+        .lobsterPresentationSurface()
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L10n.text("conversation.tokens.title"))
+                Spacer()
+                if let period = details.periodLabel {
+                    HStack(spacing: 4) {
+                        LobsterIcon(.usageClock, size: 12)
+                        Text(period).font(.system(size: 11))
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.09), in: Capsule())
+                }
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(verbatim: credits.formattedFooterValue)
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundColor(LobsterTheme.Colors.primaryText)
+                if credits.displayCreditsUsed != nil { Text(L10n.text("conversation.footer.credits")) }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("credits.turn")
+            Color(red: 0.075, green: 0.75, blue: 0.506).frame(height: 1.5)
+            HStack(spacing: 6) {
+                Circle().fill(Color.green).frame(width: 6, height: 6)
+                Text(L10n.text("conversation.tokens.chat"))
+                Spacer()
+                Text(verbatim: credits.formattedFooterValue)
+            }
+            .foregroundColor(LobsterTheme.Colors.primaryText)
+            .fontWeight(.medium)
+            if let displayModel {
+                Text(verbatim: displayModel).padding(.leading, 12)
+                    .accessibilityIdentifier("conversation.assistant.meta.model")
+            }
+            VStack(spacing: 5) {
+                ForEach(details.tokenRows(compact: true)) { row in
+                    HStack(spacing: 5) {
+                        Text(verbatim: row.title + " " + row.value)
+                        Spacer(minLength: 0)
+                        if let amount = row.credits { Text(verbatim: amount) }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .padding(.leading, 9)
+            .overlay(alignment: .leading) { Rectangle().fill(Color.secondary.opacity(0.15)).frame(width: 1) }
+            .padding(.leading, 12)
+            .accessibilityIdentifier("conversation.assistant.meta.tokens")
+            if let speed = details.speedLabel {
+                Text(verbatim: L10n.text("conversation.tokens.speed") + " " + speed)
+            }
+            if let amount = details.savings {
+                HStack(spacing: 6) {
+                    LobsterIcon(.usageInfo, size: 14)
+                    Text(L10n.text("conversation.tokens.saved", amount))
+                }
+            }
+            Divider()
+            HStack {
+                Button {
+                    let rows = details.rows.map { [$0.title, $0.value, $0.credits].compactMap { $0 }.joined(separator: "  ") }
+                    UIPasteboard.general.string = ([model, credits.formattedFooterValue + " " + L10n.text("conversation.footer.credits")].compactMap { $0 } + rows).joined(separator: "\n")
+                    copied = true
+                } label: {
+                    HStack(spacing: 6) {
+                        LobsterIcon(.copy, size: 14)
+                        Text(copied ? L10n.source("已复制") : L10n.text("cloud.error.copyDiagnostics"))
+                    }.frame(minHeight: 32)
+                }
+                Spacer()
+                Button(action: openUsage) {
+                    HStack(spacing: 5) {
+                        Text(L10n.source("用量明细"))
+                        LobsterIcon(.usageExternal, size: 12)
+                    }.foregroundColor(.blue).frame(minHeight: 32)
+                }.accessibilityIdentifier("conversation.usage.open")
+            }
+            .buttonStyle(.plain)
+        }
+        .lobsterFont(.caption)
+        .monospacedDigit()
+        .foregroundColor(LobsterTheme.Colors.secondaryText)
+        .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 5)
+
+    }
+}
+
 private struct ConversationAssistantMetaButton: View {
+    @Environment(\.openTurnUsage) private var openUsage
     let modelName: String?
     let credits: TurnCreditsDisplay?
     @State private var showsDetails = false
@@ -9300,9 +9415,18 @@ private struct ConversationAssistantMetaButton: View {
             .buttonStyle(.plain)
             .accessibilityLabel(L10n.text("conversation.footer.more"))
             .accessibilityIdentifier("conversation.assistant.more")
-            .popover(isPresented: $showsDetails, arrowEdge: .bottom) {
-                popoverContent
-                    .presentationCompactAdaptation(.popover)
+            .popover(isPresented: $showsDetails) {
+                Group {
+                    if let credits, let details = credits.details {
+                        TurnUsageCard(model: modelName, credits: credits, details: details) {
+                            showsDetails = false
+                            openUsage()
+                        }
+                    } else {
+                        popoverContent
+                    }
+                }
+                .presentationCompactAdaptation(.popover)
             }
         } else {
             Menu {
@@ -9322,6 +9446,12 @@ private struct ConversationAssistantMetaButton: View {
                         } icon: {
                             Image(systemName: "circle.grid.2x1")
                         }
+                    }
+                    ForEach(credits.details?.rows ?? []) { row in
+                        Text(verbatim: [row.title, row.value, row.credits].compactMap { $0 }.joined(separator: " · "))
+                    }
+                    if credits.details != nil {
+                        Button(L10n.source("用量明细"), action: openUsage)
                     }
                 }
             } label: {

@@ -113,7 +113,7 @@ test('late conversion eligibility keeps the displayed tier and checkout id in sy
   const legacy={id:'1',code:'standard',tier:'standard',amount:69};
   const replacement={id:'2',code:'standard_v2',tier:'standard',amount:99};
   const advanced={id:'3',code:'advanced',tier:'advanced',amount:199};
-  const methods=['updatePrices','tiers','options','chosen','accountPrice','checkoutEnabled'];
+  const methods=['updatePrices','tiers','options','chosen','accountPrice','canRecheck','checkoutEnabled'];
   const page=make('PurchasePlans',methods,{catalog:[legacy,replacement,advanced],plans:[],
     preferred:new Map(),currentId:'1',selected:''});
   page.updatePrices();

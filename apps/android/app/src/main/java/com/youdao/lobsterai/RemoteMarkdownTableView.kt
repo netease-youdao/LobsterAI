@@ -87,7 +87,8 @@ internal fun RemoteMarkdownTableParts(
                 val nodes = parser.parse(RemoteMarkdown.normalize(candidate.source)).children()
                 require(nodes.size == 1 && nodes.single() is TableBlock)
             }
-            parser.parse(RemoteMarkdown.normalize(source)).children().filterIsInstance<TableBlock>().map { table ->
+            val document = RemoteMarkdownQuotedStrong.parse(RemoteMarkdown.normalize(source), parser::parse)
+            document.children().filterIsInstance<TableBlock>().map { table ->
                 val rows = table.children().flatMap { section ->
                     section.children().map { it.children().filterIsInstance<TableCell>() }
                 }
@@ -214,7 +215,7 @@ internal fun RemoteMarkdownTableParts(
                                             onDragStopped = { velocity -> nativeTable?.fling((-velocity).roundToInt()) },
                                         ),
                                     factory = {
-                                        NativeMarkdownTable(it, drawOuterBorder = false).also { view ->
+                                        NativeMarkdownTable(it, drawOuterBorder = false, inlineReply = true).also { view ->
                                             nativeTable = view
                                             view.onScrollEdgesChanged = { left, right ->
                                                 canScrollLeft = left
@@ -284,7 +285,11 @@ internal fun RemoteMarkdownTableParts(
 }
 
 /** Real cells preserve selection/link actions; only a too-wide table scrolls horizontally. */
-internal class NativeMarkdownTable(context: Context, drawOuterBorder: Boolean = true) : HorizontalScrollView(context) {
+internal class NativeMarkdownTable(
+    context: Context,
+    drawOuterBorder: Boolean = true,
+    private val inlineReply: Boolean = false,
+) : HorizontalScrollView(context) {
     internal var conversationLinkHandler: ((String) -> Boolean)? = null
     private val grid = Grid(context, drawOuterBorder)
     private var signature: List<Any>? = null
@@ -373,10 +378,15 @@ internal class NativeMarkdownTable(context: Context, drawOuterBorder: Boolean = 
                     if (Build.VERSION.SDK_INT >= 28) view.isAccessibilityHeading = index == 0
                     view.setTextIsSelectable(true)
                     view.publish(cell.text, renderer)
-                    // Keep short CJK headers on one line, while long headers wrap like iOS.
-                    if (index == 0) minimums[column] = maxOf(minimums[column],
-                        (Layout.getDesiredWidth(cell.text, view.paint) + 2 * padX).coerceAtMost(size * 5.2f))
-                    widths[column] = maxOf(widths[column], (Layout.getDesiredWidth(cell.text, view.paint) + 2 * padX).coerceAtMost(size * 18))
+                    val contentWidth = Layout.getDesiredWidth(cell.text, view.paint)
+                    val ideal = contentWidth + 2 * padX
+                    widths[column] = maxOf(widths[column], ideal.coerceAtMost(size * 18))
+                    if (index == 0) {
+                        minimums[column] = maxOf(minimums[column], ideal.coerceAtMost(size * 5.2f))
+                    } else if (inlineReply) {
+                        minimums[column] = maxOf(minimums[column],
+                            RemoteMarkdownTables.proseMinimum(row.size, contentWidth, size, padX))
+                    }
                     // Localized short amounts (including their units) stay together like iOS cells.
                     val value = cell.text.toString().trim()
                     // Descriptive first columns need more measure (matching iOS 6.5em first-child floor);
@@ -385,8 +395,7 @@ internal class NativeMarkdownTable(context: Context, drawOuterBorder: Boolean = 
                         minimums[column] = maxOf(minimums[column], size * 6.5f)
                     }
                     if (value.length <= 24 && Regex("""^(?:约\s*)?[-+¥￥$€£]?\d[\d,.]*(?:\s*(?:元|万元|亿元|%|℃|°C|[A-Za-z]+))?$""").matches(value)) {
-                        minimums[column] = maxOf(minimums[column],
-                            (Layout.getDesiredWidth(cell.text, view.paint) + 2 * padX).coerceAtMost(size * 10f))
+                        minimums[column] = maxOf(minimums[column], ideal.coerceAtMost(size * 10f))
                     }
                     // Keep short dates/numbers/words intact instead of breaking e.g. “10/2” + “2”.
                     Regex("[A-Za-z0-9]+(?:[,./:%°_-][A-Za-z0-9]+)*").findAll(cell.text).forEach { word ->

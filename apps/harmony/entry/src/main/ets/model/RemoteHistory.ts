@@ -1,5 +1,6 @@
 import { compareRevision } from './ArtifactHistory.ts';
 import type { ConversationMessage, DeletionGuard, LocalConversation } from './Conversation';
+import { terminalRunStatuses } from './DesktopRunPresentation.ts';
 import type { ReadViewVersion } from './ReadViewVersion';
 import { readViewVersion } from './ReadViewVersion.ts';
 import type { StopTarget } from './RemoteStop';
@@ -339,6 +340,16 @@ export function detailRefreshInterval(status:string,awaitingCreation:boolean,awa
   if (['cancelling','reconciling'].includes(status)) return 15000;
   return awaitingSync || streaming || ['starting','queued','running'].includes(status) ? 6000 : 0;
 }
+// The catalog can learn of completion while the cached page still holds a partial reply.
+export function isUnfinishedCache(session:LocalConversation,page:HistoryPage):boolean {
+  return !!session.runId && session.runId === page.control?.run &&
+    terminalRunStatuses.includes(session.runStatus || '') && !terminalRunStatuses.includes(page.control.status);
+}
+
+export function isNewerHistory(cached:HistoryPage,page:HistoryPage):boolean {
+  return !!cached.sequence && compareRevision(cached.sequence,page.sequence || '0') > 0;
+}
+
 export function detailHasStreaming(session:LocalConversation):boolean {
   const ordinal = (row:ConversationMessage):string => row.displayOrdinal || row.ordinal || '';
   let latestUser:ConversationMessage|undefined;
@@ -348,7 +359,8 @@ export function detailHasStreaming(session:LocalConversation):boolean {
   }
   return session.messages.some(row => {
     if (row.role === 'user' || row.contentState === 'reference' || row.status !== 'streaming') return false;
-    if (row.runId && row.runId === session.runId && ['succeeded','failed','cancelled','interrupted','timed_out'].includes(session.runStatus || '')) return false;
+    // The next reply may arrive before the run summary. Only retire the matching run.
+    if (row.runId && row.runId === session.runId && terminalRunStatuses.includes(session.runStatus || '')) return false;
     return !latestUser || !!row.runId && row.runId === latestUser.runId || !ordinal(row) || !ordinal(latestUser) ||
       compareRevision(ordinal(row),ordinal(latestUser)) >= 0;
   });

@@ -212,7 +212,8 @@ internal class CloudWorkspace(val api: CloudApi, private val prefs: SharedPrefer
     }
 
     fun attachmentVideoName(item: JSONObject): String? {
-        val name = item.field("fileName") ?: return null
+        if (item.cloudPreviewKind() == CLOUD_DOWNLOAD_ONLY) return null
+        val name = item.cloudFileName() ?: return null
         val candidate = DownloadedVideo.candidate(name) ?: return null
         val wrapped = name.endsWith(".download.txt", ignoreCase = true)
         val key = item.field("sha256")?.let { "video.$prefKey.$it" }

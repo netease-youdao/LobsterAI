@@ -6,10 +6,7 @@ import {
   resolveMediaPreferences,
 } from '../../../shared/media/defaultPolicy';
 import { CANVAS20_LEGACY_MODEL_ID, GPT_IMAGE_2_MODEL_ID, mediaModelDisplayName } from '../../../shared/mediaModelAliases';
-import {
-  hasNonDefaultMediaPreference,
-  resolveCustomMediaModelBadge,
-} from './mediaOverrideBadge';
+import { resolveCustomMediaModelBadge } from './mediaOverrideBadge';
 
 const policy = {
   schemaVersion: 1 as const,
@@ -62,16 +59,14 @@ describe('resolveCustomMediaModelBadge', () => {
       policy,
     );
     expect(resolveCustomMediaModelBadge(inheritAll, catalog)).toBeNull();
-    expect(hasNonDefaultMediaPreference(inheritAll)).toBe(false);
   });
 
-  test('returns null for explicitly disabled generation while flagging non-default state', () => {
+  test('returns null for explicitly disabled generation', () => {
     const offAll = resolveMediaPreferences(
       prefs({ mode: MediaPreferenceMode.Off }, { mode: MediaPreferenceMode.Off }),
       policy,
     );
     expect(resolveCustomMediaModelBadge(offAll, catalog)).toBeNull();
-    expect(hasNonDefaultMediaPreference(offAll)).toBe(true);
   });
 
   test('returns single custom image model using catalog display name', () => {
@@ -88,7 +83,6 @@ describe('resolveCustomMediaModelBadge', () => {
       types: ['image'],
       count: 1,
     });
-    expect(hasNonDefaultMediaPreference(selection)).toBe(true);
   });
 
   test('falls back to canonical alias display name when catalog has not loaded yet', () => {

@@ -1,11 +1,51 @@
+import type { Artifact } from './Artifacts';
+import { artifactKind, safeName, validArtifactBytes } from './Artifacts.ts';
+import { cloudActivityRows } from './CloudActivity.ts';
 import type { CloudMessage,CloudTimelineItem,Run } from './CloudTasks';
+import { visibleText } from './Conversation.ts';
 import type { ShareBlock,ShareRow } from './ConversationShare';
 import type { ToolBlock } from './ToolCalls';
 
 export interface CloudShareFile {
   assetId?:string; artifactId?:string; messageId?:string; runId?:string; version:string; sha256:string;
-  fileName?:string; mimeType?:string; sizeBytes?:string|number; firstSeq?:string;
+  originalFileName?:string; previewMode?:string;
+  fileName?:string; mimeType?:string; sizeBytes?:string|number; firstSeq?:string; createdAt?:string;
 }
+
+const downloadOnlyMode = 'downloadOnly';
+
+export function cloudFileName(file:CloudShareFile):string|undefined {
+  const original = file.originalFileName?.trim();
+  if (original && safeName(original) === original) return original;
+  const name = file.fileName;
+  // Older cloud outputs can carry just the archive's transport name.
+  if (file.artifactId && name && /\.download\.txt$/i.test(name) &&
+      (!file.previewMode || file.previewMode === downloadOnlyMode)) {
+    const candidate = name.slice(0,-'.download.txt'.length);
+    if (artifactKind({name:candidate}) === '压缩包') return candidate;
+  }
+  return name;
+}
+
+export function cloudLinkNames(file:CloudShareFile):string[] {
+  const name = cloudFileName(file);
+  if (!name) return [];
+  const raw = file.fileName;
+  return raw && raw.toLowerCase() !== name.toLowerCase() ? [name,raw] : [name];
+}
+
+export function cloudArtifact(file:CloudShareFile, forList:boolean = false):Artifact {
+  const name = cloudFileName(file) || '文件';
+  let mime = file.mimeType;
+  if (/\.zip$/i.test(name)) mime = 'application/zip';
+  else if (mime?.startsWith('text/') && artifactKind({name}) === '压缩包') mime = 'application/octet-stream';
+  return {
+    artifactId:file.artifactId || file.assetId, artifactVersion:file.version, referenceMode:'pinned',
+    sha256:file.sha256, name, sizeBytes:file.sizeBytes, mimeType:mime, downloadOnly:file.previewMode === downloadOnlyMode,
+    availability:forList && !validArtifactBytes(file.sizeBytes,file.sha256) ? 'unavailable' : 'ready'
+  };
+}
+
 export function cloudLinkedFile(path:string,messageFiles:CloudShareFile[],taskFiles:CloudShareFile[]):CloudShareFile|undefined {
   let destination = path.replace(/\\/g,'/').split(/[?#]/)[0];
   try { destination = decodeURIComponent(destination); } catch { /* Keep literal percent signs in file names. */ }
@@ -17,7 +57,7 @@ export function cloudLinkedFile(path:string,messageFiles:CloudShareFile[],taskFi
     const key = JSON.stringify([file.artifactId,file.version]);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (file.fileName?.split('/').pop()?.toLowerCase()!==name) continue;
+    if (!cloudLinkNames(file).some(candidate => candidate.split('/').pop()?.toLowerCase() === name)) continue;
     if (match) return undefined;
     match = file;
   }
@@ -35,18 +75,22 @@ export function matchingOriginals(message:CloudMessage,items:CloudShareFile[]|un
 }
 function fileBlock(file:CloudShareFile,input:boolean,mid:string):ShareBlock {
   const id = input ? file.assetId : file.artifactId;
-  const block:ToolBlock = {type:input ? 'attachment' : 'artifact',blockId:id+'/'+file.version,name:file.fileName || '文件',
-    assetId:file.assetId,artifactId:file.artifactId,version:file.version,artifactVersion:file.version,sha256:file.sha256,mimeType:file.mimeType,sizeBytes:file.sizeBytes};
-  return {file:block.name,messageId:mid,source:file.mimeType?.startsWith('image/') ? block : undefined,
+  const artifact = cloudArtifact(file);
+  const block:ToolBlock = {type:input ? 'attachment' : 'artifact',blockId:id+'/'+file.version,name:artifact.name,
+    assetId:file.assetId,artifactId:file.artifactId,version:file.version,artifactVersion:file.version,sha256:file.sha256,mimeType:artifact.mimeType,sizeBytes:file.sizeBytes};
+  return {file:block.name,messageId:mid,source:!artifact.downloadOnly && artifact.mimeType?.startsWith('image/') ? block : undefined,
     fileKey:JSON.stringify([id,file.version,file.sha256])};
 }
 export function cloudShareRows(timeline:CloudTimelineItem[],originals:Map<string,CloudShareFile[]>,run:Run|undefined,past:Map<string,Run>):ShareRow[] {
   const rows:ShareRow[] = [];
-  for (const row of timeline) {
+  for (const row of cloudActivityRows(timeline,run?.id,run?.status,[],() => '')) {
     const m = row.message;
-    if (!m) continue;
+    if (!m || row.processMessage) continue;
     const user = m.role==='user', refs = m.assets || [], files = originals.get(m.messageId) || [];
-    const body = m.text || (m.blocks || []).filter(b => b.type!=='thinking' && b.text!=null).map(b => b.text).join('\n');
+    const owner = !m.runId || m.runId===run?.id ? run : past.get(m.runId);
+    const finished = ['succeeded','failed','cancelled'].includes(owner?.status || '');
+    if (!user && owner?.status && !finished) continue;
+    const body = visibleText(m);
     const outputs = row.files || [];
     if (!user && (m.role!=='assistant' || !m.contentRef && !body.trim() && !outputs.length && !refs.length)) continue;
     const blocks:ShareBlock[] = [];
@@ -57,8 +101,7 @@ export function cloudShareRows(timeline:CloudTimelineItem[],originals:Map<string
       if (found) blocks.push(fileBlock(found,true,m.messageId)); else complete = false;
     }
     outputs.forEach(f => blocks.push(fileBlock(f,false,m.messageId)));
-    const owner = !m.runId || m.runId===run?.id ? run : past.get(m.runId);
-    const eligible = complete && !!blocks.length && !m.contentRef && (user || ['succeeded','failed','cancelled'].includes(owner?.status || ''));
+    const eligible = complete && !!blocks.length && !m.contentRef && (user || finished);
     rows.push({id:m.messageId,ids:[m.messageId],revision:m.revision,run:m.runId || '',user,eligible,blocks});
   }
   return rows;

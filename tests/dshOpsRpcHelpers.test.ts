@@ -17,6 +17,7 @@ type OpsRpcHelpers = {
     binding?: { channelTitle?: string; desktopTitle: string },
   ) => void;
   deriveExternalTurnTraceId: (dshSessionId: string, seq: number) => string | undefined;
+  externalTurnInput: (data: unknown) => { rpcId: string; text: string } | undefined;
   extractExternalUserMessageText: (content: unknown) => string;
   mergeBoundSessionContext: (
     prev: Record<string, unknown>,
@@ -85,6 +86,23 @@ describe('bound session titles', () => {
 });
 
 describe('ops-rpc-helpers mergeBoundSessionContext', () => {
+  test('only a full owner binding replaces inferred permissions and capabilities', async () => {
+    const { mergeBoundSessionContext: bind } = await loadHelpers();
+    const fallback = {
+      externalDefaultFallback: true, agentId: 'main', customSystemPrompt: 'fallback',
+      memoryEnabled: false, permissionPreset: 'read-only', permissionPresetExplicit: true,
+      unlockedCapabilities: ['browser'], allowedSkillIds: [],
+    };
+    const partial = bind(fallback, { coworkSessionId: 'task' }).context;
+    expect(partial).toEqual(expect.objectContaining(fallback));
+    const bound = bind(partial, {
+      coworkSessionId: 'task', agentId: 'research', permissionPreset: 'workspace-write', allowedSkillIds: ['notes'],
+    }).context;
+    expect(bound).toEqual({
+      coworkSessionId: 'task', agentId: 'research', permissionPreset: 'workspace-write',
+      permissionPresetExplicit: false, allowedSkillIds: ['notes'],
+    });
+  });
   test('retains the todo restriction on a partial binding and removes it on the next ordinary turn', async () => {
     const { mergeBoundSessionContext } = await loadHelpers();
     const edit = mergeBoundSessionContext({}, { skipTodoUpdates: true });
@@ -250,6 +268,32 @@ test('a remote request without a delegation list has no authorized collaborators
 });
 
 describe('ops-rpc-helpers resolveFallbackAgentContextForExternalSession', () => {
+  test('shared folders never select a specialist, unlock capabilities or inherit full access', async () => {
+    const { resolveFallbackAgentContextForExternalSession: resolve } = await loadHelpers();
+    const specialist = { id: 'research', workingDirectory: '/work', hostCapabilities: ['custom'], systemPrompt: 'private' };
+    const main = { id: 'main', workingDirectory: '/work/' };
+    for (const roster of [[main, specialist], [specialist, main], [specialist, { ...main, id: 'other' }]]) {
+      const agents = new Map(roster.map(item => [item.id, item]));
+      const state = { agents, defaultPermissionPreset: 'danger-full-access' };
+      for (const dir of ['/work', '/work/child']) {
+        const fallback = resolve(state, dir);
+        expect(fallback).toMatchObject({ agentId: 'main', permissionPreset: 'read-only', allowedSkillIds: [], memoryEnabled: false });
+        expect(fallback).not.toHaveProperty('customSystemPrompt');
+        expect(fallback).not.toHaveProperty('unlockedCapabilities');
+      }
+    }
+  });
+
+  test('a retry requires an empty RPC and never inherits a previous turn prompt', async () => {
+    const { externalTurnInput } = await loadHelpers();
+    const source = { kind: 'retry', rpcId: 'attempt-two' };
+    expect(externalTurnInput({ source, content: [] })).toEqual({ rpcId: source.rpcId, text: '' });
+    expect(externalTurnInput({ source, content: ['bad retry'] })).toBeUndefined();
+    expect(externalTurnInput({ source: { kind: source.kind }, content: [] })).toBeUndefined();
+    expect(externalTurnInput({ source: { kind: 'user', rpcId: 'first' }, message: { content: 'test' } }))
+      .toEqual({ rpcId: 'first', text: 'test' });
+  });
+
   test('matches exact agent workingDirectory, deepest nested directory, and falls back to main', async () => {
     const { resolveFallbackAgentContextForExternalSession } = await loadHelpers();
     const state = {

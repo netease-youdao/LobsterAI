@@ -272,6 +272,7 @@ class CoworkService {
     getState: () => store.getState(),
     dispatch: store.dispatch,
     continueSession: options => this.continueSession(options),
+    stopSession: (sessionId, id) => this.stopSessionRuntime(sessionId, undefined, id),
     submitSteer: options => accountBoundRequest(() => {
       const cowork = window.electron?.cowork;
       if (!cowork?.submitSteer) throw new Error(i18nService.t('coworkSteerUnavailable'));
@@ -656,8 +657,14 @@ class CoworkService {
 
     const contextMaintenanceCleanup = cowork.onStreamContextMaintenance?.(event => {
       const { sessionId, active } = event;
-      console.log(`[CoworkService] received context maintenance ${active ? 'start' : 'end'} for session ${sessionId}.`);
       store.dispatch(setContextMaintenance(event));
+      const session = store.getState().cowork.currentSession;
+      const page = session?.id === sessionId
+        ? `loaded=${session.messages.length} total=${session.totalMessages} offset=${session.messagesOffset}`
+        : 'background';
+      this.logDiagnostic('debug',
+        `received context maintenance ${active ? 'start' : 'end'} for session ${sessionId} manual=${Boolean(event.manualRequest)} ${page}`,
+      );
     });
     if (contextMaintenanceCleanup) {
       this.streamListenerCleanups.push(contextMaintenanceCleanup);
@@ -1589,6 +1596,7 @@ class CoworkService {
         }
       }
       if (result.recoveryRequired) {
+        this.logDiagnostic('debug', `Follow-up blocked pending recovery session=${options.sessionId}`);
         void this.refreshSessionRecoveryTokens(options.sessionId);
       }
       // Show a user-visible error message in the session
@@ -2021,20 +2029,20 @@ class CoworkService {
     return this.stopSessionRuntime(sessionId, displayed);
   }
 
-  async submitQueuedFollowUp(sessionId: string, steerId: string): Promise<boolean> {
-    return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId);
+  async submitQueuedFollowUp(sessionId: string, steerId: string, interruptTurnId?: string): Promise<boolean> {
+    return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId, interruptTurnId);
   }
 
-  private async stopSessionRuntime(sessionId: string, displayed?: CoworkSession): Promise<boolean> {
+  private async stopSessionRuntime(sessionId: string, displayed?: CoworkSession, requestId?: number): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
     const state = store.getState().cowork;
     const existing = state.stopRequests[sessionId];
-    if (existing && !existing.failed) return false;
+    if (requestId !== undefined ? existing?.id !== requestId : existing && !existing.failed) return false;
     const session = displayed ?? state.currentSession;
     const target = displayedStopTarget(session?.id === sessionId ? session : undefined);
-    const id = this.queuedFollowUpCoordinator.handleStopRequested(sessionId, target.runId);
+    const id = requestId ?? this.queuedFollowUpCoordinator.handleStopRequested(sessionId, target.runId);
     if (id === undefined) return false;
     this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
     const timer = setTimeout(() => this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id), DesktopStopTiming.Details);
@@ -2046,6 +2054,8 @@ class CoworkService {
       return false;
     }
     if (!result.success || result.pending) {
+      // A direction change also waits for the terminal event, which can precede this reply.
+      if (requestId !== undefined && result.success) return true;
       if (!result.success) store.dispatch(endStopRequest({ sessionId, id, failed: true }));
       this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id);
       if (!result.success) this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
@@ -2253,11 +2263,19 @@ class CoworkService {
   async refreshSessionRecoveryTokens(sessionId: string, awaitRecovery = false): Promise<void> {
     const cowork = window.electron?.cowork;
     if (!cowork?.getSession) return;
+    const startedAt = awaitRecovery ? Date.now() : 0;
+    if (awaitRecovery) this.logDiagnostic('debug', `Recovery recheck requested session=${sessionId}`);
     try {
       const result = await accountBoundRequest(() => awaitRecovery
         ? cowork.getSession(sessionId, { awaitRecovery: true }) : cowork.getSession(sessionId));
-      if (!result.success || !result.session) return;
-      if (store.getState().cowork.currentSession?.id !== sessionId) return;
+      const current = store.getState().cowork.currentSession?.id === sessionId;
+      if (awaitRecovery) {
+        const loaded = result.success && !!result.session;
+        this.logDiagnostic(loaded ? 'debug' : 'warn',
+          `Recovery recheck finished session=${sessionId} loaded=${loaded} current=${current} `
+          + `historyRecoveryAvailable=${!!result.session?.historyRecoveryToken} elapsedMs=${Date.now() - startedAt}`);
+      }
+      if (!result.success || !result.session || !current) return;
       store.dispatch(updateCurrentSessionRecoveryTokens({
         sessionId,
         readOnlyHistory: result.session.readOnlyHistory,
@@ -2265,8 +2283,8 @@ class CoworkService {
         legacyContinuationToken: result.session.legacyContinuationToken,
         historyRecoveryToken: result.session.historyRecoveryToken,
       }));
-    } catch (error) {
-      console.debug('[CoworkService] Failed to refresh session recovery tokens:', error);
+    } catch {
+      this.logDiagnostic('debug', `Recovery refresh failed session=${sessionId} manual=${awaitRecovery}`);
     }
   }
 
@@ -2286,11 +2304,15 @@ class CoworkService {
   }
 
   async createFromHistory(id: string, token: string): Promise<void> {
+    const startedAt = Date.now();
+    this.logDiagnostic('debug', `History recovery requested session=${id}`);
     try {
       const result = await accountBoundRequest(() => window.electron.cowork.createFromHistory(id, token));
       if (!result.success || !result.session) throw new Error(result.error || i18nService.t('coworkForkFailed'));
       store.dispatch(addSession(result.session));
+      this.logDiagnostic('debug', `History recovery opened session=${id} target=${result.session.id} elapsedMs=${Date.now() - startedAt}`);
     } catch (error) {
+      this.logDiagnostic('warn', `History recovery failed session=${id} elapsedMs=${Date.now() - startedAt}`);
       if (store.getState().cowork.currentSession?.id === id) {
         void this.refreshSessionRecoveryTokens(id);
       }
@@ -2573,6 +2595,7 @@ class CoworkService {
     sessionId: string,
     options: {
       preserveLoadedRange?: boolean;
+      preferLocalHistory?: boolean;
       isCurrent?: () => boolean;
       /** The stored history itself changed, so the in-memory window is never the newer one. */
       historyReplaced?: boolean;
@@ -2586,7 +2609,9 @@ class CoworkService {
       const requestId = ++this.latestLoadSessionRequestId;
       const previouslyLoadedSession = store.getState().cowork.currentSession;
 
-      const result = await accountBoundRequest(async () => cowork.getSession(sessionId));
+      const result = await accountBoundRequest(async () => options.preferLocalHistory
+        ? cowork.getSession(sessionId, { preferLocalHistory: true })
+        : cowork.getSession(sessionId));
       if (options.isCurrent?.() === false) return null;
       if (result.success && result.session) {
         this.logDiagnostic(
@@ -2755,7 +2780,7 @@ class CoworkService {
         this.refreshContextUsageForSessionEntry(sessionId);
         void this.hydrateSessionModes(sessionId);
         void this.loadSessionMessageRailIndex(sessionId);
-        void cowork.markSessionViewed?.(sessionId).catch((error: unknown) => {
+        void cowork.markSessionViewed?.(sessionId, result.syncHistoryOnView).catch((error: unknown) => {
           console.warn('[CoworkService] failed to mark session viewed:', error);
         });
 

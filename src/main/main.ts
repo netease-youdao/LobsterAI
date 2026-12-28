@@ -174,6 +174,7 @@ import {
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshHostIpc,
   DshHostIpcRoutePrefix,
+  DshHostPhase,
   DshOpsAction,
   isDshApprovalRequestId,
 } from '../shared/dshEngine/hostConstants';
@@ -390,7 +391,6 @@ import { registerCoworkMessageEditHandlers } from './ipcHandlers/coworkMessageEd
 import { registerCoworkPinnedHandlers } from './ipcHandlers/coworkPinned';
 import { registerCoworkSideChatHandlers, wireCoworkSideChatEvents } from './ipcHandlers/coworkSideChat';
 import { registerCoworkSubagentHandlers } from './ipcHandlers/coworkSubagent';
-import { registerDarklineHandlers } from './ipcHandlers/darkline';
 import {
   createRestoreProgressWindowController,
   registerDataMigrationHandlers,
@@ -541,8 +541,6 @@ import {
   type CoworkWorkingDirectoryProblem,
   getDefaultCoworkProjectDirectory,
 } from './libs/coworkWorkingDirectory';
-import { DarklineManager } from './libs/darkline/darklineManager';
-import { openDarklineViewer } from './libs/darkline/darklineViewer';
 import { hasUnrestoredRemoteSidecars } from './libs/dataMigration/archiveWhitelist';
 import { performPendingDataMigrationRestoreSync } from './libs/dataMigration/dataMigrationService';
 import { isDecisionModelActive } from './libs/decisionModelConfig';
@@ -571,7 +569,6 @@ import {
 } from './libs/dsh/dshBootstrap';
 import { createDshBrowserCredentialProvider } from './libs/dsh/dshBrowserCredentialTool';
 import { createDshBrowserToolProvider } from './libs/dsh/dshBrowserToolProvider';
-import { createDshDarklineToolProvider } from './libs/dsh/dshDarklineTool';
 import { createDshDecisionToolProvider } from './libs/dsh/dshDecisionTool';
 import {
   createDshDeliverFileProvider,
@@ -589,7 +586,11 @@ import {
 import { type LobsterMcpServerRecord, type LobsterProviderConfig, usesLobsterPlanAuth } from './libs/dsh/dshProviderSync';
 import { createDshRemoteAgentSettingsProvider } from './libs/dsh/dshRemoteAgentSettingsTool';
 import { createDshSkillInstallProvider } from './libs/dsh/dshSkillInstallTool';
+import { isWorkbenchPreviewContents } from './libs/dsh/dshWorkbench';
+import { readWorkbenchHistory } from './libs/dsh/workbenchHistory';
 import { workbenchOriginMatches } from './libs/dsh/workbenchPolicy';
+import { WorkbenchRollout } from './libs/dsh/workbenchRollout';
+import type { WorkbenchSubmission } from './libs/dsh/workbenchSubmission';
 import { DshUsageTelemetry } from './libs/dshUsageTelemetry';
 import {
   getExpertStoreUrl,
@@ -2365,6 +2366,7 @@ app.on('ready', () => {
 
 // 添加错误处理
 app.on('render-process-gone', (_event, webContents, details) => {
+  if (isWorkbenchPreviewContents(webContents)) return;
   console.error('Render process gone:', details);
   const shouldReload =
     details.reason === 'crashed' ||
@@ -2425,7 +2427,6 @@ let imCommandModelBridge: {
 } | null = null;
 
 let dshBootstrap: DshBootstrap | null = null;
-let darklineManager: DarklineManager | null = null;
 let processMemoryMonitor: ProcessMemoryMonitor | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
 let agentBrowserHost: AgentBrowserHost | null = null;
@@ -2552,7 +2553,6 @@ const getDshBootstrap = (): DshBootstrap => {
   if (!dshBootstrap) {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
-    darklineManager ??= new DarklineManager();
     dshBootstrap = new DshBootstrap({
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       resolveActiveImScheduleDelivery: (sessionId) => imInboundHandler?.resolveActiveImScheduleDelivery(sessionId),
@@ -2608,7 +2608,6 @@ const getDshBootstrap = (): DshBootstrap => {
           getConfig: () => readDecisionModelConfig(getStore()),
           fetch: (url, init) => session.defaultSession.fetch(url, init),
         }),
-        createDshDarklineToolProvider(darklineManager),
         createDshHtmlRenderProvider({
           resolveAllowedRoots: ({ coworkSessionId, agentId }) => {
             const roots: string[] = [];
@@ -2625,6 +2624,7 @@ const getDshBootstrap = (): DshBootstrap => {
           getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
           getPermissionPreset: id => dshBootstrap?.runtimeAdapter.getEffectivePermissionPreset(id),
           isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+          userDataDir,
           access: filePath => {
             if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
             return captureRemoteDeliveryFileAccess(filePath);
@@ -2659,6 +2659,7 @@ const getDshBootstrap = (): DshBootstrap => {
         messageEdits: storeInstance.messageEdits,
         messageVersions: storeInstance.messageVersions,
         getSession: (sessionId, messageLimit) => storeInstance.getSession(sessionId, messageLimit),
+        getClaudeSessionId: sessionId => storeInstance.getClaudeSessionId(sessionId),
         getSessionIdByClaudeSessionId: claudeSessionId => storeInstance.getSessionIdByClaudeSessionId(claudeSessionId),
         getLatestUserMessage: sessionId => storeInstance.getLatestUserMessage(sessionId),
         getTranscriptPageRows: storeInstance.getTranscriptPageRows.bind(storeInstance),
@@ -3811,8 +3812,9 @@ const bindCoworkRuntimeForwarder = (): void => {
     });
   });
 
-  runtime.on('contextUsageUpdate', (sessionId: string, usage: unknown) => {
+  runtime.on('contextUsageUpdate', (sessionId: string, usage) => {
     if (!canViewCoworkSession(sessionId)) return;
+    coworkTurnUsageService?.observeSessionStats(sessionId, usage.sessionStats);
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
       if (win.isDestroyed()) return;
@@ -11353,10 +11355,26 @@ if (!gotTheLock) {
     },
   });
 
-  registerWorkbenchHandlers({
+  const warmDefaultWorkbench = registerWorkbenchHandlers({
+    commandStages: getAttachmentStageService,
+    defaultCwd: () => resolveAgentDefaultWorkingDirectory() || os.homedir(),
+    submit: (input, turn) => submitContinue(input, undefined, turn),
     getWindow: () => mainWindow,
     getBootstrap: () => dshBootstrap,
+    previewStore: () => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked()
+      ? getCoworkStore() : null,
+    rollout: new WorkbenchRollout({
+      environment: () => ({
+        packaged: app.isPackaged, platform: process.platform, version: app.getVersion(),
+        runtime: dshBootstrap?.hostManager.getStatus().runtimeVersion ?? null,
+        account: getBrowserAccountScope(), device: getOrCreateInstallationId() ?? '',
+        disabled: process.env.LOBSTERAI_WORKBENCH_DISABLE === '1',
+      }),
+      read: key => getStore().get(key),
+      write: (key, state) => getStore().set(key, state),
+    }),
     captureAccount: () => captureCoworkPermissionAccount(),
+    waitForAccount: () => remoteAccountTransition.wait(),
     canView: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id),
   });
 
@@ -11881,12 +11899,16 @@ if (!gotTheLock) {
         browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       },
       senderId?: number,
+      workbenchTurn?: WorkbenchSubmission,
     ) => {
       let launched = false;
       let localReservation: { sessionId: string; runId: string } | undefined;
       const preparation = new AbortController();
       if (isAuthGateBlocked()) {
         return createAuthRequiredIpcError();
+      }
+      if (dshBootstrap?.localDshBindingStore.pendingAgentIds(options.sessionId)) {
+        return { success: false, error: t('workbenchChooseAgent') };
       }
       if (options.retryMessageId && preparingContinuations.has(options.sessionId)) {
         return { success: false, error: t('coworkUnsentRetryUnavailable') };
@@ -11989,6 +12011,7 @@ if (!gotTheLock) {
             getCurrentRemoteOwner(),
           );
         }
+        workbenchTurn?.assertCurrent();
         const reservation = reserveCoworkInput(coworkStoreInstance, options.sessionId, options.prompt);
         localReservation = reservation.localReservation;
         const captureEpoch = getRemoteAccountEpoch();
@@ -12130,13 +12153,14 @@ if (!gotTheLock) {
           getRetryableUserMessage(coworkStoreInstance, options.sessionId, options.retryMessageId, submissionOwner(requestAccountScope));
         }
         assertRemoteExecutionPermit();
-        const submission = reservation.prepare(getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? desktopRequestId(options.submissionId) : undefined), runtime.supportsLocalTurnEvidence());
+        const submission = reservation.prepare(getCurrentRemoteOwner, workbenchTurn?.requestId ?? retryRequestId ?? (options.submissionId ? desktopRequestId(options.submissionId) : undefined), runtime.supportsLocalTurnEvidence());
         const errorEpochBeforeContinue = coworkTurnErrorFallback.captureEpoch(options.sessionId);
         const completion = runtime
           .continueSession(options.sessionId, options.prompt, {
             submissionOwner: submissionOwner(requestAccountScope),
             checkAccount: reservation.tracksPrompt ? () => checkSubmissionAccount(requestAccountScope) : assertDispatchCurrent,
             ...submission.options,
+            ...(workbenchTurn && { workbenchTurn, onAccepted: workbenchTurn.onAccepted }),
             fileBaseline: deferBaseline ? fileBaseline : undefined,
             skipInitialUserMessage: Boolean(retryRequestId),
             localMediaAttachments: options.localMediaAttachments,
@@ -12188,6 +12212,7 @@ if (!gotTheLock) {
           });
 
         await submission.awaitAdmission(completion);
+        await workbenchTurn?.wait(completion);
         const currentUsage = getTaskUsageAnalytics().context(options.sessionId);
         captureCompanionTask?.(currentUsage?.turnId !== previousUsage?.turnId ? currentUsage : undefined);
         const session = getCoworkStore().getSession(options.sessionId);
@@ -12218,7 +12243,8 @@ if (!gotTheLock) {
     }
     return remoteSessionCommands!.submit(options, true, input => startCoworkSession(input, senderId));
   };
-  const submitContinue = (options: Parameters<typeof continueCoworkSession>[0], senderId?: number) => remoteSessionCommands!.submit(options, false, input => continueCoworkSession(input, senderId));
+  const submitContinue = (options: Parameters<typeof continueCoworkSession>[0], senderId?: number, turn?: WorkbenchSubmission) =>
+    remoteSessionCommands!.submit(options, false, input => continueCoworkSession(input, senderId, turn));
   ipcMain.handle(CoworkIpcChannel.SessionStart, (event, options) => submitStart(options, event.sender.id));
   ipcMain.handle(CoworkIpcChannel.SessionContinue, (event, options) => submitContinue({ ...options, editRequest: undefined }, event.sender.id));
 
@@ -12614,9 +12640,15 @@ if (!gotTheLock) {
     },
   });
 
-  ipcMain.handle(CoworkIpcChannel.MarkSessionViewed, async (event, sessionId: string) => {
+  ipcMain.handle(CoworkIpcChannel.MarkSessionViewed, async (event, sessionId: string, syncHistory?: boolean) => {
     try {
       getCoworkStore().remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
+      if (syncHistory === true && event.sender === mainWindow?.webContents) {
+        const bootstrap = dshBootstrap;
+        void bootstrap?.externalSessionSync?.reconcileByCoworkSessionId(sessionId,
+          id => bootstrap.previewWorkbench.takeOpeningSequence(id))
+          .catch(error => console.debug('[CoworkIPC] Viewed DSH session catch-up skipped:', error));
+      }
       getDesktopNotificationManager().markSessionViewed(sessionId);
       if (event.sender.id === mainWindow?.webContents.id) desktopCompanionManager?.markSessionViewed(sessionId);
       return { success: true };
@@ -12957,10 +12989,13 @@ if (!gotTheLock) {
       canAccessStore: canAccessCoworkIpcStore,
     });
 
-  ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string, options?: { awaitRecovery?: boolean }) => {
+  ipcMain.handle(CoworkIpcChannel.GetSession, async (event, sessionId: string, options?: { awaitRecovery?: boolean; preferLocalHistory?: boolean }) => {
     try {
+      const sync = dshBootstrap?.externalSessionSync;
+      const local = options?.preferLocalHistory === true && !options.awaitRecovery && event.sender === mainWindow?.webContents
+        ? readWorkbenchHistory(getCoworkStore(), sessionId, sync, getCurrentRemoteOwner(), getRemoteAccountEpoch()) : undefined;
       try {
-        await dshBootstrap?.externalSessionSync?.reconcileByCoworkSessionId(sessionId);
+        if (!local) await sync?.reconcileByCoworkSessionId(sessionId);
       } catch (reconcileError) {
         console.debug('[CoworkIPC] External DSH session catch-up skipped:', reconcileError);
       }
@@ -12974,7 +13009,7 @@ if (!gotTheLock) {
           store.remote.assertActor(sessionId, getCurrentRemoteOwner());
         }
       }
-      const session = store.getSession(sessionId);
+      const session = local ?? store.getSession(sessionId);
       if (session) {
         console.log(
           `[CoworkIPC] loaded session ${sessionId}; returned ${session.messages.length} of ${session.totalMessages} messages from offset ${session.messagesOffset}.`,
@@ -12986,6 +13021,7 @@ if (!gotTheLock) {
       const epoch = getRemoteAccountEpoch();
       return {
         success: true,
+        ...(local && { syncHistoryOnView: true }),
         session: session && {
           ...session,
           readOnlyHistory: readOnly,
@@ -16007,13 +16043,6 @@ if (!gotTheLock) {
     capture: captureLibraryFileAccess,
     getDefaultCwd: () => getCoworkStore().getConfig().workingDirectory.trim() || undefined,
   });
-  darklineManager ??= new DarklineManager();
-  registerDarklineHandlers({
-    manager: darklineManager,
-    getSessionCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
-    getDefaultCwd: () => getCoworkStore().getConfig().workingDirectory.trim() || undefined,
-    openWebViewer: openDarklineViewer,
-  });
   const wordPanel = registerWordPanelHandlers({
     getWindow: () => mainWindow, capture: captureLibraryFileAccess, preload: path.join(__dirname, 'wordPanelPreload.js'),
     pageUrl: isDev ? new URL('word-panel.html', DEV_SERVER_URL).href : pathToFileURL(path.join(__dirname, '../dist/word-panel.html')).href,
@@ -17805,6 +17834,9 @@ if (!gotTheLock) {
     console.log('[Main] initApp: creating window');
     createWindow();
     profiler.measure('createWindow');
+    getDshBootstrap().hostManager.on('phaseChange', phase => {
+      if (phase === DshHostPhase.Ready) warmDefaultWorkbench();
+    });
     if (isWindows && !isAutoLaunched() && !hasRenderedFirstFrame) deferStartupHistory();
     if (!isAuthGateBlocked()) {
       authGateLifecycle.markServicesActive(true);

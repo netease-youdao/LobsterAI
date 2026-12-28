@@ -85,6 +85,10 @@ test('visible HTTP-only detail continues checking for late messages after the ru
   assert.equal(detailHasStreaming({runId:'new',runStatus:'running',messages:[user,reply]}),false);
   assert.equal(detailHasStreaming({runId:'new',runStatus:'running',messages:[user,{...reply,runId:'new'}]}),true);
   assert.equal(detailHasStreaming({runId:'new',runStatus:'succeeded',messages:[user,{...reply,runId:'new'}]}),false);
+  // A follow-up can start streaming before its run replaces the previous terminal summary.
+  const followup = {...reply,runId:'new',ordinal:'90071992547409996'};
+  assert.equal(detailHasStreaming({runId:'old',runStatus:'succeeded',messages:[user,followup]}),true);
+  assert.equal(detailHasStreaming({runId:'old',runStatus:'succeeded',messages:[user,reply]}),false);
   assert.equal(statusLabel({run:{status:'queued'}}),'等待执行');
 });
 

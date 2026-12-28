@@ -19,6 +19,69 @@ function handlers(component,names,globals={}) {
   return runInNewContext(stripTypeScriptTypes('new class {\n'+methods.join('\n')+'\n}'),globals);
 }
 
+function conversationPage() {
+  const view=handlers('../pages/Index',['selectSession','cloudKey','clearHomeCloud','closeHomeCloud',
+    'openSearchTask','returnToSearch','leaveSearch'],{
+    analytics:{page(){}},settingsConversation:{navigate(){},observeRun(){},clear(){}},clearTimeout(){}
+  });
+  const cloud={id:'a',origin:'example',owner:'me',environment:'prod'};
+  const drafts=new Map([['desktop','desktop draft']]);
+  return Object.assign(view,{
+    opened:[],recoveries:0,sessions:[{id:'desktop',deviceId:'computer'}],
+    currentId:'',homeCloud:[cloud],cloudBack:()=>true,remoteIds:new Set(['desktop','other']),
+    attachments:[],sessionAttachments:new Map(),olderCursors:new Map(),realtime:{watchSession(){}},
+    clearManifests(){},leaveTextSend(){},closeFiles(){},flushDraft(){drafts.set(this.currentId,this.draft)},
+    readDraft(id){return drafts.get(id)},replaceDraft(text){this.draft=text},
+    settle(){},current(){return {deviceId:'computer'}},refreshCatalog(){},
+    restoreHistory(id){this.opened.push(id)},recoverHome(){this.recoveries++}
+  });
+}
+
+test('one drawer selection replaces cloud detail without recovering Home or applying a late exit',()=>{
+  const view=conversationPage();
+  const cloud=view.homeCloud[0];
+  view.selectSession('desktop');
+  assert.equal(view.currentId,'desktop');
+  assert.equal(view.homeCloud.length,0);
+  assert.equal(view.cloudBack,undefined);
+  view.closeHomeCloud(cloud);
+  view.selectSession('other');
+  assert.deepEqual(view.opened,['desktop','other']);
+  assert.equal(view.recoveries,0);
+});
+
+test('a late cloud exit leaves the newly opened cloud task visible',()=>{
+  const view=conversationPage();
+  const cloud=view.homeCloud[0];
+  const next={...cloud,id:'b'};
+  view.homeCloud=[next];
+  view.closeHomeCloud(cloud);
+  assert.equal(view.homeCloud[0],next);
+  view.closeHomeCloud(next);
+  assert.equal(view.homeCloud.length,0);
+  assert.equal(view.recoveries,1);
+});
+
+test('search preserves the cloud source and restores desktop drafts and attachments on reentry',()=>{
+  const view=conversationPage();
+  const cloud=view.homeCloud[0];
+  view.searchOpen=true;
+  view.searchOrigin='';
+  assert.equal(view.openSearchTask(view.sessions[0]),true);
+  assert.equal(view.draft,'desktop draft');
+  view.draft='edited';
+  view.attachments=['file'];
+  view.returnToSearch();
+  view.leaveSearch();
+  assert.equal(view.homeCloud[0],cloud);
+  assert.equal(view.currentId,'');
+  assert.equal(view.attachments.length,0);
+  view.selectSession('desktop');
+  assert.equal(view.draft,'edited');
+  assert.deepEqual(view.attachments,['file']);
+  assert.equal(view.homeCloud.length,0);
+});
+
 function drawer(localPreview=false) {
   const calls=[];
   const view=handlers('SessionDrawer',['openAccountPage','agentDevice','filterLabel','choices','devicesChanged','selectFilter','hasAgentDock'],{

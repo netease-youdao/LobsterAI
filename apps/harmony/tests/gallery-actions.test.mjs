@@ -1,4 +1,5 @@
 import {analytics} from './fixtures/analytics.mjs';
+import {sharePanel} from './fixtures/share-panel.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
@@ -134,8 +135,9 @@ test('Token and current conversation PNGs go to the system sheet with default ac
     SharedData:class {constructor(data){Object.assign(this,data);}},
     ShareController:class {constructor(data){this.data=data;} async show(_ctx,options){sent.push([this.data,options]);}}
   }};
-  const token=method('pages/TokenActivity','share',sdk);
-  const convo=method('components/ConversationShare','deliver',{...sdk,fileIo:{access:async path=>path==='conversation.png'}});
+  const panel=sharePanel(sdk.systemShare);
+  const token=method('pages/TokenActivity','share',{...sdk,...panel});
+  const convo=method('components/ConversationShare','deliver',{...sdk,...panel,fileIo:{access:async path=>path==='conversation.png'}});
   Object.assign(token,{ctx:()=>({}),tr:s=>s,previewPath:'token.png',previewLoaded:true});
   Object.assign(convo,{active:true,phase:'preview',ctx:()=>({}),tr:s=>s,current:()=>{},output:'conversation.png'});
   await token.share();await convo.deliver();
@@ -147,6 +149,32 @@ test('Token and current conversation PNGs go to the system sheet with default ac
   assert.ok(convo.notice);
 });
 
+
+test('share completion listeners detach on failure and allow a clean retry', async () => {
+  const sheets = [];
+  const notices = [];
+  class Sheet {
+    constructor() { sheets.push(this); }
+    on(event, callback) { this[event] = callback; }
+    off(event, callback) { assert.equal(this[event], callback); delete this[event]; }
+    async show() {
+      this.late = this.shareCompleted;
+      if (sheets.length === 1) throw Error('presentation failed');
+    }
+  }
+  const {showSharePanel} = sharePanel({ShareController:Sheet});
+  const open = () => showSharePanel({}, {}, () => notices.push('success'));
+  await assert.rejects(open(), /presentation failed/);
+  assert.equal(sheets[0].dismiss, undefined);
+  assert.equal(sheets[0].shareCompleted, undefined);
+  await open();
+  sheets[0].late();
+  assert.deepEqual(notices, []);
+  sheets[1].shareCompleted();
+  sheets[1].dismiss();
+  sheets[1].late();
+  assert.deepEqual(notices, ['success']);
+});
 
 test('saving to Files uses the picked destination and copies every original byte, including cancellation',async t => {
   const root=await mkdtemp(join(tmpdir(),'artifact-document-'));

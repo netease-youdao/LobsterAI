@@ -1,7 +1,7 @@
 'use strict';
 
 function reportFailure() {
-  window.webkit.messageHandlers.pptxFailed.postMessage(null);
+  window.webkit.messageHandlers.officeFailed.postMessage(null);
 }
 
 async function renderPresentation() {

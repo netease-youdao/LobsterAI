@@ -39,6 +39,9 @@ export struct ProfileUsage {
   onTrial:() => void = () => {};
   @Prop canUpgrade:boolean = false;
   onUpgrade:() => void = () => {};
+  @Prop focusRecords:boolean = false;
+  private scroller:Scroller = new Scroller();
+  private focused:boolean = false;
   @Prop initialBalance:string = '—';
   onBalanceChanged:(value:string)=>void = () => {};
   @State balance?: UsageBalance = undefined;
@@ -548,10 +551,16 @@ export struct ProfileUsage {
       if (this.legacy.total) { this.legacyRecords() }
     }.width('100%').alignItems(HorizontalAlign.Start).padding({left:18,right:18,bottom:12})
       .backgroundColor($r('app.color.surface')).borderRadius(18)
+      .onAreaChange((_old:Area,area:Area) => {
+        if (this.focusRecords && !this.focused && this.snapshot && !this.pending.length) {
+          this.focused = true;
+          this.scroller.scrollTo({xOffset:0,yOffset:Number(area.position.y)});
+        }
+      })
   }
   build() {
     Refresh({refreshing:$$this.refreshing,builder:refreshIndicator}) {
-      Scroll() {
+      Scroll(this.scroller) {
         Column({space:16}) {
           this.summaryCard()
           this.creditsCard()

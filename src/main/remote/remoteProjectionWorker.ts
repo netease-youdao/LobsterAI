@@ -19,7 +19,7 @@ export interface ProjectionWork {
   questionEvidenceDigest?: string;
   modelPresetNames?: ReplyModelPresetNames;
   replyModelLabelSupported?: boolean;
-  permissionDefault?: string; deletions?: boolean; taskCredits?: boolean; taskCreditsSourceVersion?: string; agent: RemoteAgentSummary | null; approval: boolean; questions: boolean; input: boolean; files: boolean; reply: boolean;
+  permissionDefault?: string; deletions?: boolean; taskCredits?: boolean; turnDetails?: boolean; taskCreditsSourceVersion?: string; agent: RemoteAgentSummary | null; approval: boolean; questions: boolean; input: boolean; files: boolean; reply: boolean;
 }
 /** Runs only in a worker: consistent source read, bounded disk materialization, then projection. */
 function materialize(work: ProjectionWork): { revision: number; sourceSeq: number; targetSourceSeq: number; digest: string } {

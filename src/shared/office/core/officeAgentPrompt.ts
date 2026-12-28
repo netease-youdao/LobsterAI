@@ -30,6 +30,7 @@ export function buildOfficeAgentPrompt(editors: readonly OfficeEditorSpec[]): st
     ...guided.map(({ extension, guidance }) =>
       `- \`${extension}\`: \`${guidance.readTool}\` / \`${guidance.editTool}\` (${guidance.keeps}).${guidance.scope ? ` ${guidance.scope}` : ''}`),
     `- Use file-based tools only for what the editor tools cannot do${fileBasedFor ? ` (${fileBasedFor})` : ''}, when the file is reported as read-only or an edit is refused, or to create a new file.`,
+    '- Before replacement, the editor saves a byte-for-byte original in private recovery storage. It blocks the write if backup fails.',
     `- After a successful ${editTools}, answer from its reply (the changed ${replyShows} as they now read, and the save status) and your earlier read, also when the user asks you to verify or check the change: the reply comes from the same open file a read would return, so another read verifies nothing and costs a full extra model request.`,
     '- The editor tools open the file and report whether it saved; do not check the file with shell commands before or after editing.',
   ].join('\n');

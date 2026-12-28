@@ -408,14 +408,19 @@ describe('task credits capability downgrade', () => {
     expect(f.publisher.controlReady('local')).toBe(true);
   });
 
-  it.each(['sealed_unpublished', 'original_terminal'])('resolves a sealed live usage publication as %s without rewriting it', async resultState => {
-    const f = fixture(); f.context.taskCreditsSupported = false; f.context.publicationResolutionSupported = true;
+  it.each([
+    ['sealed_unpublished', false], ['original_terminal', false], ['sealed_unpublished', true],
+  ] as const)('resolves sealed usage as %s with credits support=%s without rewriting it', async (resultState, credits) => {
+    const f = fixture();
+    f.context.taskCreditsSupported = credits;
+    f.context.turnDetailsSupported = false;
+    f.context.publicationResolutionSupported = true;
     await f.controls();
     const state = f.publisher.ledger.session(f.context.scope, 'local')!;
     const publicationId = 'usage-publication';
     const original = f.publisher.ledger.saveRequest({ key: publicationId, scope: f.context.scope, localId: 'local', lane: 'live',
       body: { objectKind: 'message', objectId: 'message', publicationId, sessionId: state.sessionId, deviceId: 'desktop',
-        writerGeneration: state.writerGeneration, sourceObjectRevision: '1', payload: { turnUsage: { displayCreditsUsed: '4.84' } } },
+        writerGeneration: state.writerGeneration, sourceObjectRevision: '1', payload: { turnUsage: { displayCreditsUsed: '4.84', ...(credits ? { details: { outputTokens: 3 } } : {}) } } },
       pathname: '/sync/live-projections', method: 'POST', version: 3, lookup: null, lookupVersion: 3, createdAt: 1, attempted: true });
     const ordinary = f.request.getMockImplementation()!;
     f.request.mockImplementation(async (...args) => {

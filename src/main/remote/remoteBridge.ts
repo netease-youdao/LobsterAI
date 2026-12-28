@@ -371,6 +371,7 @@ export class RemoteBridge {
   private projectionVersion = 1;
   private replySupported = false;
   private taskCreditsSupported = false;
+  private turnDetailsSupported = false;
   private replyModelLabelSupported = false;
   private questionsSupported = false;
   private questionProjectionSupported = false;
@@ -470,7 +471,7 @@ export class RemoteBridge {
         && !this.admissionDeferred && !this.syncPaused() && !deps.store.needsSecurityRecovery() ? {
         environment: this.remoteEnvironment(), targetId: this.targetId, scope: `${this.targetId}:${this.owner.userId}:${this.owner.scopeKey}:${this.registration.deviceId}`,
         owner: this.owner, deviceId: this.registration.deviceId, generation: this.generation || '', routeEpoch: this.accountGeneration,
-        controlDeletionSupported: this.controlDeletionSupported, taskCreditsSupported: this.taskCreditsSupported, replyModelLabelSupported: this.replyModelLabelSupported,
+        controlDeletionSupported: this.controlDeletionSupported, taskCreditsSupported: this.taskCreditsSupported, turnDetailsSupported: this.turnDetailsSupported, replyModelLabelSupported: this.replyModelLabelSupported,
         recoveryDependencyEpoch: this.recoveryDependency.epoch(this.taskContext()!),
         recoveryCapabilities: this.capabilitySnapshot?.capabilities ?? [],
         historySupported: this.capabilitySnapshot?.capabilities?.includes('sync_recovery_v3') === true,
@@ -1182,7 +1183,7 @@ export class RemoteBridge {
       this.deps.store.setEnabledOwner(null); this.disconnect();
       this.declaredDualApproval = false; this.dualApprovalSupported = false; this.deps.store.setApprovalProjectionSupported(false);
       this.deletionSupported = false; this.controlDeletionSupported = false; this.deletionAvailable = false; this.deps.store.setDeletionProjectionSupported(false);
-      this.fileCapabilities = []; this.questionsSupported = false; this.questionProjectionSupported = false; this.replySupported = false; this.taskCreditsSupported = false; this.replyModelLabelSupported = false; this.deps.store.setReplyModelLabelSupported(false); this.replies.clear(); this.projectionVersion = 1; this.files?.configure(false);
+      this.fileCapabilities = []; this.questionsSupported = false; this.questionProjectionSupported = false; this.replySupported = false; this.taskCreditsSupported = false; this.turnDetailsSupported = false; this.replyModelLabelSupported = false; this.deps.store.setReplyModelLabelSupported(false); this.replies.clear(); this.projectionVersion = 1; this.files?.configure(false);
       this.retentionSupported = false; this.receiptsSupported = false; this.capabilitiesKnown = false; this.fenceCheckedAt = 0; this.retentionVerifiedAt.clear();
       this.configureRuntimeInteractions();
       this.deps.onAccountChange(previous, current); this.changed();
@@ -1980,7 +1981,7 @@ export class RemoteBridge {
   }
   private commandCapabilitySignature: string | null = null;
   private projectionCapabilitySignature(): string {
-    return stableJson([this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.PermissionDefault) === true, this.agentCapabilities, this.dualApprovalSupported, this.inputCapabilities, this.fileCapabilities, this.replySupported, this.questionsSupported, this.retentionSupported, this.receiptsSupported, this.connectionManagement, this.deletionSupported, this.controlDeletionSupported, this.agentSettingsCapability, this.taskCreditsSupported, this.replyModelLabelSupported]);
+    return stableJson([this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.PermissionDefault) === true, this.agentCapabilities, this.dualApprovalSupported, this.inputCapabilities, this.fileCapabilities, this.replySupported, this.questionsSupported, this.retentionSupported, this.receiptsSupported, this.connectionManagement, this.deletionSupported, this.controlDeletionSupported, this.agentSettingsCapability, this.taskCreditsSupported, this.turnDetailsSupported, this.replyModelLabelSupported]);
   }
   private async refreshCapabilities(confirmedSnapshot?: any): Promise<void> {
     const { signal } = this.lifecycle;
@@ -2032,6 +2033,7 @@ export class RemoteBridge {
     this.replySupported = support.projectionVersions?.includes(REMOTE_REPLY_PROJECTION_VERSION) === true && supported.includes(RemoteReplyCapability);
     this.replyModelLabelSupported = this.replySupported && supported.includes(RemoteReplyModelLabelCapability);
     this.taskCreditsSupported = this.replySupported && support.projectionVersions?.includes(RemoteTaskCredits.ReaderProjectionVersion) === true && supported.includes(RemoteTaskCredits.Capability);
+    this.turnDetailsSupported = this.taskCreditsSupported && supported.includes(RemoteTaskCredits.DetailCapability);
     const serverSupportsQuestions = support.projectionVersions?.includes(RemoteQuestion.ProjectionVersion) === true && supported.includes(RemoteQuestion.Capability);
     const runtimeQuestions = serverSupportsQuestions && this.isRemoteControlActive() && this.deps.supportsQuestions
       ? this.deps.supportsQuestions() : false;
@@ -2097,7 +2099,7 @@ export class RemoteBridge {
     this.deps.store.setPermissionProjectionSupported(this.supportsCommand(RemoteCommandKind.SetPermissionPreset));
     this.deps.store.setDeletionProjectionSupported(this.deletionSupported);
     this.deps.store.setReplyProjectionSupported(this.replySupported);
-    this.deps.store.setTaskCreditsProjectionSupported(this.taskCreditsSupported);
+    this.deps.store.setTaskCreditsProjectionSupported(this.taskCreditsSupported, this.turnDetailsSupported);
     this.deps.store.setReplyModelLabelSupported(this.replyModelLabelSupported);
     this.deps.store.setQuestionProjectionSupported(this.questionProjectionSupported);
     const fileSupported = this.fileCapabilities.length === Object.values(RemoteFileCapability).length;
@@ -2481,7 +2483,7 @@ export class RemoteBridge {
             const negotiated = [1, 2, 3, REMOTE_REPLY_PROJECTION_VERSION, RemoteQuestion.ProjectionVersion, RemoteTaskCredits.ReaderProjectionVersion].includes(frame.projectionVersion) ? frame.projectionVersion : 1;
             this.projectionVersion = Math.min(this.projectionVersion, negotiated);
             if (this.projectionVersion < RemoteTaskCredits.ReaderProjectionVersion) {
-              this.taskCreditsSupported = false; this.deps.store.setTaskCreditsProjectionSupported(false);
+              this.taskCreditsSupported = false; this.turnDetailsSupported = false; this.deps.store.setTaskCreditsProjectionSupported(false);
             }
             if (this.projectionVersion < RemoteQuestion.ProjectionVersion) {
               this.questionsSupported = false; this.questionProjectionSupported = false; this.deps.store.setQuestionProjectionSupported(false);

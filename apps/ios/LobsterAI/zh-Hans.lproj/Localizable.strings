@@ -9,6 +9,7 @@
 "common.retry" = "重试";
 "common.reload" = "重新加载";
 "common.back" = "返回";
+"share.operationSuccess" = "操作成功";
 
 "team.choose" = "选择空间";
 "team.enterprise_spaces" = "企业空间";
@@ -2377,6 +2378,21 @@
 "conversation.action.copy" = "复制";
 "conversation.footer.more" = "更多信息";
 "conversation.footer.credits" = "积分";
+"conversation.tokens.title" = "本轮消耗";
+"conversation.tokens.chat" = "对话与推理";
+"conversation.tokens.saved" = "缓存已帮你省下 %@ 积分";
+"conversation.tokens.total" = "本轮 Token";
+"conversation.tokens.new" = "新输入";
+"conversation.tokens.read" = "缓存读取";
+"conversation.tokens.write" = "缓存写入";
+"conversation.tokens.output" = "输出";
+"conversation.tokens.savings" = "缓存节省";
+"conversation.tokens.speed" = "会话生成速度";
+"conversation.tokens.period" = "计价时段";
+"conversation.tokens.peak" = "高峰时段计价";
+"conversation.tokens.offPeak" = "空闲时段计价";
+"conversation.tokens.mixed" = "混合时段计价";
+"conversation.tokens.estimates" = "预估积分";
 "remote.process.duration.title" = "耗时 %@";
 "remote.process.duration.labeledTitle" = "执行过程 · %@";
 "remote.process.duration.seconds" = "%lld秒";
@@ -2592,6 +2608,8 @@
 "devices.action.viewTasks" = "查看同步任务";
 "devices.syncOnly.guide" = "当前仅同步任务记录。如需用手机发任务或继续对话，请在电脑端 LobsterAI 点击左下角“连接手机”开启“允许手机连接此电脑”（或在“设置 → 设备管理”中开启）。";
 "cloud.error.copyDiagnostics" = "复制诊断信息";
+"cloud.error.runID" = "运行 ID：%@";
+"cloud.error.copyRunID" = "复制运行 ID";
 "cloud.turn.budgetExceeded" = "本轮执行时间已用完。";
 "cloud.turn.externalResultUnconfirmed" = "本次回复未能完整保存。";
 "cloud.turn.toolOutcomeUnknown" = "写入结果未能确认。";

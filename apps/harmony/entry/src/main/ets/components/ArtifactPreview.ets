@@ -118,6 +118,7 @@ export struct ArtifactPreview {
       this.systemTop = this.getUIContext().px2vp(w.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM).topRect.height);
     }).catch(() => {});
     if (this.invalidWebsite) { return; }
+    if (this.file.downloadOnly) { this.ready = true; return; }
     if (this.website) { this.ready = true; return; }
     const officeName = officePreviewName(this.file);
     if (officeName) {
@@ -239,7 +240,9 @@ export struct ArtifactPreview {
       } else if (action === 'share') {
         const sharing = analytics.begin('file_action',{operation:'open_share_sheet',resource_source:'preview'});
         try {
-          await shareArtifact(file,path,this.ctx(),() => this.visible);
+          await shareArtifact(file,path,this.ctx(),() => this.visible,() => {
+            if (this.visible) this.toast('操作成功');
+          });
           sharing.finish(this.visible ? 'presented' : 'cancelled');
         } catch (e) {
           sharing.failure(e as Error);

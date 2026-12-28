@@ -407,11 +407,7 @@ enum LobsterTheme {
                 : UIColor(hex: 0x0F172A).withAlphaComponent(0.14)
         })
         static let composerContextSurface = Color(dynamicLight: 0xF3F4F8, dark: 0x12151E)
-        static let composerContextInnerBorder = Color(UIColor { traits in
-            traits.userInterfaceStyle == .dark
-                ? UIColor.white.withAlphaComponent(0.08)
-                : UIColor(hex: 0x0F172A).withAlphaComponent(0.065)
-        })
+        static let composerAttachmentSurface = Color(dynamicLight: 0xF2F3F8, dark: 0x262A37)
         static let surfaceShadow = Color(UIColor { traits in
             UIColor.black.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.28 : 0.045)
         })
@@ -1273,7 +1269,7 @@ struct ComposerSurface: ViewModifier {
     }
 }
 
-/// Elevated inner input card nested inside a gray-wrapped composer context header.
+/// Separate the header by tone and let ComposerSurface draw the shared outline.
 struct ComposerNestedCardSurface: ViewModifier {
     let radius: CGFloat
     var isActive = true
@@ -1285,24 +1281,6 @@ struct ComposerNestedCardSurface: ViewModifier {
             content
                 .background(shape.fill(LobsterTheme.Colors.elevatedSurface))
                 .clipShape(shape)
-                .overlay {
-                    shape.strokeBorder(LobsterTheme.Colors.composerContextInnerBorder, lineWidth: 0.75)
-                        .mask {
-                            Color.clear.overlay(alignment: .top) {
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .black, location: 0),
-                                        .init(color: .black, location: 0.65),
-                                        .init(color: .clear, location: 1)
-                                    ],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .frame(height: radius * 1.4)
-                            }
-                        }
-                        .allowsHitTesting(false)
-                }
         } else {
             content
         }

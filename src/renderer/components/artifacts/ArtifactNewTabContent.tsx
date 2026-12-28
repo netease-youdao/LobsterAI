@@ -34,6 +34,7 @@ import type { Artifact } from '@/types/artifact';
 import { SubagentSessionStatus, type SubagentSessionSummary } from '@/types/cowork';
 
 import { getSideChatDisplayTitle } from '../cowork/sideChatHelpers';
+import { WorkbenchArtifactTools } from '../dsh/WorkbenchArtifactTools';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SideChatIcon from '../icons/SideChatIcon';
@@ -827,6 +828,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
                     </button>
                   );
                 })}
+                <WorkbenchArtifactTools sessionId={sessionId} compact disabled={busyCardId !== null} />
               </div>
             )}
           </div>
@@ -863,6 +865,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
           })}
         </div>
 
+        <WorkbenchArtifactTools sessionId={sessionId} disabled={busyCardId !== null} />
         {terminal && mode === ArtifactNewTabMode.Code && <TerminalLauncher {...terminal} />}
 
         {/* Contextual Live Strip (shown only when relevant) */}

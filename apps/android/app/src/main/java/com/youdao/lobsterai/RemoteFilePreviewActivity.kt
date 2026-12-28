@@ -94,6 +94,7 @@ internal enum class RemoteFilePreviewKind {
         )
 
         fun resolve(name: String, mimeType: String, previewKind: String? = null): RemoteFilePreviewKind {
+            if (previewKind == CLOUD_DOWNLOAD_ONLY) return EXTERNAL
             val extension = name.substringAfterLast('.', "").lowercase()
             val mime = mimeType.substringBefore(';').trim().lowercase()
             val csv = extension == "csv" || mime == "text/csv" || mime == "application/csv"
@@ -295,7 +296,7 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun PreviewPage(uri: Uri, name: String, mime: String, website: WebsiteEntry?) {
         val declaredKind = RemoteFilePreviewKind.resolve(name, mime, previewKind)
-        val checkVideoTracks = website == null &&
+        val checkVideoTracks = website == null && previewKind != CLOUD_DOWNLOAD_ONLY &&
             (declaredKind == RemoteFilePreviewKind.TEXT || declaredKind == RemoteFilePreviewKind.EXTERNAL) &&
             DownloadedVideo.candidate(name) != null
         val resolved = produceState<RemoteFilePreviewKind?>(if (checkVideoTracks) null else declaredKind, uri, name, mime) {
@@ -735,7 +736,7 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val analytics = AppAnalytics.begin(RLogAction.FILE, "operation" to "open_share_sheet", "resource_source" to "preview")
-        runCatching { startActivity(Intent.createChooser(send, wording("分享文件", "Share file"))) }
+        runCatching { startActivity(fileShareChooser(this, send, wording("分享文件", "Share file"), exportName)) }
             .onSuccess { analytics.record("end", "presented") }.onFailure(analytics::failure)
     }
 

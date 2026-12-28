@@ -22,6 +22,7 @@ import { createInterface } from 'readline';
 import type { SubagentCollaborationMode } from '../../../shared/agent/constants';
 import {
   DEFAULT_DSH_PERMISSION_PRESET,
+  DSH_BRIDGE_CUA_PATH,
   DSH_BRIDGE_DELIVERY_WITNESS_PATH,
   DSH_BRIDGE_SUBAGENT_BINDING_PATH,
   DSH_BRIDGE_WEB_SEARCH_PATH,
@@ -65,6 +66,8 @@ import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
 import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { cuaTrialPatch } from './cuaExperiment';
+import type { CuaPresentation } from './cuaPresentation';
 import { createConfigRetry, isConfigConnectionReset } from './dshConfigRetry';
 import { BundleDirectory, managedBundlePaths, prepareManagedBundles } from './dshManagedBundles';
 import {
@@ -86,6 +89,11 @@ import {
 import { DshExtensionBootError, DshProfileRecovery, ExtensionBootDiagnostics } from './dshProfileRecovery';
 import { checkBundle, checkChannelsHealth, checkHostHealth, DshProfileLinkLostError, DshStartupError } from './dshStartupChecks';
 import { DshTypertClient } from './dshTypertClient';
+import {
+  backupAndQuarantineWorkspaceIndex,
+  isWorkspaceRegistryStorageFailure,
+  preserveLegacyWorkspaceStorage,
+} from './dshWorkspaceIndexRecovery';
 import { PluginRecovery } from './pluginRecovery';
 
 const MAX_SAFE_DSH_PORT_RETRIES = 3;
@@ -449,6 +457,7 @@ export interface DshChildEnvAdditions {
 }
 
 export interface DshHostManagerOptions {
+  presentation?: CuaPresentation;
   /** Electron userData directory (e.g. `app.getPath('userData')`). */
   userDataDir: string;
   /** Bundled DSH runtime directory containing `lib/bin.js` and `node_modules/`. */
@@ -753,6 +762,7 @@ export class DshHostManager extends EventEmitter {
   private readonly activeHostBundleDir: string;
   private activeChannelsBundleDir: string | null = null;
   private channelsUnavailable = false;
+  private workspaceStorageFailureDetected = false;
   private startedAt: number | null = null;
   private restartCount = 0;
   private stopping = false;
@@ -1398,12 +1408,20 @@ export class DshHostManager extends EventEmitter {
   private prepareBundleCopies(refresh: boolean): void {
     this.activeChannelsBundleDir = prepareManagedBundles(
       this.dshHomeDir, this.options.hostBundleDir, this.options.channelsBundleDir, refresh,
+      this.options.presentation ? cuaTrialPatch : undefined,
     );
     this.channelsUnavailable = !!this.options.channelsBundleDir && !this.activeChannelsBundleDir;
   }
 
-  private async doStart(options: DshRestartOptions = {}, fallback?: DshProfileRecoveryState, retriedLink = false): Promise<void> {
+  private async doStart(
+    options: DshRestartOptions = {},
+    fallback?: DshProfileRecoveryState,
+    retriedLink = false,
+    retriedWorkspaceIndex = false,
+  ): Promise<void> {
     const startRequestedAt = performance.now();
+    const priorWorkspaceFailure = this.workspaceStorageFailureDetected;
+    this.workspaceStorageFailureDetected = false;
     this.channelsUnavailable = false;
     this.lastError = null;
     this.startupErrorCode = undefined;
@@ -1424,6 +1442,7 @@ export class DshHostManager extends EventEmitter {
       assertProfileDirectory(path.dirname(this.profileDir));
       fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
       fs.mkdirSync(this.workspacesDir, { recursive: true });
+      preserveLegacyWorkspaceStorage(this.dshHomeDir, this.profileDir);
       const recovery = new DshProfileRecovery(this.profileDir, this.runtimeVersion);
       preparingProfile = !fallback;
       const manualBase = !fallback && await this.pluginRecovery.beforeBoot(options.restorePlugins);
@@ -1556,6 +1575,7 @@ export class DshHostManager extends EventEmitter {
       await this.pluginRecovery.commit(() => !this.stopping && this.child === owner && client.isConnected());
       if (this.stopping || this.child !== owner || !client.isConnected()) throw new Error('DSH host exited during startup');
       if (!base) recovery.commit();
+      this.workspaceStorageFailureDetected = false;
       this.setDisconnectedAt(null);
       const readyAt = performance.now();
       console.log(`${startupTag} stage=host-ready phaseMs=${Math.round(readyAt - healthyAt)}`
@@ -1580,23 +1600,62 @@ export class DshHostManager extends EventEmitter {
         console.warn('[DSH Host] Reverted a failed staged plugin update before retrying startup');
         return this.doStart();
       }
+      if (
+        !this.stopping
+        && !this.pluginRecovery.switching
+        && !retriedWorkspaceIndex
+        && error instanceof DshStartupError
+        && error.errorCode === OpenClawEngineErrorCode.SessionServiceUnavailable
+        && (this.workspaceStorageFailureDetected || (options.repairProfile && priorWorkspaceFailure))
+      ) {
+        const quarantined = backupAndQuarantineWorkspaceIndex(this.dshHomeDir, this.profileDir);
+        if (quarantined.quarantined) {
+          console.warn(`[DshStartup] Rebuilt inconsistent workspace index from sessions; backup=${quarantined.backupPath}`);
+          return this.doStart(options, fallback, retriedLink, true);
+        }
+      }
       if (!fallback && !this.stopping && !this.pluginRecovery.switching) {
         if (error instanceof DshProfileLinkLostError && !retriedLink) {
           console.warn('[DSH Host] Host bundle link disappeared during startup, rebuilding it once');
-          return this.doStart({}, undefined, true);
+          return this.doStart({}, undefined, true, retriedWorkspaceIndex);
         }
         if (preparingProfile) {
           console.warn('[DSH Host] Could not prepare the normal profile, using built-in bundles');
-          return this.doStart({}, DshProfileRecoveryState.BaseBlocked);
+          return this.doStart({}, DshProfileRecoveryState.BaseBlocked, retriedLink, retriedWorkspaceIndex);
         }
         if (canRetryBase && error instanceof DshExtensionBootError) {
           console.warn('[DSH Host] Extension startup failed, retrying once with built-in bundles');
-          return this.doStart({}, DshProfileRecoveryState.BasePlugin);
+          return this.doStart({}, DshProfileRecoveryState.BasePlugin, retriedLink, retriedWorkspaceIndex);
         }
       }
       this.setPhase(DshHostPhase.Failed);
       this.emit('error', error instanceof Error ? error : new Error(message));
       throw error;
+    }
+  }
+
+  /**
+   * Re-verifies `workspaceRegistry` / `sessionController` availability when a
+   * runtime RPC fails with `active Service "sessionController" is unavailable`.
+   * Transitions the host to `Failed` (`SessionServiceUnavailable`) if degraded.
+   */
+  async verifySessionServicesHealth(): Promise<boolean> {
+    const client = this.client;
+    if (this.phase !== DshHostPhase.Ready || !client?.isConnected()) return false;
+    try {
+      const health = await client.callOps<{ ok?: boolean; sessionServicesReady?: boolean }>(
+        DshOpsAction.Health, {}, AbortSignal.timeout(4_000),
+      );
+      if (health?.ok === true && health.sessionServicesReady === true) return true;
+      if (health?.ok === true && health.sessionServicesReady === false) {
+        this.startupErrorCode = OpenClawEngineErrorCode.SessionServiceUnavailable;
+        this.lastError = 'workspaceRegistry / sessionController';
+        this.setPhase(DshHostPhase.Failed);
+        return false;
+      }
+      return false;
+    } catch {
+      return false;
     }
   }
 
@@ -1882,6 +1941,9 @@ export class DshHostManager extends EventEmitter {
 
       createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', (text) => {
         this.emit('log', { stream: 'stderr', text });
+        if (this.child === child && isWorkspaceRegistryStorageFailure(text)) {
+          this.workspaceStorageFailureDetected = true;
+        }
         if (!settled) {
           diagnostics.observe(text);
           stderrBuf = (stderrBuf + text + '\n').slice(-2000);
@@ -1897,6 +1959,7 @@ export class DshHostManager extends EventEmitter {
       });
 
       child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+        this.options.presentation?.close(child.pid);
         if (typeof child.pid === 'number' && typeof clearDshHostPidRecord === 'function') {
           clearDshHostPidRecord(this.hostPidFilePath, child.pid);
         }
@@ -2083,6 +2146,12 @@ export class DshHostManager extends EventEmitter {
 
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     try {
+      if (pathname === DSH_BRIDGE_CUA_PATH && this.options.presentation) {
+        const result = await this.options.presentation.control(this.child?.pid, body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(result));
+        return;
+      }
       if (typeof body.remoteRequestId === 'string' && (pathname === '/dsh-bridge/tool-execute'
         || pathname === '/dsh-bridge/approval-evaluate'
         || pathname === DSH_BRIDGE_DELIVERY_WITNESS_PATH)) {

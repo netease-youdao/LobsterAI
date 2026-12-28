@@ -104,7 +104,8 @@ const keyfrom = readBuildKeyfrom();
 const isChannelBuild = isTruthyBuildEnv(BuildEnv.ChannelBuild);
 const silentOnDoubleClick = isChannelBuild && isTruthyBuildEnv(BuildEnv.SilentOnDoubleClick);
 
-for (const platformName of ['mac', 'win', 'linux']) {
+require('./dsh-workbench/cua-package.cjs').configureCuaPackage(config);
+for (const platformName of ['mac', 'win']) {
   mergeExtraResources(platformName);
 }
 

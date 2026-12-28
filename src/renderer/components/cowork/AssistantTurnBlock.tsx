@@ -549,6 +549,8 @@ const AssistantTurnBlock: React.FC<{
   completedGoal?: CoworkGoal | null;
   hiddenSystemMessageId?: string | null;
   searchTargetMessageId?: string | null;
+  /** Export needs real heights before scrolling through a long reply. */
+  forceMarkdownExpanded?: boolean;
   /** True when this turn is the one currently streaming; keeps the latest activity step visible. */
   isStreamingTurn?: boolean;
   isStoppingTurn?: boolean;
@@ -586,6 +588,7 @@ const AssistantTurnBlock: React.FC<{
   completedGoal,
   hiddenSystemMessageId,
   searchTargetMessageId,
+  forceMarkdownExpanded = false,
   isStreamingTurn = false,
   isStoppingTurn = false,
   hasRunningSubagents = false,
@@ -1046,7 +1049,7 @@ const AssistantTurnBlock: React.FC<{
           planConfirmationMessageId={planConfirmationMessageId}
           onConfirmPlan={onConfirmPlan}
           onAdjustPlan={onAdjustPlan}
-          forceSearchExpanded={searchTargetMessageId === item.message.id}
+          forceMarkdownExpanded={forceMarkdownExpanded || searchTargetMessageId === item.message.id}
           isStreaming={isStreamingTurn && Boolean(item.message.metadata?.isStreaming)}
         />
       );

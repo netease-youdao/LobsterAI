@@ -157,7 +157,7 @@ import { dshSessionTitle } from '../dsh/dshSessionTitle';
 import { publicDshEventData } from '../dsh/dshSettingsToolPrivacy';
 import type { DshSideChatManager } from '../dsh/dshSideChatManager';
 import { DshStreamUpdateThrottler } from '../dsh/dshStreamUpdateThrottler';
-import { DshChildEvent, record } from '../dsh/dshSubagentHistory';
+import { DshChildEvent, isDshTranscriptAppend, record } from '../dsh/dshSubagentHistory';
 import type { DshSubagentSessions } from '../dsh/dshSubagentSessions';
 import { admitDshPrompt, DshAdmissionUnconfirmedError, followDshTurn, isDshTransportError, untilAborted } from '../dsh/dshTurnRecovery';
 import {
@@ -170,6 +170,7 @@ import {
   type DshWaterfallEvent,
   type DshWaterfallOutcome,
 } from '../dsh/dshTypertClient';
+import { isSessionControllerUnavailableError } from '../dsh/dshWorkspaceIndexRecovery';
 import { LocalDshExcludedReason } from '../dsh/localDshSessionBindingStore';
 import { isSafeDshSessionDirName } from '../dsh/localDshSessionDeletions';
 import { createCoworkLlmTrace } from '../llmTrace';
@@ -269,6 +270,7 @@ export interface DshCoworkStorePort {
   messageVersions?: CoworkMessageVersionStore;
   getSession(sessionId: string, messageLimit?: number): DshAdapterSessionRecord | null | undefined;
   getTranscriptPageRows?(sessionId: string, requestId: string, seqs: number[], linkedSteerCount: number, resultCallIds: string[]): CoworkMessage[];
+  getClaudeSessionId?(sessionId: string): string | null;
   getSessionIdByClaudeSessionId?(claudeSessionId: string): string | null;
   getLatestUserMessage?(sessionId: string): CoworkMessage | null;
   getMessage?(sessionId: string, messageId: string): CoworkMessage | null;
@@ -332,7 +334,7 @@ export interface DshRuntimeAdapterDeps {
   hostManager: Pick<
     DshHostManager,
     'start' | 'isReady' | 'getClient' | 'bindSessionContext' | 'deleteSessionFiles'
-  > & Partial<Pick<DshHostManager, 'setPermissionPreset' | 'consumeApprovalCallContext' | 'hasLiveHost' | 'isStopping'>>;
+  > & Partial<Pick<DshHostManager, 'setPermissionPreset' | 'consumeApprovalCallContext' | 'hasLiveHost' | 'isStopping' | 'verifySessionServicesHealth'>>;
   store: DshCoworkStorePort;
   resolveModelSelection?: (
     sessionId: string,
@@ -446,6 +448,7 @@ interface ActiveTurnState {
   modelReconnect?: ModelReconnectState;
   modelRequestStartedAt?: number;
   autoCompactionOutcome: TurnAutoCompactionOutcome;
+  skippedToolReplacements: number;
   autoCompactionError: string | null;
   /** Earliest durable seq where this turn's prompt entered DSH (`agent/inbox/spliced`). */
   inboxSplicedSeq: number | null;
@@ -1375,6 +1378,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       checkAccount: options.checkAccount,
       requestId: options.requestId,
       onAccepted: options.onAccepted,
+      workbenchTurn: options.workbenchTurn,
       skipInitialUserMessage: options.skipInitialUserMessage,
       userMessageContent: options.userMessageContent,
       skillIds: options.skillIds,
@@ -4006,9 +4010,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   resolveExistingDshSessionId(coworkSessionId: string): string | null {
     const active = this.activeTurns.get(coworkSessionId);
     if (active) return active.dshSessionId;
-    const session = this.store.getSession(coworkSessionId, 0);
-    if (session && isDshBackedSessionId(session.claudeSessionId)) {
-      const dshSessionId = stripDshSessionPrefix(session.claudeSessionId!);
+    const storedId = this.store.getClaudeSessionId
+      ? this.store.getClaudeSessionId(coworkSessionId)
+      : this.store.getSession(coworkSessionId, 0)?.claudeSessionId;
+    if (storedId && isDshBackedSessionId(storedId)) {
+      const dshSessionId = stripDshSessionPrefix(storedId);
       this.dshToCoworkSession.set(dshSessionId, coworkSessionId);
       return dshSessionId;
     }
@@ -4028,6 +4034,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       retryContext?: Record<string, unknown>;
       requestId?: string;
       onAccepted?: () => void;
+      workbenchTurn?: CoworkContinueOptions['workbenchTurn'];
       checkAccount?: () => void;
       skipInitialUserMessage?: boolean;
       userMessageContent?: string;
@@ -4145,6 +4152,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           ...params.retryContext,
           llmTrace,
           requestId,
+          ...(params.workbenchTurn ? { workbenchRequestKey: params.workbenchTurn.requestKey } : {}),
           ...editMetadata,
           ...(localMediaAttachments ? { localMediaAttachments } : {}),
           ...(imageAttachmentPreviews ? { imageAttachmentPreviews } : {}),
@@ -4250,12 +4258,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         const previousClaudeSessionId = session.claudeSessionId;
         const staged = pendingModelBinding(this.store.remote, sessionId, previousClaudeSessionId);
         const requestedAgentPreset = session.dshAgentPreset?.trim();
-        const nativeId = staged.read() ?? (await client.createSession({
+        const nativeId = staged.read() ?? (await this.retryOnTransientSessionServiceUnavailable(() => client.createSession({
           cwd: params.workspaceRoot || session.cwd,
           ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
             ? { agentPreset: requestedAgentPreset }
             : {}),
-        })).sessionId;
+        }, abortController.signal))).sessionId;
         if (abortController.signal.aborted) return;
         params.checkAccount?.();
         if (this.store.getSession(sessionId, 0)?.claudeSessionId !== previousClaudeSessionId) throw new Error('Original session history changed');
@@ -4447,14 +4455,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           : (modelSelection.reasoningEffort
             ?? this.sessionThinkingLevels.get(sessionId)
             ?? (persistedThinking || undefined));
-        await selectModelWithReasoningFallback(client, {
+        await this.retryOnTransientSessionServiceUnavailable(() => selectModelWithReasoningFallback(client, {
           sessionId: dshSessionId,
           provider: modelSelection.isDshPluginModel
             ? modelSelection.provider
             : canonicalizeDshProviderId(modelSelection.provider),
           model: modelSelection.model,
           reasoningEffort: resolvedEffort,
-        });
+        }));
         if (abortController.signal.aborted) return;
       }
 
@@ -4528,6 +4536,14 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         } catch (error) {
           clearStartingAbort();
           params.checkAccount?.();
+          if (isSessionControllerUnavailableError(error)) {
+            await this.hostManager.verifySessionServicesHealth?.().catch(() => false);
+            const friendly = new Error(t('dshSessionControllerUnavailable'), { cause: error });
+            this.store.updateSession(sessionId, { status: 'error' });
+            this.emit('sessionStatus', sessionId, 'error');
+            this.emit('error', sessionId, friendly.message);
+            throw friendly;
+          }
           const msg = error instanceof Error ? error.message : String(error);
           this.store.updateSession(sessionId, { status: 'error' });
           this.emit('sessionStatus', sessionId, 'error');
@@ -4672,7 +4688,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           dshSessionId,
           modelSupportsImage,
           uploader: client,
-          baseParts: baseContentParts,
+          baseParts: params.workbenchTurn?.prepare(dshSessionId, requestId, baseContentParts) ?? baseContentParts,
           signal: abortController.signal,
           submit: (parts) => {
             turn.admission = admitDshPrompt(client, {
@@ -4767,6 +4783,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         if (desktopMessageId && !accepted) {
           this.setDeliveryOutcome(sessionId, turn.userMessageId, turn.admission ? DshDeliveryOutcome.Unconfirmed : DshDeliveryOutcome.Unsent);
         }
+        if (isSessionControllerUnavailableError(error)) {
+          await this.hostManager.verifySessionServicesHealth?.().catch(() => false);
+          if (desktopMessageId && !accepted) {
+            this.store.updateSession(sessionId, { status: 'idle' });
+            this.emit('sessionStatus', sessionId, 'idle');
+            this.emit('sessionStopped', sessionId, { runIds: [], startedAt: turn.startedAt });
+            return;
+          }
+          const friendly = new Error(t('dshSessionControllerUnavailable'), { cause: error });
+          this.store.updateSession(sessionId, { status: 'error' });
+          this.emit('sessionStatus', sessionId, 'error');
+          this.emit('error', sessionId, friendly.message);
+          throw friendly;
+        }
         const msg = error instanceof Error ? error.message : String(error);
         this.store.updateSession(sessionId, { status: 'error' });
         this.emit('sessionStatus', sessionId, 'error');
@@ -4789,6 +4819,28 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
     } catch (error) {
       starting.notDispatched?.();
+      if (isSessionControllerUnavailableError(error)) {
+        await this.hostManager.verifySessionServicesHealth?.().catch(() => false);
+        if (this.startingTurns.get(sessionId) === starting
+          && this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent)) {
+          console.warn('[DSH] sessionController unavailable while preparing message; marked unsent for recovery');
+          this.store.updateSession(sessionId, { status: 'idle' });
+          this.emit('sessionStatus', sessionId, 'idle');
+          this.emit('sessionStopped', sessionId, { runIds: [], startedAt: starting.since });
+          return;
+        }
+        const friendly = new Error(t('dshSessionControllerUnavailable'), { cause: error });
+        if (this.startingTurns.get(sessionId) === starting && !abortController.signal.aborted) {
+          if (desktopMessageId) {
+            this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent);
+          }
+          if (markedRunningBeforeTurn) {
+            this.store.updateSession(sessionId, { status: CoworkSessionStatusValue.Error });
+            this.emit('sessionStatus', sessionId, CoworkSessionStatusValue.Error);
+          }
+        }
+        throw friendly;
+      }
       if (this.startingTurns.get(sessionId) === starting && (waitingForOwner || isDshTransportError(error) || isDshHostStoppingError(error))
         && this.setDeliveryOutcome(sessionId, starting.messageId, DshDeliveryOutcome.Unsent)) {
         console.warn('[DSH] Could not prepare the pending message:', error);
@@ -4809,6 +4861,18 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       throw error;
     } finally {
       clearStartingAbort();
+    }
+  }
+
+  private async retryOnTransientSessionServiceUnavailable<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isSessionControllerUnavailableError(error)) throw error;
+      const healthy = await this.hostManager.verifySessionServicesHealth?.().catch(() => false);
+      if (!healthy) throw error;
+      console.warn('[DshRuntimeAdapter] sessionController recovered after transient unavailability; retrying once');
+      return await operation();
     }
   }
 
@@ -4872,6 +4936,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       provider: params.provider,
       model: params.model,
       autoCompactionOutcome: TurnAutoCompactionOutcome.None,
+      skippedToolReplacements: 0,
       autoCompactionError: null,
       inboxSplicedSeq: null,
       inboxItemPending: false,
@@ -5478,6 +5543,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         this.externalSessionSync?.recordCommittedSeq(turn.dshSessionId, ev.seq);
       }
       const evType = typeof ev.type === 'string' ? ev.type : '';
+      // Advance the journal cursor above, but keep model-only copies out of turn state.
+      if (evType === DshChildEvent.ToolResult && !isDshTranscriptAppend(ev)) {
+        turn.skippedToolReplacements += 1;
+        return false;
+      }
       const data = publicDshEventData(evType, ev.data, turn.privateSettingsCalls);
       const eventTurnNumber = typeof data.turn === 'number' ? data.turn : null;
 
@@ -5522,7 +5592,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
       if (evType === DshChildEvent.User) {
         const source = record(data.source);
-        if (source.kind === 'user' && (ev.surfaceOp === undefined || ev.surfaceOp === 'append')) {
+        if (source.kind === 'user' && isDshTranscriptAppend(ev)) {
           turn.steers.consume(source.rpcId);
         }
         if (source.kind === 'goal') {
@@ -5546,7 +5616,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         }
         const isUserAppendedMessage =
           source.kind === 'user'
-          && (ev.surfaceOp === undefined || ev.surfaceOp === 'append')
+          && isDshTranscriptAppend(ev)
           && (!turn.requestId || typeof source.rpcId !== 'string' || source.rpcId === turn.requestId);
         if (
           isUserAppendedMessage
@@ -5687,7 +5757,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         return false;
       }
 
-      if (evType === 'tool/result') {
+      if (evType === DshChildEvent.ToolResult) {
         if (
           turn.ignoreStaleAbortedTurnEnd
           && eventTurnNumber !== null
@@ -5906,6 +5976,10 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       }
 
       if (evType === 'turn/end') {
+        if (turn.skippedToolReplacements > 0) {
+          console.debug(`[DshRuntime] Skipped tool result replacements session=${coworkSessionId} count=${turn.skippedToolReplacements} endSeq=${ev.seq}`);
+          turn.skippedToolReplacements = 0;
+        }
         const turnError = extractTurnEndError(data.reason);
         if (turnError) {
           turn.ignoreStaleAbortedTurnEnd = false;

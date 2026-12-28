@@ -39,6 +39,30 @@ beforeEach(() => {
 afterEach(() => { coworkService.destroy(); vi.unstubAllGlobals(); });
 
 describe('account-bound task submissions', () => {
+  test('manual recovery diagnostics omit tokens, content and IPC errors and tolerate logger failure', async () => {
+    const current = { ...session(), historyRecoveryToken: 'private-token', title: 'private-title' };
+    const fromRenderer = vi.fn();
+    const getSession = vi.fn()
+      .mockResolvedValueOnce({ success: true, session: current })
+      .mockRejectedValueOnce(new Error('private-error'))
+      .mockResolvedValueOnce({ success: true, session: session() });
+    const createFromHistory = vi.fn().mockResolvedValue({ success: true, session: { ...session(), id: 'copy' } });
+    vi.stubGlobal('window', { electron: { cowork: { getSession, createFromHistory }, log: { fromRenderer } } });
+    store.dispatch(setCurrentSession(current));
+    await coworkService.refreshSessionRecoveryTokens(current.id, true);
+    expect(getSession).toHaveBeenCalledWith(current.id, { awaitRecovery: true });
+    expect(fromRenderer).toHaveBeenCalledWith('debug', 'CoworkService', expect.stringContaining('historyRecoveryAvailable=true'));
+    await coworkService.refreshSessionRecoveryTokens(current.id, true);
+    expect(store.getState().cowork.currentSession?.historyRecoveryToken).toBe(current.historyRecoveryToken);
+    fromRenderer.mockImplementation(() => { throw new Error('Logger unavailable'); });
+    await coworkService.refreshSessionRecoveryTokens(current.id, true);
+    expect(store.getState().cowork.currentSession?.historyRecoveryToken).toBeUndefined();
+    await coworkService.createFromHistory(current.id, current.historyRecoveryToken);
+    expect(createFromHistory).toHaveBeenCalledOnce();
+    expect(fromRenderer).toHaveBeenCalledWith('debug', 'CoworkService', expect.stringContaining('target=copy'));
+    expect(JSON.stringify(fromRenderer.mock.calls)).not.toContain('private-');
+  });
+
   test('refreshes the open history after registration and ignores a stale initial state and repeated events', async () => {
     const current = { ...session(), readOnlyHistory: true };
     const initial = deferred<{ recoveryNewTasksOnly: boolean }>();

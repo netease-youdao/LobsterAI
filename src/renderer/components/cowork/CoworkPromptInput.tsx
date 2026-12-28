@@ -3,6 +3,7 @@ import {
   ChevronDownIcon,
   ChevronRightIcon,
   ExclamationTriangleIcon,
+  InformationCircleIcon,
   PauseCircleIcon,
   PlayCircleIcon,
 } from '@heroicons/react/24/outline';
@@ -112,7 +113,7 @@ import {
 import { setMediaPreference } from '../../services/mediaPreferences';
 import { modelPresetName } from '../../services/modelPresets';
 import { getOnboardingErrorCode, reportOnboardingAction } from '../../services/onboardingAnalytics';
-import { requiresNewTurn } from '../../services/queuedFollowUpSelection';
+import { activeTurnMessage, getNextTurnReason, hasUnsettledMedia } from '../../services/queuedFollowUpSelection';
 import { resolveLocalizedText, skillService } from '../../services/skill';
 import { getDraftAnalytics } from '../../services/usageAnalytics';
 import { useMediaPreferences } from '../../services/useMediaPreferences';
@@ -169,6 +170,8 @@ import { ImageEditDraftCard } from '../artifacts/imageEditor/ImageEditDraftCard'
 import { useImageEditSubmission } from '../artifacts/imageEditor/useImageEditSubmission';
 import Modal from '../common/Modal';
 import { PromptFoldedTool, PromptSubmenuSide, resolvePromptSubmenuSide } from '../common/promptSubmenu';
+import { useWorkbenchCommands } from '../dsh/useWorkbenchCommands';
+import { useWorkbenchFileDrop } from '../dsh/workbenchComposer';
 import AgentPickerPopover, { type AgentPickerOption } from '../experts/AgentPickerPopover';
 import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
@@ -266,6 +269,8 @@ import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
 import { matchesSendShortcut } from './sendShortcut';
 import { usePersistAgentModelSelection } from './usePersistAgentModelSelection';
+import { usePromptDraftCommit } from './usePromptDraftCommit';
+import { usePromptDraftSelection } from './usePromptDraftSelection';
 import { useCoworkVoiceInput } from './voiceInput/useCoworkVoiceInput';
 import { useVoiceInputShortcut } from './voiceInput/useVoiceInputShortcut';
 import VoiceInputButton from './voiceInput/VoiceInputButton';
@@ -551,7 +556,7 @@ const EMPTY_SELECTED_TEXT_SNIPPETS: CoworkSelectedTextSnippet[] = [];
 const EMPTY_BROWSER_ANNOTATION_BATCHES: CoworkBrowserAnnotationBatch[] = [];
 const EMPTY_STEERS: CoworkPendingSteer[] = [];
 
-const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputProps>(
+const PromptEditor = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputProps>(
   (props, ref) => {
     const {
       onSubmit,
@@ -1205,25 +1210,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     onToggle: handleVoiceInputClick,
   });
 
-  // Load skills on mount
-  useEffect(() => {
-    const loadSkills = async () => {
-      const loadedSkills = await skillService.loadSkills();
-      dispatch(setSkills(loadedSkills));
-    };
-    loadSkills();
-  }, [dispatch]);
-
-  useEffect(() => {
-    const unsubscribe = skillService.onSkillsChanged(async () => {
-      const loadedSkills = await skillService.loadSkills();
-      dispatch(setSkills(loadedSkills));
-    });
-    return () => {
-      unsubscribe();
-    };
-  }, [dispatch]);
-
   // Auto-resize textarea with an animated height transition to avoid layout jumps.
   const resizeTextarea = useCallback(() => {
     const textarea = textareaRef.current;
@@ -1384,22 +1370,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey]); // intentionally omit other deps to only trigger on session switch
 
-  useEffect(() => {
-    if (value !== draftPrompt) {
-      const timer = setTimeout(() => {
-        dispatch(setDraftPrompt({ sessionId: draftKey, draft: value }));
-      }, 300);
-      return () => clearTimeout(timer);
-    }
-  }, [value, draftPrompt, dispatch, draftKey]);
-
-  useEffect(() => {
-    if (!sessionId || steerValue === steerDraft) return undefined;
-    const timer = setTimeout(() => {
-      dispatch(setSteerDraft({ sessionId, draft: steerValue }));
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [dispatch, sessionId, steerDraft, steerValue]);
+  usePromptDraftCommit(draftKey, value, draftPrompt, authAccountGeneration);
+  usePromptDraftCommit(sessionId, steerValue, steerDraft, authAccountGeneration, true);
+  usePromptDraftSelection(textareaRef, draftKey, authAccountGeneration, value, draftPrompt, steerInputActive);
 
   useEffect(() => {
     if (!(steerInputActive ? steerValue : value)) {
@@ -1634,8 +1607,22 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     inputSourceOverrideRef.current = null;
   }, [dispatch, draftKey]);
 
+  const commands = useWorkbenchCommands({
+    textarea: textareaRef, sessionId, cwd: workingDirectory, agentPreset: dshAgentPreset,
+    value, setValue, enabled: import.meta.env.DEV && isLarge && !draftKeyOverride && !remoteManaged
+      && !steerInputActive && !goalInputActive && !voiceInputLocksEditing && !disabled,
+    busy: isStreaming || modelChangePending || !!stopPhase,
+    hasContext: Boolean(attachments.length || selectedTextSnippets.length),
+    unsupportedContext: Boolean(browserAnnotationBatches.length || activeKitIds.length || activeSkillIds.length
+      || attachments.some(file => file.imageEdit || file.isDirectory)),
+    attachments, hasFiles: attachments.some(file => !file.pastedText),
+    revision: currentDraft, clearDraft: clearSubmittedDraft,
+    prepare: () => preparePromptPayload({ basePrompt: value, attachments, selectedTextSnippets, submitMethod: 'keyboard' }),
+  });
+
   const handleSubmit = useCallback(async (submitMethod: 'button' | 'keyboard' | 'voice' = 'button', retry?: FollowUpSubmission) => {
     if (sessionId && store.getState().cowork.stopRequests[sessionId]) return;
+    if (!retry && commands.handles) return commands.submit();
     const draft = retry?.draft ?? currentDraft;
     const { text: value, attachments, selectedTextSnippets, browserAnnotationBatches } = draft;
     if (retry && (retry.sessionId !== sessionId || retry.phase !== FollowUpPhase.Failed || isStreaming
@@ -2292,7 +2279,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       clearSubmittedDraft();
       resetGoalInput(false);
     }
-  }, [availableCollaborators, currentDraft, clearSubmittedDraft, onFollowUpBegin, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, modelChangePending, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, showFolderSelector, workingDirectory, dispatch, draftKey, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, isRealSession, hasNativePlanState, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
+  }, [commands, availableCollaborators, currentDraft, clearSubmittedDraft, onFollowUpBegin, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, modelChangePending, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, showFolderSelector, workingDirectory, dispatch, draftKey, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, isRealSession, hasNativePlanState, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
   handleSubmitRef.current = handleSubmit;
   useImageEditSubmission({ sessionId, onSubmit, isStreaming, modelSupportsImage,
     blocked: disabled || submitDisabled || modelChangePending || remoteManaged || isVoiceRecording
@@ -2382,7 +2369,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const isComposing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
 
-    if (inlineContextChips.handleKeyDown(event, isComposing)) return;
+    if (commands.keyDown(event) || inlineContextChips.handleKeyDown(event, isComposing)) return;
 
     if (event.key === 'Backspace' && !isComposing) {
       const textarea = event.currentTarget;
@@ -3102,6 +3089,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     textareaRef.current?.focus();
   }, [canAcceptFileDrop, handleIncomingFiles]);
 
+  useWorkbenchFileDrop(enablePageFileDrop && canAcceptFileDrop ? sessionId : undefined, promptRootRef, handlePageDropFiles);
   const isPageDraggingFiles = usePageFileDrop({
     enabled: enablePageFileDrop && canAcceptFileDrop,
     anchorRef: promptRootRef,
@@ -3675,8 +3663,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     </button>
   );
 
-  const canUseSubmitButton = canSubmit
-    && (!isStreaming || streamingSubmitCanRun);
+  const canUseSubmitButton = commands.handles
+    ? !commands.running && !stopPhase && !isStreaming && !modelChangePending
+    : canSubmit && (!isStreaming || streamingSubmitCanRun);
   const largeSubmitButton = (
     <button
       type="button"
@@ -3790,19 +3779,37 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   };
 
   const queueSending = pendingSteers.some(item => item.delivery === CoworkSteerDelivery.Sending);
-  const handleSteerQueuedInput = (steer: CoworkPendingSteer) => {
-    if (!sessionId || remoteManaged || disabled || queueSending || modelChangePending) return;
-    if (isStreaming && (!canSteer || requiresNewTurn(steer))) return;
+  const steerPreviewItems = useMemo(() => [
+    ...pendingSteers.filter(steer => steer.delivery !== CoworkSteerDelivery.Waiting)
+      .map(steer => ({ steer, source: 'pending' as const })),
+    ...rejectedSteers.map(steer => ({ steer, source: 'rejected' as const })),
+  ], [pendingSteers, rejectedSteers]);
+  const runningTurn = useMemo(() => (
+    isStreaming && steerPreviewItems.length && currentSession && currentSession.id === sessionId
+      ? activeTurnMessage(currentSession) : undefined
+  ), [isStreaming, steerPreviewItems.length, currentSession, sessionId]);
+  // Text steers never stop the turn, so don't scan the transcript for media on every chunk.
+  const mediaPending = useMemo(() => Boolean(runningTurn && currentSession
+    && steerPreviewItems.some(({ steer }) => getNextTurnReason(steer, runningTurn))
+    && hasUnsettledMedia(currentSession.messages)), [runningTurn, currentSession, steerPreviewItems]);
+  const handleSteerQueuedInput = (steer: CoworkPendingSteer, interruptTurnId?: string) => {
+    if (!sessionId || remoteManaged || disabled || submitDisabled || queueSending || modelChangePending) return;
+    if (isStreaming && !canSteer) return;
     if (steer.status === CoworkSteerStatus.Rejected && pendingSteers.length >= COWORK_STEER_QUEUE_LIMIT) {
       showToast(i18nService.t('coworkSteerQueueFull'));
       return;
     }
-    void coworkService.submitQueuedFollowUp(sessionId, steer.id).then(sent => {
+    logCoworkSteer('debug', `queued input clicked; session=${sessionId}; id=${steer.id}; `
+      + `streaming=${isStreaming}; interruptTurn=${interruptTurnId ?? ''}.`);
+    void coworkService.submitQueuedFollowUp(sessionId, steer.id, interruptTurnId).then(sent => {
       const { currentSession, pendingSteers: queue, stopRequests } = store.getState().cowork;
       if (!sent && currentSession?.id === sessionId && currentSession.status === CoworkSessionStatusValue.Running
         && queue[sessionId]?.some(item => item.id === steer.id && !item.delivery)) {
         showToast(i18nService.t(stopRequests[sessionId] ? 'coworkStopQueueHeld' : 'coworkSteerBusy'));
       }
+    }).catch(error => {
+      logCoworkSteer('error', `queued input failed; session=${sessionId}; id=${steer.id}.`, error);
+      if (store.getState().cowork.currentSession?.id === sessionId) showToast(i18nService.t('coworkSteerRejected'));
     });
   };
 
@@ -3814,10 +3821,13 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   ) => {
     const isRejected = source === 'rejected';
     const sending = steer.delivery === CoworkSteerDelivery.Sending;
-    const needsNewTurn = isStreaming && requiresNewTurn(steer);
+    const nextTurnReason = isStreaming ? getNextTurnReason(steer, runningTurn) : undefined;
+    const interruptBlocked = !!nextTurnReason && (mediaPending || !runningTurn || !isRealSession);
+    const showSteerHint = !!nextTurnReason && !stopPhase && !sending;
     const actionLabel = i18nService.t(isRejected ? 'retry' : isStreaming ? 'coworkSteer' : 'coworkSteerSendNow');
-    const tooltip = i18nService.t(stopPhase ? 'coworkStopQueueHeld' : !isStreaming ? 'coworkSteerSendNow' : needsNewTurn ? 'coworkSteerNextTurn'
-      : canSteer ? 'coworkSteerTooltip' : 'coworkSteerBusy');
+    const tooltip = i18nService.t(stopPhase ? 'coworkStopQueueHeld' : !isStreaming ? 'coworkSteerSendNow'
+      : nextTurnReason && mediaPending ? 'coworkSteerMediaPending'
+      : interruptBlocked || !canSteer ? 'coworkSteerBusy' : nextTurnReason ?? 'coworkSteerTooltip');
     const statusLabel = i18nService.t(isRejected ? 'coworkSteerRejected' : sending ? 'coworkDeliverySending'
       : stopPhase ? 'coworkStopHeld' : 'coworkSteerQueued');
     const displayText = steer.text
@@ -3845,14 +3855,20 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         <span className={`shrink-0 font-medium ${isRejected ? 'text-warning' : 'text-foreground'}`}>
           {statusLabel}
         </span>
-        <span className="min-w-0 flex-1 truncate">
-          {displayText}
+        <span className="min-w-0 flex-1">
+          <span className={`block truncate ${showSteerHint && !isRejected ? 'text-foreground' : ''}`}>{displayText}</span>
+          {showSteerHint && (
+            <span className="mt-0.5 flex items-start gap-1 text-[length:max(11px,calc(var(--lobster-text-xs)-2px))] leading-4 text-secondary">
+              <InformationCircleIcon aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
+              <span className="min-w-0 break-words">{tooltip}</span>
+            </span>
+          )}
         </span>
         <div className="ml-auto flex shrink-0 items-center gap-1">
           <button
             type="button"
-            onClick={() => handleSteerQueuedInput(steer)}
-            disabled={!!stopPhase || remoteManaged || disabled || queueSending || modelChangePending || needsNewTurn || (isStreaming && !canSteer)}
+            onClick={() => handleSteerQueuedInput(steer, nextTurnReason ? runningTurn?.id : undefined)}
+            disabled={!!stopPhase || remoteManaged || disabled || submitDisabled || queueSending || modelChangePending || interruptBlocked || (isStreaming && !canSteer)}
             className="inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium text-secondary transition-colors hover:bg-surface hover:text-primary disabled:cursor-not-allowed disabled:opacity-40"
             title={tooltip}
             aria-label={actionLabel}
@@ -3885,11 +3901,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     );
   };
 
-  const steerPreviewItems = [
-    ...pendingSteers.filter(steer => steer.delivery !== CoworkSteerDelivery.Waiting)
-      .map(steer => ({ steer, source: 'pending' as const })),
-    ...rejectedSteers.map(steer => ({ steer, source: 'rejected' as const })),
-  ];
   const externalSteerPreviewClass = `${isCompact ? 'mx-3' : 'mx-5'} max-h-[156px] overflow-y-auto rounded-t-2xl rounded-b-none border border-b-0 border-border bg-surface-raised/60`;
   const steerPreviewNode = steerPreviewItems.length > 0 ? (
     <div className={shouldUseExternalSteerPreview ? externalSteerPreviewClass : `${isCompact ? 'px-3 pt-2' : 'px-4 pt-3'}`}>
@@ -4123,6 +4134,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         <textarea
           ref={textareaRef}
           data-onboarding-target={isLarge && useHomeContextLayout ? 'home-prompt-textarea' : undefined}
+          {...commands.inputProps}
           value={activeTextareaValue}
         onChange={handleTextareaChange}
         onFocus={handleTextareaFocus}
@@ -4289,7 +4301,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   );
 
   return (
-    <div ref={promptRootRef} data-skin-prompt-input="true" data-model-access-anchor={narrow || undefined} className="relative">
+    <div ref={promptRootRef} data-skin-prompt-input="true" data-model-access-anchor={narrow || undefined}
+      data-workbench-picker={(import.meta.env.DEV && (mentionPickerOpen || commands.open)) || undefined} className="relative">
+      {commands.content}
       <CoworkPageFileDropOverlay visible={isPageDraggingFiles} />
       {goalEditModalOpen && (
         <Modal
@@ -4383,7 +4397,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       {!isLarge && steerPreview}
       {sessionId && currentSession?.id === sessionId && <DesktopStopStatus
         key={`desktop-stop:${authAccountGeneration}:${sessionId}`} session={currentSession} input={textareaRef}
-        hasQueue={steerPreviewItems.length > 0} />}
+        hasQueue={steerPreviewItems.length > 0} sendingQueuedInput={queueSending} />}
       {attachmentPermissionError && (
         <AttachmentPermissionBanner
           error={attachmentPermissionError}
@@ -4752,6 +4766,30 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }
 );
 
+PromptEditor.displayName = 'PromptEditor';
+
+// Keep the editor and pending edits across UI mode changes. A different
+// account or draft gets fresh callbacks, while the skill catalog stays shared.
+const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputProps>((props, ref) => {
+  const dispatch = useDispatch<AppDispatch>();
+  const generation = useSelector((state: RootState) => state.auth.accountGeneration);
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      const skills = await skillService.loadSkills();
+      if (active) dispatch(setSkills(skills));
+    };
+    void load();
+    const unsubscribe = skillService.onSkillsChanged(load);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [dispatch, generation]);
+
+  const draft = props.draftKeyOverride || props.sessionId || '__home__';
+  return <PromptEditor key={`${generation}:${draft}`} {...props} ref={ref} />;
+});
 CoworkPromptInput.displayName = 'CoworkPromptInput';
 
 export default CoworkPromptInput;

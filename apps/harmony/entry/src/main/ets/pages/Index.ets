@@ -1,5 +1,6 @@
 import { glassPanel, glassBackFace, navigationBackdrop, navigationHeight } from '../components/GlassSurface';
 import { discoveryRead } from '../model/RemoteDiscovery';
+import { terminalRunStatuses } from '../model/DesktopRunPresentation';
 import { analytics } from '../model/AppAnalytics';
 import { DetailPlaceholder, emptyDetail, detailControlNotice, recoverDetail } from '../model/DesktopDetailState';
 import { DesktopOfflineStatus } from '../components/DesktopDetailState';
@@ -73,7 +74,7 @@ import { HomeAgentHeader } from '../components/HomeAgentHeader';
 import { customHomeAgent, homeAgentRestriction, composerAgent,ComposerAgent,conversationAvatar } from '../model/DrawerAgents';
 import { AgentDirectory, CatalogAgent, canSelectAgent, catalogLabel, loadAgentDirectory, usableAgent } from '../model/AgentCatalog';
 import { ConversationCache, cacheGeneration } from '../model/ConversationCache';
-import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, needsActivityHistory, prependHistory } from '../model/RemoteHistory';
+import { readMessageDetail, retainMessageDetails, createdSnapshotReady, HistoryPage, SessionCatalogRead, missingFromCatalogWindow, isUnfinishedCache, isNewerHistory, detailHasStreaming, detailRefreshInterval, statusLabel, PartialHistory, HistoryBaselineRequired, provisionalMessages, mergeLiveHistory, needsActivityHistory, prependHistory } from '../model/RemoteHistory';
 import { historyRequest, readDesktopHistory, SessionReadUnavailable, HistoryReadFailure, BusinessReadUnauthorized } from '../model/RemoteHistoryRequest';
 import { SnapshotRateLimit, SnapshotReadRetry } from '../model/RemoteReadRetry';
 import { downloadInputFile, InputConnection } from '../model/RemoteInputFile';
@@ -1478,21 +1479,25 @@ struct Index {
     await this.restoreHistory(id,this.beforeMessage,remaining);
   }
 
-  private async restoreHistory(id:string, before:string = '', remaining:number = this.activityPageLimit): Promise<void> {
+  private resumeTarget?:StopTarget;
+  private async restoreHistory(id:string, before:string = '', remaining:number = this.activityPageLimit, resume?:StopTarget): Promise<void> {
     const session = this.current();
     const connection = AppStorage.get<InputConnection>('remoteInputConnection');
     if (!connection || !session?.deviceId || !this.remoteIds.has(id) || this.readingMessages) { return; }
     if (!before && (this.snapshotRetry.manual || this.snapshotDelay())) { this.scheduleLive(); return; }
     this.cancelLive();
     const baseline = this.realtime.baselineVersion;
-    if (!before) { this.olderCursors.clear(); this.liveControl = undefined; }
+    if (!before) { this.liveControl = undefined; }
     const epoch = ++this.historyEpoch;
     const generation = cacheGeneration();
     const scope = JSON.stringify([connection.origin,connection.owner]);
+    let fallback:HistoryPage | undefined;
     if (!before && !session.messages.length) {
       try {
         const cached = this.snapshotStore?.read(scope,session.deviceId,id);
-        if (cached) { this.showHistory(id,cached,false); }
+        if (cached && isUnfinishedCache(session,cached)) {
+          fallback = {messages:cached.messages,tools:cached.tools,before:cached.before};
+        } else if (cached) { this.showHistory(id,cached,false); }
       } catch (_) { /* A cache miss must still allow a network refresh. */ }
     }
     this.readingMessages = true; this.messageReadFailed = false;
@@ -1503,19 +1508,27 @@ struct Index {
         connection !== AppStorage.get<InputConnection>('remoteInputConnection')) { return; }
       if (!before) this.clearSnapshotRetry();
       if (page.partial) { this.showPartial(id,page,page.partial); return; }
+      // Revalidate controls on every return. Keep paged messages only for the same completed snapshot.
+      const unchanged = !!resume && resume.session === id && resume.device === session.deviceId &&
+        this.historyScope === scope && !!this.historyRoute && this.historyRoute === page.route &&
+        !!this.liveSequence && this.liveSequence === page.sequence && this.liveViewVersion === page.viewVersion &&
+        !!page.control && resume.run === page.control.run && resume.status === page.control.status &&
+        resume.version === page.control.version && resume.inputVersion === page.control.inputVersion &&
+        session.runStatus === resume.status && session.messages.length > 0;
+      if (!before && !unchanged) this.olderCursors.clear();
       this.historyRoute = page.route;
       this.partialHistory = undefined;
       if (id === this.awaitingCreatedSnapshot && !before) {
         if (!createdSnapshotReady(page)) return;
         this.awaitingCreatedSnapshot = '';
       }
-      if (page.before && this.olderCursors.has(page.before)) { throw new HistoryBaselineRequired('会话消息游标重复'); }
+      if (!unchanged && page.before && this.olderCursors.has(page.before)) { throw new HistoryBaselineRequired('会话消息游标重复'); }
       if (page.before) { this.olderCursors.add(page.before); }
-      if (!before) {
+      if (!before && !unchanged) {
         try {
           this.snapshotStore?.save(scope,session.deviceId,id,page,generation);
           const newest = this.snapshotStore?.read(scope,session.deviceId,id);
-          if (newest && newest.sequence !== page.sequence) {
+          if (newest && isNewerHistory(newest,page)) {
             this.olderCursors.clear();
             if (newest.before) { this.olderCursors.add(newest.before); }
             page = newest;
@@ -1532,18 +1545,19 @@ struct Index {
           recorded === 'applied' && control.status === 'reconciling')) { this.recordStop(key,''); }
         else if (recorded && recorded !== 'submitting') { this.pollStoppedRun(control); }
       }
-      this.showHistory(id,page,!!before);
+      if (!unchanged) this.showHistory(id,page,!!before);
       if (!before && page.control) { this.refreshManifests(); this.reconcileModel(); this.loadDetailModels(connection,page.control); }
       if (!before && page.fact) this.recordFacts([page.fact],page.serverTime);
-      this.beforeMessage = page.before;
+      if (!unchanged) this.beforeMessage = page.before;
       if (!before) { this.recoverText(); }
-      if (!before || (this.current()?.messages.length ?? 0) > session.messages.length) {
+      if (!unchanged && (!before || (this.current()?.messages.length ?? 0) > session.messages.length)) {
         this.continueActivityHistory(id,remaining);
       }
     } catch (e) {
       if (epoch === this.historyEpoch && generation === cacheGeneration() && this.currentId === id &&
         this.current()?.deviceId === session.deviceId && connection === AppStorage.get<InputConnection>('remoteInputConnection')) {
         if (this.handleMissingHistory(e as Error,id,session.deviceId)) return;
+        if (fallback && !this.current()?.messages.length) this.showHistory(id,fallback,false);
         if (!before && e instanceof SnapshotRateLimit) {
           // The command is already accepted. A transient admission limit on reading its
           // first projection should not offer to retry the submission.
@@ -1574,7 +1588,8 @@ struct Index {
     if (fresh || id !== this.currentId) { this.initialPermission = ''; this.permissionOpen = false; }
     if (id) analytics.page('conversation',this.searchOpen ? 'search' : this.historyOpen ? 'history' : 'drawer');
     else if (fresh) analytics.page('new_task','drawer');
-    if (!keepCloud) this.closeHomeCloud();
+    // Only recover Home below if it is the destination of this selection.
+    if (!keepCloud) this.clearHomeCloud();
     this.readProof = undefined; this.detailMenuVisible = false;
     if (fresh || this.outgoingTurn?.session !== id) this.outgoingTurn = undefined;
     this.clearManifests();
@@ -1631,8 +1646,19 @@ struct Index {
       turn.device === (this.current()?.deviceId || this.selectedDesktop) ? turn.forDisplay(rows) : rows;
   }
 
+  private submittedAttachmentIds():string[] {
+    const turn = this.outgoingTurn;
+    if (!this.currentId || !turn || turn.session !== this.currentId || turn.scope !== this.historyScope ||
+        turn.device !== this.current()?.deviceId) return [];
+    return (turn.user.attachments || []).map(item => item.id);
+  }
+
   private restoreOutgoing(pending:PendingText):void {
     if (this.outgoingTurn?.commandId === pending.id) return;
+    // A recovered message may still have its saved pre-send text in the editor.
+    if (pending.session && this.currentId === pending.session && this.draft === pending.draft) {
+      this.replaceDraft('');
+    }
     const files:HomeAttachment[] = (pending.attachmentIds || []).map((id,index) =>
       this.attachments.find(file => file.id === id) || {id,uri:'',label:pending.attachmentLabels?.[index] || this.tr('文件'),image:false});
     const turn = new DesktopOutgoingTurn(this.historyScope,pending.device,pending.session,pending.id,pending.draft,files,
@@ -1646,7 +1672,13 @@ struct Index {
     this.clearInputSync();
     this.sendEpoch++; clearTimeout(this.sendPoll); this.cancelLive(); this.liveStale = false;
     this.clearSnapshotRetry();
-    if (!this.outgoingTurn?.commandId) this.outgoingTurn = undefined;
+    if (!this.outgoingTurn?.commandId) {
+      if (this.sendingText && this.currentId && this.outgoingTurn?.session === this.currentId &&
+          this.outgoingTurn.scope === this.historyScope && !this.draft) {
+        this.replaceDraft(this.readDraft(this.currentId));
+      }
+      this.outgoingTurn = undefined;
+    }
     this.pendingText = undefined; this.sendingText = false; this.textStatus = '';
   }
 
@@ -1849,6 +1881,12 @@ struct Index {
       this.textStatus = '';
       this.outgoingTurn = new DesktopOutgoingTurn(scope,target.device,target.session,util.generateRandomUUID(),draft,selectedFiles,
         this.current()?.messages || [],target.run);
+      if (!home && draft) {
+        this.cancelDraftSave();
+        this.writeDraft(target.session,draft);
+        this.replaceDraft('');
+        this.editorGeneration++;
+      }
     }
     this.requestNotificationAccess();
     try {
@@ -1856,8 +1894,8 @@ struct Index {
         const ready = ():boolean => current() && this.pickerOnline !== false && (home ? this.selectedDesktop === target.device &&
           this.initialPermission === selection?.initialPermissionPreset && this.homeModel === selection?.model && this.chosenAgent === selection?.selected && this.agentCatalog === selection?.catalog && canCreate(this.findDesktop(target.device)) :
           !this.liveStale && !this.messageReadFailed && this.detailChoice === detail && !!this.liveControl && this.liveControl.version === target.version && this.liveControl.inputVersion === target.inputVersion &&
-          canContinue(this.liveControl,this.findDesktop(target.device))) && selectedFiles.length === this.attachments.length &&
-          selectedFiles.every((f,i) => f.id === this.attachments[i].id);
+          canContinue(this.liveControl,this.findDesktop(target.device))) && (!home || selectedFiles.length === this.attachments.length) &&
+          selectedFiles.every((f,i) => f.id === this.attachments[i]?.id);
         const uploadKey = JSON.stringify([scope,target.device,target.session,draft,selectedFiles.map(f=>f.id)]);
         const resume = uploadKey === this.uploadKey;
         if (!resume) { this.uploadKey = uploadKey; this.uploadDraft = util.generateRandomUUID(); }
@@ -1871,7 +1909,7 @@ struct Index {
           () => systemDateTime.getUptime(systemDateTime.TimeType.STARTUP),ms => new Promise<void>(resolve => setTimeout(resolve,ms)),selection,files,detail,
           (status:string)=>{ if (ready()) this.textStatus = status; });
         if (!ready()) { return; }
-        this.draftDatabase().write(this.draftOwner,target.session,this.draft);
+        this.draftDatabase().write(this.draftOwner,target.session,home ? this.draft : this.draft || draft);
         pending.baselineOrdinal = this.outgoingTurn?.baselineOrdinal;
         pending.previousRun = target.run;
         this.draftDatabase().savePending(scope,pending);
@@ -1946,9 +1984,8 @@ struct Index {
       if (receipt.status === 'applied') {
         applied = true;
         if (this.submittedModel?.command === pending.id) { this.submittedModel.applied = true; this.reconcileModel(); }
-        if (this.draft === pending.draft) {
-          this.cancelDraftSave(); this.writeDraft(target.session,''); this.replaceDraft(''); this.editorGeneration++;
-        }
+        // The composer may already be editing or picking files for the next turn.
+        if (!this.draft) this.writeDraft(target.session,'');
         const base = JSON.parse(pending.body) as Record<string,Object>;
         if (receipt.runId && (target.run === receipt.runId || this.current()?.messages.some(m => m.runId === receipt.runId)) ||
           !receipt.runId && target.version !== base.expectedControlVersion) {
@@ -1994,7 +2031,10 @@ struct Index {
     } finally {
       if (epoch===this.sendEpoch && this.currentId===target.session && scope===this.historyScope) {
         // Preparation may also return early when the selected inputs change.
-        if (!this.pendingText && !applied) this.outgoingTurn = undefined;
+        if (!this.pendingText && !applied) {
+          this.outgoingTurn = undefined;
+          if (!home && !this.draft) this.draft = pending?.draft || draft;
+        }
         this.sendingText = false;
         // Authorization can replace the connection while a status read is in flight.
         const latest = AppStorage.get<InputConnection>('remoteInputConnection');
@@ -2129,6 +2169,11 @@ struct Index {
     this.stopPickerMonitor();
     clearTimeout(this.awardTimer); this.awardCredits = ''; this.awardFailed = false; clearInterval(this.giftTimer); this.giftEpoch++; this.giftClaiming = false; this.giftBusy = false; this.gift = undefined;
     this.editorGeneration++;
+    const target = this.liveControl;
+    const session = this.current();
+    this.resumeTarget = target && session && terminalRunStatuses.includes(target.status) &&
+      !this.liveStale && !this.messageReadFailed && !this.snapshotUnverified && !this.partialHistory &&
+      !this.readingMessages && !this.pendingText && !this.sendingText && !detailHasStreaming(session) ? target : undefined;
     this.leaveTextSend(); this.pageVisible = false; clearTimeout(this.stopPoll);
     this.historyEpoch++; this.liveControl = undefined; this.readingMessages = false;
     this.flushDraft();
@@ -3608,9 +3653,15 @@ struct Index {
   private cloudKey(task:CloudTaskParams):string {
     return JSON.stringify([task.origin,task.owner,task.environment,task.id]);
   }
-  private closeHomeCloud():void {
-    if (this.homeCloud.length) { this.homeCloud = []; this.recoverHome(); }
+  private clearHomeCloud():void {
+    if (this.homeCloud.length) this.homeCloud = [];
     this.cloudBack = undefined;
+  }
+  private closeHomeCloud(task?:CloudTaskParams):void {
+    const current = this.homeCloud[0];
+    if (!current || (task && this.cloudKey(task) !== this.cloudKey(current))) return;
+    this.clearHomeCloud();
+    this.recoverHome();
   }
   private onCloudRetired = (origin:string,owner:string,environment:string,id:string):void => {
     if (this.homeCloud.some(task => task.origin===origin && task.owner===owner && task.environment===environment && task.id===id)) {
@@ -3833,10 +3884,14 @@ struct Index {
     return conn && !this.loginRequired ? JSON.stringify([conn.origin,conn.owner]) : '';
   }
 
+  private showsHomeRecommendations():boolean {
+    return !this.keyboardVisible && !this.editing && !this.customHeader();
+  }
+
   private refreshVisibleGift():void {
     const owner = this.homeGiftOwner();
     if (this.pageVisible && this.inForeground && (this.drawerOpen || (!this.currentId && !this.homeCloud.length &&
-      !this.editing && !this.customHeader() &&
+      this.showsHomeRecommendations() &&
       !this.homeGiftDismissals.includes(owner)))) this.refreshGift();
   }
   @State awardCredits:string = '';
@@ -3986,6 +4041,8 @@ struct Index {
     this.pageVisible = true; this.syncShellBars(); this.startRealtime(); this.syncPickerMonitor(); this.discoverLocation(); this.restoreAgentPicker();
     clearInterval(this.giftTimer); this.refreshVisibleGift();
     this.giftTimer = setInterval(() => this.refreshVisibleGift(),60000);
+    const resume = this.displayedGeneration === cacheGeneration() ? this.resumeTarget : undefined;
+    this.resumeTarget = undefined;
     if (this.displayedGeneration !== cacheGeneration()) {
       this.displayedGeneration = cacheGeneration(); this.historyEpoch++; this.clearManifests();
       this.cancelLive(); this.clearSnapshotRetry(); this.liveControl = undefined; this.liveSequence = ''; this.liveViewVersion = undefined; this.partialHistory = undefined; this.historyRoute = undefined; this.liveStale = false;
@@ -3996,7 +4053,10 @@ struct Index {
           updatedAt:s.updatedAt,runStatus:s.runStatus,messages:[],tools:[]};
       });
     }
-    if (this.remoteIds.has(this.currentId) && !this.readingMessages) { this.refreshCatalog(); this.restoreHistory(this.currentId); }
+    if (this.remoteIds.has(this.currentId) && !this.readingMessages) {
+      this.refreshCatalog();
+      this.restoreHistory(this.currentId,'',this.activityPageLimit,resume);
+    }
     this.syncHistory(); this.recoverHome();
     if (localPreview) { this.accountLabel = '本地调试账号'; this.setDraftOwner('preview:local'); return; }
     const request = ++this.draftAccountRequest;
@@ -4073,7 +4133,8 @@ struct Index {
     Column() {
       if (!this.currentId) {
         this.homeNavigation()
-        HomePromotions({active:this.canPromptForUpdate() && !this.keyboardVisible && !this.outgoingTurn})
+        HomePromotions({active:this.canPromptForUpdate() && !this.keyboardVisible && !this.outgoingTurn,
+          showBanner:this.showsHomeRecommendations()})
       }
       if (!this.currentId && this.desktopLock() && this.desktopState()) {
         HomeDesktopStatusBanner({status:this.desktopState()!,cloud:!!this.locationAccess,
@@ -4140,7 +4201,7 @@ struct Index {
             Text(this.tr('我能为你做什么？')).id('home-greeting').fontFamily('HomeHeading').fontSize(27).fontWeight(FontWeight.Bold)
               .fontColor($r('app.color.ink')).lineHeight('34fp').letterSpacing(-0.3).textAlign(TextAlign.Center)
           }
-          if (!this.editing && !this.customHeader()) {
+          if (this.showsHomeRecommendations()) {
             Column({space:12}) {
               GridRow({ columns: { xs: largeCaseText(this.caseFontScale) ? 1 : 2, sm: largeCaseText(this.caseFontScale) ? 1 : 4 }, breakpoints: { value: ['680vp'], reference: BreakpointsReference.ComponentSize }, gutter: 12 }) {
                 ForEach(capabilities, (item: HomeCapability, index: number) => {
@@ -4234,6 +4295,7 @@ struct Index {
           }
         },
         agent:this.composerAgentInfo(),desktopDrafts:this.desktopDrafts,checkDetailAttachments:() => this.checkDetailAttachments(),
+        submittedAttachmentIds:this.submittedAttachmentIds(),
         inputLocked:this.desktopEditorLocked(),placeholder:this.desktopPlaceholder(),
         onReadBlocked:(blocked:boolean) => { this.composerReadBlocked = blocked; },
         onLockedTap:() => this.explainDesktopLock(),remoteDetail:!!this.currentId && this.remoteIds.has(this.currentId),detailChip:!this.desktopEditorLocked() && this.detailPickerAvailable(),
@@ -4318,7 +4380,7 @@ struct Index {
             ForEach(this.homeCloud,(task:CloudTaskParams) => {
               CloudDetailContent({onScrollTouch:active => { this.replyScrolling = active; },task:task,hostVisible:this.pageVisible && !this.drawerOpen && !this.searchOpen && !this.searchDetail,
                 onInitialInputConfirmed:(requestId:string) => this.confirmCloudInput(requestId),
-                onMenu:() => this.toggleDrawer(true),onExit:() => this.closeHomeCloud(),
+                onMenu:() => this.toggleDrawer(true),onExit:() => this.closeHomeCloud(task),
                 registerBack:(fn:()=>boolean) => { this.cloudBack = fn; }})
                 .visibility(this.searchOpen || this.searchDetail ? Visibility.None : Visibility.Visible)
             },(task:CloudTaskParams) => this.cloudKey(task))

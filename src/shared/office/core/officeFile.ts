@@ -15,7 +15,9 @@ export const OfficeFileError = {
 } as const;
 export type OfficeFileError = typeof OfficeFileError[keyof typeof OfficeFileError];
 
-export type OfficeResult<T> = { success: true; value: T } | { success: false; code: OfficeFileError };
+export type OfficeResult<T> =
+  | { success: true; value: T }
+  | { success: false; code: OfficeFileError; originalCopyPath?: string };
 
 /** What package admission learned; any read-only reason keeps the document in viewing mode. */
 export interface OfficePackageInfo<TReason extends string = string> {
@@ -29,6 +31,8 @@ export type OfficeFileSnapshot<TInfo extends OfficePackageInfo> = TInfo & {
   version: string;
   /** Another program, such as Excel or WPS, holds the file open, so saving waits (Windows). */
   inUse?: boolean;
+  /** Private immutable copy retained before an external replacement. */
+  originalCopyPath?: string;
 };
 
 export interface OfficeCheckpoint {
@@ -48,6 +52,8 @@ export interface OfficeWriteRequest extends OfficeCheckpoint {
 
 export interface OfficeSaveReceipt {
   version: string;
+  /** Private immutable copy of the file before this editing session first changed it. */
+  originalCopyPath?: string;
 }
 
 /** File access is scoped to an opaque handle owned by the main window's renderer. */

@@ -9,6 +9,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
@@ -30,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.viewinterop.AndroidView
 import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.Markwon
@@ -211,15 +213,17 @@ internal fun RemoteMarkdownNativeLeaf(
     modifier: Modifier = Modifier,
     tone: RemoteMarkdownTone = RemoteMarkdownTone.Primary,
     isStreaming: Boolean = false,
+    typography: TextStyle? = null,
+    textColor: Color? = null,
 ) {
     val context = LocalContext.current
     val dark = isLobsterInDarkTheme()
     val process = tone == RemoteMarkdownTone.Process
-    val textColor = (if (process) processTextColor() else conversationTextColor()).toArgb()
+    val resolvedTextColor = (textColor ?: if (process) processTextColor() else conversationTextColor()).toArgb()
     val linkColor = (if (process) {
         if (dark) LobsterColors.DarkCatalogAccent else LobsterColors.CatalogAccent
     } else MaterialTheme.colorScheme.primary).toArgb()
-    val style = if (process) LobsterConversationTypography.Process else LobsterConversationTypography.Body
+    val style = typography ?: if (process) LobsterConversationTypography.Process else LobsterConversationTypography.Body
     val textSizePx = with(LocalDensity.current) { style.fontSize.toPx() }
     val lineHeightPx = textSizePx * (style.lineHeight.value / style.fontSize.value)
     val names = LocalConversationFileNames.current
@@ -228,7 +232,6 @@ internal fun RemoteMarkdownNativeLeaf(
         remoteMarkdownRenderer(context, textSizePx, tone, linkColor, dark, files = names, readable = readable)
     }
     val linkHandler = LocalConversationLinkHandler.current
-    val cloudSnapshot = LocalCloudMessageSnapshot.current
     AndroidView(
         modifier = modifier.fillMaxWidth(),
         factory = { ctx ->
@@ -240,17 +243,17 @@ internal fun RemoteMarkdownNativeLeaf(
         onRelease = { view -> view.streaming.dispose() },
         update = { view ->
             view.conversationLinkHandler = linkHandler
-            val renderKey = listOf(textSizePx, tone, textColor, linkColor, dark, names, readable)
+            val renderKey = listOf(textSizePx, tone, resolvedTextColor, linkColor, dark, names, readable, style)
             if (view.appliedStyleKey != renderKey) {
                 view.appliedStyleKey = renderKey
-                view.setTextColor(textColor)
+                view.setTextColor(resolvedTextColor)
                 view.setLinkTextColor(linkColor)
                 view.setTextSize(TypedValue.COMPLEX_UNIT_PX, textSizePx)
-                view.typeface = LobsterTypography.typeface(LobsterConversationTypography.Body)
+                view.typeface = LobsterTypography.typeface(style)
                 // Match CSS line-height rather than multiplying Android font spacing.
                 view.setLineSpacing((lineHeightPx - view.paint.fontSpacing).coerceAtLeast(0f), 1f)
             }
-            view.streaming.submit(source, renderKey, markwon, isStreaming, showInitialSnapshot = cloudSnapshot)
+            view.streaming.submit(source, renderKey, markwon, isStreaming, showInitialSnapshot = true)
         },
     )
 }

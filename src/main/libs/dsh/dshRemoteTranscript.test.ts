@@ -26,6 +26,8 @@ test('recovery completes the existing assistant bubble and replays a missing too
   page.push({ type: 'tool/result', seq: 6, data: { callId: 'settings', content: 'private setting',
     name: AgentSettingsPrivateTool, meta: { lobsterToolResult: { isError: true } } } });
   const changed = vi.fn();
+  page.push({ type: 'tool/result', seq: 8, surfaceOp: { op: 'replace', startSeq: 5, endSeq: 5 },
+    sourceEventSeqs: [5], data: { callId: 'call', content: 'pruned' } });
   applyDshTranscriptPage(store, 's', 'dsh:native', 'a', page, changed);
   applyDshTranscriptPage(store, 's', 'dsh:native', 'a', page, changed);
   expect(changed).toHaveBeenCalledTimes(3);

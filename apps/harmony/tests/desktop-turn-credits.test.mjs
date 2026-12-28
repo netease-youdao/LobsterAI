@@ -1,12 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { desktopCreditsEnabled, desktopReplyCredits, stoppedMessage, stoppedTurnFooter } from '../entry/src/main/ets/model/DesktopTurnCredits.ts';
+import { tokenRows } from '../entry/src/main/ets/model/TurnTokens.ts';
 import { timelineParts } from '../entry/src/main/ets/model/ToolCalls.ts';
 
 const usage={schemaVersion:1,source:'desktop_ledger_snapshot',billingScope:'personal',status:'settled',displayCreditsUsed:'0.00',
   mediaPending:false,requestCount:2,failedRequestCount:0,updatedAt:'2026-12-10T03:04:05.000Z'};
 const user=(id,ordinal,turnUsage)=>({messageId:id,role:'user',ordinal,turnUsage});
 const reply=(id,ordinal,type='text')=>({messageId:id,role:'assistant',ordinal,blocks:[{type}]});
+
+test('token details follow only the last billed answer, excluding tools and invalid counts',()=>{
+  const details = {uncachedInputTokens:177,cacheReadTokens:13800,cacheWriteTokens:0,outputTokens:108,sessionTpsTenths:1030};
+  const byMessage = new Map();
+  desktopReplyCredits([user('u','1',{...usage,details}),reply('a','2'),reply('b','3'),reply('tool','4','tool_input')],byMessage);
+  assert.deepEqual([...byMessage.keys()],['b']);
+  assert.equal(tokenRows(byMessage.get('b')).at(-1).value,'103 tok/s');
+  assert.deepEqual(tokenRows({...details,outputTokens:-1}),[]);
+});
 
 test('desktop charges follow display order and belong to the final answer in each turn',()=>{
   const rows=[reply('two','90071992547409994'),user('q1','90071992547409990',usage),

@@ -16,6 +16,26 @@ test('completed turn folds intermediate replies, leaves final answer visible and
   assert.deepEqual(project(items,'succeeded',[rows[1].key,opened[3].key]).map(r=>r.key),
     ['message/u',rows[1].key,'message/p',opened[3].key,'tool/a','tool/b','message/f']);
 });
+test('only adjacent matching thinking notices collapse within a run', () => {
+  const notice = {type:'thinking', displayKind:'activity', text:'模型思考'};
+  const thought = {type:'thinking', text:'分析'};
+  const items = [
+    message('a','assistant','',[notice,notice]),
+    message('b','assistant','',[{...notice,text:' 模型思考 '},notice]),
+    tool('read'),
+    message('c','assistant','生成中',[notice,thought,thought,notice,{...notice,text:'检索素材'},notice]),
+    message('d','assistant','',[notice]),
+    message('e','assistant','',[notice],'next')
+  ];
+  assert.deepEqual(project(items,'running').map(row => row.key), [
+    'message/a/thinking/0','tool/read','message/c/thinking/0','message/c/thinking/1',
+    'message/c/thinking/2','message/c/thinking/3','message/c/thinking/4','message/c/thinking/5',
+    'message/c','message/d/thinking/0','message/e/thinking/0'
+  ]);
+  const live = project(items.slice(0,2),'running');
+  assert.equal(live.length,1);
+  assert.equal(live[0].active,true);
+});
 test('live window retains pending approvals and adjacent thought; transient updates only show at tail',()=>{
   const items=[tool('approval','exec','waiting_approval'),tool('old'),tool('old2'),message('thinking','assistant','',[
     {type:'thinking',displayKind:'activity',text:'活动'},{type:'thinking',displayKind:'summary',text:'摘要'}]),

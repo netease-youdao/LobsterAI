@@ -495,6 +495,7 @@ struct CloudTaskSnapshot: Decodable {
         var schedule: ScheduleAgentEnvelope?
         var modelLabel: String?
         let role, name, summary, status, fileName, prompt, outcome: String?
+        let originalFileName, previewMode: String?
         let inputSummary, outputSummary, reason: String?
 
         var toolInputText: String? { blocks?.first { $0.type == "tool_input" }?.text ?? inputSummary }
@@ -522,7 +523,7 @@ struct CloudTaskSnapshot: Decodable {
                 }
                 return blocks.compactMap(\.text).joined(separator: "\n")
             }
-            return summary ?? prompt ?? fileName ?? name ?? ""
+            return summary ?? prompt ?? resolvedFileName ?? name ?? ""
         }
     }
 
@@ -722,22 +723,18 @@ final class CloudWorkspace: ObservableObject {
     private var listGeneration = UUID()
     private var detailGeneration = UUID()
 
-    struct CloudPreviewTarget: Equatable {
-        var videoHistoryKey: String? = nil
-        let url: URL
-        let name: String
-        let mimeType: String?
-        let sizeBytes: Int64?
-    }
-
     @Published var originalFiles: [String: [CloudTaskSnapshot.Item]] = [:]
     @Published var transferring = false
     var downloadInProgress = false
     var partialDownload: (route: String, hash: String, url: URL, isCachedStore: Bool)?
-    @Published var previewFile: URL?
-    @Published var previewTarget: CloudPreviewTarget?
+    @Published var previewTarget: ConversationArtifactPreviewItem?
+    var previewFile: URL? { previewTarget?.url }
     @Published var artifactDownloadStates: [String: RemoteArtifactTransferState] = [:]
-    var activeThumbnailDownloads = Set<String>()
+    struct ThumbnailDownload {
+        let id = UUID()
+        var completions: [(Data?) -> Void]
+    }
+    var activeThumbnailDownloads: [String: ThumbnailDownload] = [:]
     let artifactStore: RemoteArtifactFileStore
     @Published var taskInputPolicy: CloudCatalog.InputPolicy?
     var optionsTaskID: String?
@@ -2310,9 +2307,12 @@ extension CloudTaskSnapshot {
             }
         }
 
-        var isAnswerSection: Bool {
-            if case .row = self { return true }
-            return false
+        var isAssistantReply: Bool {
+            guard case .row(let row) = self, row.kind == .message, row.item.role == "assistant",
+                  row.item.contentRef == nil, row.item.status != "error" else {
+                return false
+            }
+            return !row.files.isEmpty || !row.item.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
     }
 
@@ -2355,21 +2355,32 @@ extension CloudTaskSnapshot {
         let visible: [ResponseSection]
     }
 
-    /// Collect every deliverable artifact generated anywhere in a response turn
-    /// (both message-linked `row.files` and standalone `.artifact` rows), deduplicated
-    /// by `artifactVersionID`, so intermediate tool artifacts are never buried inside
-    /// folded execution steps and always appear in the unified turn deliverable slot.
+    /// Show the latest output at the first position occupied by that filename in the run.
+    /// Rewriting a file can produce a new artifact ID, even within a single response.
     static func turnDeliverables(in sections: [ResponseSection]) -> [Item] {
+        struct FileKey: Hashable {
+            let runID: String
+            let name: String
+        }
         var seen = Set<String>()
+        var positions: [FileKey: Int] = [:]
         var result: [Item] = []
         for section in sections {
             guard case .row(let row) = section else { continue }
-            if row.kind == .artifact {
-                if seen.insert(row.item.artifactVersionID).inserted {
-                    result.append(row.item)
+            let files = row.kind == .artifact ? [row.item] : row.files
+            for file in files where seen.insert(file.artifactVersionID).inserted {
+                guard let runID = file.runId ?? row.item.runId, !runID.isEmpty,
+                      let name = file.resolvedFileName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    result.append(file)
+                    continue
                 }
-            } else {
-                for file in row.files where seen.insert(file.artifactVersionID).inserted {
+                let key = FileKey(runID: runID, name: name)
+                if let index = positions[key] {
+                    if shouldReplaceDeliverable(result[index], with: file) {
+                        result[index] = file
+                    }
+                } else {
+                    positions[key] = result.count
                     result.append(file)
                 }
             }
@@ -2377,11 +2388,42 @@ extension CloudTaskSnapshot {
         return result
     }
 
-    /// Collect the visible trailing assistant reply text(s) for deliverable partitioning
-    /// and Markdown link correlation.
+    private static func shouldReplaceDeliverable(_ current: Item, with candidate: Item) -> Bool {
+        // Message-linked files follow the message's position, which may precede an older output.
+        let seq = UInt64(candidate.firstSeq ?? "")
+        let priorSeq = UInt64(current.firstSeq ?? "")
+        if let seq, let priorSeq, seq != priorSeq { return seq > priorSeq }
+        if let id = candidate.artifactId, id == current.artifactId,
+           let version = UInt64(candidate.version ?? ""), let prior = UInt64(current.version ?? ""), version != prior {
+            return version > prior
+        }
+        // Loading older pages can append legacy files without sequence numbers.
+        if seq != priorSeq { return seq != nil }
+        let date = candidate.createdAt.flatMap(RemoteISO8601.date)
+        let prior = current.createdAt.flatMap(RemoteISO8601.date)
+        return (date ?? .distantPast) > (prior ?? .distantPast)
+    }
+
+    /// Progress and the answer may arrive as consecutive messages after the last
+    /// activity. Keep the last complete text together with all its Markdown blocks.
+    fileprivate static func answerStartIndex(in sections: [ResponseSection]) -> Int {
+        guard let activity = sections.lastIndex(where: {
+            if case .activity = $0 { return true }
+            return false
+        }), activity + 1 < sections.count else { return 0 }
+        let start = activity + 1
+        guard case .activity(_, let steps) = sections[activity], steps.contains(where: {
+            if case .tool = $0 { return true }
+            return false
+        }) else { return start }
+        let replies = sections[start...].prefix(while: \.isAssistantReply)
+        return replies.indices.last ?? start
+    }
+
     static func trailingReplyTexts(in sections: [ResponseSection]) -> [String] {
+        let start = answerStartIndex(in: sections)
         var texts: [String] = []
-        for section in sections.reversed() {
+        for section in sections[start...].reversed() {
             switch section {
             case .activity:
                 if !texts.isEmpty { return texts.reversed() }
@@ -2394,19 +2436,27 @@ extension CloudTaskSnapshot {
         return texts.reversed()
     }
 
-    /// Mirror desktop getTurnAnswerStartIndex + canFoldTurnProcess:
-    /// fold process steps behind "执行过程" only when the turn is settled
-    /// and has both process content before the answer and a trailing answer section.
     static func processPresentation(
         in sections: [ResponseSection],
         isInProgress: Bool, interrupted: Bool = false
     ) -> ProcessPresentation {
+        // Keep every timestamp in the transcript for turnInterval. Only collapse labels for display.
+        let sections = sections.map { section -> ResponseSection in
+            guard case .activity(let id, let steps) = section, steps.count > 1 else { return section }
+            var displayed: [ActivityStep] = []
+            for step in steps {
+                if case .thinking(_, let text, let runID, _, true) = step,
+                   case .thinking(_, let previous, let previousRunID, _, true) = displayed.last,
+                   runID == previousRunID,
+                   text.trimmingCharacters(in: .whitespacesAndNewlines) == previous.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    continue
+                }
+                displayed.append(step)
+            }
+            return .activity(id: id, steps: displayed)
+        }
         guard !isInProgress else {
             return ProcessPresentation(folded: [], visible: sections)
-        }
-        var answerStart = sections.count
-        while answerStart > 0 && sections[answerStart - 1].isAnswerSection {
-            answerStart -= 1
         }
         // Cloud delivers the terminal error/stop separately from the transcript. It is
         // the trailing result when execution stops at a tool, just like an inline error.
@@ -2425,7 +2475,8 @@ extension CloudTaskSnapshot {
             }
             return ProcessPresentation(folded: folded, visible: visible)
         }
-        guard answerStart > 0 && answerStart < sections.count else {
+        let answerStart = answerStartIndex(in: sections)
+        guard answerStart > 0 else {
             return ProcessPresentation(folded: [], visible: sections)
         }
         return ProcessPresentation(
@@ -2445,7 +2496,8 @@ extension CloudTaskSnapshot {
         })?.id
         var result: [String: String] = [:]
         for entry in entries {
-            guard case .response(let id, let runId, let sections, _) = entry else { continue }
+            guard case .response(let id, let runId, let sections, _) = entry,
+                  case .row = sections.last else { continue }
             let isRunInProgress = run?.isTerminal == false
                 && ((runId != nil && runId == run?.id) || (runId == nil && id == lastResponseID))
             let responseRun = runId.flatMap { $0 == run?.id ? run : runs[$0] }
@@ -2469,13 +2521,19 @@ extension CloudTaskSnapshot {
         return result
     }
 
-    fileprivate var conversationRows: [Row] {
+    private var conversationRows: [Row] {
         // A generated file can arrive before the final answer or be linked to a
         // process message. Present the turn's files with its last answer.
         let rows = timeline
         var answerByRun: [String: String] = [:]
-        for row in rows where row.kind == .message && row.item.role == "assistant" {
-            if let run = row.item.runId, row.item.contentRef != nil || !row.item.displayText.isEmpty {
+        var toolRuns = Set<String>()
+        for row in rows {
+            guard let run = row.item.runId else { continue }
+            if row.kind == .tool { toolRuns.insert(run) }
+            guard row.kind == .message, row.item.role == "assistant" else { continue }
+            // A file-only tool result belongs to its own message, even after progress text.
+            if row.item.contentRef != nil || !row.item.displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || (!row.files.isEmpty && toolRuns.contains(run)) {
                 answerByRun[run] = row.id
             }
         }
@@ -2829,7 +2887,25 @@ func cloudUserMessage(_ error: Error, fallback: String = "cloud.action.failed") 
 
 extension CloudWorkspace {
     func shareRows(_ snapshot: CloudTaskSnapshot) -> [ConversationShareSelection] {
-        snapshot.conversationRows.compactMap { row in
+        let shareableRows = snapshot.conversationEntries.flatMap { entry -> [CloudTaskSnapshot.Row] in
+            switch entry {
+            case .user(let row): return [row]
+            case .question: return []
+            case .response(_, let runID, let sections, _):
+                let run = runID == nil || runID == snapshot.run?.id ? snapshot.run : runID.flatMap { previousRuns[$0] }
+                // The transcript keeps progress visible while running or when it ends
+                // at a tool. Neither case has a final reply to share.
+                guard run?.isTerminal != false, case .row = sections.last else { return [] }
+                let start = CloudTaskSnapshot.answerStartIndex(in: sections)
+                let visibleFiles = Set(CloudTaskSnapshot.turnDeliverables(in: sections).map(\.artifactVersionID))
+                return sections[start...].compactMap {
+                    guard case .row(var row) = $0 else { return nil }
+                    row.files.removeAll { !visibleFiles.contains($0.artifactVersionID) }
+                    return row
+                }
+            }
+        }
+        return shareableRows.compactMap { row in
             let item = row.item
             guard row.kind == .message, let id = item.messageId, let role = item.role,
                   role == "user" || (role == "assistant" && row.hasAnswerContent) else { return nil }
@@ -2844,7 +2920,7 @@ extension CloudWorkspace {
                 RemoteContentBlock(blockId: file?.artifactVersionID, type: type, text: text, contentRef: nil,
                     toolCallId: nil, toolName: nil, display: nil, artifactId: file?.artifactId, artifactVersion: file?.version,
                     assetId: file?.assetId, assetVersion: file?.version, referenceMode: nil, version: file?.version,
-                    intent: nil, name: file?.fileName, mimeType: file?.mimeType, sizeBytes: file?.sizeBytes,
+                    intent: nil, name: file?.resolvedFileName, mimeType: file?.mimeType, sizeBytes: file?.sizeBytes,
                     availability: nil, reason: nil)
             }
             var blocks = item.displayText.isEmpty ? [] : [block(type: user ? "text" : "markdown", text: item.displayText)]

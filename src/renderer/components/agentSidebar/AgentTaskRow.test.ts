@@ -98,6 +98,15 @@ test('selected task rows reuse the sidebar hover fill without an elevated pill r
   expect(html).not.toContain('ring-1');
 });
 
+test('task selection animates colors without interpolating font weights', () => {
+  for (const isSelected of [false, true]) {
+    const row = renderTask(false, { isSelected }).match(/<div[^>]*role="treeitem"[^>]*>/)?.[0];
+    expect(row).toContain(isSelected ? 'font-medium' : 'font-normal');
+    expect(row).toContain('transition-colors');
+    expect(row).not.toContain('transition-all');
+  }
+});
+
 test('selected task rows hide pin and menu actions until hovered or keyboard focused', () => {
   const html = renderTask(false, { isSelected: true });
   expect(html).toContain('pointer-events-none w-0 overflow-hidden opacity-0 group-hover:pointer-events-auto group-hover:w-auto group-hover:overflow-visible group-hover:opacity-100');

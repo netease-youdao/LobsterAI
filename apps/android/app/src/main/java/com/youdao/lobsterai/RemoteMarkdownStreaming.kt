@@ -154,14 +154,13 @@ internal class RemoteMarkdownStream(private val view: TextView) {
         if (disposed) return
         val request = Request(source, style, renderer, streaming, allowAnimation)
         if (requested == request) return
-        // A newly composed cloud row receives the entire accumulated reply, including
-        // deltas received offscreen. Reveal only revisions following that snapshot.
-        val initialSnapshot = requested == null && streaming && showInitialSnapshot
-        if (initialSnapshot) resumeWithoutAnimation = true
+        // Display accumulated text on entry and flush any pending reveal on completion.
+        val snapshot = showInitialSnapshot && (requested == null || !streaming)
+        if (snapshot) resumeWithoutAnimation = true
         requested = request
         pending = request
         observedLive = observedLive || streaming
-        if ((initialSnapshot || !streaming && !observedLive && applied?.streaming != true && progress >= ends.lastIndex) &&
+        if ((snapshot || !streaming && !observedLive && applied?.streaming != true && progress >= ends.lastIndex) &&
             active && !view.hasSelection()) {
             handler.removeCallbacks(render); renderScheduled = false
             applyPending()
@@ -188,7 +187,9 @@ internal class RemoteMarkdownStream(private val view: TextView) {
         observedLive = false
         applied = next
         try {
-            full = next.renderer.toMarkdown(RemoteMarkdown.normalize(next.source))
+            val markdown = RemoteMarkdown.normalize(next.source)
+            val document = RemoteMarkdownQuotedStrong.parse(markdown, next.renderer::parse)
+            full = next.renderer.render(document).ifEmpty { android.text.SpannedString(markdown) }
             // History and reduced-motion content need no per-character scan.
             ends = if (animate) RemoteMarkdownReveal.ends(full) else intArrayOf(0, full.length)
             progress = if (animate) {

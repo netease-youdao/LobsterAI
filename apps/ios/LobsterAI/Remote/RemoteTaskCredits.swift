@@ -12,11 +12,100 @@ enum RemoteCreditsValidation {
     }
 }
 
+struct TurnTokenDetails: Codable, Equatable {
+    struct Estimates: Codable, Equatable {
+        let uncachedInput, cacheRead, cacheWrite, output, cacheSavings: String
+        let pricingPeriod: String?
+    }
+
+    let uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens: Int
+    let sessionTpsTenths: Int?
+    let estimates: Estimates?
+
+    var total: Int { uncachedInputTokens + cacheReadTokens + cacheWriteTokens + outputTokens }
+
+    struct Row: Identifiable {
+        let title: String
+        let value: String
+        let credits: String?
+        var id: String { title }
+        init(_ title: String, _ value: String, _ credits: String? = nil) {
+            self.title = title
+            self.value = value
+            self.credits = credits
+        }
+    }
+
+    var periodLabel: String? {
+        switch estimates?.pricingPeriod {
+        case "peak": return L10n.text("conversation.tokens.peak")
+        case "off_peak": return L10n.text("conversation.tokens.offPeak")
+        case "mixed": return L10n.text("conversation.tokens.mixed")
+        default: return nil
+        }
+    }
+
+    var speedLabel: String? {
+        guard let speed = sessionTpsTenths, (1...Int(Int32.max)).contains(speed) else { return nil }
+        let rate = speed % 10 == 0 ? String(speed / 10) : "\(speed / 10).\(speed % 10)"
+        return rate + " tok/s"
+    }
+
+    var savings: String? {
+        guard let amount = estimates?.cacheSavings, amount != "0.00" else { return nil }
+        return amount
+    }
+
+    func tokenRows(compact: Bool) -> [Row] {
+        func count(_ n: Int) -> String {
+            guard compact else { return n.formatted() }
+            if n >= 10_000 {
+                if L10n.language == .simplifiedChinese {
+                    return (Double(n) / 10_000).formatted(.number.precision(.fractionLength(0...2)).locale(L10n.locale)) + " 万 Token"
+                }
+                return n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1)).locale(L10n.locale)) + " Token"
+            }
+            return n.formatted() + " Token"
+        }
+        var result = [Row(L10n.text("conversation.tokens.new"), count(uncachedInputTokens), estimates?.uncachedInput),
+                      Row(L10n.text("conversation.tokens.read"), count(cacheReadTokens), estimates?.cacheRead)]
+        if cacheWriteTokens > 0 {
+            result.append(Row(L10n.text("conversation.tokens.write"), count(cacheWriteTokens), estimates?.cacheWrite))
+        }
+        result.append(Row(L10n.text("conversation.tokens.output"), count(outputTokens), estimates?.output))
+        return result
+    }
+
+    var rows: [Row] {
+        var result = [Row(L10n.text("conversation.tokens.total"), total.formatted(),
+                          estimates == nil ? nil : L10n.text("conversation.tokens.estimates"))] + tokenRows(compact: false)
+        if let savings {
+            result.append(Row(L10n.text("conversation.tokens.savings"), savings + " " + L10n.text("conversation.footer.credits")))
+        }
+        if let periodLabel { result.append(Row(L10n.text("conversation.tokens.period"), periodLabel)) }
+        if let speedLabel { result.append(Row(L10n.text("conversation.tokens.speed"), speedLabel)) }
+        return result
+    }
+}
+
+// Unreadable optional details must not invalidate the original credits snapshot.
+private extension KeyedDecodingContainer {
+    func decodeIfPresent(_ type: TurnTokenDetails.Type, forKey key: Key) throws -> TurnTokenDetails? {
+        guard let item = try? decode(type, forKey: key),
+              [item.uncachedInputTokens, item.cacheReadTokens, item.cacheWriteTokens, item.outputTokens]
+                .allSatisfy({ (0...Int(Int32.max)).contains($0) }), item.total > 0 else { return nil }
+        if let e = item.estimates, ![e.uncachedInput, e.cacheRead, e.cacheWrite, e.output, e.cacheSavings]
+            .allSatisfy(RemoteCreditsValidation.amount) { return nil }
+        return item
+    }
+}
+
 /// Display-only credits summary shared by remote desktop and cloud turns.
 struct TurnCreditsDisplay: Equatable {
     let displayCreditsUsed: String?
     let formattedFooterValue: String
     let statusLabel: String
+    var details: TurnTokenDetails? = nil
 }
 
 struct RemoteTurnUsage: Codable, Equatable {
@@ -29,6 +118,7 @@ struct RemoteTurnUsage: Codable, Equatable {
     let failedRequestCount: Int
     let mediaPending: Bool
     let updatedAt: String
+    var details: TurnTokenDetails? = nil
     var validated: Self? {
         guard schemaVersion == 1, source == "desktop_ledger_snapshot",
               ["pending", "settled", "partial", "failed"].contains(status),
@@ -58,7 +148,8 @@ struct RemoteTurnUsage: Codable, Equatable {
         TurnCreditsDisplay(
             displayCreditsUsed: displayCreditsUsed,
             formattedFooterValue: formattedFooterValue,
-            statusLabel: statusLabel
+            statusLabel: statusLabel,
+            details: displayCreditsUsed == nil ? nil : details
         )
     }
 }
@@ -70,6 +161,7 @@ struct CloudTurnUsage: Codable, Equatable {
     let billingScope: String
     let status: String
     let displayCreditsUsed: String?
+    var details: TurnTokenDetails? = nil
 
     var validated: Self? {
         guard schemaVersion == 1, source == "cloud_ledger",
@@ -119,7 +211,8 @@ struct CloudTurnUsage: Codable, Equatable {
         return TurnCreditsDisplay(
             displayCreditsUsed: displayCreditsUsed,
             formattedFooterValue: formattedFooterValue,
-            statusLabel: statusLabel
+            statusLabel: statusLabel,
+            details: displayCreditsUsed == nil ? nil : details
         )
     }
 }

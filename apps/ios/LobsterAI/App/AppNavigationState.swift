@@ -165,6 +165,12 @@ struct AppNavigationState: Equatable {
             select(.conversation(.agentSpace(agentID)))
         }
     }
+    mutating func cloudDetailClosed(hasDesktopSession: Bool) {
+        // The drawer reuses the same route when a desktop session replaces a cloud task.
+        // A desktop session retained behind a search result is only its backdrop.
+        if conversationUsesDrawer && hasDesktopSession { return }
+        conversationClosed()
+    }
     mutating func conversationClosed() {
         guard showsConversation else { return }
         switch destination {

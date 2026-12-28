@@ -33,6 +33,83 @@ enum RemoteSessionServiceError: LocalizedError {
 }
 
 // Main-queue scheduler shared by all catalog pages (history, recent and agent groups).
+/// Main-thread queue for one remote session. Backoff frees a slot for other images.
+final class RemoteThumbnailQueue<Value> {
+    typealias Completion = (Result<Value, Error>) -> Void
+    private struct Request {
+        let start: (@escaping Completion) -> Void
+        var listeners: [Completion]
+        var retries = 0
+    }
+
+    private let schedule: (TimeInterval, @escaping () -> Void) -> Void
+    private var requests: [String: Request] = [:]
+    private var pending: [String] = []
+    private var active = 0
+    private var generation = 0
+
+    init(schedule: @escaping (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }) {
+        self.schedule = schedule
+    }
+
+    func enqueue(key: String, start: @escaping (@escaping Completion) -> Void, completion: @escaping Completion) {
+        if requests[key] != nil {
+            requests[key]?.listeners.append(completion)
+            return
+        }
+        requests[key] = Request(start: start, listeners: [completion])
+        pending.append(key)
+        pump()
+    }
+
+    func cancel() {
+        generation += 1
+        requests.removeAll()
+        pending.removeAll()
+        active = 0
+    }
+
+    private func pump() {
+        let expected = generation
+        while active < 2, !pending.isEmpty {
+            let key = pending.removeFirst()
+            guard let request = requests[key] else { continue }
+            active += 1
+            request.start { [weak self] result in
+                guard let self, self.generation == expected else { return }
+                self.active -= 1
+                if case .failure(let error) = result,
+                   let delay = self.retryDelay(error, attempt: request.retries) {
+                    self.requests[key]?.retries += 1
+                    self.schedule(delay) { [weak self] in
+                        guard let self, self.generation == expected else { return }
+                        self.pending.append(key)
+                        self.pump()
+                    }
+                } else {
+                    self.requests.removeValue(forKey: key)?.listeners.forEach { $0(result) }
+                }
+                self.pump()
+            }
+        }
+    }
+
+    private func retryDelay(_ error: Error, attempt: Int) -> TimeInterval? {
+        let delays: [TimeInterval] = [1, 3, 5]
+        guard attempt < delays.count else { return nil }
+        switch error {
+        case let RemoteAPIError.server(status, _, _, details) where status == 408 || status == 429 || (500...599).contains(status):
+            return max(delays[attempt], Double(details?.retryAfterMs ?? 0) / 1_000)
+        case let RemoteAPIError.transport(cause) where cause.code != .cancelled:
+            return delays[attempt]
+        default:
+            return nil
+        }
+    }
+}
+
 // Only idempotent list reads are retried; command submission is never replayed here.
 final class RemoteCatalogRequestQueue<Value> {
     typealias Completion = (Result<Value, Error>) -> Void

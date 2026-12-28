@@ -124,7 +124,14 @@ export function purchasePlans(raw:string,lang:string,campaign?:PlanCampaign,disc
 }
 
 export interface CheckoutChoice {
+  canRecheck?:boolean;
   id:string; notice:string; blocked:boolean; monthlyFen?:number; staffLabel?:string; staffBadge?:string; originalPrice?:string; convertLegacy?:boolean; action?:string
+}
+
+export function checkedAt(english:boolean):string {
+  const now = new Date();
+  const time = [now.getHours(),now.getMinutes(),now.getSeconds()].map(value => String(value).padStart(2,'0')).join(':');
+  return (english ? 'Checked at ' : '核对时间 ')+time;
 }
 
 export function pricedPlans(rows:PlanCard[],choices:CheckoutChoice[]):PlanCard[] {

@@ -4,6 +4,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AppDrawerNavigationTest {
+    @Test fun lateCloudRemovalCleansTheListWithoutClosingTheDesktopSession() {
+        val actions = mutableListOf<String>()
+        fun remove(current: String?, visible: Boolean) {
+            AppDrawerNavigation.cloudTaskRemoved(
+                current, "cloud-a", visible,
+                closeDetail = { actions.add("back") },
+                retire = { actions.add(it) },
+            )
+        }
+
+        remove("cloud-a", false)
+        assertEquals(listOf("cloud-a"), actions)
+        actions.clear()
+        remove("cloud-b", true)
+        remove(null, false)
+        assertTrue(actions.isEmpty())
+        remove("cloud-a", true)
+        assertEquals(listOf("back", "cloud-a"), actions)
+    }
+
     @Test fun allDrawerDestinationsCanReopenDrawer() {
         listOf("HOME", "SCHEDULES", "DEVICES", "SESSION_DETAIL").forEach {
             assertTrue(it, AppDrawerNavigation.showsMenu(it))

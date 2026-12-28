@@ -155,6 +155,34 @@ function documentHTML(body) {
     await page.screenshot({ path: '/tmp/lobster-markdown-stream.png', fullPage: true });
     console.log('PASS: intact links, code, tables, KaTeX, bold and retained disclosure state');
 
+    const proseTable = '<table><thead><tr><th>类型</th><th>通俗解释</th><th>具体例子与影响</th><th>建议</th></tr></thead>' +
+      '<tbody><tr><td>解释</td><td>你要一句话它给你一篇小作文</td><td>你只让它改一句邮件措辞它却先讲三段沟通原则</td><td>直接限制回复的格式和长度</td></tr></tbody></table>';
+    const simpleTable = '<table><thead><tr><th>项目</th><th>说明</th></tr></thead>' +
+      '<tbody><tr><td>示例</td><td>这里是可以在短表里正常换行的一段说明</td></tr></tbody></table>';
+    await mount(proseTable + simpleTable, { animate: false });
+    await page.evaluate(() => {
+      const [wide, simple] = document.querySelectorAll('.table-scroll');
+      const cells = Array.from(wide.querySelectorAll('td'));
+      const readable = cells.slice(1).every(cell => {
+        const style = getComputedStyle(cell);
+        return cell.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) >= 10 * parseFloat(style.fontSize);
+      });
+      if (!readable || cells[0].clientWidth >= cells[1].clientWidth) throw Error('Unexpected prose or label width');
+      if (document.documentElement.scrollWidth > innerWidth || simple.scrollWidth > simple.clientWidth) throw Error('Unexpected overflow');
+      wide.scrollLeft = 50;
+    });
+    await update(proseTable + simpleTable + '<p>后续回复</p>', { animate: false });
+    assert.equal(await page.locator('.table-scroll').first().evaluate(el => el.scrollLeft), 50);
+    console.log('PASS: wide prose columns scroll locally and retain position while two-column tables fit');
+
+    const formulaCell = '<td><span class="math-source math-inline">\\frac{a}{b}+x^2</span></td>';
+    await mount('<table><thead><tr><th>编号</th><th>公式一</th><th>公式二</th></tr></thead>' +
+      '<tbody><tr><td>A</td>' + formulaCell.repeat(2) + '</tr></tbody></table>', { animate: false });
+    assert.equal(await page.locator('td .katex-mathml').count(), 2);
+    assert.equal(await page.locator('th.prose-column').count(), 0);
+    assert(await page.locator('.table-scroll').evaluate(el => el.scrollWidth <= el.clientWidth));
+    console.log('PASS: short formulas fit without counting their hidden MathML and TeX twice');
+
     await mount('<p id="prose">开始</p>');
     let expected = '开始';
     for (let i = 0; i < 20; i++) {

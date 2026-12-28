@@ -118,12 +118,96 @@ describe('DshTypertClient', () => {
     } finally { await client.close(); }
   });
 
+  test('uses live plugin health without loading row translations and can query the full catalog', async () => {
+    const client = new DshTypertClient();
+    const inventory = { entries: [], agentPresets: [{ rows: [] }] };
+    const ops = vi.spyOn(client, 'callOps').mockResolvedValueOnce(inventory)
+      .mockRejectedValueOnce(new Error('Older Host'));
+    const call = vi.spyOn(client, 'call').mockResolvedValueOnce(inventory).mockResolvedValue([]);
+    await expect(client.listPluginInventory()).resolves.toEqual(inventory);
+    expect(ops).toHaveBeenCalledWith(DshOpsAction.PluginRuntimeInventory);
+    expect(call).not.toHaveBeenCalled();
+    await expect(client.listPluginInventory()).resolves.toEqual(inventory);
+    expect(call).toHaveBeenCalledWith('pluginInventory/list', {});
+    await client.listPluginBundles(['sample']);
+    await client.listPluginBundles();
+    expect(call.mock.calls.slice(-2)).toEqual([
+      ['pluginManager/listBundles', { options: { names: ['sample'] } }],
+      ['pluginManager/listBundles', {}],
+    ]);
+  });
+
   test('loads the global model catalog through the DSH 0.3 models service', async () => {
     const client = new DshTypertClient();
     const catalog = { groups: [], failures: [], routableProviders: ['custom'] };
     const call = vi.spyOn(client, 'call').mockResolvedValue(catalog);
     await expect(client.getModelCatalog()).resolves.toEqual(catalog);
     expect(call).toHaveBeenCalledWith('models/catalog', {});
+  });
+
+  test('reserves one new blank session ID across a lost creation response', async () => {
+    const client = new DshTypertClient();
+    const reset = Object.assign(new Error('read reset'), { code: DshSocketErrorCode.ConnectionReset });
+    const call = vi.spyOn(client, 'call').mockRejectedValueOnce(reset).mockImplementation(
+      async (_method, args) => ({ sessionId: (args?.request as { sessionId: string }).sessionId }),
+    );
+    const params = { cwd: '/work', agentPreset: 'agent' };
+    const created = await client.createSession(params);
+    expect(call).toHaveBeenCalledTimes(2);
+    const request = call.mock.calls[0][1]?.request;
+    expect(request).toEqual({ ...params, sessionId: expect.stringMatching(/^session-[0-9a-f-]{36}$/) });
+    expect(call.mock.calls[1]).toEqual(call.mock.calls[0]);
+    expect(request).toMatchObject({ sessionId: created.sessionId });
+    expect(params).not.toHaveProperty('sessionId');
+    await client.createSession(params);
+    expect(call.mock.calls[2][1]?.request).not.toEqual(request);
+  });
+
+  test('a reused claim, a workspace and a prompt cannot be replayed by reset recovery', async () => {
+    const client = new DshTypertClient();
+    const reset = Object.assign(new Error('read reset'), { code: DshSocketErrorCode.ConnectionReset });
+    const call = vi.spyOn(client, 'call').mockRejectedValue(reset);
+    await expect(client.createSession({ sessionId: 'existing' })).rejects.toBe(reset);
+    await expect(client.createSession({ workspaceId: 'workspace' })).rejects.toBe(reset);
+    await expect(client.promptSession({
+      sessionId: 'existing', requestId: 'turn', content: [{ type: 'text', text: 'once' }], mode: 'queue',
+    })).rejects.toBe(reset);
+    expect(call).toHaveBeenCalledTimes(3);
+  });
+
+  test('limits blank creation and preset reads to a single retry within the same Host lifetime', async () => {
+    const client = new DshTypertClient();
+    const reset = Object.assign(new Error('read reset'), { code: DshSocketErrorCode.ConnectionReset });
+    const call = vi.spyOn(client, 'call').mockRejectedValue(reset);
+    await expect(client.createSession({})).rejects.toBe(reset);
+    expect(call).toHaveBeenCalledTimes(2);
+    await expect(client.listAgentPresets()).rejects.toBe(reset);
+    expect(call).toHaveBeenCalledTimes(4);
+    const remote = new DshRemoteError(DshSocketErrorCode.ConnectionReset, 'host rejection');
+    call.mockRejectedValueOnce(remote);
+    await expect(client.createSession({})).rejects.toBe(remote);
+    expect(call).toHaveBeenCalledTimes(5);
+    call.mockImplementationOnce(async () => {
+      await client.close();
+      throw reset;
+    });
+    await expect(client.createSession({})).rejects.toBe(reset);
+    expect(call).toHaveBeenCalledTimes(6);
+  });
+
+  test('rejects a substituted session on recovery and stops retrying when the turn is cancelled', async () => {
+    const client = new DshTypertClient();
+    const reset = Object.assign(new Error('read reset'), { code: DshSocketErrorCode.ConnectionReset });
+    const call = vi.spyOn(client, 'call').mockRejectedValueOnce(reset).mockResolvedValueOnce({ sessionId: 'another' });
+    await expect(client.createSession({})).rejects.toThrow('reserved blank session');
+    const controller = new AbortController();
+    call.mockImplementationOnce(async () => {
+      controller.abort();
+      throw reset;
+    });
+    await expect(client.createSession({}, controller.signal)).rejects.toBe(reset);
+    expect(call).toHaveBeenCalledTimes(3);
+    expect(call.mock.calls[2][2]).toBe(controller.signal);
   });
 
   test('recovers a reset projection read once and propagates a second reset', async () => {

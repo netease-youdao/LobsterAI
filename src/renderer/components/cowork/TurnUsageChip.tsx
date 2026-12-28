@@ -50,6 +50,14 @@ const COPIED_RESET_MS = 2000;
 const POPOVER_GAP_PX = 8;
 const POPOVER_BOUNDARY_MARGIN_PX = 12;
 
+function logTurnUsage(level: 'debug' | 'warn', message: string): void {
+  try {
+    window.electron?.log?.fromRenderer?.(level, 'TurnUsage', message);
+  } catch {
+    // A disconnected preload must not block the card.
+  }
+}
+
 const TurnUsageChip: React.FC<TurnUsageChipProps> = ({ userMessageId, turnUsage, durationMs }) => {
   const sessionId = useSelector((state: RootState) => state.cowork.currentSession?.id ?? null);
   const enterpriseContext = useSelector(selectEnterpriseAccountContext);
@@ -82,8 +90,8 @@ const TurnUsageChip: React.FC<TurnUsageChipProps> = ({ userMessageId, turnUsage,
     if (!sessionId || turnUsage.status !== CoworkTurnUsageStatus.Pending) return;
     // Recover a stop interrupted by app exit. The main process coalesces this
     // with any settlement that is still running in the current app instance.
-    void coworkService.refreshTurnUsage(sessionId, userMessageId).catch((error) => {
-      console.warn('[TurnUsage] Failed to refresh pending usage.', error);
+    void coworkService.refreshTurnUsage(sessionId, userMessageId).catch(() => {
+      logTurnUsage('warn', 'Pending usage recovery failed.');
     });
   }, [sessionId, userMessageId, turnUsage.traceId, turnUsage.status]);
 
@@ -157,7 +165,10 @@ const TurnUsageChip: React.FC<TurnUsageChipProps> = ({ userMessageId, turnUsage,
     if (!sessionId || refreshing) return;
     setRefreshing(true);
     try {
-      await coworkService.refreshTurnUsage(sessionId, userMessageId);
+      const updated = await coworkService.refreshTurnUsage(sessionId, userMessageId);
+      logTurnUsage('debug', `Refresh finished status=${updated?.status ?? 'unavailable'}`);
+    } catch {
+      logTurnUsage('warn', 'Card refresh failed.');
     } finally {
       setRefreshing(false);
     }
@@ -166,6 +177,7 @@ const TurnUsageChip: React.FC<TurnUsageChipProps> = ({ userMessageId, turnUsage,
   const togglePopover = () => {
     if (!open && rootRef.current) {
       updatePopoverPosition();
+      logTurnUsage('debug', `Card opened status=${turnUsage.status} estimates=${hasCompleteEstimates} speed=${Boolean(turnUsage.sessionTpsTenths)}`);
       setDetailsFailed(false);
       // Settled details live with the local conversation, independently of login.
       // Retry empty legacy snapshots so they can recover under the original account.
@@ -184,7 +196,10 @@ const TurnUsageChip: React.FC<TurnUsageChipProps> = ({ userMessageId, turnUsage,
       durationMs,
       ...turnUsage,
     }, null, 2);
-    if (!await copyTextToClipboard(diagnostics)) return;
+    if (!await copyTextToClipboard(diagnostics).catch(() => false)) {
+      logTurnUsage('warn', 'Copy diagnostics failed.');
+      return;
+    }
     setCopied(true);
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
     copiedTimerRef.current = window.setTimeout(() => setCopied(false), COPIED_RESET_MS);
@@ -196,8 +211,10 @@ const TurnUsageChip: React.FC<TurnUsageChipProps> = ({ userMessageId, turnUsage,
       ? getEnterpriseMemberProfileUrl(enterpriseContext.enterpriseId) : getPortalTurnUsageUrl(turnUsage.traceId);
     try {
       await window.electron.shell.openExternal(url);
+      logTurnUsage('debug', `Opened usage details enterprise=${isEnterprise}`);
       setOpen(false);
     } catch {
+      logTurnUsage('warn', `Opening usage details failed enterprise=${isEnterprise}`);
       setDetailsFailed(true);
     }
   };

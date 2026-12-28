@@ -55,7 +55,7 @@ function readOversizedMetadataScalars(
   localId: string,
   messageId: string,
   mode: typeof RemoteLiveMetadataMode[keyof typeof RemoteLiveMetadataMode],
-  options?: { message?: { type: string; content: string }; annotationLanguage?: LanguageType; taskCreditsSupported?: boolean },
+  options?: { message?: { type: string; content: string }; annotationLanguage?: LanguageType; turnDetailsSupported?: boolean; taskCreditsSupported?: boolean },
 ): NormalizedLiveMetadata {
   const row = db.prepare(`SELECT ${OVERSIZED_METADATA_SELECT_SQL} FROM cowork_messages WHERE session_id=? AND id=?`)
     .get(localId, messageId) as Record<string, any> | undefined;
@@ -134,7 +134,7 @@ function readOversizedMetadataScalars(
   return normalizeBoundedScalarMetadata(source, mode, { ...options, publicFieldsOmitted });
 }
 
-export interface LiveProjectionInput { replyModelLabelSupported?: boolean; annotationLanguage?: LanguageType; database: string; localId: string; sessionId: string; deviceId: string; owner: RemoteOwner; objectId: string; revision: string; objectKind?: 'message' | 'tool'; environment?: string; modelPresetNames?: ReplyModelPresetNames; taskCreditsSupported?: boolean }
+export interface LiveProjectionInput { replyModelLabelSupported?: boolean; annotationLanguage?: LanguageType; database: string; localId: string; sessionId: string; deviceId: string; owner: RemoteOwner; objectId: string; revision: string; objectKind?: 'message' | 'tool'; environment?: string; modelPresetNames?: ReplyModelPresetNames; turnDetailsSupported?: boolean; taskCreditsSupported?: boolean }
 export interface LiveToolSource { messageId: string; toolId: string; sourceRevision: string }
 /** Local diagnostics; tool values sum only the source rows actually read by this job. */
 export interface LiveEncodingStats { rawMetadataBytes: number; normalizedMetadataBytes: number }
@@ -167,9 +167,9 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
     try {
       normalized = metadataBytes > RemoteLiveEncodingLimits.RawMetadataBytes
         ? readOversizedMetadataScalars(db, input.localId, row.id, RemoteLiveMetadataMode.Message, {
-          message: row, annotationLanguage: input.annotationLanguage, taskCreditsSupported: input.taskCreditsSupported,
+          message: row, annotationLanguage: input.annotationLanguage, taskCreditsSupported: input.taskCreditsSupported, turnDetailsSupported: input.turnDetailsSupported,
         })
-        : normalizeLiveMetadata(row.metadata, row.metadata_bytes, RemoteLiveMetadataMode.Message, row, input.annotationLanguage, input.taskCreditsSupported);
+        : normalizeLiveMetadata(row.metadata, row.metadata_bytes, RemoteLiveMetadataMode.Message, row, input.annotationLanguage, input.taskCreditsSupported, input.turnDetailsSupported);
     } catch (error) {
       // Legacy nested or provider-specific tool call IDs cannot enter the wire contract; drop the process step as local_only.
       if (isToolMessage && error instanceof Error && error.message === RemoteLiveEncodingError.ToolIdentityUnsupported) return null;

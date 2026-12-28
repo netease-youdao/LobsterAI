@@ -2,6 +2,7 @@
 import type { CloudUsage } from './CloudCredits';
 import type { CloudQuestion } from './CloudQuestions';
 import type { CloudShareFile } from './CloudShare';
+import { cloudFileName } from './CloudShare.ts';
 import type { CloudFilePolicy } from './CloudUploads';
 import type { ConversationMessage,LocalConversation } from './Conversation';
 import type { ToolBlock } from './ToolCalls';
@@ -25,7 +26,7 @@ export function cloudReplyModel(run:Run|undefined,legacy?:string):string {
   if (!model.presetId) return resolved || legacy || model.displayName;
   return resolved ? model.displayName+'（'+resolved+'）' : model.displayName;
 }
-export interface RunNotice { label:string; process?:boolean; diagnostics?:string; credit?:boolean; budget?:boolean; active?:boolean; waiting?:boolean; start?:string; hint?:string; until?:string }
+export interface RunNotice { label:string; process?:boolean; diagnostics?:string; runId?:string; credit?:boolean; budget?:boolean; active?:boolean; waiting?:boolean; start?:string; hint?:string; until?:string }
 function runError(run:Run):RunError|undefined {
   if (run.status === 'failed' && run.reason === 'RUN_BUDGET_EXCEEDED' && run.error?.code !== run.reason) return {code:run.reason,businessCode:run.error?.businessCode};
   if (run.error) return run.error;
@@ -44,8 +45,10 @@ export function cloudFailureNotice(error:RunError,identifiers:(string|undefined)
 export function runNotice(task:string,run:Run,messages:CloudMessage[],tools:CloudTool[],historical:boolean):RunNotice|undefined {
   if (!historical && run.status === 'succeeded') return undefined;
   const error = runError(run);
-  if (error) {
-    return cloudFailureNotice(error,[task,run.id,run.attemptId]);
+  if (error || run.status === 'failed') {
+    const notice = cloudFailureNotice(error ?? {},[task,run.id,run.attemptId]);
+    if (run.id && validCloudId(run.id)) notice.runId = run.id;
+    return notice;
   }
   if (historical) return undefined;
   let label = cloudStatus(run.status), hint:string|undefined, until:string|undefined;
@@ -99,8 +102,11 @@ export function cloudAccess(raw:string):CloudAccess|undefined {
   if (typeof c.environmentId !== 'string' || !c.environmentId.trim() || !Array.isArray(c.protocolVersions) || !c.protocolVersions.includes(1)) return undefined;
   return {imageGeneration:c.features?.imageGeneration===true,mainAgent:c.features?.mainAgent===true,admission:c.admission,errorContractV2:c.errorContractVersions?.includes(2)===true,fileUpload:c.features?.fileUpload===true,uploadTargetPolicy:c.features?.uploadTargetPolicy===true,limits:c.limits,textLimit:Number(c.limits?.maxFileBytes)>=200*1024*1024 ? 512*1024 : 64*1024,environment:c.environmentId,turnSelection:c.features?.turnSelection===true,turnCredits:c.features?.turnCredits === true,inputAttachmentHistory:c.features?.inputAttachmentHistory === true,activity:c.features?.activityTaskList === true,activityNotifications:c.features?.activityNotifications === true,projection:c.messageProjectionVersions?.includes(2) === true};
 }
+function validCloudId(id:string):boolean {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+}
 export function cloudId(id:string):string {
-  if (typeof id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(id)) throw new Error('云端任务标识无效');
+  if (!validCloudId(id)) throw new Error('云端任务标识无效');
   return id;
 }
 const statuses:Record<string,string> = {queued:'排队中',preparing:'正在准备',starting_sandbox:'正在准备',persisting:'正在保存',
@@ -209,6 +215,45 @@ export interface CloudMessage extends ConversationMessage { assets?:CloudShareFi
 interface Messages { items:CloudMessage[]; beforeCursor?:string; nextCursor?:string }
 interface ArtifactPage { items:CloudShareFile[]; nextCursor?:string; snapshotId?:string; snapshotSeq?:string }
 function artifactKey(f:CloudShareFile):string { return JSON.stringify([f.artifactId,f.version]); }
+
+function replacesCloudOutput(current:CloudShareFile, candidate:CloudShareFile):boolean {
+  if (decimal(candidate.firstSeq) && decimal(current.firstSeq)) {
+    const seq = BigInt(candidate.firstSeq!), prior = BigInt(current.firstSeq!);
+    if (seq !== prior) return seq > prior;
+  }
+  if (candidate.artifactId && candidate.artifactId === current.artifactId &&
+      decimal(candidate.version) && decimal(current.version)) {
+    const version = BigInt(candidate.version), prior = BigInt(current.version);
+    if (version !== prior) return version > prior;
+  }
+  // Loading older pages can append legacy files without sequence numbers.
+  if (decimal(candidate.firstSeq) !== decimal(current.firstSeq)) return decimal(candidate.firstSeq);
+  const created = Date.parse(candidate.createdAt || ''), previous = Date.parse(current.createdAt || '');
+  return Number.isFinite(created) && (!Number.isFinite(previous) || created > previous);
+}
+
+// A rewrite can have a new artifact ID. Resolve it before assigning files to messages or standalone rows.
+function timelineOutputs(files:CloudShareFile[], linked:Map<string,CloudTimelineItem>):CloudShareFile[] {
+  const outputs:CloudShareFile[] = [];
+  const positions = new Map<string,number>();
+  for (const file of files) {
+    const run = file.runId || linked.get(file.messageId || '')?.message?.runId;
+    const name = cloudFileName(file);
+    if (!run || !name?.trim()) {
+      outputs.push(file);
+      continue;
+    }
+    const key = JSON.stringify([run,name]);
+    const index = positions.get(key);
+    if (index === undefined) {
+      positions.set(key,outputs.length);
+      outputs.push(file);
+    } else if (replacesCloudOutput(outputs[index],file)) {
+      outputs[index] = file;
+    }
+  }
+  return outputs;
+}
 interface Snapshot { artifacts?:ArtifactPage; task:Task; snapshotId:string; snapshotSeq:string; messages:Messages; tools?:CloudToolPage; questions?:QuestionPage; run?:Run }
 export interface CloudContentRef { url:string; sizeBytes:string|number; sha256:string; format?:string }
 export interface ToolRef extends CloudContentRef { version:string; format:string }
@@ -378,7 +423,7 @@ export class CloudTaskDetail {
     this.questions.forEach(q => rows.push({key:'question/'+q.questionId,seq:q.firstSeq,question:q}));
     const linked = new Map<string,CloudTimelineItem>();
     rows.forEach(row => { if (row.message?.role==='assistant') linked.set(row.message.messageId,row); });
-    for (const file of this.artifacts) {
+    for (const file of timelineOutputs(this.artifacts,linked)) {
       const row = linked.get(file.messageId || '');
       if (row) {
         if (!row.files) row.files = [];
@@ -411,9 +456,13 @@ export class CloudTaskDetail {
       if (row!==input) ordered.push(row);
     }
     const lastAnswer = new Map<string,CloudTimelineItem>();
+    const toolRuns = new Set<string>();
     for (const row of ordered) {
+      if (row.tool?.runId) toolRuns.add(row.tool.runId);
       const m = row.message;
-      if (m?.role==='assistant' && m.runId && (m.contentRef || m.text || m.blocks?.some(b => b.type!=='thinking' && !!b.text))) {
+      // Keep a file-only tool result on its own message instead of folded progress text.
+      if (m?.role==='assistant' && m.runId && (m.contentRef || m.text?.trim() ||
+        m.blocks?.some(b => b.type!=='thinking' && !!b.text?.trim()) || row.files?.length && toolRuns.has(m.runId))) {
         lastAnswer.set(m.runId,row);
       }
     }

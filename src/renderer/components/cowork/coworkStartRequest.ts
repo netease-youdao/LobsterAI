@@ -42,7 +42,7 @@ export function isOpenClawReadyForSession(status: OpenClawEngineStatus | null): 
  * Whether CoworkView should render a floating amber notice for the engine.
  * Cold start (`starting`), idle auto-start (`ready`), and `running` stay silent
  * so startup never flashes infrastructure chrome; blocking `error` states are
- * owned globally by EngineFailureOverlay.
+ * surfaced contextually by ComposerEngineDock and SidebarEngineStatusPill.
  */
 export function shouldShowCoworkEngineNotice(status: OpenClawEngineStatus | null): boolean {
   if (!status) return false;

@@ -1,5 +1,5 @@
 import { WordPanelAction, type WordPanelPresentation } from '@shared/office/word/constants';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
 import type { OfficePreviewDocumentActions } from '@/components/artifacts/renderers/office/common/OfficePreviewActionsContext';
 import { i18nService } from '@/services/i18n';
@@ -74,7 +74,7 @@ export function useWordPanel(filePath: string, actions?: OfficePreviewDocumentAc
     return () => { alive = false; theme.disconnect(); stop(); };
   }, [bridge, token, filePath, failed, canShare, canDownload, canRefresh, canReveal, canList, canAdd, fileListOpen]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (failed || !element.current) return undefined;
     return observeWordPanelBounds(element.current, bounds => bridge.bounds(token, fileListOpen ? null : bounds));
   }, [bridge, token, failed, fileListOpen]);

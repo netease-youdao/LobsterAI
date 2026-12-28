@@ -1,8 +1,12 @@
 import { stepSummary, transientStep } from './ActivitySteps.ts';
 import type { CloudTimelineItem,CloudTool,RunNotice } from './CloudTasks';
+import { visibleText } from './Conversation.ts';
 import { activityIconName } from './ToolCalls.ts';
+import type { TurnTokens } from './TurnTokens';
 
 export interface ActivityRow extends CloudTimelineItem {
+  details?:TurnTokens;
+  processMessage?:boolean;
   sectionKey?:string;
   sectionKind?:string;
   activityTool?:string;
@@ -20,6 +24,22 @@ export interface ActivityRow extends CloudTimelineItem {
   revision?:string;
 }
 interface Section { key:string; steps?:ActivityRow[]; answer?:ActivityRow }
+function answerStartIndex(sections:Section[]):number {
+  let start = 0;
+  sections.forEach((section,index) => { if (section.steps) start = index+1; });
+  if (!start || !sections[start-1].steps?.some(step => !!step.tool)) return start;
+  // Progress can follow the last tool. Keep the last consecutive reply with all its blocks.
+  let answer = start;
+  for (let i=start; i<sections.length; i++) {
+    const row = sections[i].answer;
+    const message = row?.message;
+    if (message?.role!=='assistant' || message.contentRef || message.status==='error' ||
+      (!row?.files?.length && !visibleText(message).trim())) break;
+    answer = i;
+  }
+  return answer;
+}
+
 function transient(tool?:CloudTool):boolean {
   return transientStep(tool?.name,tool?.inputSummary);
 }
@@ -78,14 +98,16 @@ export function cloudActivityRows(timeline:CloudTimelineItem[],runId:string|unde
   function flushTurn():void {
     flushSteps();
     const live = !!status && !['succeeded','failed','cancelled'].includes(status) && (owner ? owner===runId : lastResponse);
-    let answerStart = 0;
-    sections.forEach((s,i) => { if (s.steps) answerStart = i+1; });
+    const answerStart = answerStartIndex(sections);
     const fold = !live && answerStart>0 && answerStart<sections.length;
     const process = fold ? 'process/'+sections[0].key : '';
     const open = !fold || expanded.includes(process);
     if (fold) rows.push({key:process,sectionKey:process,sectionKind:'process',owner,header:processTitle(dates),open});
     sections.forEach((s,i) => {
       if (fold && !open && i<answerStart) return;
+      if (i<answerStart && s.answer?.message) {
+        s.answer = Object.assign({},s.answer,{processMessage:true});
+      }
       const tailLive = live && i===sections.length-1 && (status!=='waiting_user' ||
         !!s.steps?.some(r => r.tool?.status==='running' && !r.tool?.outcome));
       const start = rows.length;
@@ -118,7 +140,12 @@ export function cloudActivityRows(timeline:CloudTimelineItem[],runId:string|unde
     const thoughts = (m.blocks || []).filter(b => b.type==='thinking' && !!b.text?.trim());
     const hasSummary = thoughts.some(b => b.displayKind==='summary');
     thoughts.filter(b => !(hasSummary && b.displayKind==='activity')).forEach((b,i) => {
-      steps.push({key:row.key+'/thinking/'+(b.blockId || b.id || String(i)),owner,thought:b.text,notice:b.displayKind==='activity',revision:m.revision});
+      const notice = b.displayKind === 'activity';
+      const previous = steps[steps.length - 1];
+      if (notice && previous?.notice && previous.owner === owner && previous.thought?.trim() === b.text?.trim()) {
+        return;
+      }
+      steps.push({key:row.key+'/thinking/'+(b.blockId || b.id || String(i)),owner,thought:b.text,notice,revision:m.revision});
     });
     if (row.files?.length || m.contentRef || m.assets?.length || m.attachments?.length || m.text?.trim() || m.blocks?.some(b => b.type!=='thinking' && !!b.text?.trim())) {
       flushSteps(); sections.push({key:row.key,answer:row});

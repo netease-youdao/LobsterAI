@@ -52,37 +52,13 @@ final class ConversationShareRenderer: NSObject, WKNavigationDelegate {
         }
     }
 
-    private func position(_ y: Int) async throws {
+    // A covered WKWebView can return a white snapshot even after layout has settled.
+    // Paint each document rect directly, independently of the on-screen compositor.
+    private func renderStrip(_ strip: Range<Int>) async throws -> Data {
         try check()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            var completed = false
-            let timeout = DispatchWorkItem {
-                guard !completed else { return }; completed = true
-                continuation.resume(throwing: ConversationShareError.timeout)
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: timeout)
-            webView.callAsyncJavaScript("return await window.conversationShare.position(y)",
-                arguments: ["y": y], in: nil, in: .page) { result in
-                guard !completed else { return }; completed = true; timeout.cancel()
-                switch result {
-                case .success(let value):
-                    guard let report = value as? [String: Any], report["height"] is NSNumber,
-                          report["revision"] is NSNumber else {
-                        continuation.resume(throwing: ConversationShareError.rendering); return
-                    }
-                    continuation.resume()
-                case .failure(let error): continuation.resume(throwing: error)
-                }
-            }
-        }
-    }
-
-    private func snapshot(height: Int) async throws -> UIImage {
-        try check()
-        let configuration = WKSnapshotConfiguration()
-        configuration.rect = CGRect(x: 0, y: 0, width: 540, height: height)
-        configuration.snapshotWidth = 540
-        configuration.afterScreenUpdates = true
+        let configuration = WKPDFConfiguration()
+        configuration.rect = CGRect(x: 0, y: CGFloat(strip.lowerBound),
+                                    width: ConversationShareGeometry.width, height: CGFloat(strip.count))
         return try await withCheckedThrowingContinuation { continuation in
             var completed = false
             let timeout = DispatchWorkItem {
@@ -90,10 +66,9 @@ final class ConversationShareRenderer: NSObject, WKNavigationDelegate {
                 continuation.resume(throwing: ConversationShareError.timeout)
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: timeout)
-            webView.takeSnapshot(with: configuration) { image, error in
+            webView.createPDF(configuration: configuration) { result in
                 guard !completed else { return }; completed = true; timeout.cancel()
-                if let image { continuation.resume(returning: image) }
-                else { continuation.resume(throwing: error ?? ConversationShareError.rendering) }
+                continuation.resume(with: result)
             }
         }
     }
@@ -128,21 +103,35 @@ final class ConversationShareRenderer: NSObject, WKNavigationDelegate {
         }
         canvas.setFillColor(UIColor.white.cgColor)
         canvas.fill(CGRect(x: 0, y: 0, width: geometry.pixelWidth, height: geometry.pixelHeight))
+        // PDF page transforms only shrink to fit. Apply the export scale explicitly for 2x PNGs.
+        canvas.scaleBy(x: geometry.scale, y: geometry.scale)
         progress(L10n.text("conversation.share.generating"))
         for strip in geometry.strips {
             try check()
-            // Backgrounding can invalidate snapshot surfaces. Fail recoverably instead of exporting white strips.
             guard UIApplication.shared.applicationState == .active else { throw ConversationShareError.rendering }
-            try await position(strip.lowerBound)
-            let image = try await snapshot(height: strip.count)
+            let data = try await renderStrip(strip)
             try check()
             guard let after = try await evaluate("window.conversationShare.state()") as? [String: Any],
                   after["ready"] as? Bool == true, after["revision"] as? Int == revision,
                   after["height"] as? Double == height,
-                  let pixels = image.cgImage else { throw ConversationShareError.rendering }
-            let target = CGRect(x: 0, y: CGFloat(geometry.height - strip.upperBound) * geometry.scale,
-                                width: CGFloat(geometry.pixelWidth), height: CGFloat(strip.count) * geometry.scale)
-            canvas.draw(pixels, in: target)
+                  let provider = CGDataProvider(data: data as CFData),
+                  let document = CGPDFDocument(provider), document.numberOfPages == 1,
+                  let page = document.page(at: 1) else { throw ConversationShareError.rendering }
+            let target = CGRect(x: 0, y: CGFloat(geometry.height - strip.upperBound),
+                                width: ConversationShareGeometry.width, height: CGFloat(strip.count))
+            canvas.saveGState()
+            canvas.clip(to: target)
+            canvas.concatenate(page.getDrawingTransform(.mediaBox, rect: target, rotate: 0, preserveAspectRatio: false))
+            canvas.drawPDFPage(page)
+            canvas.restoreGState()
+            // The first strip always contains the brand. Later strips can legitimately
+            // be white (e.g. padding at the end of a long conversation).
+            if strip.lowerBound == 0 {
+                guard let data = canvas.data else { throw ConversationShareError.rendering }
+                let rows = min(canvas.height, Int(100 * geometry.scale))
+                let header = UnsafeRawBufferPointer(start: data, count: canvas.bytesPerRow * rows)
+                guard header.contains(where: { $0 < 200 }) else { throw ConversationShareError.rendering }
+            }
         }
         try check()
         guard let result = canvas.makeImage() else { throw ConversationShareError.rendering }

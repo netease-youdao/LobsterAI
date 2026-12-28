@@ -14,6 +14,15 @@ function directoryKey(value) {
   return process.platform === 'win32' ? value.toLowerCase() : value;
 }
 
+// A v3 directory can be shared by several workspaces. A cwd alone cannot select the owner.
+async function uniqueWorkspace(registry, cwd) {
+  if (typeof registry.findByMainDirectory === 'function') {
+    const matches = await registry.findByMainDirectory(cwd);
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+  return registry.resolveByPath?.(cwd);
+}
+
 async function readRegisteredDirectories(statePath) {
   try {
     const value = JSON.parse(await readFile(statePath, 'utf8'));
@@ -63,6 +72,7 @@ export function createAgentWorkspaceSync(ctx, statePath) {
   /** @type {Array<{ sessionId: string; cwd: string; updatedAt?: number }> | null} */
   let latestKnownSessions = null;
   const warmedSessionIds = new Set();
+  const warmingSessions = new Map();
   let backgroundWarmupRunning = false;
   let backgroundWarmupRerun = false;
   let disposed = false;
@@ -79,6 +89,18 @@ export function createAgentWorkspaceSync(ctx, statePath) {
    * `session/list` in DSH Web / `dsh-pocket` serves real titles and accurate
    * timestamps instead of "Untitled" (`未命名`).
    */
+  async function warmSession(sessionId, cache, sessionData, sessions) {
+    const data = await sessionData.open(sessionId, { mode: 'read' });
+    try {
+      if (disposed || sessions?.get?.(sessionId) !== undefined) return false;
+      if (!await cache.warmColdListProjections(data, REQUIRED_LIST_PROJECTION_KEYS)) return false;
+      warmedSessionIds.add(sessionId);
+      return true;
+    } finally {
+      await data?.close?.().catch(() => {});
+    }
+  }
+
   async function warmColdSessionBatch(ids, { headerById, cache, sessionData, projections, sessions }) {
     let warmed = 0;
     let failed = 0;
@@ -93,23 +115,27 @@ export function createAgentWorkspaceSync(ctx, statePath) {
         warmedSessionIds.add(sessionId);
         continue;
       }
-      let data;
+      // Service injection can still be warming this ID when syncAgents
+      // arrives. Share its read and wait for it before returning to the caller.
+      const pending = warmingSessions.get(sessionId);
+      if (pending) {
+        await pending.catch(() => {});
+        continue;
+      }
+      const attempt = warmSession(sessionId, cache, sessionData, sessions);
+      warmingSessions.set(sessionId, attempt);
       try {
-        data = await sessionData.open(sessionId, { mode: 'read' });
-        if (disposed || sessions?.get?.(sessionId) !== undefined) continue;
-        if (!await cache.warmColdListProjections(data, REQUIRED_LIST_PROJECTION_KEYS)) continue;
-        warmedSessionIds.add(sessionId);
-        warmed += 1;
+        if (await attempt) warmed += 1;
       } catch {
         failed += 1;
       } finally {
-        await data?.close?.().catch(() => {});
+        warmingSessions.delete(sessionId);
       }
     }
     return { warmed, failed };
   }
 
-  async function collectUncachedWorkspaceSessionIds(registry, knownSessions) {
+  async function collectUncachedWorkspaceSessionIds(registry, knownSessions, startup) {
     const cache = ctx.get('sessionProjectionCache');
     const sessionData = ctx.get('sessionData');
     const persistence = ctx.get('sessionPersistence');
@@ -127,19 +153,31 @@ export function createAgentWorkspaceSync(ctx, statePath) {
     const registeredKeys = projections.summaryKeys();
     if (!REQUIRED_LIST_PROJECTION_KEYS.every((key) => registeredKeys.has(key))) return null;
 
-    let snapshots;
-    try {
-      snapshots = await persistence.list();
-    } catch {
-      return null;
-    }
-
+    // RC.1 populates the same header index used by patch 22 before exposing
+    // workspaceRegistry. Only reuse it during service injection. Every explicit
+    // sync must discover later imports, including sessions outside a workspace.
+    const indexed = startup && registry?.headers;
     /** @type {Map<string, Record<string, unknown>>} */
     const headerById = new Map();
-    for (const snap of snapshots) {
-      const hdr = snap?.header;
-      if (hdr && typeof hdr.id === 'string') {
-        headerById.set(hdr.id, hdr);
+    if (indexed instanceof Map) {
+      for (const [id, header] of indexed) {
+        if (typeof id !== 'string' || header?.id !== id) {
+          headerById.clear();
+          break;
+        }
+        headerById.set(id, header);
+      }
+    }
+    if (!headerById.size) {
+      let snapshots;
+      try {
+        snapshots = await persistence.list();
+      } catch {
+        return null;
+      }
+      for (const snap of snapshots) {
+        const hdr = snap?.header;
+        if (hdr && typeof hdr.id === 'string') headerById.set(hdr.id, hdr);
       }
     }
 
@@ -189,8 +227,8 @@ export function createAgentWorkspaceSync(ctx, statePath) {
     return { uncached, headerById, cache, sessionData, projections, sessions };
   }
 
-  async function warmColdSessionProjections(registry, knownSessions) {
-    const collected = await collectUncachedWorkspaceSessionIds(registry, knownSessions);
+  async function warmColdSessionProjections(registry, knownSessions, startup = false) {
+    const collected = await collectUncachedWorkspaceSessionIds(registry, knownSessions, startup);
     if (!collected || collected.uncached.length === 0) {
       return { warmedImmediate: 0, remainingBackground: 0 };
     }
@@ -256,9 +294,6 @@ export function createAgentWorkspaceSync(ctx, statePath) {
     if (!Array.isArray(knownSessions) || knownSessions.length === 0) {
       return { attachedCount: 0, skippedCount: 0 };
     }
-    if (typeof registry.resolveByPath !== 'function') {
-      return { attachedCount: 0, skippedCount: knownSessions.length };
-    }
 
     const accounted = new Set();
     if (typeof registry.list === 'function') {
@@ -308,7 +343,7 @@ export function createAgentWorkspaceSync(ctx, statePath) {
     for (const { cwd, entries } of groupedByCwd.values()) {
       let workspace;
       try {
-        workspace = await registry.resolveByPath(cwd);
+        workspace = await uniqueWorkspace(registry, cwd);
       } catch (error) {
         if (!isUnavailableDirectory(error)) {
           ctx.logger?.warn?.('[LobsterAgentWorkspaces] Failed to resolve workspace for historical sessions:', error);
@@ -443,7 +478,7 @@ export function createAgentWorkspaceSync(ctx, statePath) {
     ctx.inject(['workspaceRegistry', 'sessionPersistence', 'sessionProjectionCache', 'sessionData', 'sessionProjections', 'sessionTitle', 'sessionQuery'], () => {
       const registry = ctx.get('workspaceRegistry');
       if (!registry) return;
-      void warmColdSessionProjections(registry, latestKnownSessions).catch(error => {
+      void warmColdSessionProjections(registry, latestKnownSessions, latestPaths === null).catch(error => {
         ctx.logger?.warn?.('[LobsterAgentWorkspaces] Deferred projection cache warm-up failed:', error);
       });
     });
@@ -466,9 +501,9 @@ export function createAgentWorkspaceSync(ctx, statePath) {
 export async function attachSessionToWorkspace(ctx, sessionId, cwd) {
   if (!sessionId || typeof cwd !== 'string' || !isFullyQualified(cwd.trim())) return false;
   const registry = ctx.get('workspaceRegistry');
-  if (!registry || typeof registry.resolveByPath !== 'function') return false;
+  if (!registry) return false;
   try {
-    const workspace = await registry.resolveByPath(normalize(cwd.trim()));
+    const workspace = await uniqueWorkspace(registry, normalize(cwd.trim()));
     if (!workspace || typeof workspace.attachSession !== 'function') return false;
     await workspace.attachSession(sessionId);
     return true;

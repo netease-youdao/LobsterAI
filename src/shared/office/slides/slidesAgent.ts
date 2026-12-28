@@ -100,7 +100,7 @@ export const SLIDES_AGENT_TOOL_DEFINITIONS = [
       'add_slide {after?, layout?, title?, body?} adds a slide after slide `after` (default: at the end) with a layout named as in ppt_read (default: the layout of that slide) and fills its title and body placeholders;',
       'duplicate_slide {slide}; delete_slide {slide}; move_slide {slide, position}; set_notes {slide, text} replaces the speaker notes.',
       'Edits run in order, so slide numbers in later edits refer to the presentation after the earlier edits.',
-      'The reply lists the changed shapes with their new text, read back from the open presentation after the change, and whether the file saved. ppt_read reads that same open presentation, so the reply is already the check: when the user asks you to verify or confirm the change, report from it instead of calling ppt_read again.',
+      'The reply lists the changed shapes with their new text, read back from the open presentation after the change, whether the file saved, and whether an original copy was retained. ppt_read reads that same open presentation, so the reply is already the check: when the user asks you to verify or confirm the change, report from it instead of calling ppt_read again.',
     ].join(' '),
     inputSchema: {
       type: 'object',

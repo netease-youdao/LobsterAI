@@ -16,7 +16,7 @@ import { TestModeGesture } from '../model/ServiceEnvironment';
 import { switchEnvironment } from '../model/ServiceEnvironmentStore';
 import { systemDateTime } from '@kit.BasicServicesKit';
 import { teamCredits, teamQuotaFraction, workspaceProfilePath, workspaceTeamId } from '../model/Workspace';
-import { TeamProfile, AccountSummary, AccountPlan, profileName, summaryBalance, planLabel, freePlan } from '../model/ProfileSummary';
+import { TeamProfile, AccountSummary, AccountPlan, profileName, summaryBalance, planLabel, freePlan, employeeDiscountLabel } from '../model/ProfileSummary';
 import { historyRequest } from '../model/RemoteHistoryRequest';
 import { InputConnection } from '../model/RemoteInputFile';
 import { interfaceText } from '../model/InterfaceText';
@@ -42,7 +42,7 @@ const REPOSITORY_URL = 'https://github.com/netease-youdao/LobsterAI';
 const LICENSE_URL = REPOSITORY_URL + '/blob/main/LICENSE';
 const FORK_URL = REPOSITORY_URL + '/fork';
 const MANUAL_CLOSURE_URL:string = 'https://shared.ydstatic.com/dict/market/cancel_dict_account/index.html';
-interface ProfileParams { account?: string; showAbout?:boolean; showUsage?:boolean; policyFile?: string; feedbackPolicy?: boolean }
+interface ProfileParams { account?: string; showAbout?:boolean; showUsage?:boolean; focusRecords?:boolean; policyFile?: string; feedbackPolicy?: boolean }
 interface PolicyDocument { title:string; file:string; url?:string }
 const policies: PolicyDocument[] = [
   {title:'服务协议',file:'service_agreement.html'},
@@ -455,6 +455,7 @@ struct Profile {
           this.teamCard()
         } else {
           Column() {
+            if (this.trial) { TrialEntry({english:this.language === 'en',onOpen:() => this.startTrial()}) }
             Row({space:12}) {
               Column({space:5}) {
                 Row({space:8}) {
@@ -471,7 +472,8 @@ struct Profile {
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               if (this.account && this.account !== '未登录') {
                 Button({type:ButtonType.Normal,stateEffect:false}) {
-                  Text(this.tr(freePlan(this.plan) ? '升级' : '查看套餐')).fontSize(14).lineHeight('20fp')
+                  Text(employeeDiscountLabel(this.plan,this.language) || this.tr(freePlan(this.plan) ? '升级' : '查看套餐'))
+                    .maxLines(1).fontSize(14).lineHeight('20fp')
                     .fontWeight(FontWeight.Medium).padding({left:14,right:14,top:8,bottom:8}).borderRadius(50)
                     .backgroundColor(freePlan(this.plan) ? $r('app.color.ink') : $r('app.color.account_surface'))
                     .fontColor(freePlan(this.plan) ? $r('app.color.surface') : $r('app.color.ink'))
@@ -493,7 +495,6 @@ struct Profile {
               }
               Image($r('app.media.profile_disclosure')).width(12).height(12).colorFilter(iconTint($r('app.color.profile_tertiary')))
             }.constraintSize({minHeight:54}).padding({left:18,right:18,top:12,bottom:12}).id('profile-usage').onClick(() => { playTapFeedback('primary'); this.page = '积分与用量'; })
-            if (this.trial && freePlan(this.plan)) { TrialEntry({english:this.language === 'en',onOpen:() => this.startTrial()}) }
           }.width('100%').backgroundColor($r('app.color.surface')).borderRadius(18).border({width:.5,color:$r('app.color.border'),radius:18}).clip(true)
         }
         Column() {
@@ -737,7 +738,7 @@ struct Profile {
             if (this.progress < 100) { Progress({value:this.progress,total:100}).width('100%').height(4) }
           }.width('100%').layoutWeight(1).padding({bottom:1}).backgroundColor($r('app.color.profile_canvas'))
         } else if (this.page === '关于LobsterAI') { this.about() }
-        else if (this.page === '积分与用量') { ProfileUsage({initialBalance:this.balance,pageVisible:this.pageVisible,
+        else if (this.page === '积分与用量') { ProfileUsage({focusRecords:(router.getParams() as ProfileParams)?.focusRecords === true,initialBalance:this.balance,pageVisible:this.pageVisible,
           onDialogVisible:(visible:boolean) => { this.dialogOpen = visible; },
           showTrial:!!this.trial && freePlan(this.plan),onTrial:() => this.startTrial(),
           canUpgrade:freePlan(this.plan) && !this.trial,

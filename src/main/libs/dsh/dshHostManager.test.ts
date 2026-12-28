@@ -274,6 +274,78 @@ describe('profile recovery through the host lifecycle', () => {
     }
   });
 
+  test('silently quarantines an inconsistent workspace.json and retries once to Ready', async () => {
+    const { manager, health, launch, profileDir } = fixture();
+    const { dshHomeDir } = manager.getStatus();
+    const workspaceFile = path.join(dshHomeDir, 'storages', 'workspace.json');
+    fs.mkdirSync(path.dirname(workspaceFile), { recursive: true });
+    fs.writeFileSync(workspaceFile, '{"corrupt":true}', 'utf8');
+
+    const internal = manager as unknown as { workspaceStorageFailureDetected: boolean };
+    let attempts = 0;
+    launch.mockImplementation(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        internal.workspaceStorageFailureDetected = true;
+        health.sessionServicesReady = false;
+      } else {
+        health.sessionServicesReady = true;
+      }
+      return 'http://127.0.0.1:1234/';
+    });
+
+    try {
+      await manager.start();
+      expect(attempts).toBe(2);
+      expect(manager.isReady()).toBe(true);
+      // Silent recovery: no profileRecovery banner surfaced to the user.
+      expect(manager.getStatus().profileRecovery).toBeUndefined();
+      expect(fs.existsSync(workspaceFile)).toBe(false);
+      const backups = fs.readdirSync(path.join(profileDir, '.lobsterai-recovery'))
+        .filter(name => /^workspace-\d+-[a-f0-9-]+\.json\.bak$/.test(name));
+      expect(backups).toHaveLength(1);
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('never touches workspace.json on unrelated SessionServiceUnavailable and caps workspace retries at once', async () => {
+    const { manager, health, launch } = fixture();
+    const { dshHomeDir } = manager.getStatus();
+    const workspaceFile = path.join(dshHomeDir, 'storages', 'workspace.json');
+    fs.mkdirSync(path.dirname(workspaceFile), { recursive: true });
+    fs.writeFileSync(workspaceFile, '{"untouched":true}', 'utf8');
+    health.sessionServicesReady = false;
+
+    try {
+      await expect(manager.start()).rejects.toMatchObject({
+        errorCode: OpenClawEngineErrorCode.SessionServiceUnavailable,
+      });
+      expect(launch).toHaveBeenCalledTimes(1);
+      expect(fs.readFileSync(workspaceFile, 'utf8')).toBe('{"untouched":true}');
+    } finally {
+      await manager.stop();
+    }
+  });
+
+  test('verifySessionServicesHealth degrades Ready host to SessionServiceUnavailable when sessionController is gone', async () => {
+    const { manager, health } = fixture();
+    try {
+      await manager.start();
+      expect(manager.isReady()).toBe(true);
+      expect(await manager.verifySessionServicesHealth()).toBe(true);
+
+      health.sessionServicesReady = false;
+      expect(await manager.verifySessionServicesHealth()).toBe(false);
+      expect(manager.getStatus()).toMatchObject({
+        phase: DshHostPhase.Failed,
+        startupErrorCode: OpenClawEngineErrorCode.SessionServiceUnavailable,
+      });
+    } finally {
+      await manager.stop();
+    }
+  });
+
   test('a missed service exit deadline never authorizes a second writer', async () => {
     const { manager, launch } = fixture();
     await manager.start();

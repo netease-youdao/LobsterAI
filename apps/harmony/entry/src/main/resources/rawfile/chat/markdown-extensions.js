@@ -1,5 +1,32 @@
 window.installReplyExtensions = function(md, label = text => text) {
   const esc = value => md.utils.escapeHtml(value);
+// CommonMark sees punctuation inside 字**“词”**字. Only relax the delimiter
+// rules for complete pairs, so partial replies cannot consume later emphasis.
+md.inline.ruler.before("emphasis", "quoted_strong", (state, silent) => {
+  const {src, pos} = state;
+  if (silent || !src.startsWith("**", pos) || src[pos + 2] === "*") return false;
+  if (!state.quotedStrongPositions) {
+    state.quotedStrongPositions = new Set();
+    // In **“猫”**粗体** the middle delimiter already opens a complete word.
+    const quoted = /(?<![\\*])\*\*(“[^*\r\n]*”|‘[^*\r\n]*’|「[^*\r\n]*」|『[^*\r\n]*』)\*\*(?!\*|[^\s*]+\*\*(?=\s|$))/g;
+    for (const match of src.matchAll(quoted)) {
+      state.quotedStrongPositions.add(match.index);
+      state.quotedStrongPositions.add(match.index + match[0].length - 2);
+    }
+  }
+  if (!state.quotedStrongPositions.has(pos)) return false;
+  const {can_open, can_close} = state.scanDelims(pos, true);
+  for (let i = 0; i < 2; i++) {
+    state.push("text", "", 0).content = "*";
+    state.delimiters.push({
+      marker: 0x2a, length: 2, token: state.tokens.length - 1, end: -1,
+      open: can_open || /[“‘「『]/.test(src[pos + 2]),
+      close: can_close || /[”’」』]/.test(src[pos - 1]),
+    });
+  }
+  state.pos += 2;
+  return true;
+});
 // A dollar starting the next price ($10 per seat, $12 monthly) cannot close math.
 md.inline.ruler.before("escape", "math", (state, silent) => {
   const s = state.src.slice(state.pos);

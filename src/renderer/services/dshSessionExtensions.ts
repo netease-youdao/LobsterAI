@@ -8,6 +8,7 @@ import {
   type DshSessionExtensionSettings,
   EMPTY_SESSION_EXTENSION_CATALOG,
   isValidSessionExtensionId,
+  isValidSidebarTabId,
   type LocalizedLabelMap,
   MAX_PINNED_SESSION_VIEWS,
   type SessionExtensionCatalogSnapshot,
@@ -108,8 +109,9 @@ function sanitizeLocalizedLabel(value: unknown): LocalizedLabelMap | undefined {
 
 function sanitizeSessionExtensionItem(value: unknown): SessionExtensionItem | null {
   if (!isRecord(value)) return null;
+  const validId = value.kind === SessionExtensionKind.RightSidebarTab ? isValidSidebarTabId : isValidSessionExtensionId;
   if (
-    !isValidSessionExtensionId(value.id)
+    !validId(value.id)
     || typeof value.kind !== 'string'
     || !VALID_EXTENSION_KINDS.has(value.kind)
     || typeof value.label !== 'string'

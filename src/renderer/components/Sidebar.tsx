@@ -58,6 +58,7 @@ import {
   type SidebarPluginPanelItem,
   sortPluginsByDisplayOrder,
 } from './dsh/pluginViewModel';
+import SidebarEngineStatusPill from './dsh/SidebarEngineStatusPill';
 import Cog6ToothIcon from './icons/Cog6ToothIcon';
 import ComposeIcon from './icons/ComposeIcon';
 import SidebarAutomationIcon from './icons/SidebarAutomationIcon';
@@ -395,7 +396,7 @@ const Sidebar: React.FC<SidebarProps> = ({
 
     const loadPlugins = async (broadcastToApp = false) => {
       try {
-        const res = await dshHostService.listPlugins();
+        const res = await dshHostService.listPlugins({ extensionsOnly: !broadcastToApp });
         if (!active) return;
         if (res?.ok) {
           const nextPlugins = res.plugins ?? [];
@@ -1046,6 +1047,7 @@ const Sidebar: React.FC<SidebarProps> = ({
           onScroll={handleAgentScroll}
         >
           <MyAgentSidebarTree
+            key={accountGeneration}
             isBatchMode={isBatchMode}
             batchAgentId={batchAgentId}
             deletedSessionIds={deletedSessionIds}
@@ -1167,7 +1169,14 @@ const Sidebar: React.FC<SidebarProps> = ({
           </div>
         </div>
       ) : (
-        <div className="border-t border-border px-2.5 py-2">
+        <>
+          {!isCollapsed && (
+            <SidebarEngineStatusPill
+              visible={activeView !== MainView.Cowork}
+              onRecoverClick={onShowCowork}
+            />
+          )}
+          <div className="border-t border-border px-2.5 py-2">
           <div className="flex items-center justify-between gap-2">
             {!hideLogin && (
               <div className="min-w-0 shrink-0">
@@ -1225,6 +1234,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             </div>
           </div>
         </div>
+        </>
       )}
       {remoteOpen && <RemoteControlPopover anchorRef={remoteControlButton} onClose={closeRemote}
         onLogin={onShowLogin} loginAllowed={!hideLogin}

@@ -71,6 +71,17 @@ interface DeliveryCheckpoint extends DeliveryScope {
 const terminal = new Set<string>([RemoteRunStatus.Succeeded, RemoteRunStatus.Failed, RemoteRunStatus.Cancelled, RemoteRunStatus.Interrupted]);
 const DeliveryTool = { Write: 'write', Edit: 'edit', Result: 'tool_result', Call: 'tool_use' } as const;
 
+// chmod changes ctime after an explicit delivery. Only accept the same dev, inode,
+// size and mtime here. The snapshot must still match the receipt's SHA-256 below.
+function matchesDeliveryIdentity(current: string, recorded: string, explicit: boolean): boolean {
+  if (current === recorded) return true;
+  if (!explicit) return false;
+  const fields = recorded.split(':');
+  const candidate = current.split(':');
+  return fields.length === 5 && fields[4] !== '' && Number.isFinite(Number(fields[4]))
+    && fields.slice(0, 4).every((field, index) => field === candidate[index]);
+}
+
 function canCollect(run: RemoteRun, entry: PendingRun): boolean {
   return run.status === RemoteRunStatus.Succeeded || (run.status === RemoteRunStatus.Cancelled && entry.userStopped === true);
 }
@@ -680,7 +691,7 @@ export class RemoteDeliveredFileSync {
                 && this.claimedByAnotherTask(sessionId, filePath);
               if (crossTaskBlocked) {
                 if (isDeliverTool) { unavailable(RemoteFileReason.Final, candidate.sizeBytes, true); continue; }
-              } else if (candidate.identity !== ledgerReceipt.fileIdentity) {
+              } else if (!matchesDeliveryIdentity(candidate.identity, ledgerReceipt.fileIdentity, isDeliverTool)) {
                 if (isDeliverTool) { unavailable(RemoteFileReason.Source, candidate.sizeBytes, true); continue; }
               } else {
                 usedLedger = true;

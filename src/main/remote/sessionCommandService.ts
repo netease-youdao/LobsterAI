@@ -595,6 +595,12 @@ export class SessionCommandService {
       }
       const current = this.store.remote.run(sessionId);
       const settled = !this.store.remote.get(`inputFence:${sessionId}`) && (!current || terminal.has(current.status));
+      if (changed && snapshot.idleChildrenConfirmed && current?.status === RemoteRunStatus.Interrupted) {
+        remoteLogMessage('info', '[SessionCommand] Recovered desktop session after child inactivity check', {
+          sessionId, runId: current.runId, snapshotUnknownReason: snapshot.unknownReason,
+          snapshotForeignSourceKinds: snapshot.foreignSourceKinds, runStatus: current.status,
+        });
+      }
       if (!settled) {
         const foreignSourceKinds = snapshot.foreignSourceKinds?.length ? [...snapshot.foreignSourceKinds] : null;
         this.recordRecoveryDiagnostic(sessionId, {
@@ -614,6 +620,7 @@ export class SessionCommandService {
           snapshotActivity: snapshot.activity ?? null,
           snapshotUnknownReason: snapshot.unknownReason ?? null,
           snapshotForeignSourceKinds: foreignSourceKinds,
+          idleChildrenConfirmed: snapshot.idleChildrenConfirmed === true,
           gatewayRunIdMatched: Boolean(gatewayRunId && snapshot.runId === gatewayRunId),
           localSteerCount: Array.isArray(mapping?.localSteerIds) ? mapping.localSteerIds.length : 0,
           hasInputFence: Boolean(this.store.remote.get(`inputFence:${sessionId}`)),

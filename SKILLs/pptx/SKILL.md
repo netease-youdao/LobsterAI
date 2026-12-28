@@ -66,6 +66,7 @@ version: 2.9.0
      2. 再调 `ppt_edit({ path, expectedRevision, edits })`，支持 `replace_text`、`set_text`、`set_chart_value`（按系列及数据点编号修改数值，同步内嵌工作簿；散点图和气泡图用 `coordinate` 指定 `x`、`y` 或气泡大小 `size`）、`set_table_cell`、`format_text`、`format_paragraph`、`set_bounds`、`add_text_box`、`delete_shape`、`add_slide`、`duplicate_slide`、`move_slide`、`delete_slide`、`set_notes`。
      - 若返回同值核对清单，逐项判断其余引用。确认都应保留时，单独发送 `ppt_edit({ path, expectedRevision, reviewId, keepReferences })`；有漏项时补全原批次。
      3. 若报 `revision` 冲突则重新 `ppt_read` 后重试；编辑成功后的返回结果即已包含最新状态，无需重复 `ppt_read`。
+     4. 实时编辑工具在首次实际保存前由应用层保留一份逐字节一致的原稿副本。备份失败时不会替换用户文件。成功后可以明确告知用户原稿已保留。
    - 改经营指标前用 `ppt_read` 的 `review: true` 读取关联。用户要求全稿同步且存在对应输入时，传入 `previewMetric: {metricKey, expectedValue, value}` 预览改动。逐项核对范围和来源，用返回的版本单独提交一项 `set_metric`。用户只要求改单处时按指定范围改，明确指出会保留的不一致。未关联时不得按同值自动替换。有关联冲突时保留手改内容。
    - 对本流程生成的配图页，用户要求换图时先读同目录 `native.md` 的 `replace-image`。外部回传稿丢失联动时，只有用户要求恢复或同步且提供了对应的可联动原稿，才能按 `native.md` 的 `relink` 尝试另建副本。先保证原稿和回传稿均已保存。不按旧页码、相似标题或相同数字猜测。
    - 上期原稿、当前手改稿与本期拟稿都已明确时，按 `native-workflows.md` 的 `merge` 先对照版本。存在分歧时先展示原文、现状和建议，再按用户选择提交。仅在用户已明确指定可信源值时才考虑 `repair` 修复图表缓存。两者都只写新副本。需要导出网页或 PDF 时，对已保存的最终版本执行 `check`。

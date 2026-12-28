@@ -80,6 +80,13 @@ function resolveGraph(rootDeps: string[], readFile: (file: string) => Promise<st
 }
 
 describe('Windows DSH cold start', () => {
+  test('applies the same bounded loader on macOS without changing other targets', () => {
+    const mac = require(`../scripts/dsh-patches/${dsh.version}/26-darwin-cold-start.cjs`);
+    expect(mac.platform).toBe('darwin');
+    expect(mac.apply).toBe(patch.apply);
+    expect(patch.platform).toBe('win32');
+  });
+
   test('bounds concurrent reads and keeps the first declarer even when it finishes last', async () => {
     const deps = Array.from({ length: 12 }, (_, i) => 'package' + i);
     let active = 0;

@@ -1,4 +1,5 @@
 import { UsageAnalytics, UsageStage } from '../../shared/analytics/usage';
+import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import {
   type MediaPreference,
   MediaPreferenceMode,
@@ -8,8 +9,10 @@ import {
   MediaType,
 } from '../../shared/media/defaultPolicy';
 import { canonicalizeMediaModelId } from '../../shared/mediaModelAliases';
+import { APP_SHOW_TOAST_EVENT } from '../components/toastQueue';
 import { type AppDispatch, store } from '../store';
 import { setMediaSelection } from '../store/slices/coworkSlice';
+import { i18nService } from './i18n';
 import { LogReporterAction, reportYdAnalyzer } from './logReporter';
 import { getDraftAnalytics, getSessionUsageContext } from './usageAnalytics';
 
@@ -61,11 +64,17 @@ export const refreshMediaPreferences = (dispatch: AppDispatch, scope: MediaSelec
   applyRequest(dispatch, scope, () => window.electron.media.getPreferences(scope.ownerAccountKey))
 );
 
-export const setMediaPreference = (
+export const setMediaPreference = async (
   dispatch: AppDispatch, scope: MediaSelectionScope, type: MediaType, preference: MediaPreference,
-): Promise<boolean> => (
-  applyRequest(dispatch, scope, () => window.electron.media.setPreference(scope.ownerAccountKey, type, preference))
-);
+): Promise<boolean> => {
+  const saved = await applyRequest(dispatch, scope, () =>
+    window.electron.media.setPreference(scope.ownerAccountKey, type, preference));
+  const session = store.getState().cowork.currentSession;
+  if (saved && session?.id === scope.draftKey && session.status === CoworkSessionStatusValue.Running) {
+    window.dispatchEvent(new CustomEvent(APP_SHOW_TOAST_EVENT, { detail: i18nService.t('coworkSteerMediaChange') }));
+  }
+  return saved;
+};
 
 export function toggleMediaModelSelection(
   dispatch: AppDispatch, scope: MediaSelectionScope, selection: MediaSelection | undefined,

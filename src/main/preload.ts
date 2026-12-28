@@ -141,13 +141,6 @@ import {
 } from '../shared/cowork/sideChat';
 import type { CoworkSteerRequest } from '../shared/cowork/steer';
 import {
-  type DarklineExecuteRequest,
-  type DarklineExecuteResponse,
-  DarklineIpc,
-  type DarklineWebViewerRequest,
-  type DarklineWebViewerResponse,
-} from '../shared/darkline/constants';
-import {
   DataMigrationIpc,
   type DataMigrationPreviewRequest,
   type DataMigrationProgressEvent,
@@ -1121,10 +1114,10 @@ contextBridge.exposeInMainWorld('electron', {
       forkedFromMessageId?: string | null;
       title?: string;
     }) => ipcRenderer.invoke(CoworkIpcChannel.ForkSession, options),
-    getSession: (sessionId: string, options?: { awaitRecovery?: boolean }) =>
+    getSession: (sessionId: string, options?: { awaitRecovery?: boolean; preferLocalHistory?: boolean }) =>
       ipcRenderer.invoke(CoworkIpcChannel.GetSession, sessionId, options),
-    markSessionViewed: (sessionId: string) =>
-      ipcRenderer.invoke(CoworkIpcChannel.MarkSessionViewed, sessionId),
+    markSessionViewed: (sessionId: string, syncHistory?: boolean) =>
+      ipcRenderer.invoke(CoworkIpcChannel.MarkSessionViewed, sessionId, syncHistory),
     setActiveSession: (sessionId: string | null) =>
       ipcRenderer.invoke(CoworkIpcChannel.SetActiveSession, sessionId),
     seedNewUserWelcomeTask: (options: { title: string; content: string }) =>
@@ -1718,12 +1711,6 @@ contextBridge.exposeInMainWorld('electron', {
     listWorkspaceDirectory: (request?: ListWorkspaceDirectoryRequest) =>
       ipcRenderer.invoke(ArtifactWorkspaceIpc.ListDirectory, request ?? {}) as Promise<ListWorkspaceDirectoryResponse>,
   },
-  darkline: {
-    execute: (request: DarklineExecuteRequest) =>
-      ipcRenderer.invoke(DarklineIpc.Execute, request) as Promise<DarklineExecuteResponse>,
-    openWebViewer: (request?: DarklineWebViewerRequest) =>
-      ipcRenderer.invoke(DarklineIpc.OpenWebViewer, request ?? {}) as Promise<DarklineWebViewerResponse>,
-  },
   autoLaunch: {
     get: () => ipcRenderer.invoke(AppSettingsIpc.GetAutoLaunch),
     set: (enabled: boolean) => ipcRenderer.invoke(AppSettingsIpc.SetAutoLaunch, enabled),
@@ -2226,8 +2213,48 @@ contextBridge.exposeInMainWorld('electron', {
   } satisfies TerminalBridge,
   dshHost: {
     workbench: {
+      agentChoices: id => ipcRenderer.invoke(WorkbenchIpc.AgentChoices, id),
+      confirmAgent: (id, agentId) => ipcRenderer.invoke(WorkbenchIpc.ConfirmAgent, id, agentId),
+      preferences: () => ipcRenderer.invoke(WorkbenchIpc.Preferences),
+      updatePreferences: input => ipcRenderer.invoke(WorkbenchIpc.UpdatePreferences, input),
+      preview: request => ipcRenderer.invoke(WorkbenchIpc.Preview, request),
+      openPreviewTab: (viewId, tabId, placement) => ipcRenderer.invoke(WorkbenchIpc.OpenPreviewTab, viewId, tabId, placement),
+      warmPreview: () => ipcRenderer.invoke(WorkbenchIpc.WarmPreview),
+      releaseIdlePreview: () => ipcRenderer.invoke(WorkbenchIpc.ReleaseIdlePreview),
+      onPreviewWarmed: listener => {
+        const handler = () => listener();
+        ipcRenderer.on(WorkbenchIpc.PreviewWarmed, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewWarmed, handler); };
+      },
+      commitPreview: id => ipcRenderer.send(WorkbenchIpc.CommitPreview, id),
+      closePreview: () => ipcRenderer.send(WorkbenchIpc.ClosePreview),
+      followPreviewSubmission: viewId => ipcRenderer.send(WorkbenchIpc.PreviewSubmitted, viewId),
+      syncPreviewTurnMeta: (viewId, state) => ipcRenderer.send(WorkbenchIpc.PreviewTurnMeta, viewId, state),
+      listPreviewCommands: target => ipcRenderer.invoke(WorkbenchIpc.ListPreviewCommands, target),
+      runPreviewCommand: (target, line, files) => ipcRenderer.invoke(WorkbenchIpc.RunPreviewCommand, target, line, files),
+      coverPreview: (id, covered) => ipcRenderer.invoke(WorkbenchIpc.CoverPreview, id, covered),
+      onPreviewStarted: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, ...args: Parameters<typeof listener>) => listener(...args);
+        ipcRenderer.on(WorkbenchIpc.PreviewStarted, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewStarted, handler); };
+      },
+      onPreviewInteraction: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, ...args: Parameters<typeof listener>) => listener(...args);
+        ipcRenderer.on(WorkbenchIpc.PreviewInteraction, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewInteraction, handler); };
+      },
+      onPreviewAction: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, ...args: Parameters<typeof listener>) => listener(...args);
+        ipcRenderer.on(WorkbenchIpc.PreviewAction, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewAction, handler); };
+      },
+      onPreviewTurnCommand: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, ...args: Parameters<typeof listener>) => listener(...args);
+        ipcRenderer.on(WorkbenchIpc.PreviewTurnCommand, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewTurnCommand, handler); };
+      },
       open: request => ipcRenderer.invoke(WorkbenchIpc.Open, request),
-      resize: (id, top) => ipcRenderer.send(WorkbenchIpc.Resize, id, top),
+      resize: (id, top, left, bottom, right) => ipcRenderer.send(WorkbenchIpc.Resize, id, top, left, bottom, right),
       hide: id => ipcRenderer.send(WorkbenchIpc.Hide, id),
       detach: id => ipcRenderer.invoke(WorkbenchIpc.Detach, id),
       commands: id => ipcRenderer.invoke(WorkbenchIpc.Commands, id),
@@ -2252,7 +2279,7 @@ contextBridge.exposeInMainWorld('electron', {
     closeEcosystemView: () => ipcRenderer.invoke(DshHostIpc.CloseEcosystemView),
     pluginRecovery: (action: import('../shared/dshEngine/pluginRecovery').RecoveryAction) =>
       ipcRenderer.invoke(DshHostIpc.PluginRecovery, action),
-    listPlugins: () => ipcRenderer.invoke(DshHostIpc.ListPlugins),
+    listPlugins: (options?: { extensionsOnly?: boolean }) => ipcRenderer.invoke(DshHostIpc.ListPlugins, options),
     listDesktopPlugins: () => ipcRenderer.invoke(DshHostIpc.ListDesktopPlugins),
     listPluginModels: (options?: { forceRefresh?: boolean }) =>
       ipcRenderer.invoke(DshHostIpc.ListPluginModels, options),

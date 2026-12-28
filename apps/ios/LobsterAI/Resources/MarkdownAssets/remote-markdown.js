@@ -182,6 +182,38 @@
     gutter.replaceChildren(fragment);
   }
 
+  // Streaming snapshots can be detached. Measure in em units without forcing DOM layout.
+  var tableMeasure;
+  function markProseColumns(table) {
+    var header = table.rows[0];
+    if (!header || header.cells.length < 3) return;
+    if (!tableMeasure) {
+      tableMeasure = document.createElement('canvas').getContext('2d');
+      if (!tableMeasure) return;
+      tableMeasure.font = '16px -apple-system, BlinkMacSystemFont, sans-serif';
+    }
+    var pending = header.cells.length;
+    for (var i = 1; i < table.rows.length && pending; i++) {
+      var cells = table.rows[i].cells;
+      for (var j = 0; j < cells.length; j++) {
+        var heading = header.cells[j];
+        if (!heading || heading.classList.contains('prose-column')) continue;
+        var cell = cells[j];
+        // KaTeX also embeds MathML and the TeX source for accessibility.
+        // Measure only the displayed formula, preserving the live accessibility tree.
+        if (cell.childElementCount && cell.querySelector('.katex-mathml')) {
+          cell = cell.cloneNode(true);
+          cell.querySelectorAll('.katex-mathml').forEach(function (node) { node.remove(); });
+        }
+        var text = cell.textContent.trim().slice(0, 64);
+        if (tableMeasure.measureText(text).width >= 10 * 16) {
+          heading.classList.add('prose-column');
+          pending--;
+        }
+      }
+    }
+  }
+
   function extractTableRows(table) {
     return Array.from(table.querySelectorAll('tr')).map(function (row) {
       return Array.from(row.children).map(function (cell) {
@@ -348,6 +380,7 @@
       } catch (_) { /* Escaped source remains readable if KaTeX is unavailable. */ }
     });
     root.querySelectorAll('table').forEach(function (table) {
+      if (!window.remoteTableReader) markProseColumns(table);
       var container = document.createElement('section');
       container.className = 'table-container';
       if (!window.remoteTableReader) {

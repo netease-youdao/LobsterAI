@@ -1,24 +1,234 @@
 import { type BrowserWindow, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 
+import { CoworkIpcChannel, CoworkSessionSource } from '../../../shared/cowork/constants';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
-import { type PluginToolChoice, PluginToolId, PluginToolMode, WorkbenchIpc, WorkbenchModelSource, type WorkbenchResult } from '../../../shared/dshEngine/workbench';
+import {
+  type PluginToolChoice,
+  PluginToolId,
+  PluginToolMode,
+  type PreviewTurnFooterState,
+  WorkbenchIpc,
+  WorkbenchModelSource,
+  WorkbenchPlacement,
+  type WorkbenchResult,
+} from '../../../shared/dshEngine/workbench';
+import { type WorkbenchCommandFiles, WorkbenchCommandScope, type WorkbenchCommandTarget } from '../../../shared/dshEngine/workbenchCommands';
+import type { CoworkStore } from '../../coworkStore';
+import { externalAgentCandidates } from '../../libs/agentEngine/dshExternalEventTranslator';
+import type { CoworkAttachmentStageService } from '../../libs/attachments/coworkAttachmentStageService';
 import type { DshBootstrap } from '../../libs/dsh/dshBootstrap';
+import { editorScope, previewActions } from '../../libs/dsh/previewActions';
+import { buildPreviewCatalog, validPreviewRequest } from '../../libs/dsh/previewCatalog';
+import { PreviewCommands } from '../../libs/dsh/previewCommands';
+import { WorkbenchOutcome } from '../../libs/dsh/workbenchDiagnostics';
 import { validWorkbenchRequest, workbenchCommands } from '../../libs/dsh/workbenchPolicy';
+import type { WorkbenchRollout } from '../../libs/dsh/workbenchRollout';
+import type { SubmitWorkbenchTurn } from '../../libs/dsh/workbenchSubmission';
 
 interface WorkbenchDeps {
+  rollout: Pick<WorkbenchRollout, 'preferences' | 'capture'>;
+  submit: SubmitWorkbenchTurn;
+  commandStages?: () => CoworkAttachmentStageService;
+  defaultCwd?: () => string;
+  previewStore?: () => CoworkStore | null;
   getWindow: () => BrowserWindow | null;
   getBootstrap: () => DshBootstrap | null;
   captureAccount: () => () => boolean;
+  waitForAccount: () => Promise<void>;
   canView: (id: string) => boolean;
 }
 
-export function registerWorkbenchHandlers(deps: WorkbenchDeps): void {
+export function registerWorkbenchHandlers(deps: WorkbenchDeps): () => boolean {
   const sender = (event: IpcMainEvent | IpcMainInvokeEvent) => {
     const owner = deps.getWindow();
     return owner && !owner.isDestroyed() && event.sender === owner.webContents
       && event.senderFrame === owner.webContents.mainFrame ? owner : null;
   };
 
+  const ownership = (event: IpcMainInvokeEvent, sessionId: string) => {
+    const owner = sender(event);
+    const bootstrap = deps.getBootstrap();
+    const store = deps.previewStore?.();
+    if (!owner || !bootstrap || !store || typeof sessionId !== 'string' || !deps.canView(sessionId)) return;
+    const bindings = bootstrap.localDshBindingStore;
+    const actor = store.remoteCreationOwner();
+    const task = store.getVisibleSidebarSession(sessionId, actor);
+    const binding = bindings.getByCoworkSessionId(sessionId);
+    if (!task || task.source !== CoworkSessionSource.DshExternal || !binding
+      || bindings.isExcludedSession(binding.dshSessionId)) return;
+    const pending = bindings.pendingAgentIds(sessionId);
+    if (!pending) return;
+    const agents = store.listVisibleAgents(actor);
+    const matches = externalAgentCandidates(task.cwd, agents, process.platform, deps.defaultCwd?.());
+    const choices = agents.filter(agent => pending.includes(agent.id) && matches.includes(agent.id))
+      .map(({ id, name }) => ({ id, name }));
+    return { choices, owner, bindings, binding, bootstrap };
+  };
+  ipcMain.handle(WorkbenchIpc.AgentChoices, (event, sessionId: string) => ownership(event, sessionId)?.choices ?? null);
+  ipcMain.handle(WorkbenchIpc.ConfirmAgent, (event, sessionId: string, agentId: string) => {
+    const info = ownership(event, sessionId);
+    if (!info || !info.choices.some(item => item.id === agentId)
+      || info.bootstrap.runtimeAdapter.isLocallyActiveTurn(sessionId)) return false;
+    if (!info.bindings.confirmAgent(sessionId, info.binding.dshSessionId, agentId)) return false;
+    info.owner.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [sessionId] });
+    return true;
+  });
+
+  ipcMain.handle(WorkbenchIpc.Preferences, async event => {
+    if (!sender(event)) return null;
+    // Host readiness can precede the new account's config sync. A single
+    // early read would otherwise leave the default client unavailable until reload.
+    const current = deps.captureAccount();
+    try {
+      await deps.waitForAccount();
+    } catch {
+      return null;
+    }
+    return current() && sender(event) && deps.previewStore?.() ? deps.rollout.preferences() : null;
+  });
+  ipcMain.handle(WorkbenchIpc.UpdatePreferences, (event, value: unknown) => {
+    if (!sender(event) || !deps.previewStore?.() || !value) return null;
+    return deps.rollout.preferences(value);
+  });
+
+  ipcMain.handle(WorkbenchIpc.Preview, async (event, target: unknown): Promise<WorkbenchResult> => {
+    const owner = sender(event);
+    if (!owner || !validPreviewRequest(target)) return { ok: false };
+    const store = deps.previewStore?.();
+    const bootstrap = deps.getBootstrap();
+    const grant = store && deps.rollout.capture();
+    if (!store || !bootstrap || !grant) return { ok: false };
+    const { hostManager, previewWorkbench } = bootstrap;
+    const url = hostManager.getAuthenticatedWebUrl();
+    if (!url) {
+      previewWorkbench.diagnostics.record(WorkbenchOutcome.HostUnavailable);
+      return { ok: false };
+    }
+    const accountCurrent = deps.captureAccount();
+    const current = () => grant.current() && !owner.isDestroyed() && owner === deps.getWindow() && accountCurrent()
+      && store === deps.previewStore?.() && bootstrap === deps.getBootstrap()
+      && hostManager.isReady() && url === hostManager.getAuthenticatedWebUrl();
+    try {
+      if (!current()) {
+        previewWorkbench.diagnostics.record(WorkbenchOutcome.AccessChanged);
+        return { ok: false };
+      }
+      const index = buildPreviewCatalog(store, bootstrap, deps.canView, target, grant.allows);
+      if (target.currentSessionId && !index.initialSessionId) {
+        previewWorkbench.diagnostics.record(WorkbenchOutcome.NoBinding);
+        return { ok: true, useOriginal: true };
+      }
+      const { canOpen } = index;
+      const actions = previewActions({
+        store, bootstrap, current, canOpen, submit: deps.submit,
+        started: localId => {
+          if (previewWorkbench.mountedSession(target.viewId) === '') {
+            owner.webContents.send(WorkbenchIpc.PreviewStarted, target.viewId, localId);
+          }
+        },
+        forked: (localId, sourceDshId) => {
+          if (previewWorkbench.mountedSession(target.viewId) === sourceDshId) {
+            owner.webContents.send(WorkbenchIpc.PreviewStarted, target.viewId, localId);
+          }
+        },
+        changed: localId => {
+          if (!current()) return;
+          index.bind(localId);
+          owner.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [localId] });
+        },
+      });
+      if (target.nativeInput && target.currentSessionId) {
+        const sessionId = target.currentSessionId;
+        actions.nativeCommandAllowed = (id, line, files) => id === index.initialSessionId
+          ? commands.allowed({ scope: WorkbenchCommandScope.Session, sessionId, viewId: target.viewId },
+            line, files, { store, bootstrap, current })
+          : Promise.resolve(false);
+      }
+      return await previewWorkbench.open(owner, url, { viewId: target.viewId, top: target.top, coworkSessionId: '' },
+        index.initialSessionId, current, {
+          left: target.left, bottom: target.bottom, right: target.right, preview: index.catalog, canOpen, actions,
+          staged: target.staged === true,
+        });
+    } catch {
+      previewWorkbench.diagnostics.record(WorkbenchOutcome.OpenFailed);
+      return { ok: false };
+    }
+  });
+
+  ipcMain.handle(WorkbenchIpc.OpenPreviewTab, (event, viewId: unknown, tabId: unknown, placement?: WorkbenchPlacement) => {
+    if (!sender(event) || typeof viewId !== 'string' || typeof tabId !== 'string') return false;
+    if (placement !== undefined && !Object.values(WorkbenchPlacement).includes(placement)) return false;
+    const view = deps.getBootstrap()?.previewWorkbench;
+    if (!view) return false;
+    return placement ? view.openPreviewTab(viewId, tabId, placement) : view.openPreviewTab(viewId, tabId);
+  });
+
+  const commands = new PreviewCommands();
+  const commandAccess = (event: IpcMainInvokeEvent) => {
+    const owner = sender(event);
+    const store = deps.previewStore?.();
+    const bootstrap = deps.getBootstrap();
+    if (!owner || !store || !bootstrap) return;
+    const grant = deps.rollout.capture();
+    if (!grant) return;
+    const account = deps.captureAccount();
+    const url = bootstrap.hostManager.getAuthenticatedWebUrl();
+    const current = () => grant.current() && !!url && !owner.isDestroyed() && owner === deps.getWindow()
+      && account() && deps.previewStore?.() === store && deps.getBootstrap() === bootstrap
+      && bootstrap.hostManager.isReady() && bootstrap.hostManager.getAuthenticatedWebUrl() === url;
+    return { store, bootstrap, current, commandStages: deps.commandStages };
+  };
+  ipcMain.handle(WorkbenchIpc.ListPreviewCommands, (event, target: WorkbenchCommandTarget) => {
+    const access = commandAccess(event);
+    return access ? commands.list(target, access) : null;
+  });
+  ipcMain.handle(WorkbenchIpc.RunPreviewCommand, (event, target: WorkbenchCommandTarget, line: string, files?: WorkbenchCommandFiles) => {
+    const access = commandAccess(event);
+    return access ? commands.run(target, line, access, files) : { ok: false };
+  });
+  ipcMain.handle(WorkbenchIpc.CoverPreview, (event, viewId: string, covered: boolean) => {
+    if (!sender(event) || typeof viewId !== 'string' || typeof covered !== 'boolean') return null;
+    return deps.getBootstrap()?.previewWorkbench?.cover(viewId, covered) ?? null;
+  });
+  const warm = (owner: BrowserWindow | null): boolean => {
+    const store = deps.previewStore?.();
+    const bootstrap = deps.getBootstrap();
+    if (!owner || !store || !bootstrap) return false;
+    const grant = deps.rollout.capture();
+    if (!grant) return false;
+    const { hostManager, previewWorkbench } = bootstrap;
+    const url = hostManager.getAuthenticatedWebUrl();
+    if (!url || !hostManager.isReady()) return false;
+    const accountCurrent = deps.captureAccount();
+    const current = () => grant.current() && !owner.isDestroyed() && owner === deps.getWindow() && accountCurrent()
+      && store === deps.previewStore?.() && bootstrap === deps.getBootstrap()
+      && hostManager.isReady() && url === hostManager.getAuthenticatedWebUrl();
+    try {
+      return previewWorkbench.warm(owner, url, current);
+    } catch {
+      return false;
+    }
+  };
+  ipcMain.handle(WorkbenchIpc.WarmPreview, event => warm(sender(event)));
+  ipcMain.handle(WorkbenchIpc.ReleaseIdlePreview, event => {
+    const owner = sender(event);
+    return !!owner && (deps.getBootstrap()?.previewWorkbench.releaseIdle(owner) ?? false);
+  });
+  ipcMain.on(WorkbenchIpc.CommitPreview, (event, viewId: unknown) => {
+    const owner = sender(event);
+    if (owner && typeof viewId === 'string') deps.getBootstrap()?.previewWorkbench.commitPreview(owner, viewId);
+  });
+  ipcMain.on(WorkbenchIpc.PreviewSubmitted, (event, viewId: unknown) => {
+    const owner = sender(event);
+    if (owner && typeof viewId === 'string') deps.getBootstrap()?.previewWorkbench.followSubmission(owner, viewId);
+  });
+  ipcMain.on(WorkbenchIpc.PreviewTurnMeta, (event, viewId: unknown, state: unknown) => {
+    if (!sender(event) || typeof viewId !== 'string' || !state || typeof state !== 'object') return;
+    deps.getBootstrap()?.previewWorkbench?.sendTurnMeta(viewId, state as PreviewTurnFooterState);
+  });
+  ipcMain.on(WorkbenchIpc.ClosePreview, event => {
+    if (sender(event)) deps.getBootstrap()?.previewWorkbench.dispose();
+  });
   ipcMain.handle(WorkbenchIpc.Open, async (event, target: unknown): Promise<WorkbenchResult> => {
     const owner = sender(event);
     const bootstrap = deps.getBootstrap();
@@ -52,13 +262,18 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps): void {
       const allowInitialTab = Boolean(
         target.tabId && bootstrap.sessionExtensionRegistry?.hasKnownRightSidebarTab(target.tabId),
       );
+      const store = deps.previewStore?.();
+      const history = store && editorScope(store, bootstrap, nativeId, id, () =>
+        current() && store === deps.previewStore?.()
+        && bindings.getByCoworkSessionId(id)?.dshSessionId === nativeId
+        && bindings.getByDshSessionId(nativeId)?.coworkSessionId === id);
       return await workbench.open(
         owner,
         url,
         target,
         nativeId,
         current,
-        ...(allowInitialTab ? [{ allowInitialTab: true }] : []),
+        ...(history ? [{ allowInitialTab, history }] : allowInitialTab ? [{ allowInitialTab: true }] : []),
       );
     } catch {
       return { ok: false };
@@ -115,13 +330,33 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps): void {
       return null;
     }
   });
-  ipcMain.on(WorkbenchIpc.Resize, (event, id: string, top: number) => {
-    if (sender(event)) deps.getBootstrap()?.workbench.resize(id, top);
+  ipcMain.on(WorkbenchIpc.Resize, (event, id: string, top: number, left?: number, bottom?: number, right?: number) => {
+    if (!sender(event)) return;
+    const bootstrap = deps.getBootstrap();
+    bootstrap?.workbench.resize(id, top);
+    bootstrap?.previewWorkbench?.resize(id, top, left, bottom, right);
   });
   ipcMain.on(WorkbenchIpc.Hide, (event, id: string) => {
-    if (sender(event)) deps.getBootstrap()?.workbench.hide(id);
+    if (!sender(event)) return;
+    const bootstrap = deps.getBootstrap();
+    bootstrap?.workbench.hide(id);
+    bootstrap?.previewWorkbench?.hide(id);
   });
   ipcMain.handle(WorkbenchIpc.Detach, (event, id: string) => {
     return !!sender(event) && !!deps.getBootstrap()?.workbench.detach(id);
   });
+
+  // Prewarm only under the same version, device and account rules as the UI.
+  return () => {
+    try {
+      const owner = deps.getWindow();
+      if (!owner || owner.isDestroyed() || !deps.previewStore?.() || !deps.rollout.preferences()) return false;
+      if (!warm(owner)) return false;
+      owner.webContents.send(WorkbenchIpc.PreviewWarmed);
+      return true;
+    } catch {
+      // An optional preview must never interrupt Host or scheduler startup.
+      return false;
+    }
+  };
 }

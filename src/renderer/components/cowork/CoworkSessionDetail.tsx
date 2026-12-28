@@ -36,6 +36,7 @@ import {
   normalizeCoworkSelectedTextSnippets,
 } from '../../../shared/cowork/selectedText';
 import { CoworkSteerDelivery } from '../../../shared/cowork/steer';
+import { DshDeliveryOutcome } from '../../../shared/dshEngine/hostConstants';
 import { classifyWaitingNotificationKind, WaitingNotificationKind } from '../../../shared/notifications/constants';
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
 import { resolveArtifactAutoPreviewEnabled, ShortcutAction } from '../../config';
@@ -81,6 +82,8 @@ import {
 } from '../../services/workspaceFileOpen';
 import { RootState } from '../../store';
 import {
+  selectCurrentDraftSnippets,
+  selectCurrentMessageRailIndex,
   selectCurrentMessagesLength,
   selectCurrentMessagesWithDetachedTail,
   selectCurrentSession,
@@ -131,6 +134,7 @@ import type {
   CoworkMessageMetadata,
   CoworkPermissionRequest,
   CoworkPermissionResult,
+  OpenClawEngineStatus,
   SubagentSessionSummary,
 } from '../../types/cowork';
 import {
@@ -184,7 +188,14 @@ import {
 } from '../artifacts/browserPreviewTabs';
 import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery';
+import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import { DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
+import { ExternalAgentChoice } from '../dsh/ExternalAgentChoice';
+import { useWorkbenchDocument } from '../dsh/useWorkbenchDocument';
+import { useMountedWorkbench } from '../dsh/WorkbenchCommandContext';
+import { workbenchQuestions } from '../dsh/workbenchInteractions';
+import { WorkbenchPanelTabs } from '../dsh/WorkbenchPanelTabs';
+import { useWorkbenchOffice } from '../dsh/workbenchPreference';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -229,6 +240,7 @@ import {
   bucketLength,
   reportConversationNavigationAction,
 } from './conversationAnalytics';
+import { captureExportSegment, exportSegmentHeight } from './conversationExportCapture';
 import {
   computeCappedPlaceholderRailCount,
   type ConversationRailItem,
@@ -396,6 +408,8 @@ interface CoworkSessionDetailProps {
   minimizedPermission?: CoworkPermissionRequest | null;
   onRestorePermission?: () => void;
   onRespondToPermission?: (result: CoworkPermissionResult) => void;
+  engineStatus?: OpenClawEngineStatus | null;
+  engineDockNudgeTick?: number;
 }
 
 const LOCAL_SERVICE_RESOLVED_CANDIDATE_SOURCES = new Set<string>([
@@ -1424,6 +1438,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   minimizedPermission,
   onRestorePermission,
   onRespondToPermission,
+  engineStatus,
+  engineDockNudgeTick,
 }) => {
   const dispatch = useDispatch();
   const isMac = window.electron.platform === 'darwin';
@@ -1459,9 +1475,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     currentAgentId,
     currentAgent?.model ?? '',
   );
-  const selectedDraftSnippets = useSelector((state: RootState) =>
-    currentSession?.id ? state.cowork.draftSelectedTextSnippets[currentSession.id] ?? [] : []
-  );
+  const selectedDraftSnippets = useSelector(selectCurrentDraftSnippets);
   const contextUsage = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.contextUsageBySessionId[currentSession.id] : undefined
   );
@@ -1477,9 +1491,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const waitingSteers = steerQueue?.filter(item => item.delivery === CoworkSteerDelivery.Waiting);
   const rejectedSteerCount = useSelector((state: RootState) => sessionId ? state.cowork.rejectedSteers[sessionId]?.length ?? 0 : 0);
   const queuedSteerCount = (steerQueue?.length ?? 0) - (waitingSteers?.length ?? 0) + rejectedSteerCount;
-  const messageRailIndex = useSelector((state: RootState) =>
-    currentSession?.id ? state.cowork.messageRailIndexBySessionId[currentSession.id] ?? [] : []
-  );
+  const messageRailIndex = useSelector(selectCurrentMessageRailIndex);
   const currentMessagesWithDetachedTail = useSelector(selectCurrentMessagesWithDetachedTail);
   const isContextCompacting = useSelector((state: RootState) =>
     currentSession?.id ? state.cowork.compactingSessionIds.includes(currentSession.id) : false
@@ -2503,7 +2515,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       : null
   ), [selectedSubagent, subagents]);
 
-  const getToolGroupSubagents = useCallback((group: ToolGroupItem): SubagentSessionSummary[] => {
+  // Used only while rendering. Caching this closure across the subagent
+  // refresh can keep earlier session renders (and their messages) alive.
+  const getToolGroupSubagents = (group: ToolGroupItem): SubagentSessionSummary[] => {
     const seen = new Set<string>();
     const result: SubagentSessionSummary[] = [];
     const candidateIds = [
@@ -2519,7 +2533,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       result.push(subagent);
     }
     return result;
-  }, [subagentsByRunId]);
+  };
 
   const loadedFileIdsRef = useRef<Set<string>>(new Set());
   const artifactWindowRef = useRef<{ sessionId: string; offset: number; firstId: string } | null>(null);
@@ -2542,15 +2556,20 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     [currentSession],
   );
   // The workbench requires a stored binding and stays guarded against remote/recovery/approval/export states.
-  const canOpenWorkbench = Boolean(
+  const mountedWorkbench = useMountedWorkbench(currentSession?.id ?? '');
+  const workbenchPanelAllowed = useWorkbenchOffice(isArtifactPanelVisible
+    ? artifactTabsWithArtifacts.find(({ tab }) => tab.id === activeArtifactPreviewTab?.id)?.artifact.filePath : undefined);
+  const questions = workbenchQuestions(pendingPermissions, currentSession?.id ?? '', mountedWorkbench?.question);
+  const workbenchEligible = Boolean(
     currentSession
-    && extractDshSessionId(currentSession.claudeSessionId)
     && !remoteManaged
     && !isExportingImage
     && !currentSession.historyRecoveryToken
     && !currentSession.legacyContinuationToken
-    && !pendingPermissions.some(permission => permission.sessionId === currentSession.id),
+    && questions.compatible,
   );
+  const canOpenWorkbench = workbenchEligible && !pendingPermissions.some(item => item.sessionId === currentSession?.id)
+    && Boolean(extractDshSessionId(currentSession?.claudeSessionId));
   const sessionExtensions = useSessionExtensions({
     sessionId,
     dshSessionId,
@@ -3747,6 +3766,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     showArtifact(loaded);
     return true;
   }, [currentSession?.cwd, dispatch, handleOpenHtmlFileInBrowser, sessionArtifacts, sessionId]);
+
+  useWorkbenchDocument(mountedWorkbench?.viewId, openWorkspaceFileInPanel, showToast);
 
   const handleOpenWorkspaceFilePath = useCallback(async (filePath: string) => {
     if (!filePath.trim()) return;
@@ -5261,7 +5282,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             throw new ExportImageTooLongError();
           }
 
-          const totalSegments = Math.ceil(outputHeight / Math.max(1, scrollRect.height));
+          const totalSegments = Math.ceil(outputHeight / exportSegmentHeight(scrollRect.height));
           if (totalSegments + 1 > MAX_EXPORT_SEGMENTS) {
             throw new ExportImageTooLongError();
           }
@@ -5300,19 +5321,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               current: Math.min(capturedSegments, totalSegments),
               total: totalSegments,
             });
-            const maxScrollTop = Math.max(0, scrollContainer.scrollHeight - scrollContainer.clientHeight);
-            const targetScrollTop = Math.min(contentOffset, maxScrollTop);
-            scrollContainer.scrollTop = targetScrollTop;
-            await waitForNextFrame();
-            await waitForNextFrame();
-            await waitForViewportImagesReady(scrollContainer);
-
-            const chunkImage = await captureAndLoad(scrollRect);
-            const sourceYOffset = Math.max(0, contentOffset - targetScrollTop);
-            const drawableHeight = Math.min(scrollRect.height - sourceYOffset, contentEnd - contentOffset);
-            if (drawableHeight <= 0) {
-              throw new Error('Failed to stitch export image');
-            }
+            const { chunkImage, sourceYOffset, drawableHeight } = await captureExportSegment({
+              container: scrollContainer, rect: scrollRect, segment: capturedSegments,
+              offset: contentOffset, end: contentEnd, capture: captureAndLoad,
+              waitForImages: waitForViewportImagesReady, throwIfAborted,
+            });
             const chunkDeviceScale = chunkImage.naturalHeight / scrollRect.height;
             const sourceY = sourceYOffset * chunkDeviceScale;
             const sourceHeight = Math.max(1, Math.min(
@@ -6920,14 +6933,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     turns,
   ]);
 
-  // Cache turn-level DOM elements (data-turn-index, always in DOM even for lazy turns)
+  // The original turns unmount when the native view takes over. Rebuild
+  // navigation targets on return even if the messages have not changed.
+  const showLocalTurns = !mountedWorkbench;
   useEffect(() => {
     const container = scrollContainerRef.current;
-    if (!container) { turnElsCacheRef.current = []; return; }
-    turnElsCacheRef.current = Array.from(
-      container.querySelectorAll<HTMLElement>('[data-turn-index]')
-    );
-  }, [turns]);
+    turnElsCacheRef.current = showLocalTurns && container
+      ? Array.from(container.querySelectorAll<HTMLElement>('[data-turn-index]'))
+      : [];
+  }, [showLocalTurns, turns]);
 
   const turnToRailRange = useMemo(() => buildTurnToRailRange(railItems), [railItems]);
 
@@ -7025,11 +7039,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     updateShouldAutoScroll,
   ]);
 
+  const followWorkbenchSubmission = mountedWorkbench?.followSubmission;
   const handlePromptSubmit = useCallback<CoworkSessionDetailProps['onContinue']>(async (...args) => {
     const submitted = await onContinue(...args);
     if (submitted && !args[10]) followSubmittedMessage();
+    if (submitted) followWorkbenchSubmission?.();
     return submitted;
-  }, [followSubmittedMessage, onContinue]);
+  }, [followSubmittedMessage, followWorkbenchSubmission, onContinue]);
 
   // Auto scroll to bottom when new messages arrive or content updates (streaming)
   useEffect(() => {
@@ -7132,7 +7148,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     permission.sessionId === currentSession.id && isInlineDockedPermission(permission)
   ));
   const showWorkbench = canOpenWorkbench;
-  const expandedConversationPreview = getExpandedConversationPreview(currentSession.messages);
+  const expandedConversationPreview = isArtifactPanelExpanded
+    ? getExpandedConversationPreview(currentSession.messages)
+    : null;
   const planConfirmationMessageId = (
     latestProposedPlan
     && draftCollaborationMode === CoworkCollaborationMode.Plan
@@ -7196,6 +7214,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             onConfirmPlan={handleConfirmPlan}
             onAdjustPlan={handleAdjustPlan}
             searchTargetMessageId={activeConversationSearchMatch?.messageId}
+            forceMarkdownExpanded={isExportingImage}
             isStreamingTurn
           />
         </div>
@@ -7350,6 +7369,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 onConfirmPlan={handleConfirmPlan}
                 onAdjustPlan={handleAdjustPlan}
                 searchTargetMessageId={activeConversationSearchMatch?.messageId}
+                forceMarkdownExpanded={isExportingImage}
                 isStreamingTurn={isStreaming && isLastTurn}
                 isStoppingTurn={stoppingTurn && isLastTurn}
                 hasRunningSubagents={turnHasRunningSubagents}
@@ -7764,6 +7784,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             </div>
           )}
           {/* Artifact panel controls */}
+          {isPanelOpen && !isArtifactPanelExpanded && <WorkbenchPanelTabs sessionId={currentSession.id} />}
           {isPanelOpen && (
             <Tooltip
               portal
@@ -7831,6 +7852,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       {/* Export Options Modal */}
       {showExportOptions && createPortal(
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={i18nService.t('coworkExportAs')}
           className="fixed inset-0 z-50 flex items-center justify-center modal-backdrop"
           onClick={() => setShowExportOptions(false)}
         >
@@ -7938,7 +7962,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       >
       {!remoteManaged && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken && <WecomRecoveryNotice key={currentSession.id}
         sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
-      <div className="relative z-10 flex-1 min-h-0">
+      <div data-workbench-transcript className="relative z-10 flex-1 min-h-0">
         {dshSessionId && sessionExtensions.hasActivatedView && sessionExtensions.mountedViewId && (
           <DshSessionViewHost
             dshSessionId={dshSessionId}
@@ -7982,7 +8006,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 </div>
               </div>
             )}
-            {renderConversationTurns()}
+            {showLocalTurns && renderConversationTurns()}
             {isStreaming && !isExportingImage && currentSession.messagesOffset + messagesLength >= currentSession.totalMessages
               && waitingSteers?.map(item => (
                 <div key={item.id} className={COWORK_DETAIL_GUTTER_CLASS}>
@@ -8013,7 +8037,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         </div>
 
         {/* Turn Navigation Rail — to the left of scrollbar */}
-        {shouldShowTurnNavigationRail && !exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
+        {!mountedWorkbench && shouldShowTurnNavigationRail && !exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
           <ConversationTurnRail
             sessionId={sessionId}
             railItems={railItems}
@@ -8022,7 +8046,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             onNavigateToRailItem={navigateToRailItem}
           />
         )}
-        {!exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
+        {!mountedWorkbench && !exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
           <ConversationScrollToBottomButton
             visible={shouldShowScrollToBottom}
             hasNewProgress={hasNewProgressBelow}
@@ -8036,6 +8060,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       {/* Input Area */}
       <div
         ref={promptInputAreaRef}
+        data-workbench-composer={workbenchPanelAllowed && workbenchEligible && !isArtifactPanelExpanded
+          && !isConversationSearchOpen
+          && effectiveSessionViewMode === CoworkSessionViewMode.Chat ? currentSession.id : undefined}
         className={`relative shrink-0 ${COWORK_DETAIL_GUTTER_CLASS} ${
           isArtifactPanelExpanded ? 'z-50 bg-background pb-2 pt-1' : 'pb-1 pt-0'
         } ${isArtifactPanelExpanded && isExpandedPromptInputHidden ? 'hidden' : ''}`}
@@ -8053,7 +8080,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         )}
         <div className={COWORK_DETAIL_CONTENT_CLASS}>
           <ApprovalDock sessionId={currentSession.id} permissions={pendingPermissions} />
-          <QuestionDock sessionId={currentSession.id} permissions={pendingPermissions} />
+          {!questions.native && <QuestionDock sessionId={currentSession.id} permissions={pendingPermissions} />}
         </div>
         {recoveryPresentation.primaryNoticeKey && recoveryActions && (
           <div className={`${COWORK_DETAIL_CONTENT_CLASS} mb-2`}>
@@ -8231,6 +8258,40 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         )}
         <div ref={promptContentAnchorRef} className={COWORK_DETAIL_CONTENT_CLASS}>
           <EnterpriseQuotaPrompt signal={activeEnterpriseQuotaSignal} surface="task" />
+          {(() => {
+            const trailingUserMessage = lastTurn?.userMessage;
+            const trailingOutcome = trailingUserMessage?.metadata?.dshDelivery;
+            const trailingLocal = followUps?.find(item => item.submissionId === trailingUserMessage?.id);
+            const hasUnsentMessage = Boolean(
+              !isSessionBusy && !remoteManaged && trailingUserMessage && (
+                trailingOutcome === DshDeliveryOutcome.Unsent
+                || trailingOutcome === DshDeliveryOutcome.Unconfirmed
+                || trailingLocal?.phase === FollowUpPhase.Failed
+              ),
+            );
+            const handleResendLastMessage = hasUnsentMessage && trailingUserMessage
+              ? () => {
+                if (trailingLocal?.phase === FollowUpPhase.Failed) {
+                  promptInputRef.current?.retryFollowUp(trailingLocal);
+                  return;
+                }
+                void coworkService.continueSession({
+                  sessionId: currentSession.id,
+                  retryMessageId: trailingUserMessage.id,
+                  prompt: trailingUserMessage.content,
+                });
+              }
+              : undefined;
+            return (
+              <ComposerEngineDock
+                compact={isArtifactPanelExpanded}
+                engineStatus={engineStatus}
+                nudgeTick={engineDockNudgeTick}
+                hasUnsentMessage={hasUnsentMessage}
+                onResendLastMessage={handleResendLastMessage}
+              />
+            );
+          })()}
           {showExternalGoalStatusBar && (
             <div className={`relative z-10 ${showExternalSteerPreview ? 'mb-1.5' : '-mb-px'}`}>
               <div ref={setGoalStatusBarPortalTarget} />
@@ -8240,6 +8301,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             <div className="relative z-10 -mb-px">
               <div ref={setSteerPreviewPortalTarget} />
             </div>
+          )}
+          {currentSession.source === CoworkSessionSource.DshExternal && !readOnlyHistory && (
+            <ExternalAgentChoice key={currentSession.id} sessionId={currentSession.id} busy={isSessionBusy} />
           )}
           {readOnlyHistory ? (
             <div role="status" className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3 text-sm text-secondary">

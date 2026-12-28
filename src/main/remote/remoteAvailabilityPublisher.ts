@@ -41,7 +41,7 @@ import { observeSyncCommit, SyncTelemetry } from './remoteSyncTelemetry';
 import { hasTaskCreditsSnapshot, isInheritedTaskUsage, taskUsageForkAt } from './remoteTaskCredits';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 
-export interface AvailabilityContext { environment?: string; targetId?: string; routeEpoch?: number; scope: string; owner: RemoteOwner; deviceId: string; generation: string; supported: boolean; controlDeletionSupported?: boolean; taskCreditsSupported?: boolean; replyModelLabelSupported?: boolean; historySupported?: boolean; checkpointPagesSupported?: boolean; publicationResolutionSupported?: boolean; recoveryCapabilities?: readonly string[]; recoveryDependencyEpoch?: number | null }
+export interface AvailabilityContext { environment?: string; targetId?: string; routeEpoch?: number; scope: string; owner: RemoteOwner; deviceId: string; generation: string; supported: boolean; controlDeletionSupported?: boolean; taskCreditsSupported?: boolean; turnDetailsSupported?: boolean; replyModelLabelSupported?: boolean; historySupported?: boolean; checkpointPagesSupported?: boolean; publicationResolutionSupported?: boolean; recoveryCapabilities?: readonly string[]; recoveryDependencyEpoch?: number | null }
 export const HistoryOwnership = { Owned: 'owned', Unowned: 'unowned', Unavailable: 'unavailable' } as const;
 export type HistoryOwnershipResult = { state: typeof HistoryOwnership.Owned | typeof HistoryOwnership.Unowned }
   | { state: typeof HistoryOwnership.Unavailable; dependency: 'control_ledger' | 'context'; error: unknown };
@@ -464,7 +464,7 @@ export class RemoteAvailabilityPublisher {
     try { next = this.deps.context(); } catch { return false; }
     return next?.routeEpoch === context.routeEpoch && next?.scope === context.scope && next.deviceId === context.deviceId
       && next.environment === context.environment && next.targetId === context.targetId && sameOwner(next.owner, context.owner) && next.generation === context.generation
-      && next.taskCreditsSupported === context.taskCreditsSupported && next.replyModelLabelSupported === context.replyModelLabelSupported
+      && next.turnDetailsSupported === context.turnDetailsSupported && next.taskCreditsSupported === context.taskCreditsSupported && next.replyModelLabelSupported === context.replyModelLabelSupported
       && supportsHistory(next) === supportsHistory(context) && historyRepairPaused(next) === historyRepairPaused(context);
   }
   private capture(context: AvailabilityContext): CapturedContext {
@@ -1927,8 +1927,10 @@ export class RemoteAvailabilityPublisher {
           try {
             if (rebuild) await this.resolveLive(context, state, request.key, request);
             else if (request.body.payload?.modelLabel !== undefined && !context.replyModelLabelSupported) await this.resolveLive(context, state, request.key);
-            else if (context.taskCreditsSupported === false && context.publicationResolutionSupported && hasTaskCreditsSnapshot(request.body))
-              await this.resolveLive(context, state, request.key);
+            else if (context.publicationResolutionSupported && (
+              (context.taskCreditsSupported === false && hasTaskCreditsSnapshot(request.body))
+              || (context.turnDetailsSupported === false && request.body.payload?.turnUsage?.details !== undefined)
+            )) await this.resolveLive(context, state, request.key);
             else await this.publishLive(context, request);
             if (current()) { this.failures.delete(key); this.failures.delete(request.key); }
           } catch (error) { if (current()) this.fail(key, error, context, row.local_id, request.historyRepair ? 'history' : 'live'); }
@@ -2017,7 +2019,7 @@ export class RemoteAvailabilityPublisher {
             encoding = true; encoded++;
             const projection = await this.encoder.project(this.deps.store.db, { database: this.deps.store.db.name, modelPresetNames: replyModelPresetNames(), annotationLanguage: getLanguage(),
               localId: row.local_id, sessionId: row.session_id, deviceId: context.deviceId, owner: context.owner,
-              environment: context.environment, taskCreditsSupported: context.taskCreditsSupported, replyModelLabelSupported: context.replyModelLabelSupported, objectId: candidate.object_id, objectKind: candidate.kind, revision: String(candidate.revision) },
+              environment: context.environment, taskCreditsSupported: context.taskCreditsSupported, turnDetailsSupported: context.turnDetailsSupported, replyModelLabelSupported: context.replyModelLabelSupported, objectId: candidate.object_id, objectKind: candidate.kind, revision: String(candidate.revision) },
               () => current() && resumed(row, state));
             encoding = false;
             if (!current()) return;

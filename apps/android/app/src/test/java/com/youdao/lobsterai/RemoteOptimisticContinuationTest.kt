@@ -4,7 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteOptimisticContinuationTest {
-    private fun pending() = RemoteOptimisticContinuation("s", "实时aqi是什么", 0,
+    private fun pending() = RemoteOptimisticContinuation("s", "实时aqi是什么", emptySet(),
         setOf("old-user"), setOf("weather"), "old-run", "2", "send", "new-run")
     private fun session(status: String = "running", run: String = "new-run") =
         RemoteSessionSummary("s", "d", "Computer", "Task", "", "", status, run)
@@ -102,7 +102,7 @@ class RemoteOptimisticContinuationTest {
         assertNull(p.projectedUser(listOf(u, u.copy(id = "second", ordinal = "4"))))
     }
     @Test fun attachmentOnlyInputMatchesCommandOrRun() {
-        val p = pending().copy(text = "", attachmentCount = 1)
+        val p = pending().copy(text = "", attachmentIds = setOf("image"))
         for (u in listOf(user().copy(runId = null), user().copy(commandId = null))) {
             assertEquals(u, p.projectedUser(listOf(u)))
             assertFalse(p.canRetire(session(), listOf(u)))
@@ -212,7 +212,7 @@ class RemoteOptimisticContinuationTest {
     }
 
     @Test fun commandLinkedReplyResolvesRunAndAttachmentOnlyUser() {
-        val p = pending().copy(runId = null, text = "", attachmentCount = 1)
+        val p = pending().copy(runId = null, text = "", attachmentIds = setOf("image"))
         val r = reply().copy(commandId = p.commandId)
         for (u in listOf(user().copy(commandId = null), user().copy(commandId = null, runId = null))) {
             val messages = listOf(u, r)
@@ -225,7 +225,7 @@ class RemoteOptimisticContinuationTest {
     }
 
     @Test fun attachmentOnlyUserStillMatchesWhenForeignUserSharesDisplayOrdinal() {
-        val p = pending().copy(text = "", attachmentCount = 1)
+        val p = pending().copy(text = "", attachmentIds = setOf("image"))
         val own = message("attachment", "4", "user")
         val foreign = user().copy(id = "foreign", runId = "other", commandId = "other")
         assertEquals(own, p.projectedUser(listOf(own, foreign, reply())))

@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 
-import { CoworkTurnUsageStatus } from '../../shared/cowork/llmTurnUsage';
-import { RemoteTaskCredits, type RemoteTaskUsage, type RemoteTurnUsage, RemoteUsageCoverage, RemoteUsageReason, RemoteUsageScope } from '../../shared/remote/taskCredits';
+import { CoworkTurnUsageStatus, TurnUsageModelType, TurnUsagePricingPeriod } from '../../shared/cowork/llmTurnUsage';
+import { RemoteTaskCredits, type RemoteTaskUsage, type RemoteTurnDetails, type RemoteTurnUsage, RemoteUsageCoverage, RemoteUsageReason, RemoteUsageScope } from '../../shared/remote/taskCredits';
 import { payloadHash } from './canonical';
 
 const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -31,8 +31,36 @@ export function hasTaskCreditsSnapshot(value: unknown): boolean {
   return false;
 }
 
-/** The public summary is rebuilt field by field; private trace, tokens and prompts never cross this boundary. */
-export function remoteTurnUsage(metadata: unknown): RemoteTurnUsage | undefined {
+/** Rebuild the public summary from numeric totals and known periods, excluding trace IDs and prompts. */
+function turnDetails(usage: Record<string, unknown>): RemoteTurnDetails | undefined {
+  const { uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, sessionTpsTenths } = usage;
+  if (!count(uncachedInputTokens) || !count(cacheReadTokens) || !count(cacheWriteTokens) || !count(outputTokens)
+    || uncachedInputTokens + cacheReadTokens + cacheWriteTokens + outputTokens === 0) return undefined;
+  const details: RemoteTurnDetails = { uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens };
+  if (count(sessionTpsTenths) && sessionTpsTenths > 0) details.sessionTpsTenths = sessionTpsTenths;
+  if (!Array.isArray(usage.modelUsage) || usage.modelUsage.length > 256) return details;
+  const estimates = usage.modelUsage.filter(row => record(row) && row.type === TurnUsageModelType.Text)
+    .map(row => row.tokenCreditEstimate);
+  if (!estimates.length || !estimates.every(record)) return details;
+  const totals = { uncachedInput: '', cacheRead: '', cacheWrite: '', output: '', cacheSavings: '' };
+  for (const key of Object.keys(totals) as (keyof typeof totals)[]) {
+    let sum = 0;
+    for (const estimate of estimates) {
+      const value = estimate[key];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return details;
+      sum += value;
+    }
+    if (!Number.isFinite(sum) || sum > RemoteTaskCredits.MaximumAmount) return details;
+    totals[key] = displayAmount.format(sum);
+  }
+  const periods = new Set(estimates.map(item => item.pricingPeriod));
+  const period = periods.size > 1 ? TurnUsagePricingPeriod.Mixed : estimates[0].pricingPeriod;
+  const pricingPeriod = Object.values(TurnUsagePricingPeriod).find(value => value === period);
+  details.estimates = pricingPeriod ? { ...totals, pricingPeriod } : totals;
+  return details;
+}
+
+export function remoteTurnUsage(metadata: unknown, includeDetails = false): RemoteTurnUsage | undefined {
   if (!record(metadata) || !record(metadata.turnUsage)) return undefined;
   const usage = metadata.turnUsage;
   if (!Object.values(CoworkTurnUsageStatus).includes(usage.status as CoworkTurnUsageStatus)
@@ -45,7 +73,9 @@ export function remoteTurnUsage(metadata: unknown): RemoteTurnUsage | undefined 
   if (hasAmount && (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > RemoteTaskCredits.MaximumAmount)) return undefined;
   const status = usage.status === CoworkTurnUsageStatus.Settled && (billingScope === RemoteUsageScope.Unknown || usage.mediaPending === true)
     ? CoworkTurnUsageStatus.Partial : usage.status as CoworkTurnUsageStatus;
+  const details = hasAmount && includeDetails ? turnDetails(usage) : undefined;
   return { schemaVersion: RemoteTaskCredits.SchemaVersion, source: RemoteTaskCredits.Source, status, billingScope,
+    ...(details ? { details } : {}),
     displayCreditsUsed: hasAmount ? displayAmount.format(value === 0 ? 0 : value as number) : null,
     requestCount: usage.requestCount, failedRequestCount: usage.failedRequestCount,
     mediaPending: usage.mediaPending === true, updatedAt: new Date(usage.updatedAt).toISOString() };

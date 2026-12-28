@@ -95,22 +95,6 @@
   ],
   "extraResources": [
     {
-      "from": "resources/darkline-web",
-      "to": "darkline-web",
-      "filter": [
-        "**/*",
-        "!**/.gitkeep"
-      ]
-    },
-    {
-      "from": "resources/darkline",
-      "to": "darkline",
-      "filter": [
-        "**/*",
-        "!**/.gitkeep"
-      ]
-    },
-    {
       "from": "resources/word-licenses",
       "to": "licenses/word",
       "filter": ["NOTICE.txt", "manifest.json"]

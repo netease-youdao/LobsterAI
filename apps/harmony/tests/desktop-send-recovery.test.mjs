@@ -219,6 +219,7 @@ function screen(t,home=false,initial=false) {
     historyScope:scope,sendEpoch:2,currentId:saved.session,selectedDesktop:'pc',cloudLocation:false,homeCloud:[],
     liveControl:{session:'s',device:'pc',run:'old',version:'10',inputVersion:'3',status:'succeeded'},
     attachments:[],draft:saved.draft,findDesktop:()=>device,draftDatabase:()=>journal,tr:x=>x,
+    cancelDraftSave(){},replaceDraft(value){this.draft=value},writeDraft(id,value){journal.write(this.draftOwner,id,value)},
     remoteTextEnabled:()=>true,homeRemoteEnabled:()=>true,current:()=>undefined,draftOwner:'owner',detailChanges:{notices:[]},
     queueTextCheck:ms=>waiting.push(ms),getUIContext:()=>({getPromptAction:()=>({showToast:({message})=>toasts.push(message)})}),
     openCreated:(_,session)=>opened.push(session)});
@@ -256,6 +257,23 @@ test('submitText checks and persists before resending byte-identical command bod
     assert.equal(waiting.length,home?0:1);
     assert.deepEqual(toasts,[]);
     assert.equal(view.sendingText,false);
+  }
+});
+
+test('a delayed applied receipt keeps identical new text and an active attachment picker',async t=>{
+  for (const retype of [false,true]) {
+    const {view,transport,saved}=screen(t,false,true);
+    view.editorGeneration=0;
+    view.scheduleLive=()=>{};
+    await view.submitText(false);
+    assert.equal(view.draft,'');
+    const generation=view.editorGeneration;
+    if (retype) view.draft=saved.draft;
+    transport.lookup=()=>JSON.stringify({...JSON.parse(receipt),status:'applied',runId:'old'});
+    await view.submitText(true);
+    assert.equal(view.pendingText,undefined);
+    assert.equal(view.draft,retype?saved.draft:'');
+    assert.equal(view.editorGeneration,generation);
   }
 });
 

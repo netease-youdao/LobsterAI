@@ -15,7 +15,22 @@ export interface TeamProfile {
   permissions:TeamPermissions;
 }
 export interface AccountSummary { enterpriseContext?:TeamProfile; avatarUrl?:string; nickname?:string; totalCreditsRemaining?:string|number }
-export interface AccountPlan { subscriptionStatus:string; planId?:string; planName?:string; planNameEn?:string }
+interface EmployeeDiscount { enabled:boolean; subscriptionRate?:number|string }
+export interface AccountPlan {
+  subscriptionStatus:string; planId?:string; planName?:string; planNameEn?:string; employeeDiscount?:EmployeeDiscount
+}
+
+export function employeeDiscountLabel(plan:AccountPlan|undefined,language:string):string {
+  const discount = plan?.employeeDiscount;
+  if (discount?.enabled !== true) return '';
+  const raw = discount.subscriptionRate;
+  if (typeof raw !== 'number' && (typeof raw !== 'string' || !/^(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(raw.trim()))) return '';
+  const rate = Number(raw);
+  if (!(rate > 0 && rate < 1)) return '';
+  const percent = Number((rate*100).toPrecision(14));
+  return language === 'en' ? 'Staff save '+Number((100-percent).toPrecision(14))+'%' :
+    '员工'+Number((rate*10).toPrecision(14))+'折';
+}
 
 export function profileAvatar(value?:string):string {
   if (typeof value !== 'string') return '';

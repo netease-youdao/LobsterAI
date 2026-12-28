@@ -199,6 +199,27 @@ final class AppNavigationStateTests: XCTestCase {
         XCTAssertEqual(state.destination, .devices)
     }
 
+    func testClosingCloudDetailAfterDrawerSelectionKeepsDesktopConversation() {
+        var state = AppNavigationState()
+        state.select(.conversation(.drawer))
+        state.sessionRouteChanged(hasSession: true)
+        state.cloudDetailClosed(hasDesktopSession: true)
+        XCTAssertEqual(state.destination, .conversation(.drawer))
+    }
+
+    func testClosingCloudDetailWithoutReplacementReturnsToItsSource() {
+        var state = AppNavigationState()
+        state.select(.conversation(.drawer))
+        state.cloudDetailClosed(hasDesktopSession: false)
+        XCTAssertEqual(state.destination, .home)
+
+        state.select(.conversation(.drawer))
+        state.select(.search)
+        state.select(.conversation(.search))
+        state.cloudDetailClosed(hasDesktopSession: true)
+        XCTAssertEqual(state.destination, .search)
+    }
+
     func testSessionIDResolutionDoesNotStealNavigationFromPeers() {
         var state = AppNavigationState()
         state.sessionRouteChanged(hasSession: true)

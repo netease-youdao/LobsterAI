@@ -274,7 +274,9 @@ struct ReplyContent {
           try {
             await this.writeTable(path,new util.TextEncoder().encodeInto(this.csv),fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
             // shareArtifact publishes an independent, correctly named copy in shared/.
-            await shareArtifact({name:this.name,mimeType:'text/csv'},path,ctx,() => this.ready && this.exporting);
+            await shareArtifact({name:this.name,mimeType:'text/csv'},path,ctx,() => this.ready && this.exporting,() => {
+              if (this.ready) prompt.showToast({message:this.tr('操作成功')});
+            });
           } finally { await this.removeStaged(path); }
         } else {
           const path = dir + '/table.png';

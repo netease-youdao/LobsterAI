@@ -22,7 +22,7 @@ import type { DesktopInputSource } from './desktopInputMetadata';
 import { hasRemoteArtifactSyncFailure, projectRemoteArtifacts, type RejectedArtifactMessage,type RemoteArtifactProjection, remoteArtifactReasons } from './remoteArtifactProjection';
 import { touchAvailabilityMessage } from './remoteAvailabilitySource';
 import { isCloudSyncExcludedSession } from './remoteCloudSyncPolicy';
-import { captureCompatibleImagePreview } from './remoteCompatiblePreview';
+import { captureCompatibleImagePreview, captureCompatibleWordPreview } from './remoteCompatiblePreview';
 import { type DeliveredFileDependencies,RemoteDeliveredFileSync } from './remoteDeliveredFileSync';
 import { deliveryPathHash, RemoteDeliveryLedger } from './remoteDeliveryLedger';
 import { DeliveryOutcomeState, listScopeDeliveryOutcomes, projectDeliveryOutcomes, readDeliveryOutcome, removeDeliveryOutcomeByArtifactId, removeDeliveryOutcomeItem, upsertDeliveryOutcomeItem } from './remoteDeliveryOutcome';
@@ -52,6 +52,7 @@ interface Publication extends PublicationPreviews {
   snapshot: RemoteFileSnapshot; terminal: boolean; expectedLatestVersion?: string; assetId?: string; artifactVersion?: string;
   generation?: string; previewOnly?: { originalName: string; originalSha256: string }; artifactPreviewVersion?: '1'; explicitDelivery?: true;
   previewRecoveryAttempted?: true;
+  wordPreviewAttempted?: true;
 }
 interface ArtifactJob {
   owner: RemoteOwner; environment: string; deviceId: string; localSessionId: string; sessionId: string; localArtifactId: string;
@@ -1481,7 +1482,21 @@ export class RemoteFileSync {
     const verifyText = pending.artifactPreviewVersion === '1' && !pending.snapshot.validatedUtf8 && this.policy !== null
       && previewRequiresUtf8(negotiatedArtifactRule(this.policy, pending.fileName)?.previewKind, pending.fileName);
     const sha256 = await verifyRemoteFileSnapshot(pending.snapshot, current, undefined, verifyText);
+    // Prepare a companion once, after permission checks and before committing upload metadata.
+    // This also covers terminal snapshots, which bypass enqueueCurrentSnapshot.
+    if (pending.mimeType === mimeTypes.docx && this.policy?.artifactPreview?.compatiblePreview && pending.artifactPreviewVersion === '1'
+      && !pending.expectedLatestVersion && !pending.assetId && !pending.previewBundle && !pending.compatiblePreview
+      && !pending.previewOnly && !pending.wordPreviewAttempted) {
+      const copy = await captureCompatibleWordPreview(pending.fileName, pending.snapshot, this.policy, {
+        cacheRoot: this.deps.cacheRoot, owner: connection.owner,
+        assert: () => { if (!current()) throw new Error(RemoteFileReason.Access); },
+      });
+      pending.wordPreviewAttempted = true;
+      if (copy) pending.compatiblePreview = copy;
+      this.save(connection, key, job);
+    }
     if (pending.previewBundle && pending.compatiblePreview) throw new Error(RemoteFileReason.Source);
+    const hasWordPDF = pending.mimeType === mimeTypes.docx && !!pending.compatiblePreview;
     const previewRole = pending.previewBundle ? 'previewBundle' : 'compatiblePreview';
     const preview = pending[previewRole];
     if (preview && (!preview.sha256 || !preview.cacheIdentity || path.dirname(preview.path) !== remoteFileCacheDirectory(this.deps.cacheRoot, connection.owner)
@@ -1502,8 +1517,11 @@ export class RemoteFileSync {
       // An older desktop may already have attached a playback copy to the same original video.
       const keepVideoCopy = reuseOriginal && !pending.compatiblePreview && pending.mimeType.startsWith('video/')
         && latest?.mimeType === pending.mimeType && latest.originalAvailable !== false;
+      // A failed local conversion must not strip a valid companion from the same Word revision.
+      const sameWordCopy = reuseOriginal && pending.mimeType === mimeTypes.docx && latest?.compatiblePreview?.mimeType === mimeTypes.pdf
+        && latest.mimeType === pending.mimeType && latest.originalAvailable !== false;
       return latest?.previewOnly?.originalName === pending.previewOnly?.originalName && latest?.previewOnly?.originalSha256 === pending.previewOnly?.originalSha256
-        && latest?.previewBundle?.sha256 === pending.previewBundle?.sha256 && (keepVideoCopy || latest?.compatiblePreview?.sha256 === pending.compatiblePreview?.sha256);
+        && latest?.previewBundle?.sha256 === pending.previewBundle?.sha256 && (keepVideoCopy || sameWordCopy || latest?.compatiblePreview?.sha256 === pending.compatiblePreview?.sha256);
     };
     if (samePreview(manifest.latest) && pending.artifactVersion && manifest.latest?.artifactVersion === pending.artifactVersion && manifest.latest.sha256 === sha256) {
       await this.finish(connection, key, job, pending); return;
@@ -1534,10 +1552,13 @@ export class RemoteFileSync {
             ...(pending.previewOnly ? { previewOnly: pending.previewOnly } : {}),
             publicationId: pending.publicationId, expectedLatestVersion: pending.expectedLatestVersion, captureSequence: pending.captureSequence,
             messageId: pending.messageId, runId: pending.runId, fileName: pending.fileName, mimeType: pending.mimeType, sizeBytes: pending.snapshot.sizeBytes, sha256,
-            ...(preview ? { [previewRole]: { sizeBytes: preview.sizeBytes, sha256: preview.sha256 } } : {}),
+            ...(preview ? { [previewRole]: { sizeBytes: preview.sizeBytes, sha256: preview.sha256, ...(hasWordPDF ? { mimeType: mimeTypes.pdf } : {}) } } : {}),
           });
         } catch (error) {
-          if (!preview || !(error instanceof RemoteFileRequestError) || error.serverReason !== 'TASK_FILE_QUOTA_EXCEEDED') throw error;
+          if (!preview || !(error instanceof RemoteFileRequestError)) throw error;
+          // Deployed servers may only accept image/video companions. Confirm no reservation before retrying the original.
+          const unsupportedCopy = hasWordPDF && [400, 415, 422].includes(error.httpStatus ?? 0);
+          if (!unsupportedCopy && error.serverReason !== 'TASK_FILE_QUOTA_EXCEEDED') throw error;
           const checked = await this.json(connection, `/sessions/${escapeId(job.sessionId)}/artifacts/${escapeId(job.artifactId!)}`) as RemoteArtifactManifest;
           if (!current() || checked.artifactId !== job.artifactId || checked.sessionId !== job.sessionId || checked.pendingArtifactVersion !== null
             || checked.latestVersion !== pending.expectedLatestVersion || (checked.latest?.artifactVersion || '0') !== pending.expectedLatestVersion

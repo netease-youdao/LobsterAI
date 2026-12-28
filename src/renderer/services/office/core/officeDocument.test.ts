@@ -206,10 +206,11 @@ describe.each(FORMATS)('$name document revisions and recovery', format => {
 
   test('a save refused while another program holds the file waits, then is written once a refresh finds it free', async () => {
     const { document, api, port, file } = await harness();
-    api.save.mockResolvedValueOnce({ success: false, code: OfficeFileError.InUse });
+    api.save.mockResolvedValueOnce({ success: false, code: OfficeFileError.InUse, originalCopyPath: '/private/original.docx' });
     document.changed();
     await document.flush();
     expect(document.getSnapshot()).toMatchObject({ status: OfficeSaveState.Pending, errorCode: undefined, inUse: true, draftSafe: true });
+    expect(document.originalCopyPath).toBe('/private/original.docx');
     expect(document.dirty).toBe(true);
     api.read.mockResolvedValueOnce(success({ ...file, inUse: true }));
     await document.refresh();
@@ -221,6 +222,20 @@ describe.each(FORMATS)('$name document revisions and recovery', format => {
     expect(port.load).toHaveBeenCalledTimes(1);
     expect(document.dirty).toBe(false);
     expect(document.getSnapshot()).toMatchObject({ status: OfficeSaveState.Saved, inUse: false });
+  });
+
+  test('stops reporting a retained original when a later save cannot verify it', async () => {
+    const { document, api } = await harness();
+    const originalCopyPath = `/private${format.path}`;
+    api.save.mockResolvedValueOnce(success({ version: 'disk-v2', originalCopyPath }));
+    document.changed();
+    await document.flush();
+    expect(document.originalCopyPath).toBe(originalCopyPath);
+    api.save.mockResolvedValueOnce({ success: false, code: OfficeFileError.Io });
+    document.changed();
+    await document.flush();
+    expect(document.originalCopyPath).toBeUndefined();
+    expect(document.dirty).toBe(true);
   });
 
   test('a read another program refuses outright keeps the content and reports the file held open', async () => {

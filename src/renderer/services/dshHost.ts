@@ -748,14 +748,14 @@ export const dshHostService = {
 
   listDesktopPlugins() { return window.electron.dshHost.listDesktopPlugins(); },
 
-  listPlugins(): Promise<{
+  listPlugins(options?: { extensionsOnly?: boolean }): Promise<{
     ok: boolean;
     profileDir?: string;
     cliShimPath?: string | null;
     hmrAvailable?: boolean;
     plugins: DshPluginEntry[];
   }> {
-    return window.electron.dshHost.listPlugins();
+    return window.electron.dshHost.listPlugins(options);
   },
 
   listPluginModels(options?: { forceRefresh?: boolean }): Promise<DshPluginModelsResult> {

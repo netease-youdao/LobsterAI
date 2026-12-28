@@ -28,10 +28,6 @@ resources/PortableGit-*.7z.exe
 resources/python-win/
 resources/python-*.zip
 resources/computer-use/*.zip
-resources/darkline/*
-!resources/darkline/.gitkeep
-resources/darkline-web/*
-!resources/darkline-web/.gitkeep
 
 # SKILLs runtime files
 SKILLs/**/.connection

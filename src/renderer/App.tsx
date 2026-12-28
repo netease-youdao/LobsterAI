@@ -57,10 +57,13 @@ import {
 import CoworkNativeQuestionModal from './components/cowork/CoworkNativeQuestionModal';
 import CoworkPermissionModal from './components/cowork/CoworkPermissionModal';
 import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
-import EngineFailureOverlay from './components/cowork/EngineFailureOverlay';
 import { DailyCheckInCelebrationHost } from './components/DailyCheckInCelebration';
 import { DshEmbeddedPluginView } from './components/dsh/DshEmbeddedPluginView';
+import EngineSoftNoticeBar from './components/dsh/EngineSoftNoticeBar';
 import { getDshPluginPanelKey } from './components/dsh/pluginViewModel';
+import { appendPluginDraft } from './components/dsh/workbenchInteractions';
+import { useWorkbenchAccess } from './components/dsh/workbenchPreference';
+import { WorkbenchPreview } from './components/dsh/WorkbenchPreview';
 import ExpertPlazaView from './components/experts/ExpertPlazaView';
 import FeedbackDialog from './components/feedback/FeedbackDialog';
 import LaunchAdModal from './components/LaunchAdModal';
@@ -332,6 +335,10 @@ const App: React.FC = () => {
   const dispatch = useDispatch();
   const defaultSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
   const currentSessionId = useSelector(selectCurrentSessionId);
+  const workbench = useWorkbenchAccess();
+  const canReceiveDraft = useSelector(({ cowork }: RootState) => !cowork.remoteManaged
+    && !cowork.currentSession?.readOnlyHistory && !cowork.currentSession?.historyRecoveryToken
+    && !cowork.currentSession?.legacyContinuationToken);
   const pendingPermission = useSelector(selectFirstCurrentSessionPendingPermission);
   const pendingPermissions = useSelector(selectPendingPermissions);
   const authUser = useSelector((state: RootState) => state.auth.user);
@@ -831,6 +838,15 @@ const App: React.FC = () => {
     }));
     setMainView(MainView.Library);
   }, []);
+
+  const handlePluginDraft = useCallback((text: string) => {
+    const { auth, cowork } = store.getState();
+    if (auth.accountGeneration !== accountGeneration || cowork.currentSession?.id !== (currentSessionId ?? undefined)) return;
+    const sessionId = currentSessionId || '__home__';
+    const draft = appendPluginDraft(cowork.draftPrompts[sessionId] ?? '', text);
+    dispatch(setDraftPrompt({ sessionId, draft }));
+    setMainView(MainView.Cowork);
+  }, [accountGeneration, currentSessionId, dispatch]);
 
   const handleSelectPluginPanel = useCallback((target: DshEmbeddedPluginTarget) => {
     setActivePluginPanel(target);
@@ -2495,7 +2511,9 @@ const App: React.FC = () => {
               />
             ) : mainView === MainView.PluginPanel && activePluginPanel ? (
               <DshEmbeddedPluginView
+                key={accountGeneration}
                 plugin={activePluginPanel}
+                onDraft={workbench.enabled && canReceiveDraft ? handlePluginDraft : undefined}
                 isSidebarCollapsed={isSidebarCollapsed}
                 onToggleSidebar={handleToggleSidebar}
                 onNewChat={handleNewChat}
@@ -2504,7 +2522,6 @@ const App: React.FC = () => {
               />
             ) : (
               <CoworkView
-                onRequestAppSettings={handleShowSettings}
                 onShowSkills={handleShowSkills}
                 onShowKits={handleShowKits}
                 isSidebarCollapsed={isSidebarCollapsed}
@@ -2513,6 +2530,13 @@ const App: React.FC = () => {
                 updateBadge={collapsedHeaderUpdateBadge}
                 minimizedPermission={isPendingPermissionMinimized ? pendingPermission : null}
                 onRestorePermission={handleRestorePermission}
+                renderWorkbench={workbench.enabled && !isOverlayActive && !isLaunchAdBlocking
+                  && !sidebarBatchMode && remoteControlGeneration !== accountGeneration
+                  ? onCategory => (
+                    <WorkbenchPreview key={accountGeneration} currentSessionId={currentSessionId ?? undefined}
+                      onCategory={onCategory} onSettings={() => handleShowSettings()}
+                      onToggleSidebar={handleToggleSidebar} onNewTask={handleNewChat} onSearch={handleOpenTaskSearch} />
+                  ) : undefined}
                 onRespondToPermission={handlePermissionResponse}
               />
             )}
@@ -2528,8 +2552,7 @@ const App: React.FC = () => {
         )}
       </div>
 
-      <EngineFailureOverlay
-        onRequestAppSettings={handleShowSettings}
+      <EngineSoftNoticeBar
         suspended={showSettings || showFeedback || showUpdateModal || showUpdateInstallConfirm || isPermissionModalOpen || isAuthGateRestricted || isWhatsNewVisible}
       />
 

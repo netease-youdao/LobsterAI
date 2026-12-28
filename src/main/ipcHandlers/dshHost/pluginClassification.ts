@@ -4,6 +4,7 @@
 //
 // Zero Electron imports — directly unit-testable under Node Vitest.
 
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -429,7 +430,7 @@ export function extractPanelMetadataFromClientSource(
 function readClientEntrySource(
   pkgDir: string | null,
   manifest: Record<string, unknown>,
-): string | null {
+): Buffer | null {
   if (!pkgDir) return null;
   const clientRel = resolveClientEntryRelPath(manifest);
   if (!clientRel) return null;
@@ -441,10 +442,36 @@ function readClientEntrySource(
     if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CLIENT_BUNDLE_INSPECT_BYTES) {
       return null;
     }
-    return fs.readFileSync(clientPath, 'utf8');
+    return fs.readFileSync(clientPath);
   } catch {
     return null;
   }
+}
+
+// Boot, the session catalog and the sidebar all inspect the same client bundles.
+// Cache only static metadata. Read the current bytes on every lookup so updates
+// under an unchanged package version (including same-size rewrites) take effect.
+const MAX_CLIENT_SCANS = 64;
+interface ClientScan {
+  panelMeta: DshPluginPanelMetadata;
+  registersTheme: boolean;
+  capabilities: DshPluginSessionCapabilities;
+}
+const clientScans = new Map<string, ClientScan>();
+
+function inspectClientEntry(bytes: Buffer, manifest: Record<string, unknown>, fallbackRowId?: string): ClientScan {
+  const key = createHash('sha256').update(JSON.stringify([manifest, fallbackRowId])).update(bytes).digest('hex');
+  const cached = clientScans.get(key);
+  if (cached) return structuredClone(cached);
+  const source = bytes.toString('utf8');
+  const result = {
+    panelMeta: extractPanelMetadataFromClientSource(source, fallbackRowId),
+    registersTheme: THEME_REGISTRATION_PATTERN.test(source),
+    capabilities: extractSessionCapabilitiesFromClientSource(source, manifest),
+  };
+  if (clientScans.size >= MAX_CLIENT_SCANS) clientScans.delete(clientScans.keys().next().value!);
+  clientScans.set(key, structuredClone(result));
+  return result;
 }
 
 function getPanelKindPriority(kind: DshPluginPanelKind | undefined): number {
@@ -541,11 +568,9 @@ function inspectPackageManifestSurface(
     THEME_HINT_PATTERN.test(pkgName) || THEME_HINT_PATTERN.test(pkgDesc);
 
   const hasHostEntry = hasWebClient ? detectHostEntryCapability(pkgDir, manifest) : true;
-  const clientSource = hasWebClient ? readClientEntrySource(pkgDir, manifest) : null;
-  const panelMeta = clientSource
-    ? extractPanelMetadataFromClientSource(clientSource, fallbackRowId)
-    : {};
-  const registersTheme = clientSource !== null && THEME_REGISTRATION_PATTERN.test(clientSource);
+  const bytes = hasWebClient ? readClientEntrySource(pkgDir, manifest) : null;
+  const scan = bytes ? inspectClientEntry(bytes, manifest, fallbackRowId) : null;
+  const panelMeta = scan?.panelMeta ?? {};
 
   // Distinguish actual theme providers (`ctx.theme.register` / `overrideTokens`) from
   // UI plugins (such as `dshmarket`) that only inject `@deepseek-ai/dsh-client-ui-theme`
@@ -553,8 +578,8 @@ function inspectPackageManifestSurface(
   // stub), fall back to package metadata heuristics.
   let isThemePlugin = false;
   if (hasWebClient && !hasHostEntry) {
-    if (clientSource !== null) {
-      isThemePlugin = registersTheme || (hasThemeNameOrDescHint && !panelMeta.panelId);
+    if (scan) {
+      isThemePlugin = scan.registersTheme || (hasThemeNameOrDescHint && !panelMeta.panelId);
     } else {
       isThemePlugin = referencesThemeService || hasThemeNameOrDescHint;
     }
@@ -563,7 +588,7 @@ function inspectPackageManifestSurface(
   const hasHostCapability = !hasWebClient || (!isThemePlugin && hasHostEntry);
 
   const sessionCapabilities = hasWebClient && !isThemePlugin
-    ? extractSessionCapabilitiesFromClientSource(clientSource ?? '', manifest)
+    ? scan?.capabilities ?? extractSessionCapabilitiesFromClientSource('', manifest)
     : undefined;
 
   return {
@@ -865,6 +890,16 @@ function readLocalPackageLocaleMeta(pkgDir: string): {
   };
 }
 
+// RC.1 omits metadata and registrations when the package fails its version
+// check. Only use the matching local install for the settings label. Never
+// derive runnable slots from a client which the Host refused to import.
+function rejectedBundleMeta(profileDir: string, bundle: DshPluginBundleInfo) {
+  if (!bundle.installed || !/^(?:@[\w-][\w.-]*\/)?[\w-][\w.-]*$/.test(bundle.name)) return;
+  const pkg = readPackageFromRoots(bundle.name, [path.join(profileDir, 'node_modules')]);
+  if (!pkg || pkg.manifest.name !== bundle.name || pkg.manifest.version !== bundle.version) return;
+  return readLocalPackageLocaleMeta(pkg.dir);
+}
+
 /**
  * Merges live DSH `pluginManager/listBundles` results (when available) with
  * profile manifest fallback entries into LobsterAI's enriched plugin list.
@@ -894,15 +929,18 @@ export function buildEnrichedPluginEntries(options: {
       seen.add(bundle.name);
 
       const fallback = fallbackByName.get(bundle.name);
-      const title = normalizeLocalizedText(bundle.meta?.title);
+      const rejected = bundle.error?.code === 'incompatible-version';
+      const local = rejected && fallback && !managed ? rejectedBundleMeta(options.profileDir, bundle) : undefined;
+      const title = normalizeLocalizedText(bundle.meta?.title) ?? local?.title;
       const description =
         normalizeLocalizedText(bundle.meta?.description)
+        ?? local?.description
         ?? (bundle.description?.trim() ? { en: bundle.description.trim() } : undefined);
 
-      const surfaceInfo: DshPluginSurfaceClassification = managed
+      const surfaceInfo: DshPluginSurfaceClassification = managed || rejected
         ? {
             surface: DshPluginSurface.Native,
-            hasHostCapability: true,
+            hasHostCapability: managed,
             hasWebClient: false,
             isThemePlugin: false,
           }

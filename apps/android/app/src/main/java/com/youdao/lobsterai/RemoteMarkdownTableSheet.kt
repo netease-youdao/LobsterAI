@@ -127,7 +127,7 @@ internal object RemoteTableExportHelper {
                 clipData = ClipData.newRawUri(fileName, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val chooser = Intent.createChooser(send, L10n.source("下载表格")).apply {
+            val chooser = fileShareChooser(context, send, L10n.source("下载表格"), fileName).apply {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             context.startActivity(chooser)

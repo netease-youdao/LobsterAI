@@ -9,7 +9,9 @@ import {
   DSH_DELIVER_FILE_TOOL,
   DshPermissionPreset,
 } from '../../../shared/dshEngine/hostConstants';
+import { officeEditorForPath } from '../../../shared/office/editors';
 import { REMOTE_ARTIFACT_MAX_BYTES } from '../../../shared/remote/files';
+import { retainOfficeOriginalCopy } from '../../office/core/officeOriginalBackup';
 import { payloadHash } from '../../remote/canonical';
 import {
   desktopRunOrigin,
@@ -68,6 +70,7 @@ export interface DeliverFileToolOptions {
   getDesktopDir: () => string | null;
   getPermissionPreset?: (coworkSessionId: string) => DshPermissionPreset | undefined;
   isCloudSyncEnabled: () => boolean;
+  userDataDir: string;
   access?: (filePath: string) => { assertAllowed(): void };
 }
 
@@ -82,6 +85,33 @@ export interface DeliveryWitnessHandlerOptions {
 function isEnvOrCredentialFileName(name: string): boolean {
   const lower = name.toLowerCase();
   return lower === '.env' || isWorkspaceEnvFileName(lower);
+}
+
+async function retainDestinationOriginal(
+  destination: string,
+  existing: fs.Stats,
+  userDataDir: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const editor = officeEditorForPath(destination);
+  if (!editor) return undefined;
+  const before = fileIdentity(existing);
+  const bytes = await fs.promises.readFile(destination);
+  const afterRead = await fs.promises.lstat(destination);
+  if (fileIdentity(afterRead) !== before) throw new Error('Destination changed while retaining its original copy.');
+  if (signal?.aborted) throw new Error('File delivery was aborted.');
+  const version = createHash('sha256').update(bytes).digest('hex');
+  return retainOfficeOriginalCopy({
+    draftDirectory: path.join(userDataDir, editor.id + '-drafts'),
+    filePath: destination,
+    extension: editor.extension,
+    bytes,
+    version,
+    beforeReplace: async () => {
+      const current = await fs.promises.lstat(destination);
+      if (fileIdentity(current) !== before) throw new Error('Destination changed while retaining its original copy.');
+    },
+  });
 }
 
 function fileIdentity(stat: fs.Stats): string {
@@ -444,6 +474,9 @@ export function createDshDeliverFileProvider(options: DeliverFileToolOptions): H
               `Destination already exists: ${rebasedDest}. Pass overwrite: true or choose a different filename.`,
             );
           }
+        }
+        if (existingDest) {
+          await retainDestinationOriginal(finalDest, existingDest, options.userDataDir, context.signal);
         }
         const destParent = path.dirname(rebasedDest);
         await fs.promises.mkdir(destParent, { recursive: true });

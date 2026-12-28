@@ -15,6 +15,7 @@ const presented = new Set<string>();
 @Component
 export struct HomePromotions {
   @Prop @Watch('restart') active:boolean = false;
+  @Prop showBanner:boolean = false;
   @StorageProp('businessConnection') @Watch('restart') account?:InputConnection = undefined;
   @StorageProp('testEnvironment') @Watch('restart') test:boolean = false;
   @StorageProp('appLanguage') language:string = 'zh-Hans';
@@ -192,7 +193,7 @@ export struct HomePromotions {
   }
   build() {
     Column() {
-      if (this.banner) {
+      if (this.showBanner && this.banner) {
         Stack({alignContent:Alignment.TopEnd}) {
           this.artwork(this.banner,false)
           Stack() {

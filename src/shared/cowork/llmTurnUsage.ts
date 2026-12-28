@@ -92,6 +92,8 @@ export interface TurnModelUsage {
 
 /** Stored on the turn's user message once the turn has finished. */
 export interface CoworkTurnUsage {
+  /** Cumulative DSH decode speed at settlement, in tenths of a token per second. */
+  sessionTpsTenths?: number;
   traceId: string;
   status: CoworkTurnUsageStatus;
   billingScope?: CoworkTurnUsageBillingScope;

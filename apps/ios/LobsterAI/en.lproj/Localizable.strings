@@ -9,6 +9,7 @@
 "common.retry" = "Retry";
 "common.reload" = "Reload";
 "common.back" = "Back";
+"share.operationSuccess" = "Operation successful";
 
 "team.choose" = "Choose a workspace";
 "team.enterprise_spaces" = "Enterprise workspaces";
@@ -2377,6 +2378,21 @@
 "conversation.action.copy" = "Copy";
 "conversation.footer.more" = "More Info";
 "conversation.footer.credits" = "Credits";
+"conversation.tokens.title" = "Turn usage";
+"conversation.tokens.chat" = "Chat & reasoning";
+"conversation.tokens.saved" = "Cache saved you %@ credits";
+"conversation.tokens.total" = "Turn tokens";
+"conversation.tokens.new" = "New input";
+"conversation.tokens.read" = "Cache read";
+"conversation.tokens.write" = "Cache write";
+"conversation.tokens.output" = "Output";
+"conversation.tokens.savings" = "Cache savings";
+"conversation.tokens.speed" = "Session speed";
+"conversation.tokens.period" = "Pricing period";
+"conversation.tokens.peak" = "Peak";
+"conversation.tokens.offPeak" = "Off-peak";
+"conversation.tokens.mixed" = "Mixed";
+"conversation.tokens.estimates" = "Est. credits";
 "remote.process.duration.title" = "Worked for %@";
 "remote.process.duration.labeledTitle" = "Execution steps · %@";
 "remote.process.duration.seconds" = "%llds";
@@ -2592,6 +2608,8 @@
 "devices.action.viewTasks" = "View Synced Tasks";
 "devices.syncOnly.guide" = "Only synced tasks are visible right now. To send tasks or continue chats from your phone, click “Connect your phone” in the bottom-left of LobsterAI on your computer and turn on “Allow phone access” (or enable it in Settings → Device management).";
 "cloud.error.copyDiagnostics" = "Copy diagnostics";
+"cloud.error.runID" = "Run ID: %@";
+"cloud.error.copyRunID" = "Copy run ID";
 "cloud.turn.budgetExceeded" = "This run has used all of its execution time.";
 "cloud.turn.externalResultUnconfirmed" = "This reply could not be saved completely.";
 "cloud.turn.toolOutcomeUnknown" = "The file write outcome could not be confirmed.";

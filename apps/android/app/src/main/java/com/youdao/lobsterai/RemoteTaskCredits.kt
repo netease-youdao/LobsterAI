@@ -3,13 +3,22 @@ package com.youdao.lobsterai
 import org.json.JSONObject
 import java.time.Instant
 
+internal data class TurnTokenDetails(
+    val input: Int, val read: Int, val write: Int, val output: Int,
+    val sessionTpsTenths: Int?, val estimates: Map<String, String>?, val period: String?,
+) {
+    val total get() = input.toLong() + read + write + output
+}
+
 internal data class TurnCreditsDisplay(
     val amount: String?,
     val formattedValue: String,
     val statusLabel: String,
+    val details: TurnTokenDetails? = null,
 )
 
-internal data class RemoteTurnUsage(val amount: String?, val status: String, val mediaPending: Boolean, val raw: String) {
+internal data class RemoteTurnUsage(val amount: String?, val status: String, val mediaPending: Boolean, val raw: String,
+    val details: TurnTokenDetails? = null) {
     val formattedAmount: String? get() = amount?.let { if (status == "partial") "≥$it" else it }
     val statusLabel: String get() = when {
         mediaPending || status == "pending" -> "统计中"
@@ -18,13 +27,14 @@ internal data class RemoteTurnUsage(val amount: String?, val status: String, val
         else -> "已统计"
     }
     val display: TurnCreditsDisplay
-        get() = TurnCreditsDisplay(amount, formattedAmount ?: statusLabel, statusLabel)
+        get() = TurnCreditsDisplay(amount, formattedAmount ?: statusLabel, statusLabel, details)
 }
 
 internal data class CloudTurnUsage(
     val billingScope: String,
     val status: String,
     val displayCreditsUsed: String?,
+    val details: TurnTokenDetails? = null,
 ) {
     val needsRefresh: Boolean get() = status == "pending" || status == "partial"
 
@@ -47,7 +57,7 @@ internal data class CloudTurnUsage(
 
     fun display(runIsTerminal: Boolean): TurnCreditsDisplay? {
         if (!shouldDisplay(runIsTerminal)) return null
-        return TurnCreditsDisplay(displayCreditsUsed, formattedAmount ?: statusLabel, statusLabel)
+        return TurnCreditsDisplay(displayCreditsUsed, formattedAmount ?: statusLabel, statusLabel, details)
     }
 }
 
@@ -58,6 +68,21 @@ internal object RemoteTaskCredits {
     private fun JSONObject.strictInt(key: String): Int = (get(key) as? Int) ?: error("Invalid integer")
     private fun JSONObject.strictBoolean(key: String): Boolean = (get(key) as? Boolean) ?: error("Invalid boolean")
     private fun date(value: String) = runCatching { Instant.parse(value) }.isSuccess
+    private fun details(turn: JSONObject, amount: String?): TurnTokenDetails? = runCatching {
+        if (amount == null) return null
+        val data = turn.optJSONObject("details") ?: return null
+        fun count(key: String) = data.strictInt(key).also { require(it >= 0) }
+        val raw = data.optJSONObject("estimates")
+        val costs = raw?.let {
+            listOf("uncachedInput", "cacheRead", "cacheWrite", "output", "cacheSavings").associateWith { key ->
+                it.strictString(key).also { value -> require(validAmount(value)) }
+            }
+        }
+        TurnTokenDetails(count("uncachedInputTokens"), count("cacheReadTokens"), count("cacheWriteTokens"),
+            count("outputTokens"), (data.opt("sessionTpsTenths") as? Int)?.takeIf { it > 0 },
+            costs, raw?.optString("pricingPeriod")).takeIf { it.total > 0 }
+    }.getOrNull()
+
     fun cloudTurn(value: JSONObject?): CloudTurnUsage? = runCatching {
         val v = value ?: return null
         require(v.strictInt("schemaVersion") == 1 && v.strictString("source") == "cloud_ledger")
@@ -70,7 +95,7 @@ internal object RemoteTaskCredits {
             "settled", "partial" -> require(fee != null && validAmount(fee))
             "pending", "unavailable" -> require(fee == null)
         }
-        CloudTurnUsage(scope, status, fee)
+        CloudTurnUsage(scope, status, fee, details(v, fee))
     }.getOrNull()
     fun turn(value: JSONObject?): RemoteTurnUsage? = runCatching {
         val v = value ?: return null
@@ -81,7 +106,7 @@ internal object RemoteTaskCredits {
         require(fee == null || validAmount(fee))
         val count = v.strictInt("requestCount"); val failed = v.strictInt("failedRequestCount")
         require(count >= 0 && failed in 0..count && date(v.strictString("updatedAt")))
-        RemoteTurnUsage(fee, v.strictString("status"), v.strictBoolean("mediaPending"), v.toString())
+        RemoteTurnUsage(fee, v.strictString("status"), v.strictBoolean("mediaPending"), v.toString(), details(v, fee))
     }.getOrNull()
     fun task(value: JSONObject?): String? = runCatching {
         val v = value ?: return null

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 
-import { delayed, fixture as childJournal, remoteTurnOperation, stopped } from '../../../tests/fixtures/dshDesktopChildRecovery';
+import { delayed, fixture as childJournal, remoteTurnOperation, siblingReplyFixture, stopped } from '../../../tests/fixtures/dshDesktopChildRecovery';
 import { AgentId } from '../../shared/agent/constants';
 import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
@@ -578,13 +578,17 @@ it('stops a live request once and permits only a new follow-up after the last ch
   } finally { service.recovery.dispose(); }
 });
 
-it.each([true, false])('upgrades a blocked desktop journal on readiness without user input or replay, stop=%s', async stop => {
+it.each([
+  { scenario: 'stop', stop: true, createJournal: () => childJournal(stopped) },
+  { scenario: 'delayed reply', stop: false, createJournal: () => childJournal(delayed) },
+  { scenario: 'sibling reply', stop: false, createJournal: siblingReplyFixture },
+])('upgrades a blocked desktop journal on readiness without user input or replay, $scenario', async ({ stop, createJournal }) => {
   const dir = mkdtempSync(join(tmpdir(), 'lobster-child-upgrade-'));
   onTestFinished(() => removeFixtureDirectory(dir));
   const file = join(dir, 'cowork.sqlite');
   const old = detachedDesktopTurn(file);
   const { id, requestId, native, run } = old;
-  const journal = childJournal(stop ? stopped : delayed);
+  const journal = createJournal();
   old.store.updateSession(id, { status: stop ? CoworkSessionStatusValue.Idle : CoworkSessionStatusValue.Completed });
   old.remote.updateRun(id, RemoteRunStatus.Reconciling);
   if (stop) old.remote.put(`desktopStop:${id}`, { owner, route: RemoteEnvironment.Test, runId: run.runId, nativeId: native, requestId });
@@ -634,6 +638,28 @@ it('recovers a completed desktop stream with delayed child messages before resta
     expect(store.getSession(id)?.status).toBe(CoworkSessionStatusValue.Idle);
     expect(promptSession).not.toHaveBeenCalled();
     expect(journal.splice).not.toHaveBeenCalled();
+  } finally { service.recovery.dispose(); }
+});
+
+it('rechecks sibling replies once and admits only the new desktop instruction after recovery', async () => {
+  const { store, remote, id } = closingDesktopFixture();
+  remote.updateRun(id, RemoteRunStatus.Reconciling);
+  const journal = siblingReplyFixture();
+  const { service, callOps, promptSession } = childRecoveryRuntime(store, journal);
+  const send = vi.fn(async () => ({ success: true }));
+  try {
+    journal.agent.status = DshRemoteTurnStatus.Running;
+    expect(await service.submit({ sessionId: id, prompt: 'blocked' }, false, send)).toMatchObject({ recoveryRequired: true });
+    expect(send).not.toHaveBeenCalled();
+    expect(remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+    journal.agent.status = CoworkSessionStatusValue.Idle;
+    callOps.mockClear();
+    expect(await Promise.all([service.reconcileSession(id), service.reconcileSession(id)])).toEqual([true, true]);
+    expect(callOps.mock.calls.filter(([, params]) => params.confirmChildren)).toHaveLength(1);
+    expect(remote.run(id)?.status).toBe(RemoteRunStatus.Interrupted);
+    expect(promptSession).not.toHaveBeenCalled();
+    expect(await service.submit({ sessionId: id, prompt: 'next' }, false, send)).toEqual({ success: true });
+    expect(send).toHaveBeenCalledOnce();
   } finally { service.recovery.dispose(); }
 });
 
