@@ -129,9 +129,15 @@ describe('Security gate', () => {
     expect(security.on.pull_request).toBeNull();
     expect(gate.needs).toEqual(checks);
     expect(gate.if).toBe("${{ always() && github.event_name == 'pull_request' }}");
-    expect(security.jobs['dependency-review'].steps.at(-1).with).toMatchObject({
+    const reviewSteps = security.jobs['dependency-review'].steps;
+    expect(reviewSteps.find((step: { id: string }) => step.id === 'github-review').with).toMatchObject({
       'fail-on-severity': 'high', 'fail-on-scopes': 'runtime, development, unknown',
     });
+    const options = reviewSteps.find((step: { id: string }) => step.id === 'osv-review').with['scan-args'];
+    expect(options).toContain('--old=base.json');
+    expect(options).toContain('--new=merged.json');
+    expect(options).toContain('--fail-on-vuln=true');
+    expect(reviewSteps.at(-1).run).toContain('test "$GITHUB_REVIEW" = success || test "$OSV_REVIEW" = success');
   });
 
   test('rejects missing, failed, cancelled or unexpectedly skipped checks', () => {

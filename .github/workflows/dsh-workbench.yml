@@ -134,6 +134,14 @@ jobs:
         with:
           node-version: '24.x'
           cache: npm
+      # Keep the test profile, its managed junctions and the checkout on the
+      # same volume. The Windows user temp path may also contain an 8.3 alias.
+      - name: Use the runner's native temporary directory for Windows profiles
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - run: npm ci --prefer-offline --no-audit --fund=false
       - name: Select host runtime cache
         id: runtime
@@ -168,6 +176,11 @@ jobs:
         with:
           path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
           key: ${{ steps.restore.outputs.cache-primary-key }}
+      - name: Check native Windows process, console, cancellation and sandbox behavior
+        if: runner.os == 'Windows'
+        run: |
+          test -s vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js
+          npm test -- --maxWorkers=2 tests/dshWin
       # Foundation E2E compiles desktop modules internally.
       - run: npm run dsh:e2e
         if: matrix.shard != '1'
@@ -187,11 +200,6 @@ jobs:
           const signature = [build.target, build.dshVersion, build.patchHash].join('-');
           require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'signature=' + signature + '\n');
           NODE
-      - name: Check native Windows process, console, cancellation and sandbox behavior
-        if: runner.os == 'Windows'
-        run: |
-          test -s vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js
-          npm test -- --maxWorkers=2 tests/dshWin
       - name: Check account boundaries, approvals, usage and conversation export
         if: runner.os == 'macOS' && matrix.shard != '2'
         run: >-
@@ -292,6 +300,9 @@ jobs:
           $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
           Install-LobsterBuild $version
       - name: Exercise the installed runtime after upgrading
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: npm run dsh:e2e -- --resources "$RUNNER_TEMP/LobsterAI-Upgrade/resources"
 
   desktop:

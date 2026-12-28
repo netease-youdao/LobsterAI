@@ -24,6 +24,27 @@ function fail(message) {
   throw new Error(message);
 }
 
+// Keep enough startup context to identify an unloaded bundle on a hosted
+// runner, without publishing raw child output, launch URLs or credentials.
+async function startIsolatedHost(host, marker) {
+  const hints = new Set();
+  function onLog({ text }) {
+    const tokens = text.match(/\b(?:ERR_[A-Z_]+|EACCES|EPERM|ENOENT|ENAMETOOLONG|MODULE_NOT_FOUND|\w+Error)\b|@(?:lobsterai|deepseek-ai)\/[\w-]+/g);
+    for (const token of tokens || []) if (hints.size < 16) hints.add(token);
+  }
+  host.on('log', onLog);
+  try {
+    await host.start();
+  } catch (error) {
+    const home = host.getStatus().dshHomeDir;
+    const sameVolume = path.parse(home).root === path.parse(rootDir).root;
+    log(`Startup failed: sameVolume=${sameVolume} externalPluginLoaded=${fs.existsSync(marker)} hints=${[...hints].join(',')}`);
+    throw error;
+  } finally {
+    host.off('log', onLog);
+  }
+}
+
 function electronRuntimeFor(resourcesDir) {
   if (!resourcesDir) return require('electron');
   const { executableName, productName } = require('../electron-builder.json');
@@ -407,7 +428,7 @@ async function main() {
         const old = new Date(Date.now() - 60_000);
         fs.utimesSync(credentials + '.lock', old, old);
       }
-      await host.start();
+      await startIsolatedHost(host, marker);
       if (name === 'second') {
         assert(fs.readFileSync(credentials, 'utf8').includes('E2E_REFERENCE: preserved'), 'Legacy reference lost');
         assert(!fs.existsSync(credentials + '.lock'), 'Credential migration left its lock');
