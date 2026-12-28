@@ -5309,6 +5309,8 @@ class MainActivity : AdaptiveOrientationActivity() {
             menu = false
             getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(title, value))
             LobsterHaptics.play(window.decorView, LobsterHaptics.Event.Copied)
+            // Android 13+ displays its own clipboard confirmation.
+            if (Build.VERSION.SDK_INT < 33) toast("已复制")
         }
         Column {
             Box(Modifier.pointerInput(diagnostics, runId) { detectTapGestures(onLongPress = { menu = true }) }
@@ -5316,21 +5318,36 @@ class MainActivity : AdaptiveOrientationActivity() {
                 if (failure.personalCredits) RemoteCreditsExhaustedCard(isHistorical = historical, message = failure.message)
                 else Text(failure.displayMessage(::t), style = LobsterTypography.SecondaryBody, color = catalogSecondaryText())
             }
-            if (runId != null) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(t("运行 ID：%s").format(runId), modifier = Modifier.weight(1f, fill = false),
-                        style = LobsterTypography.Caption, color = catalogSecondaryText())
-                    IconButton(onClick = { menu = true }, modifier = Modifier.size(44.dp)) {
-                        LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, contentDescription = t("更多信息"), tint = catalogSecondaryText())
+            if (runId == null) {
+                LobsterActionMenu(menu, { menu = false }) {
+                    LobsterActionMenuItem(label, LobsterIconName.Copy) { copy(label, diagnostics) }
+                }
+            } else {
+                var lastLineOffset by remember { mutableStateOf(IntOffset.Zero) }
+                Row(Modifier.heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        t("运行 ID：%s").format(runId), modifier = Modifier.weight(1f, fill = false),
+                        style = LobsterTypography.Caption, color = catalogSecondaryText(),
+                        onTextLayout = { layout ->
+                            // Wrapped text can be wider than its last line. Keep the menu anchor next to the final glyph.
+                            val last = layout.lineCount - 1
+                            lastLineOffset = IntOffset(
+                                layout.getLineRight(last).toInt() - layout.size.width,
+                                ((layout.getLineTop(last) + layout.getLineBottom(last) - layout.size.height) / 2).toInt(),
+                            )
+                        },
+                    )
+                    Box(Modifier.offset { lastLineOffset }) {
+                        IconButton(onClick = { menu = true }, modifier = Modifier.size(28.dp)) {
+                            LobsterIcon(LobsterIconName.MoreHorizontal, 16.dp, contentDescription = t("更多信息"), tint = catalogSecondaryText())
+                        }
+                        LobsterActionMenu(menu, { menu = false }) {
+                            val copyId = t("复制运行 ID")
+                            LobsterActionMenuItem(copyId, LobsterIconName.Copy) { copy(copyId, runId) }
+                            LobsterActionMenuItem(label, LobsterIconName.Copy) { copy(label, diagnostics) }
+                        }
                     }
                 }
-            }
-            LobsterActionMenu(menu, { menu = false }) {
-                if (runId != null) {
-                    val copyId = t("复制运行 ID")
-                    LobsterActionMenuItem(copyId, LobsterIconName.Copy) { copy(copyId, runId) }
-                }
-                LobsterActionMenuItem(label, LobsterIconName.Copy) { copy(label, diagnostics) }
             }
         }
     }

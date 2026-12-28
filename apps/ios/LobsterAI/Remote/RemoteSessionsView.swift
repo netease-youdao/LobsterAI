@@ -5998,6 +5998,7 @@ struct RemoteCompletedProcessView<Content: View>: View {
 struct RemoteCreditsExhaustedCard: View {
     var message: String? = nil
     var isHistorical = false
+    var diagnosticActions: [ConversationScopedContextMenuAction] = []
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.openPurchasePage) private var openPurchasePage
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -6024,6 +6025,7 @@ struct RemoteCreditsExhaustedCard: View {
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(LobsterTheme.Colors.creditNoticeBorder, lineWidth: 0.75))
+            .overlay { diagnosticMenu }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             HStack(alignment: .top, spacing: 12) {
@@ -6043,6 +6045,7 @@ struct RemoteCreditsExhaustedCard: View {
                             .foregroundColor(LobsterTheme.Colors.processText)
                     }
                     .fixedSize(horizontal: false, vertical: true)
+                    .overlay { diagnosticMenu }
                     if !usesInlineAction { purchaseButton }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -6055,6 +6058,12 @@ struct RemoteCreditsExhaustedCard: View {
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(LobsterTheme.Colors.creditNoticeBorder, lineWidth: 0.75))
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder private var diagnosticMenu: some View {
+        if !diagnosticActions.isEmpty {
+            ConversationScopedContextMenuOverlay(actions: diagnosticActions, fixedOrder: true, cornerRadius: 10)
         }
     }
 
