@@ -20,9 +20,10 @@ import type { RootState } from '../index';
 const DEFAULT_PANEL_WIDTH = 560;
 const MIN_PANEL_WIDTH = 180;
 const MAX_PANEL_WIDTH = 1000;
-// Keep the active session plus a small LRU window of recently visited sessions
-// warm so back-and-forth switching stays instant while browsing dozens of
-// historical sessions never accumulates unbounded artifact payloads in Redux.
+// Keep the active session, sessions with open preview tabs, plus a small LRU
+// window of recently visited sessions warm so back-and-forth switching stays
+// instant while browsing dozens of historical sessions never accumulates
+// unbounded artifact payloads in Redux.
 export const MAX_CACHED_ARTIFACT_SESSIONS = 4;
 export const MAX_INACTIVE_ARTIFACT_CONTENT_BYTES = 16 * 1024 * 1024;
 
@@ -114,6 +115,9 @@ const pruneInactiveSessionArtifacts = (state: ArtifactState, protectedSessionId?
   const keepIds = new Set<string>();
   if (protectedSessionId) keepIds.add(protectedSessionId);
   if (state.activeSessionId) keepIds.add(state.activeSessionId);
+  for (const [sessionId, tabs] of Object.entries(state.previewTabsBySession)) {
+    if (tabs.length > 0) keepIds.add(sessionId);
+  }
 
   // Sync access order with existing session keys.
   const presentKeys = Object.keys(state.artifactsBySession);
