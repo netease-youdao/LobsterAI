@@ -245,7 +245,15 @@ async function verifyPages({ desktop, step, capture, model }) {
         assert.deepEqual(rows, Array.from({ length: rows.length }, (_, i) =>
           title + ' 第 ' + (n - rows.length + i + 1) + ' 轮'));
       }
-      if (title === short) assert.deepEqual(pages, [2, 8, 14, shortTurns]);
+      if (title === short) {
+        // Scrolling the "load earlier" button into view can trigger DSH's
+        // near-top auto-fetch (+4 turns) before the click (+6 turns) lands.
+        assert(
+          JSON.stringify(pages) === JSON.stringify([2, 8, 14, shortTurns])
+            || JSON.stringify(pages) === JSON.stringify([2, 8, 12, shortTurns]),
+          'Unexpected short history page sequence: ' + JSON.stringify(pages),
+        );
+      }
       // After a manual prepend, verify that a real reading gesture can
       // release the anchor and scroll the same document in both directions.
       const { wheel, moved } = await scrollFrames(client, true);
