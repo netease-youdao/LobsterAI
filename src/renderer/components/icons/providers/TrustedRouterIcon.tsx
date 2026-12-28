@@ -1,10 +1,10 @@
 import React from 'react';
 
 const TrustedRouterIcon: React.FC<{ className?: string }> = ({ className }) => (
-  <svg className={className} fill="currentColor" height="24" viewBox="0 0 24 24" width="24" xmlns="http://www.w3.org/2000/svg" style={{ flex: '0 0 auto', lineHeight: 1 }}>
+  <svg className={className} fill="none" height="24" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" viewBox="0 0 24 24" width="24" xmlns="http://www.w3.org/2000/svg" style={{ flex: '0 0 auto', lineHeight: 1 }}>
     <title>TrustedRouter</title>
-    <path d="M3 4h18v4h-7v12h-4V8H3V4Z" />
-    <path d="M15 10h2.75C20.65 10 23 12.35 23 15.25S20.65 20.5 17.75 20.5H15v-4h2.75c.69 0 1.25-.56 1.25-1.25S18.44 14 17.75 14H15v-4Z" />
+    <path d="M1.4 7.5H6.5L11 12M1.4 16.5H4L8.5 12M1.4 12H15.5M17.4 12H22.6" />
+    <circle cx="15.5" cy="12" r="1.9" fill="currentColor" stroke="none" />
   </svg>
 );
 
