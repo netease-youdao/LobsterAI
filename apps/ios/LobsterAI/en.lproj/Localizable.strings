@@ -1015,6 +1015,8 @@
 "iap.purchase.preparing" = "Preparing subscription…";
 "iap.purchase.confirming" = "Confirming subscription…";
 "iap.purchase.waiting" = "Subscription pending";
+"iap.purchase.syncing" = "Syncing subscription…";
+"iap.purchase.sync_notice" = "Apple confirmed your subscription. We’re syncing your benefits. Please don’t purchase again.";
 "iap.purchase.approval" = "Awaiting Apple approval";
 "iap.purchase.review" = "Subscription needs review";
 "iap.purchase.loading" = "Loading subscriptions…";

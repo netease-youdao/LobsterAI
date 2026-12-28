@@ -1015,6 +1015,8 @@
 "iap.purchase.preparing" = "正在准备订阅…";
 "iap.purchase.confirming" = "正在确认订阅…";
 "iap.purchase.waiting" = "订阅待确认";
+"iap.purchase.syncing" = "正在同步订阅权益…";
+"iap.purchase.sync_notice" = "Apple 订阅已成功，权益正在同步，请勿重复购买。";
 "iap.purchase.approval" = "等待 Apple 确认";
 "iap.purchase.review" = "订阅待核实";
 "iap.purchase.loading" = "正在加载订阅…";

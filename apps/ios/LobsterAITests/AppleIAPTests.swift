@@ -2685,9 +2685,11 @@ import Combine
         let model = AppleIAPCoordinator(api: api, store: store, recovery: recovery, readInterval: 0, confirmationUIWindow: 0.08)
         model.configure(user: user); try await idle(model)
         model.buy("monthly"); try await idle(model)
-        XCTAssertEqual(model.checkoutTitleKey(for: "monthly"), "iap.purchase.requesting")
+        XCTAssertEqual(model.checkoutTitleKey(for: "monthly"), "iap.purchase.syncing")
         try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(model.checkoutStage, .deferred)
+        XCTAssertEqual(model.checkoutTitleKey(for: "monthly"), "iap.purchase.syncing")
+        XCTAssertEqual(model.checkoutNoticeKey, "iap.purchase.sync_notice")
         XCTAssertFalse(model.checkoutStage.showsProgress)
         XCTAssertFalse(model.busy, "restore must remain accessible while awaiting confirmation")
         XCTAssertFalse(model.canPurchase("monthly"))
@@ -2697,6 +2699,8 @@ import Combine
         model.buy("monthly")
         XCTAssertEqual(store.purchases, 1)
         model.configure(user: nil)
+        XCTAssertFalse(model.syncingPurchasedSubscription)
+        XCTAssertNil(model.checkoutNoticeKey)
     }
 
     func testCancellingRestoreIsSilentAndReleasesControls() async throws {
@@ -2744,6 +2748,48 @@ import Combine
         try await idle(model)
         XCTAssertEqual(api.catalogReads, 2)
         model.configure(user: nil)
+    }
+
+    func testExpiredTrialRequiresFreshActiveRenewalOnSameChain() async throws {
+        for scenario in ["renewed", "otherChain", "stalePeriod", "revoked"] {
+            let api = IAPAPIStub()
+            let store = IAPStoreStub()
+            api.catalogProduct.introTrialEligible = true
+            api.catalogProduct.introTrialDays = 7
+            api.catalogProduct.introTrialCredits = "1000"
+            api.catalogProduct.introTrialEntry = true
+            api.membershipActive = false
+            api.preflightResult = .init(eligibility: IAPFixture.preflight.eligibility,
+                purchaseContext: .init(contextId: "context", appAccountToken: IAPFixture.token, productId: "monthly",
+                                       environment: "sandbox", expiresAt: "2099-01-01T00:00:00Z", introTrialEligible: true))
+            api.syncResult = .init(syncId: "sync", environment: "sandbox", transactionId: "1", status: "completed",
+                                   finishAllowed: true, fulfillment: scenario == "revoked" ? "revoked" : "expired",
+                                   retryAfterSeconds: nil, supportReference: nil)
+            store.storeProducts[0].freeWeek = true
+            let boundary = Date().addingTimeInterval(-60)
+            store.transactionDate = boundary.addingTimeInterval(-180)
+            var transaction = store.transaction()
+            transaction.originalID = "chain"
+            transaction.expirationDate = boundary
+            transaction.isFreeTrial = true
+            store.outcome = .success(transaction)
+            store.onFinish = {
+                api.membershipActive = true
+                api.membershipSources = [.init(sourceId: "apple", provider: "apple", planName: "Standard",
+                    state: "active", active: true, entitlementExpiresAt: IAPFixture.dateString(boundary.addingTimeInterval(300)),
+                    autoRenew: false, planId: "1", currentProductId: "monthly",
+                    originalTransactionId: scenario == "otherChain" ? "other" : "chain",
+                    currentPeriodStart: IAPFixture.dateString(scenario == "stalePeriod" ? boundary.addingTimeInterval(-180) : boundary))]
+            }
+            let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+            model.configure(user: user); try await idle(model)
+            model.buy("monthly", trial: true); try await idle(model)
+            XCTAssertEqual(store.finishes, 1, scenario)
+            XCTAssertEqual(model.feedback?.kind == .success, scenario == "renewed", scenario)
+            XCTAssertNil(model.feedback?.trialProductID, scenario)
+            XCTAssertFalse(model.hasUnresolvedPurchase, scenario)
+            model.configure(user: nil)
+        }
     }
 
     func testTrialSuccessUsesVerifiedPeriodAfterOfferDisappears() async throws {
