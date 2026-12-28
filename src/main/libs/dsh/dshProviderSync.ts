@@ -370,6 +370,8 @@ function defaultBaseUrlForProvider(providerId: string): string | undefined {
       return 'https://dashscope.aliyuncs.com/compatible-mode/v1';
     case ProviderName.OpenRouter:
       return 'https://openrouter.ai/api/v1';
+    case ProviderName.TrustedRouter:
+      return 'https://api.trustedrouter.com/v1';
     case ProviderName.Nvidia:
       return 'https://integrate.api.nvidia.com/v1';
     default:
@@ -669,6 +671,8 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
       }
     }
 
+    const headers = { ...ProviderRegistry.getDefaultHeaders(providerId), ...cfg.headers };
+
     const providerSpec: DshHostProviderSpec = {
       ...(isLobsterPlanProxy ? { planProxyOrigin: proxyUrl } : {}),
       id: routeId,
@@ -677,7 +681,7 @@ export function buildDshProvidersPayload(options: BuildDshProvidersOptions): {
       ...(api ? { api } : {}),
       ...(baseURL ? { baseURL } : {}),
       ...(apiKey ? { apiKey } : {}),
-      ...(cfg.headers && Object.keys(cfg.headers).length > 0 ? { headers: cfg.headers } : {}),
+      ...(Object.keys(headers).length > 0 ? { headers } : {}),
       ...(Object.keys(compat).length > 0 ? { compat } : {}),
       models,
     };

@@ -144,7 +144,7 @@ What you can do from your phone:
 | **Scheduled tasks** | Built-in SQLite scheduler (`LobsterScheduler`) with templates, run logs, per-task working directories, and automatic IM result delivery. |
 | **Desktop companion & voice** | A floating orb for quick prompts, screenshots, and actions on selected text (translate, read aloud, and more), plus built-in voice input (ASR). |
 | **Memory** | Local Markdown workspace files (`AGENTS.md`, `MEMORY.md`, `SOUL.md`, `USER.md`, daily notes) carry preferences across sessions. Legacy Dreaming diaries remain readable in memory settings. |
-| **Models** | Built-in models (DeepSeek, Kimi, Qwen, GLM, MiniMax, and more) after sign-in, or bring your own API keys for OpenAI, Anthropic, Gemini, xAI, OpenRouter, Doubao, Qianfan, StepFun, MiMo, Ollama, LM Studio, and any OpenAI-compatible endpoint. |
+| **Models** | Built-in models (DeepSeek, Kimi, Qwen, GLM, MiniMax, and more) after sign-in, or bring your own API keys for OpenAI, Anthropic, Gemini, xAI, OpenRouter, TrustedRouter, Doubao, Qianfan, StepFun, MiMo, Ollama, LM Studio, and any OpenAI-compatible endpoint. |
 | **Library** | Unified workspace view of every local artifact and shared file your agents generate across sessions. |
 
 ## Things to try

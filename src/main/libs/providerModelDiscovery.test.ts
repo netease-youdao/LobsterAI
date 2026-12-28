@@ -98,6 +98,73 @@ describe('buildModelDiscoveryUrls', () => {
   });
 });
 
+describe('TrustedRouter model listing', () => {
+  // Trimmed from https://api.trustedrouter.com/v1/models?output_modalities=text
+  const listing = {
+    data: [
+      {
+        id: 'z-ai/glm-5.3-flash',
+        name: 'Z.ai: GLM 5.3 Flash',
+        context_length: 1_048_576,
+        architecture: { modality: 'text+image->text', input_modalities: ['text', 'image'], output_modalities: ['text'] },
+        top_provider: { context_length: 1_048_576, max_completion_tokens: 131_072, is_moderated: false },
+        supported_parameters: ['tools', 'max_tokens', 'reasoning', 'reasoning_effort'],
+      },
+      {
+        id: 'trustedrouter/auto',
+        name: 'TrustedRouter Auto',
+        context_length: 1_050_000,
+        architecture: { modality: 'text+image->text', input_modalities: ['text', 'image'], output_modalities: ['text'] },
+        top_provider: { context_length: 1_050_000, max_completion_tokens: null, is_moderated: false },
+        supported_parameters: ['tools', 'tool_choice', 'max_tokens'],
+      },
+    ],
+  };
+
+  test('reads the public text model list for both API formats', async () => {
+    for (const [baseUrl, apiProtocol] of [
+      ['https://api.trustedrouter.com/v1', ProviderDiscoveryProtocol.OpenAICompletions],
+      ['https://api.trustedrouter.com', ProviderDiscoveryProtocol.AnthropicMessages],
+    ] as const) {
+      const fetchMock = vi.fn(async () => jsonResponse(listing));
+      const result = await discoverProviderModels(
+        { provider: ProviderName.TrustedRouter, baseUrl, apiProtocol },
+        { fetch: fetchMock },
+      );
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+        'https://api.trustedrouter.com/v1/models?output_modalities=text',
+      ]);
+      expect(result).toEqual({
+        ok: true,
+        models: [
+          {
+            id: 'z-ai/glm-5.3-flash',
+            name: 'Z.ai: GLM 5.3 Flash',
+            contextWindow: 1_048_576,
+            maxTokens: 131_072,
+            inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+            reasoning: true,
+          },
+          {
+            id: 'trustedrouter/auto',
+            name: 'TrustedRouter Auto',
+            contextWindow: 1_050_000,
+            inputModalities: [ModelDiscoveryModality.Text, ModelDiscoveryModality.Image],
+          },
+        ],
+      });
+    }
+  });
+
+  test('lists models from the configured server when the base URL was changed', () => {
+    expect(buildModelDiscoveryUrls(
+      'https://relay.example.com/v1',
+      ProviderDiscoveryProtocol.OpenAICompletions,
+      ProviderName.TrustedRouter,
+    )).toEqual(['https://relay.example.com/v1/models']);
+  });
+});
+
 describe('normalizeDiscoveryApiKey', () => {
   test('trims valid keys and treats empty strings as unauthenticated', () => {
     expect(normalizeDiscoveryApiKey('  sk-test-123  ')).toBe('sk-test-123');

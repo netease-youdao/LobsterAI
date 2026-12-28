@@ -2,6 +2,7 @@ import {
   normalizeGeminiApiBaseUrl,
   OpenAIApiMode,
   ProviderName,
+  ProviderRegistry,
   resolveCodingPlanBaseUrl,
   resolveProviderOpenAIApiMode,
   usesCustomGeminiApiFormat,
@@ -278,7 +279,7 @@ class ApiService {
     if (
       normalizedHint
       && (
-        ['openai', 'deepseek', 'moonshot', 'zhipu', 'minimax', 'youdaozhiyun', 'qwen', 'openrouter', 'nvidia', 'opencode', 'opencode-go', 'gemini', 'anthropic', 'xiaomi', 'stepfun', 'volcengine', 'github-copilot', 'ollama', 'lm-studio'].includes(normalizedHint)
+        ['openai', 'deepseek', 'moonshot', 'zhipu', 'minimax', 'youdaozhiyun', 'qwen', 'openrouter', 'trustedrouter', 'nvidia', 'opencode', 'opencode-go', 'gemini', 'anthropic', 'xiaomi', 'stepfun', 'volcengine', 'github-copilot', 'ollama', 'lm-studio'].includes(normalizedHint)
         || normalizedHint.startsWith('custom_')
       )
     ) {
@@ -426,7 +427,7 @@ class ApiService {
     }
 
     if (normalizedApiFormat === 'anthropic') {
-      return this.chatWithAnthropic(userMessage, onProgress, history, selectedModel.id, effectiveConfig, supportsImages);
+      return this.chatWithAnthropic(userMessage, onProgress, history, selectedModel.id, effectiveConfig, supportsImages, provider);
     }
 
     try {
@@ -469,7 +470,8 @@ class ApiService {
     history: ChatMessagePayload[] = [],
     modelId: string = 'claude-3-5-sonnet-20241022',
     config: ApiConfig = this.config!,
-    supportsImages: boolean = false
+    supportsImages: boolean = false,
+    provider: string = 'anthropic'
   ): Promise<{ content: string; reasoning?: string }> {
     let fullContent = '';
     let fullReasoning = '';
@@ -589,6 +591,7 @@ class ApiService {
           url: `${config.baseUrl}/v1/messages`,
           method: 'POST',
           headers: {
+            ...ProviderRegistry.getDefaultHeaders(provider),
             'Content-Type': 'application/json',
             'x-api-key': config.apiKey,
             'anthropic-version': '2023-06-01',
@@ -948,6 +951,7 @@ class ApiService {
         this.cleanupFunctions = [removeDataListener, removeDoneListener, removeErrorListener, removeAbortListener];
 
         const headers: Record<string, string> = {
+          ...ProviderRegistry.getDefaultHeaders(provider),
           'Content-Type': 'application/json',
         };
         if (config.apiKey) {

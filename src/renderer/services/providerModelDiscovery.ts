@@ -164,6 +164,7 @@ export function resolveProviderDiscoveryAvailability(
     providerRequiresApiKey(provider)
     && !config.apiKey.trim()
     && !isLoopbackBaseUrl(baseUrl)
+    && !ProviderRegistry.getPublicModelListUrl(provider, baseUrl)
   ) {
     return { available: false, reasonKey: 'fetchModelsRequiresApiKey' };
   }
@@ -218,7 +219,10 @@ export function buildProviderDiscoveryRequest(params: {
     };
   }
 
-  const trimmedApiKey = config.apiKey.trim();
+  // A public listing needs no key, so the saved one stays out of the request.
+  const trimmedApiKey = ProviderRegistry.getPublicModelListUrl(provider, resolved.baseUrl)
+    ? ''
+    : config.apiKey.trim();
   return {
     effectiveApiFormat: resolved.effectiveApiFormat,
     request: {

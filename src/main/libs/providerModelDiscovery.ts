@@ -342,6 +342,13 @@ export function buildModelDiscoveryUrls(
 ): string[] {
   const cleanBase = stripTrailingQueryAndHash(rawBaseUrl);
 
+  const publicListUrl = provider
+    ? ProviderRegistry.getPublicModelListUrl(provider, cleanBase)
+    : undefined;
+  if (publicListUrl) {
+    return [publicListUrl];
+  }
+
   if (apiProtocol === ProviderDiscoveryProtocol.GoogleGenerativeAI) {
     const geminiRoot = normalizeGeminiApiBaseUrl(cleanBase);
     return [`${geminiRoot}/models?pageSize=${String(GEMINI_MODEL_LIMIT)}`];

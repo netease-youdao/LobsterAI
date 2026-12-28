@@ -291,6 +291,15 @@ describe('buildOneShotHttpRequest', () => {
     });
   });
 
+  test('sends the app title to TrustedRouter and to no other provider', () => {
+    for (const api of [OpenClawApi.OpenAICompletions, OpenClawApi.OpenAIResponses, OpenClawApi.AnthropicMessages]) {
+      const trustedRouter = buildOneShotHttpRequest(target(api, { providerName: ProviderName.TrustedRouter }), request);
+      expect(trustedRouter.init.headers).toMatchObject({ 'X-Title': 'LobsterAI' });
+      const openRouter = buildOneShotHttpRequest(target(api, { providerName: ProviderName.OpenRouter }), request);
+      expect(openRouter.init.headers).not.toHaveProperty('X-Title');
+    }
+  });
+
   test('uses max_completion_tokens for OpenAI reasoning models only', () => {
     const openAI = buildOneShotHttpRequest(target(OpenClawApi.OpenAICompletions, { providerName: ProviderName.OpenAI, model: 'gpt-5.5' }), request);
     expect(bodyOf(openAI.init)).toMatchObject({ max_completion_tokens: 2048 });
