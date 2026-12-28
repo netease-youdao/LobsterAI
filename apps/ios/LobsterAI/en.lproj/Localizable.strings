@@ -3051,9 +3051,10 @@
 "iap.refund.section" = "Subscription privacy";
 "iap.refund.settings_title" = "Share refund review information with Apple";
 "iap.refund.title" = "Apple refunds and credits";
-"iap.refund.consent_short" = "Share refund info with Apple (optional)";
-"iap.refund.consent" = "For refunds, share subscription delivery details and a recommendation based on credit use with Apple (optional).";
+"iap.refund.consent_short" = "Share refund info with Apple";
+"iap.refund.consent" = "For refunds, share subscription delivery details and a recommendation based on credit use with Apple. You can still purchase if you uncheck this.";
 "iap.refund.details" = "Learn more";
+"iap.refund.details_inline" = " (%@)";
 "iap.refund.selected" = "Selected";
 "iap.refund.unselected" = "Not selected";
 "iap.refund.agree_action" = "Agree to share refund info and %@";

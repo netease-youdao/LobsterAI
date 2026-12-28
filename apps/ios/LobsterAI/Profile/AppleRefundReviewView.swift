@@ -10,17 +10,22 @@ import SwiftUI
         let session = model.refundSession
         VStack(alignment: .leading, spacing: 6) {
             if let review = model.refundReview {
-                HStack(spacing: 6) {
+                let details = L10n.text("iap.refund.details")
+                HStack(spacing: 0) {
                     checkbox(review, session: session)
                     Button { showingDetails = true } label: {
-                        Text(L10n.text("iap.refund.details")).underline(trialPage)
+                        Text(L10n.text("iap.refund.details_inline", details))
+                            .underline(trialPage)
+                            .lobsterFont(size: trialPage ? 11.5 : LobsterTypography.caption.pointSize)
+                            .lineLimit(1)
+                            .foregroundColor(trialPage ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.switchOn)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                        .lobsterFont(size: trialPage ? 11.5 : LobsterTypography.caption.pointSize)
-                        .lineLimit(1)
-                        .foregroundColor(trialPage ? LobsterTheme.Colors.secondaryText : LobsterTheme.Colors.switchOn)
-                        .frame(minHeight: 44)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .accessibilityIdentifier("iap.refund.details")
+                    .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityLabel(Text(details))
+                    .accessibilityIdentifier("iap.refund.details")
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .dynamicTypeSize(...DynamicTypeSize.xxLarge)
@@ -65,12 +70,11 @@ import SwiftUI
                 Text(L10n.text("iap.refund.consent_short"))
                     .lobsterFont(size: trialPage ? 11.5 : LobsterTypography.caption.pointSize)
                     .foregroundColor(LobsterTheme.Colors.secondaryText)
-                    .lineLimit(trialPage ? nil : 1)
+                    .lineLimit(trialPage ? nil : 2)
                     .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: trialPage)
+                    .fixedSize(horizontal: false, vertical: true)
                     .allowsTightening(true)
                     .minimumScaleFactor(0.75)
-                    .frame(maxWidth: trialPage ? nil : .infinity, alignment: .leading)
             }
             .frame(minHeight: 44)
             .contentShape(Rectangle())

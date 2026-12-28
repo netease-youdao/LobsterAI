@@ -3051,9 +3051,10 @@
 "iap.refund.section" = "订阅隐私";
 "iap.refund.settings_title" = "Apple 退款审核信息授权";
 "iap.refund.title" = "Apple 退款与积分";
-"iap.refund.consent_short" = "向 Apple 提供退款审核信息（可选）";
-"iap.refund.consent" = "同意在申请退款时向 Apple 提供订阅交付情况和基于积分用量的退款建议（可选）";
+"iap.refund.consent_short" = "向 Apple 提供退款审核信息";
+"iap.refund.consent" = "同意在申请退款时向 Apple 提供订阅交付情况和基于积分用量的退款建议。取消勾选不影响购买。";
 "iap.refund.details" = "了解详情";
+"iap.refund.details_inline" = "（%@）";
 "iap.refund.selected" = "已勾选";
 "iap.refund.unselected" = "未勾选";
 "iap.refund.agree_action" = "同意提供退款信息并%@";
