@@ -193,8 +193,8 @@ import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import { DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
 import { ExternalAgentChoice } from '../dsh/ExternalAgentChoice';
 import { useWorkbenchDocument } from '../dsh/useWorkbenchDocument';
+import { useWorkbenchQuestions } from '../dsh/useWorkbenchQuestions';
 import { useMountedWorkbench } from '../dsh/WorkbenchCommandContext';
-import { workbenchQuestions } from '../dsh/workbenchInteractions';
 import { WorkbenchPanelTabs } from '../dsh/WorkbenchPanelTabs';
 import { useWorkbenchOffice } from '../dsh/workbenchPreference';
 import ComposeIcon from '../icons/ComposeIcon';
@@ -2560,7 +2560,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const mountedWorkbench = useMountedWorkbench(currentSession?.id ?? '');
   const workbenchPanelAllowed = useWorkbenchOffice(isArtifactPanelVisible
     ? artifactTabsWithArtifacts.find(({ tab }) => tab.id === activeArtifactPreviewTab?.id)?.artifact.filePath : undefined);
-  const questions = workbenchQuestions(pendingPermissions, currentSession?.id ?? '', mountedWorkbench?.question);
+  const questions = useWorkbenchQuestions(pendingPermissions, currentSession?.id ?? '', mountedWorkbench);
   const workbenchEligible = Boolean(
     currentSession
     && !remoteManaged

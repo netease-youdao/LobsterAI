@@ -30,8 +30,14 @@ const packaged: WorkbenchRelease = {
   basisPoints: 0,
 };
 
+const desktopCua: WorkbenchRelease = {
+  ...development,
+  platforms: ['darwin', 'win32'],
+};
+
 export interface WorkbenchEnvironment {
   packaged: boolean;
+  builtinCua?: boolean;
   disabled: boolean;
   platform: NodeJS.Platform;
   version: string;
@@ -42,7 +48,7 @@ export interface WorkbenchEnvironment {
 
 export function workbenchCohort(
   env: WorkbenchEnvironment,
-  release = env.packaged ? packaged : development,
+  release = env.packaged ? (env.builtinCua ? desktopCua : packaged) : development,
 ) {
   if (env.disabled || !env.account || !env.device || !env.version || env.runtime !== WORKBENCH_RUNTIME
     || !release.platforms.includes(env.platform) || !release.sources.length) return null;

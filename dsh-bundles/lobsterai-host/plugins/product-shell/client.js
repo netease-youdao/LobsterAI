@@ -644,17 +644,30 @@ window.__ModuleLoader__.load({
       ctx.inject?.(['uiSession'], scope => {
         const pending = scope.uiSession.pendingInteractions;
         if (!pending?.subscribe) return;
+        // A blocking card can reach the WebUI before the desktop adapter has
+        // registered its local request. Re-advertise only that same live card.
+        let retry;
         syncQuestion = () => {
+          window.clearTimeout(retry);
           const sessionId = mounted.getSnapshot();
           if (!initialized || catalog.nativeInput !== false || !sessionId || sessionId !== lastHostSession) return;
           const current = pending.getSnapshot().get(sessionId);
           const question = current?.kind === 'question' && Array.isArray(current.questions)
             ? { ids: current.questions.map(item => item.id), callId: current.callId } : null;
-          post({ type: channel.interaction, sessionId, question });
+          const announce = attempt => {
+            if (!initialized || catalog.nativeInput !== false || sessionId !== lastHostSession
+              || mounted.getSnapshot() !== sessionId || pending.getSnapshot().get(sessionId) !== current) return;
+            post({ type: channel.interaction, sessionId, question });
+            if (question && !question.callId && attempt < 2) {
+              retry = window.setTimeout(() => announce(attempt + 1), attempt ? 400 : 100);
+            }
+          };
+          announce(0);
         };
         const off = pending.subscribe(syncQuestion);
         syncQuestion();
         return () => {
+          window.clearTimeout(retry);
           off();
           syncQuestion = () => {};
           if (lastHostSession) post({ type: channel.interaction, sessionId: lastHostSession, question: null });
@@ -712,6 +725,14 @@ window.__ModuleLoader__.load({
         return false;
       }
       const action = name => post({ type: channel.action, action: name });
+      // The approval and first-use cards ask DSH to open this item. Route
+      // only that item to the product's settings, just like the kit shortcut.
+      ctx.inject?.(['pluginNavigation'], scope => {
+        const navigation = scope.pluginNavigation;
+        const openItem = navigation.openItem;
+        navigation.openItem = id => id === 'ui-cua' ? action('computerUse') : openItem.call(navigation, id);
+        scope.effect(() => () => { navigation.openItem = openItem; });
+      });
       function Leading() {
         const { collapsed } = useCatalog();
         if (!collapsed) return null;

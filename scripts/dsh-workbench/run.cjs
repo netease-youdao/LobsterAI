@@ -127,6 +127,7 @@ async function main() {
     if (only === 'cua') await verifyCua({
       ...context(), recordFailure: details => { report.counterFailure = details; },
     });
+    if (only === 'cua') await require('./cua-settings.cjs').verifyToggle({ ...context(), relaunch });
     if (only === 'companion') await verifyCompanion(context());
     if (only === 'rollback') {
       await verifyRollback(context());

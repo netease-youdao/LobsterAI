@@ -9,7 +9,6 @@ import { DEFAULT_LOG_EXPORT_TIMEOUT_MS, exportLogsZip } from './logExport';
 
 vi.mock('electron', () => ({ app: { getPath: vi.fn(() => '') } }));
 vi.mock('../logger', () => ({ getRecentMainLogEntries: vi.fn(() => []) }));
-vi.mock('../computerUse/computerUseLogs', () => ({ getRecentComputerUseLogEntries: vi.fn(() => []) }));
 vi.mock('./coworkLogger', () => ({ getCoworkLogPath: vi.fn(() => '') }));
 
 import { buildLogExportEntries } from './logExportEntries';
@@ -43,7 +42,6 @@ describe('buildLogExportEntries', () => {
     const entries = buildLogExportEntries({
       mainLogEntries: [{ archiveName: 'main-2026-11-24.log', filePath: mainLogPath }],
       coworkLogPath: path.join(userDataDir, 'logs', 'cowork.log'),
-      computerUseLogEntries: [],
       userDataDir,
       appDataDir,
       platform: 'win32',
@@ -74,7 +72,6 @@ describe('buildLogExportEntries', () => {
     const winEntries = buildLogExportEntries({
       mainLogEntries: [{ archiveName: 'main-2026-11-24.log', filePath: mainLogPath }],
       coworkLogPath,
-      computerUseLogEntries: [],
       userDataDir,
       appDataDir,
       platform: 'win32',
@@ -89,7 +86,6 @@ describe('buildLogExportEntries', () => {
     const macEntries = buildLogExportEntries({
       mainLogEntries: [{ archiveName: 'main-2026-11-24.log', filePath: mainLogPath }],
       coworkLogPath,
-      computerUseLogEntries: [],
       userDataDir,
       appDataDir,
       platform: 'darwin',
@@ -110,7 +106,6 @@ describe('buildLogExportEntries', () => {
     const entries = buildLogExportEntries({
       mainLogEntries: [],
       coworkLogPath: path.join(userDataDir, 'logs', 'cowork.log'),
-      computerUseLogEntries: [],
       userDataDir,
       appDataDir,
       platform: 'win32',

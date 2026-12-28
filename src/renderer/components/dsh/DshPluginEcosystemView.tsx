@@ -66,6 +66,7 @@ import {
   SETTINGS_DESCRIPTION_TEXT,
   SETTINGS_ITEM_TITLE_TEXT,
 } from '../settings/settingsTypography';
+import { BuiltinComputerUseCard, useComputerUse } from './BuiltinComputerUseCard';
 import { DshAdvancedRuntimeModeModal } from './DshAdvancedRuntimeModeModal';
 import { DshPluginDetailModal } from './DshPluginDetailModal';
 import {
@@ -134,7 +135,7 @@ import { WorkbenchOfficeSettings } from './WorkbenchPreview';
 const NOTICE_AUTO_DISMISS_MS = 3500;
 const HIGHLIGHT_DURATION_MS = 3500;
 
-export const DshPluginEcosystemView: React.FC = () => {
+export const DshPluginEcosystemView: React.FC<{ openComputerUse?: boolean }> = ({ openComputerUse }) => {
   const t = (key: string) => i18nService.t(key);
   const language = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
 
@@ -811,7 +812,10 @@ export const DshPluginEcosystemView: React.FC = () => {
     dismissedRecoveryKey,
   });
   const recoveryPluginTitle = resolveRecoveryPluginTitle(recovery.name, plugins, language, t);
-  const showSearchInput = userPlugins.length >= SIDEBAR_SEARCH_THRESHOLD || searchQuery.length > 0;
+  const cua = useComputerUse();
+  const showCua = cua.available && (!searchQuery.trim()
+    || '电脑操作 computer use cua'.includes(searchQuery.trim().toLowerCase()));
+  const showSearchInput = cua.available || userPlugins.length >= SIDEBAR_SEARCH_THRESHOLD || searchQuery.length > 0;
   const showBatchSummaryText = Boolean(
     batchUpdateSummary
     && (availableUpdateCount === 0 || batchUpdateSummary.tone === BatchUpdateCheckSummaryTone.Error),
@@ -1145,6 +1149,7 @@ export const DshPluginEcosystemView: React.FC = () => {
       )}
 
       {/* Installed Plugins Card Grid */}
+      {showCua && <BuiltinComputerUseCard cua={cua} initiallyOpen={openComputerUse} />}
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div className="flex flex-wrap items-center gap-2">
@@ -1235,7 +1240,7 @@ export const DshPluginEcosystemView: React.FC = () => {
             <ArrowPathIcon className="mx-auto mb-2 h-4 w-4 animate-spin text-secondary" />
             {t('dshPluginsLoading')}
           </div>
-        ) : userPlugins.length === 0 ? (
+        ) : userPlugins.length === 0 && showCua ? null : userPlugins.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-surface/50 px-6 py-10 text-center">
             <span className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-primary-muted text-primary">
               <PuzzlePieceIcon className="h-5 w-5" />

@@ -302,6 +302,7 @@ import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaun
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
 import { XLoginSession } from './browserXLogin/xLoginSession';
+import { retireComputerUseKit } from './computerUse/retireComputerUseKit';
 import { CapabilityUsageStore } from './contextCleanup/capabilityUsageStore';
 import { ContextCleanupService } from './contextCleanup/contextCleanupService';
 import { readEnvironmentSnapshot } from './conversation/environmentSnapshot';
@@ -2566,6 +2567,7 @@ const getDshBootstrap = (): DshBootstrap => {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
     dshBootstrap = new DshBootstrap({
+      cuaAccount: () => getBrowserAccountScope(),
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       resolveActiveImScheduleDelivery: (sessionId) => imInboundHandler?.resolveActiveImScheduleDelivery(sessionId),
       toolProviders: [
@@ -11378,6 +11380,7 @@ if (!gotTheLock) {
     rollout: new WorkbenchRollout({
       environment: () => ({
         packaged: app.isPackaged, platform: process.platform, version: app.getVersion(),
+        builtinCua: !!dshBootstrap?.hostManager.cuaSettings,
         runtime: dshBootstrap?.hostManager.getStatus().runtimeVersion ?? null,
         account: getBrowserAccountScope(), device: getOrCreateInstallationId() ?? '',
         disabled: process.env.LOBSTERAI_WORKBENCH_DISABLE === '1',
@@ -17384,6 +17387,7 @@ if (!gotTheLock) {
         authAccessPolicy: resolvedAuthAccessPolicy, cloudSyncDefaultPolicy: resolvedCloudSyncDefaultPolicy,
       }).catch(error => console.warn('[RemoteSecurity] Startup history recovery deferred', error));
     }
+    retireComputerUseKit(store, app.getPath('userData'));
     initializeSessionExecutionCore();
     initializeRemoteControl();
     const libraryLocalStore = new LibraryLocalStore(store.getDatabase());

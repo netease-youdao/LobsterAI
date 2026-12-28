@@ -3,7 +3,8 @@ import { EventEmitter } from 'node:events';
 import type { BrowserWindow } from 'electron';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
+import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
+import { DSH_ECOSYSTEM_PARTITION, DSH_QUESTION_REQUEST_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
 import { BETTER_SIDEBAR_FILES, BETTER_SIDEBAR_PREFIX, SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
 import {
   PREVIEW_ARGUMENT,
@@ -75,6 +76,43 @@ function fixture() {
 describe('DSH view lifecycle', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); });
+
+  test('binds a reannounced blocking card to one live local request, ignoring IDs supplied by the client', async () => {
+    const f = fixture();
+    const item = {
+      requestId: DSH_QUESTION_REQUEST_ID_PREFIX + 'first', sessionId: target.coworkSessionId,
+      toolName: ASK_USER_QUESTION_TOOL_NAME, toolInput: { questions: [{ id: 'blocking' }] },
+    };
+    const questions: typeof item[] = [];
+    const canOpen = (id: string) => id === 'selected';
+    const opening = f.bench.open(f.owner as unknown as BrowserWindow, url, target, 'selected', () => f.state.valid, {
+      preview: { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true },
+      canOpen,
+      actions: { current: () => true, canOpen, canUseDraft: () => false, questions: () => questions,
+        model: vi.fn(), permission: vi.fn(), prompt: vi.fn() },
+    });
+    f.ready();
+    f.reply();
+    expect((await opening).ok).toBe(true);
+    f.owner.webContents.send.mockClear();
+    const announce = () => f.wc.ipc.emit(WorkbenchIpc.PreviewInteraction, f.event, 'selected', {
+      question: { ids: ['blocking'], requestId: 'untrusted' },
+    });
+    announce();
+    expect(f.owner.webContents.send).not.toHaveBeenCalled();
+    questions.push(item);
+    announce();
+    expect(f.owner.webContents.send).toHaveBeenCalledExactlyOnceWith(WorkbenchIpc.PreviewInteraction, target.viewId,
+      { question: { ids: ['blocking'], requestId: item.requestId } });
+    const next = { ...item, requestId: DSH_QUESTION_REQUEST_ID_PREFIX + 'next' };
+    questions.push(next);
+    announce();
+    expect(f.owner.webContents.send).toHaveBeenCalledOnce();
+    questions.shift();
+    announce();
+    expect(f.owner.webContents.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewInteraction, target.viewId,
+      { question: { ids: ['blocking'], requestId: next.requestId } });
+  });
 
   test('a file drop and successful submission belong to one confirmed desktop composer', async () => {
     const f = fixture();

@@ -66,9 +66,9 @@ npm run dist:win:web -- --keyfrom <channel> [--silent] [--pkg-base-url <cdn-dir>
   an installer from a tree where it fails.
 - Both macOS and Windows pack `dsh-runtime` inside `app.asar/dsh-runtime`
   (with native addons, helper binaries, and bundled `pnpm` in
-  `app.asar.unpacked/dsh-runtime`), while shipping `dsh-bundles/`, `SKILLs/`,
-  and platform-specific resources (`computer-use/*.zip` on macOS,
-  `python-win/` on Windows) directly under `extraResources`. `afterPack`
+  `app.asar.unpacked/dsh-runtime`) and ship the host and channel bundles in
+  `app.asar/dsh-bundles`. The `extraResources` list includes `SKILLs/`, optional
+  `dsh-cua/native/` preview addons and `python-win/` on Windows. `afterPack`
   verifies `app.asar/dsh-runtime` and removes `node_modules/.bin` directories
   from unpacked macOS trees for codesign compatibility. Windows installers run
   as `asInvoker` (`RequestExecutionLevel user`) with on-demand elevation only

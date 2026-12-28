@@ -33,7 +33,6 @@ export interface BackfillFromDshHistoryOptions {
 }
 
 const BUILTIN_PROGRESSIVE_MCP_SERVERS = new Set([
-  'computer-use',
   'lobster-browser',
   'lobster-word',
   'lobster-excel',

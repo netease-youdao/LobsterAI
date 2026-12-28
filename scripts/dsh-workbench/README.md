@@ -71,7 +71,7 @@ CI 使用内置回环插件源和生成的历史，长会话对照各启动 1 �
 - `better-sidebar` 单独运行，不改变 `full` 的六个插件样本和 A9 对照条件。把 `WORKBENCH_PLUGIN_SOURCE` 指向只装了 `dsh-better-sidebar@0.36.0` 和依赖的临时目录，执行 `WORKBENCH_PLUGIN_SOURCE="$sidebar_dir" npm run dsh:workbench:e2e -- better-sidebar`。使用插件原包，无需版本豁免。工作台只开放当前会话工作目录内的只读文件面板，保留龙虾原有的文件和 Artifact 入口。
 - 歸藏设计 0.1.4 声明的 DSH 版本上限为 `<0.3.0`。0.4.0-rc.1 默认拒绝加载，设置中保留失败信息。仅当已审查该测试样本并愿意在一次性目录中执行时，设置 `WORKBENCH_TEST_GUIZANG_RC1=1` 可重跑依赖该面板的原有用例。脚本只为这两个精确版本写入临时 `compatibility.json`，报告记录 `versionExemptions`。该结果不代表默认配置能运行此插件。
 - `WORKBENCH_SAMPLES` 指向含 `deep-view/package` 和 `dsh-zh-slash/package` 两个已解包样本的父目录。对应 deep-view 0.1.2 和 dsh-zh-slash 0.1.1。与上一项一起使用。
-- `WORKBENCH_COUNT_LAB` 指向本地测试程序 `CountLab.app`。使用已解锁的 Apple 芯片 Mac、具备辅助功能和屏幕录制权限的官方原生组件。首次启动从 `/Applications/DeepSeek Harness.app` 按固定摘要校验并加载已核对的 0.3.0-rc.5 签名组件。0.4.0-rc.1 的 Desktop 共享纹理和帧转发原生源码与该版一致，协议版本仍是 2。测试仅对隔离配置中的 CountLab 发起请求。锁屏时独立验证 `SESSION_LOCKED`、计数和帧数为零，后续授权、投屏、停止、续作、重连和撤销记入 `blocked`。执行中出错仍按失败处理。`report.json` 的 `counterFailure` 保留操作前后计数、目标次数、当前工具回执分类和帧接收、释放数，无原始界面文本。计数已变但投屏失败时，可据此区分原生操作和投屏的状态。脚本不会自动重发本轮动作。
+- `WORKBENCH_COUNT_LAB` 指向本地测试程序 `CountLab.app`。使用已解锁的 Apple 芯片 Mac、具备辅助功能和屏幕录制权限的官方原生组件。开发版从 `/Applications/DeepSeek Harness.app` 按固定摘要校验 0.4.0-rc.1 或兼容的 0.3.0-rc.5 签名投屏组件，协议版本为 2。测试不设置启用变量，直接验证默认路径。测试仅对隔离配置中的 CountLab 发起请求。锁屏时独立验证 `SESSION_LOCKED`、计数和帧数为零，后续授权、投屏、停止、续作、重连和撤销记入 `blocked`。执行中出错仍按失败处理。`report.json` 的 `counterFailure` 保留操作前后计数、目标次数、当前工具回执分类和帧接收、释放数，无原始界面文本。计数已变但投屏失败时，可据此区分原生操作和投屏的状态。脚本不会自动重发本轮动作。
 
 可用随附的 Swift 源文件构建本地计数器。临时签名只用于开发测试。
 
@@ -85,7 +85,7 @@ codesign --force --sign - "$WORKBENCH_COUNT_LAB"
 npm run dsh:workbench:e2e -- cua
 ```
 
-开发版中符合条件的桌面会话默认使用 DSH WebUI。「设置 → 插件」保留 Office 并排编辑格式。对照组通过 `LOBSTERAI_WORKBENCH_DISABLE=1` 启动，工作台组直接使用默认行为。仅在隔离测试进程内模拟停用与恢复，检查在途操作和关闭后内存。官方执行器需另用 `npm run electron:dev:dsh-cua` 选择，默认启动使用产品原有执行器。升级 DSH 前先跑 `dsh:runtime:verify`、`dsh:upgrade-check` 和 `dsh:e2e`，再对照同一版本插件的 `full` 报告。复核原生组件和客户端接口后更新工作台允许的运行时版本。
+开发版中符合条件的桌面会话默认使用 DSH WebUI。「设置 → 插件」保留 Office 并排编辑格式。对照组通过 `LOBSTERAI_WORKBENCH_DISABLE=1` 启动，工作台组直接使用默认行为。仅在隔离测试进程内模拟停用与恢复，检查在途操作和关闭后内存。在配有官方助手的受支持平台上，`npm run electron:dev:dsh` 默认加载官方电脑操作。旧版明确关闭的用户保持关闭。进入「设置 → 插件 → 内置插件 → 电脑操作」切换 `ui-cua.enabled`，或在「管理权限」打开官方 `plugins.item` 页面。关闭不会注册旧 MCP。回退测试可在独立进程中指定 `LOBSTERAI_DSH_CUA=0`。升级 DSH 前先跑 `dsh:runtime:verify`、`dsh:upgrade-check` 和 `dsh:e2e`，再对照同一版本插件的 `full` 报告。复核原生组件和客户端接口后更新工作台允许的运行时版本。
 
 ## 业务回归
 
@@ -124,4 +124,4 @@ npm run dsh:workbench:e2e -- cua
 | `target` | `darwin-arm64`、`darwin-x64` 或 `win32-x64`，每个架构单独构建 |
 | `files` | 以上四个组件文件名到小写 SHA-256 摘要的映射 |
 
-`frame-forwarding.json` 的 `platform` 与目标一致，`protocolVersion` 为 2。macOS 使用具有有效 Developer ID 签名的组件，打包时核对签名并保留原始字节。生成的 `app.asar` 存放文件摘要。启动时校验组件和独立 Host 配置，校验失败时走龙虾执行器。开发构建可用 `LOBSTERAI_DSH_CUA=1` 选择同一份显式输入。签名安装、升级、系统权限、跨平台投屏和退出回收需要在目标机器验收。
+`frame-forwarding.json` 的 `platform` 与目标一致，`protocolVersion` 为 2。macOS 使用具有有效 Developer ID 签名的组件，打包时核对签名并保留原始字节。生成的 `app.asar` 存放文件摘要。随包助手可独立执行电脑操作，实时投屏另需上述组件。若安装包声明提供投屏组件但校验失败，或缺少官方执行器，本次启动禁用电脑操作。旧套件已移除，不提供自动回退。开发构建可用 `LOBSTERAI_DSH_CUA_TRANSPORT` 指向同一份显式输入。签名安装、升级、系统权限、跨平台投屏和退出回收需要在目标机器验收。

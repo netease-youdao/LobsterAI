@@ -3,7 +3,7 @@ const { spawn } = require('node:child_process');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const { until, referenceClient } = require('./desktop.cjs');
+const { until } = require('./desktop.cjs');
 const { button, currentTask, waitMounted } = require('./sessions.cjs');
 const { restartHost } = require('./recovery.cjs');
 const { crashPreview } = require('./stability.cjs');
@@ -153,6 +153,15 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
       assert.equal(currentTask(desktop, title).status, 'running');
       return { castMs: Math.round(elapsed), newFrames: observed.frames - previousFrames, observedAt: value() };
     };
+    const assertSingleApproval = async () => {
+      const { dock, covered, english } = await page.evaluate(() => ({
+        dock: Boolean(document.querySelector('.cowork-question-dock')),
+        covered: Boolean(document.querySelector('img.pointer-events-none.h-full.w-full[src^="data:image/"]')),
+        english: /Allow computer use to launch|Allow for this session|Always deny/.test(document.body.innerText),
+      }));
+      assert.deepEqual({ dock, covered, english }, { dock: false, covered: false, english: false },
+        'Native application access must have one live localized card');
+    };
     const authorize = async (decision, screenshot, remember = false) => {
       const welcome = client.getByRole('button', { name: /^知道了/ });
       // DSH appends a live countdown to the deny button after the first tick.
@@ -164,16 +173,33 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
       await until(async () => await choice.isVisible() || locked(), 'CountLab permission');
       if (locked()) return;
       await client.getByText('CountLab', { exact: true }).first().waitFor();
+      await assertSingleApproval();
       if (remember) await client.getByText('记住对此应用的选择', { exact: true }).click();
       await capture(client, screenshot);
       await choice.click();
     };
     const locked = () => countLabOutcome(model.calls, attempt?.before) === lockedCode;
     await step('A6 · 单一官方执行器与首次引导', async () => {
-      await run('WB 拒绝操作', 1);
-      await authorize('拒绝', 'deny');
-      await idle();
-      return { registered, initial };
+      // A duplicate can flash between the first-use notice and the approval,
+      // or while the two clients independently withdraw a settled request.
+      const probe = await page.evaluateHandle(() => {
+        let duplicate = false;
+        const observer = new MutationObserver(() => {
+          if (document.querySelector('.cowork-question-dock')) duplicate = true;
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+        return () => { observer.disconnect(); return duplicate; };
+      });
+      try {
+        await run('WB 拒绝操作', 1);
+        await authorize('拒绝', 'deny');
+        await idle();
+        const duplicate = await probe.evaluate(finish => finish());
+        assert.equal(duplicate, false, 'The desktop question dock flashed during a native CUA prompt');
+        return { registered, initial, duplicate };
+      } finally {
+        await probe.dispose();
+      }
     });
     if (locked()) {
       await step('A6 · 系统锁屏期间拦截原生操作', async () => {
@@ -244,8 +270,10 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
       assert.equal(currentTask(desktop, title).id, sessionId);
       await until(async () => (await metrics()).frames > interrupted.frames + 4, 'resumed cast', castDeadlineMs);
       const reconnectMs = Math.round(performance.now() - start);
-      await capture(client, 'reconnected');
+      // Measure the live state at reconnection. A HiDPI screenshot can take
+      // several seconds, during which the final actions may legitimately finish.
       assert.equal(currentTask(desktop, title).status, 'running');
+      await capture(client, 'reconnected');
       await idle();
       await until(async () => {
         const { frames, released } = await metrics();
@@ -302,36 +330,12 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
     });
     await step('A6 · 在隔离 Host 撤销计数器授权，新会话重新询问并拒绝', async () => {
       const previous = value();
-      // Only the isolated reference client can manage saved permissions.
-      // The untrusted plugin view must never receive an admin capability.
-      const reference = await referenceClient(desktop, title);
-      try {
-        const revoked = await reference.client.evaluate(async () => {
-          const rpc = async (method, args) => {
-            const response = await fetch('/api/' + method, {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ method, type: 'client-request', rpcId: crypto.randomUUID(), payload: { args } }),
-            });
-            const { result } = await response.json();
-            if (!result?.ok) throw Error('CountLab permission query failed ' + method);
-            return result.value;
-          };
-          const lookup = async () => (await rpc('cuaAccess/applications', {})).allowedApps
-            .find(item => item.name === 'CountLab' && item.executablePath?.endsWith('/CountLab.app/Contents/MacOS/CountLab'));
-          const saved = await lookup();
-          if (!saved) return false;
-          await rpc('cuaAccess/revoke', { id: saved.id });
-          return !(await lookup());
-        });
-        assert(revoked, 'Expected the saved CountLab permission to be revoked');
-      } finally {
-        await reference.close();
-      }
+      await require('./cua-settings.cjs').revokeCountLab(desktop, capture);
       await button(page.getByRole('complementary'), '新建任务').first().click();
       const next = 'WB 撤销后确认';
       await send(next);
       await until(() => currentTask(desktop, next)?.status === 'completed', 'new session');
-      await waitMounted(desktop, next);
+      client = await waitMounted(desktop, next);
       await run('WB 撤销后请求计数', 1);
       await authorize('拒绝', 'deny-after-revoke');
       await until(() => currentTask(desktop, next)?.status === 'completed', 'revoked operation');

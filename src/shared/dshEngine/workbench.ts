@@ -45,6 +45,7 @@ export const WorkbenchIpc = {
 
 export const PreviewAction = {
   Artifacts: 'artifacts', FocusInput: 'focusInput', ConversationSearch: 'conversationSearch',
+  ComputerUse: 'computerUse',
   Settings: 'settings', NewTask: 'newTask', Search: 'search', ToggleSidebar: 'toggleSidebar',
   Slides: HomeShowcaseCategoryId.Pptx, Research: HomeShowcaseCategoryId.DeepResearch,
   Website: HomeShowcaseCategoryId.Website, Image: HomeShowcaseCategoryId.ImageCreation, Explore: HOME_SHOWCASE_EXPLORE_MORE_ID,
@@ -69,7 +70,12 @@ export interface PreviewDroppedFile {
   bytes?: ArrayBuffer;
 }
 
-export interface PreviewQuestion { ids: string[]; callId?: string }
+export interface PreviewQuestion {
+  ids: string[];
+  callId?: string;
+  /** Bound by main after validation. Never accepted from a preview page. */
+  requestId?: string;
+}
 export type PreviewInteraction =
   | { question: PreviewQuestion | null } | { draft: string } | { pluginPanelOpen: boolean } | { chineseSlash: boolean };
 
