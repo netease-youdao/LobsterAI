@@ -2468,8 +2468,17 @@ struct CloudFailureNotice: View {
     }
 
     var body: some View {
+        if #available(iOS 16.0, *) {
+            notice.menuOrder(.fixed)
+        } else {
+            notice
+        }
+    }
+
+    private var notice: some View {
         VStack(alignment: .leading, spacing: MessageFooterLayout.contentSpacing) {
             message
+                .contextMenu { copyActions(runID) }
                 .accessibilityAction(named: Text(L10n.text("cloud.error.copyDiagnostics"))) {
                     copyDiagnostics()
                 }
@@ -2479,70 +2488,82 @@ struct CloudFailureNotice: View {
         }
     }
 
-    private var message: some View {
-        Group {
-            if let failure, failure.isPersonalCreditLimit {
-                if historical {
-                    RemoteCreditsExhaustedCard(message: failure.message, isHistorical: true)
-                        .overlay(
-                            ConversationScopedContextMenuOverlay(
-                                actions: diagnosticMenuActions,
-                                cornerRadius: 10
-                            )
-                        )
-                } else {
-                    RemoteCreditsExhaustedCard(message: failure.message, isHistorical: false)
-                }
-            } else {
-                Text(failure?.message ?? L10n.source("执行失败"))
-                    .lobsterFont(.secondaryBody)
-                    .foregroundColor(LobsterTheme.Colors.conversationText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .overlay(
-                        ConversationScopedContextMenuOverlay(
-                            actions: diagnosticMenuActions,
-                            cornerRadius: 8
-                        )
-                    )
-            }
+    @ViewBuilder private var message: some View {
+        if let failure, failure.isPersonalCreditLimit {
+            RemoteCreditsExhaustedCard(message: failure.message, isHistorical: historical)
+        } else {
+            Text(failure?.message ?? L10n.source("执行失败"))
+                .lobsterFont(.secondaryBody)
+                .foregroundColor(LobsterTheme.Colors.conversationText)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func runFooter(_ id: String) -> some View {
-        HStack(spacing: MessageFooterLayout.spacing) {
-            Text(verbatim: L10n.text("cloud.error.runID", id))
-                .lobsterFont(.caption)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("cloud.error.runID")
-            Menu {
-                Button { copy(id) } label: {
-                    Label(L10n.text("cloud.error.copyRunID"), systemImage: "number")
-                }
-                Button { copyDiagnostics() } label: {
-                    Label(L10n.text("cloud.error.copyDiagnostics"), systemImage: "doc.on.doc")
-                }
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: MessageFooterLayout.iconSize, weight: .medium))
-                    .frame(width: MessageFooterLayout.buttonWidth, height: MessageFooterLayout.buttonHeight)
-                    .contentShape(Rectangle())
+    @ViewBuilder private func copyActions(_ id: String?) -> some View {
+        if let id {
+            Button { copy(id) } label: {
+                Label(L10n.text("cloud.error.copyRunID"), image: LobsterIconName.copy.rawValue)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(L10n.text("conversation.footer.more"))
-            .accessibilityIdentifier("cloud.error.more")
         }
+        Button { copyDiagnostics() } label: {
+            Label(L10n.text("cloud.error.copyDiagnostics"), image: LobsterIconName.copy.rawValue)
+        }
+    }
+
+    @ScaledMetric(relativeTo: .body) private var captionSize = LobsterTypography.caption.pointSize
+
+    private func runFooter(_ id: String) -> some View {
+        let title = L10n.text("cloud.error.runID", id)
+        let label = Text(verbatim: title)
+            .lobsterFont(.caption)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("cloud.error.runID")
+        let menu = Menu {
+            copyActions(id)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: MessageFooterLayout.iconSize, weight: .medium))
+                .frame(width: MessageFooterLayout.buttonWidth, height: MessageFooterLayout.buttonHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(L10n.text("conversation.footer.more"))
+        .accessibilityIdentifier("cloud.error.more")
+
+        // Reserve the button width on every line, then anchor the menu to the last visible glyph.
+        return Group {
+            if #available(iOS 18.0, *) {
+                label.overlayPreferenceValue(Text.LayoutKey.self) { layouts in
+                    if let line = layouts.first?.layout.last {
+                        let rect = line.typographicBounds.rect
+                        menu.position(x: rect.maxX + MessageFooterLayout.buttonWidth / 2, y: rect.midY)
+                    }
+                }
+            } else {
+                label.overlay {
+                    GeometryReader { proxy in
+                        let rect = lastRunLine(title, width: proxy.size.width)
+                        menu.position(x: rect.maxX + MessageFooterLayout.buttonWidth / 2, y: rect.midY)
+                    }
+                }
+            }
+        }
+        .padding(.trailing, MessageFooterLayout.buttonWidth)
+        .frame(minHeight: MessageFooterLayout.buttonHeight)
         .foregroundColor(LobsterTheme.Colors.secondaryText)
     }
 
-    private var diagnosticMenuActions: [ConversationScopedContextMenuAction] {
-        [
-            ConversationScopedContextMenuAction(
-                title: L10n.text("cloud.error.copyDiagnostics"),
-                systemImage: "doc.on.doc"
-            ) {
-                copyDiagnostics()
-            }
-        ]
+    // Text.LayoutKey is unavailable before iOS 18.
+    private func lastRunLine(_ title: String, width: CGFloat) -> CGRect {
+        let storage = NSTextStorage(string: title, attributes: [.font: LobsterTypography.caption.uiFont(at: captionSize)])
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+        container.lineFragmentPadding = 0
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        layout.ensureLayout(for: container)
+        guard layout.numberOfGlyphs > 0 else { return .zero }
+        return layout.lineFragmentUsedRect(forGlyphAt: layout.numberOfGlyphs - 1, effectiveRange: nil)
     }
 
     private func copyDiagnostics() {
