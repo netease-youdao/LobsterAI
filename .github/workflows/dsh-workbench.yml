@@ -88,7 +88,7 @@ jobs:
       - name: Exercise Electron against the pinned DSH runtime
         run: |
           npx concurrently --kill-others --success first --names Vite,Electron \
-            "vite --host 127.0.0.1 --port 5196 --strictPort" \
+            "cross-env NODE_OPTIONS=--max-old-space-size=4096 vite --host 127.0.0.1 --port 5196 --strictPort" \
             "npm run dsh:workbench:e2e -- ci"
       - name: Save isolated test reports and screenshots
         if: always()
