@@ -119,6 +119,21 @@ function findWorkbenchPage(pages, mainOrigin) {
   });
 }
 
+// The Windows runner can clamp a restored 1280x800 window to 976x720.
+// Resize the actual Electron content before probing either client's layout.
+// This leaves the narrow-window and splitter interactions in the suites intact.
+async function sizeWindowsFixture(app, page) {
+  if (process.platform !== 'win32' || !process.env.WORKBENCH_CI_SHARD) return;
+  const win = await app.browserWindow(page);
+  try {
+    await win.evaluate(window => window.setContentSize(1280, 800));
+  } finally {
+    await win.dispose();
+  }
+  await until(() => page.evaluate(() => innerWidth === 1280 && innerHeight === 800),
+    'Windows workbench viewport at 1280x800');
+}
+
 async function launch(profile, model, options = {}) {
   const port = Number(process.env.WORKBENCH_VITE_PORT || 5175);
   const origin = 'http://127.0.0.1:' + port;
@@ -162,6 +177,7 @@ async function launch(profile, model, options = {}) {
     const input = () => page.locator('[contenteditable=true]:visible,textarea:visible').last();
     await input().waitFor({ timeout: 50_000 });
     const timeToInput = Math.round(performance.now() - started);
+    await sizeWindowsFixture(app, page);
     // Rewriting the same directory can wait for Host startup, masking a
     // handoff while the user is already typing into restored history.
     if (!options.reuseWorkingDirectory) {
@@ -215,6 +231,7 @@ async function referenceClient({ app, page }, title) {
       }
     }, 'DSH reference window', 15_000);
     client.setDefaultTimeout(12_000);
+    await sizeWindowsFixture(app, client);
     // On a fresh profile the preview notice makes the session tree inert.
     const item = client.getByRole('treeitem', { name: title }).first();
     const notice = client.getByRole('dialog', { name: '预览版说明' })
