@@ -71,7 +71,7 @@ struct CloudScheduleResultsView: View {
             ScheduleResultCard(store: store, item: item, history: history, open: open, proxy: proxy)
                 .id(item.id)
                 .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(store.focusedOccurrence == item.id ? LobsterTheme.Colors.switchOn : .clear, lineWidth: 1))
+                    .stroke(store.focusedOccurrence == item.id ? LobsterTheme.Colors.primaryText : .clear, lineWidth: 1))
         }
         if let failure = state.failure {
             Text(failure).foregroundColor(.secondary)

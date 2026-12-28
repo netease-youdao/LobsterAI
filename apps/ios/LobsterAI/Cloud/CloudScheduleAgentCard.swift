@@ -115,6 +115,7 @@ struct ScheduleAgentCard: View {
     let reference: ScheduleCardReference
     let visible: Bool
     let showSchedule: ((String) -> Void)?
+    @Environment(\.sizeCategory) private var sizeCategory
     @State private var submitting = false
     @State private var confirmSensitive = false
     @State private var error: String?
@@ -201,7 +202,7 @@ struct ScheduleAgentCard: View {
             if card.action == .detail, let status = card.status { Text(status.label) }
         }.foregroundStyle(.secondary).font(.footnote)
         if let prompt = card.prompt {
-            Text(prompt).lineLimit(card.action == .review ? nil : 3).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: prompt).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
         }
         if card.warnings?.contains("DST_GAP") == true { Text(L10n.text("cloud.schedule.dstGap")) }
         if card.warnings?.contains("DST_OVERLAP") == true { Text(L10n.text("cloud.schedule.dstOverlap")) }
@@ -239,22 +240,33 @@ struct ScheduleAgentCard: View {
                 if !card.valid(at: context.date) && retryDecision == nil {
                     Text(L10n.text("cloud.schedule.agent.stale")).font(.footnote)
                 } else {
-                    HStack(spacing: 14) {
-                        Button(L10n.text("common.cancel")) { decide(false) }
-                            .frame(minWidth: 66, minHeight: 48).disabled(retryDecision == true)
-                            .accessibilityIdentifier("schedule.agent.cancel")
-                        Button {
-                            if [.run, .delete].contains(card.operation) { confirmSensitive = true }
-                            else { decide(true) }
-                        } label: {
-                            Text(card.operation.label).schedulePrimary()
-                        }
-                        .disabled(retryDecision == false)
-                        .accessibilityIdentifier("schedule.agent.confirm")
+                    Group {
+                        if sizeCategory.isAccessibilityCategory { VStack(spacing: 10) { decisions } }
+                        else { HStack(spacing: 10) { decisions } }
                     }.disabled(!ready)
                 }
             }
         }
+    }
+
+    @ViewBuilder private var decisions: some View {
+        Button { decide(false) } label: {
+            Text(L10n.text("common.cancel")).lobsterFont(size: 16, weight: .medium)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 48)
+                .foregroundColor(LobsterTheme.Colors.primaryText)
+                .background(Capsule().fill(LobsterTheme.Colors.primaryText.opacity(0.08)))
+                .overlay(Capsule().strokeBorder(LobsterTheme.Colors.primaryText.opacity(0.25), lineWidth: 1))
+        }
+        .disabled(retryDecision == true)
+        .accessibilityIdentifier("schedule.agent.cancel")
+        Button {
+            if [.run, .delete].contains(card.operation) { confirmSensitive = true }
+            else { decide(true) }
+        } label: {
+            Text(card.operation.label).schedulePrimary()
+        }
+        .disabled(retryDecision == false)
+        .accessibilityIdentifier("schedule.agent.confirm")
     }
 
     private func decide(_ approve: Bool) {

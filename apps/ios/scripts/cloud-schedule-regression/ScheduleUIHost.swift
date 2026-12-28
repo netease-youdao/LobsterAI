@@ -153,7 +153,7 @@ private final class ScheduleServer {
                     "model": model, "promptPreview": "Collect…", "prompt": "Collect fixture data", "serverNow": now,
                     "rule": ["frequency": "once", "date": "2029-12-30", "localTime": "17:00", "timeZone": "Asia/Shanghai"]]
         } else if checksCache || ["existing", "paused", "run-failure", "resume-failure", "switches",
-                   "limit", "readonly", "results", "answer", "reading"].contains(scenario) {
+                   "limit", "readonly", "results", "answer", "reading", "completed"].contains(scenario) {
             plan = ["id": "sch", "status": "active", "title": "Weekly report", "version": "1",
                     "model": model, "prompt": "Collect fixture data", "nextFireAt": next, "serverNow": now,
                     "rule": ["frequency": "daily", "localTime": "17:00", "timeZone": "Asia/Shanghai"]]
@@ -279,6 +279,13 @@ private final class ScheduleServer {
                 throw URLError(.notConnectedToInternet)
             }
             var rows = plan.map { [$0] } ?? []
+            if scenario == "completed" {
+                let running = initialReads.insert(path).inserted
+                let run: Object = ["id": "occ", "scheduleId": "sch", "kind": "scheduled", "createdAt": now,
+                                   "timeZone": "UTC", "outcome": "accepted", "taskId": "task", "runId": "run",
+                                   "runStatus": running ? "running" : "succeeded"]
+                rows[0][running ? "inFlight" : "lastOccurrence"] = run
+            }
             if scenario == "switches", var other = plan {
                 other["id"] = "other"
                 other["title"] = "Other report"
@@ -313,7 +320,7 @@ private final class ScheduleServer {
             case "results":
                 item["outcome"] = "rejected"
                 item["reason"] = "MODEL_UNAVAILABLE"
-            case "answer", "cached":
+            case "answer", "cached", "completed":
                 item["outcome"] = "accepted"
                 item["taskId"] = "task"
                 item["runId"] = "run"

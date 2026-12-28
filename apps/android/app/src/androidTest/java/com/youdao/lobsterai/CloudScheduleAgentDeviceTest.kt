@@ -29,7 +29,8 @@ class CloudScheduleAgentDeviceTest {
         val task = cloudObject("id" to "thread", "version" to "1", "canContinue" to true)
         val run = cloudObject("id" to "turn", "taskId" to "thread", "status" to "succeeded")
         val proposal = cloudObject("operation" to "create", "action" to "review", "title" to "Daily news",
-            "prompt" to "Summarize headlines", "model" to scheduleDeviceModel, "expiresAt" to Instant.now().plusSeconds(600).toString(),
+            "prompt" to "Summarize headlines.\nList sources.\nGroup by topic.\nInclude dates.",
+            "model" to scheduleDeviceModel, "expiresAt" to Instant.now().plusSeconds(600).toString(),
             "nextFireAt" to "2099-03-04T08:30:00Z",
             "rule" to cloudObject("frequency" to "daily", "localTime" to "08:30", "timeZone" to "UTC"))
         val receipt = JSONObject(proposal.toString()).apply {
@@ -81,7 +82,10 @@ class CloudScheduleAgentDeviceTest {
                     }
                 }
             }
+            scheduleDeviceLabel("Include dates.")
             scheduleDeviceLabel(ScheduleOperation.CREATE.label, click = true)
+            scheduleDeviceLabel(scheduleExpandLabel(false), click = true)
+            scheduleDeviceLabel(scheduleExpandLabel(true), click = true)
             scheduleDeviceLabel(scheduleText("任务详情", "Task details"), click = true)
             assertEquals("plan", opened.get())
             val decision = decisions.single()

@@ -88,6 +88,7 @@ struct CloudScheduleEditor: View {
         .schedulePanel(isPresented: picker != nil, title: picker?.title, dismiss: dismissPicker) {
             pickerContent
         }
+        .tint(LobsterTheme.Colors.primaryText)
         .alert(item: $confirmation) { $0.alert }
         .task(id: draft.rule) { await requestPreview() }
         .onChange(of: dialog) { isDialog in
@@ -665,9 +666,9 @@ private struct ScheduleDialog: View {
                 Text(L10n.text("cloud.schedule.title")).lobsterFont(size: 14, weight: .medium)
                 LobsterIcon(.close, size: 14)
             }
-            .foregroundColor(LobsterTheme.Colors.accent)
+            .foregroundColor(LobsterTheme.Colors.primaryText)
             .padding(.horizontal, 10).padding(.vertical, 5)
-            .background(Capsule().fill(LobsterTheme.Colors.accent.opacity(0.11)))
+            .background(Capsule().fill(LobsterTheme.Colors.primaryText.opacity(0.1)))
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -688,8 +689,8 @@ private struct ScheduleDialog: View {
                             .accessibilityAddTraits(.isHeader)
                     }
                     example(L10n.text("cloud.schedule.example1"), icon: "newspaper", tint: LobsterTheme.Colors.recommendationBlue)
-                    example(L10n.text("cloud.schedule.example2"), icon: "map", tint: LobsterTheme.Colors.recommendationGreen)
-                    example(L10n.text("cloud.schedule.example3"), icon: "list.bullet.rectangle", tint: LobsterTheme.Colors.recommendationViolet)
+                    example(L10n.text("cloud.schedule.example2"), icon: "film", tint: LobsterTheme.Colors.recommendationGreen)
+                    example(L10n.text("cloud.schedule.example3"), icon: "globe", tint: LobsterTheme.Colors.recommendationViolet)
                 }
                 .padding(.horizontal, 20).padding(.vertical, 12)
                 .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .leading)

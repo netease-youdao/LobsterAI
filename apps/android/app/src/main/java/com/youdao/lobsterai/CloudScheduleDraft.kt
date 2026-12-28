@@ -11,8 +11,8 @@ import java.util.Locale
 
 internal val scheduleExamples get() = listOf(
     scheduleText("每天 08:30，整理三条 AI 新闻", "Every day at 08:30 summarize three AI news stories"),
-    scheduleText("每周五 17:00，推荐周末活动", "Every Friday at 17:00 suggest weekend activities"),
-    scheduleText("每月 1 日 09:00，列出复盘提纲", "Every month on day 1 at 09:00 outline a monthly review")
+    scheduleText("每周五 17:00，推荐三部适合周末看的科幻电影", "Every Friday at 17:00 suggest three sci-fi films for the weekend"),
+    scheduleText("每月 1 日 09:00，汇总上月国内航天发射动态", "Every month on day 1 at 09:00 summarize space launches in China from the previous month")
 )
 
 internal fun JSONObject.scheduleModelLabel(): String {

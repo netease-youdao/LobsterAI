@@ -16,7 +16,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -135,8 +134,8 @@ private fun ScheduleAgentDefinition(card: ScheduleAgentResult, plan: ScheduleAge
     )
     Text(info.joinToString("\n"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.SecondaryBody)
     card.prompt?.let {
-        Text(it, style = LobsterTypography.Body, maxLines = if (card.action == ScheduleAgentAction.REVIEW) Int.MAX_VALUE else 3,
-            overflow = TextOverflow.Ellipsis)
+        if (card.action == ScheduleAgentAction.REVIEW) Text(it, style = LobsterTypography.Body)
+        else ExpandableSchedulePrompt(it)
     }
     card.warnings.mapNotNull(::scheduleWarningMessage).forEach { Text(it, style = LobsterTypography.SecondaryBody) }
 }

@@ -1854,8 +1854,11 @@ struct CloudTaskDetailView: View {
         } else if !item.displayText.isEmpty {
             if item.role == "user", let text = ScheduleAgentDraft.untag(item.displayText) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Label(L10n.text("cloud.schedule.title"), systemImage: "clock")
-                        .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock").accessibilityHidden(true)
+                        Text(L10n.text("cloud.schedule.title"))
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
                     ConversationUserMessageText(source: text)
                 }
             } else if item.role == "user" { ConversationUserMessageText(source: item.displayText) }

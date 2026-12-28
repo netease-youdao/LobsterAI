@@ -76,7 +76,7 @@ class CloudScheduleEditorDeviceTest {
             val sent = writes.single()
             assertEquals("quick", sent.getJSONObject("model").getString("modelRef"))
             assertEquals(first, sent.getString("confirmedNextFireAt"))
-            assertEquals(scheduleText("推荐周末活动", "suggest weekend activities"), sent.getString("prompt"))
+            assertEquals(scheduleText("推荐三部适合周末看的科幻电影", "suggest three sci-fi films for the weekend"), sent.getString("prompt"))
             assertEquals("17:00", sent.getJSONObject("rule").getString("localTime"))
             assertEquals("[5]", sent.getJSONObject("rule").getJSONArray("weekdays").toString())
         }

@@ -679,6 +679,19 @@ extension CloudScheduleTests {
         XCTAssertEqual(ScheduleDraft(now: now).validation(policy: nil, mode: nil), L10n.text("cloud.schedule.selectModel"))
     }
 
+    func testTimedOutScheduleOffersProgressOnlyForAnOpenableConversation() throws {
+        let json = """
+        {"id":"occ","scheduleId":"sch","timeZone":"Asia/Shanghai","kind":"scheduled",
+         "createdAt":"2026-12-15T01:40:00Z","outcome":"accepted","runStatus":"failed",
+         "taskId":"task","runId":"run","runReason":"UPSTREAM_TIMEOUT"}
+        """
+        let run = try JSONDecoder().decode(ScheduleOccurrence.self, from: Data(json.utf8))
+        XCTAssertEqual(run.statusText(now: now), L10n.text("cloud.schedule.modelTimeoutDetails"))
+        let missing = json.replacingOccurrences(of: #""taskId":"task","#, with: "")
+        let unavailable = try JSONDecoder().decode(ScheduleOccurrence.self, from: Data(missing.utf8))
+        XCTAssertEqual(unavailable.statusText(now: now), L10n.text("cloud.schedule.modelTimeout"))
+    }
+
     func testResolvedBillingCannotRegressOrCrossTask() {
         let cloud = CloudWorkspace()
         for (scope, status, amount) in [("task","settled","3.00"),("task","partial","1.00"),("other","settled","5.00")] {
@@ -824,6 +837,26 @@ extension CloudScheduleTests {
             XCTAssertNil(rejected.rule, text)
             XCTAssertNotNil(rejected.timeIssue, text)
             XCTAssertEqual(rejected.prompt, text)
+        }
+    }
+
+    func testMonthlyExamplesPreserveTheInstructionAndRejectInvalidDays() {
+        let base = ScheduleDraft(now: now, zone: shanghai)
+        for (sentence, prompt) in [
+            ("每月 1 日 09:00，汇总上月国内航天发射动态", "汇总上月国内航天发射动态"),
+            ("Every month on day 1 at 09:00 summarize space launches in China from the previous month",
+             "summarize space launches in China from the previous month")
+        ] {
+            XCTAssertTrue(ScheduleChatInput.matches(sentence))
+            let draft = ScheduleChatInput.parse(sentence, now: now, base: base)
+            XCTAssertEqual(draft.rule?.frequency, .monthly)
+            XCTAssertEqual(draft.rule?.dayOfMonth, 1)
+            XCTAssertEqual(draft.rule?.localTime, "09:00")
+            XCTAssertEqual(draft.prompt, prompt)
+        }
+        for day in ["0", "32", "113"] {
+            let sentence = "Every month on day \(day) at 09:00 summarize space launches"
+            XCTAssertNil(ScheduleChatInput.parse(sentence, now: now, base: base).rule)
         }
     }
 

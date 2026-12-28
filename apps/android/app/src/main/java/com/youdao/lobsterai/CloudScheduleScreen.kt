@@ -273,10 +273,25 @@ private fun ScheduleList(
                 if (recovery != null) TextButton({ actions.recover(recovery) }, enabled = store.allowsActivation) {
                     Text(scheduleText("恢复未提交的草稿", "Recover unsent draft"))
                 }
-                if (completed != null && !detail) TextButton({
-                    store.completed = null
-                    actions.detail(completed.scheduleId, completed.id)
-                }) { Text(scheduleText("任务已结束，查看结果", "Run finished. View result")) }
+                if (completed != null && !detail) {
+                    val title = store.plans.firstOrNull { it.id == completed.scheduleId }?.title
+                        ?: completed.scheduleTitle ?: scheduleTitle
+                    Row(Modifier.fillMaxWidth().profileCard().padding(start = 14.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(title, style = LobsterTypography.Emphasis, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(scheduleText("本次运行已结束", "Run finished"), style = LobsterTypography.Caption,
+                                color = drawerPalette().secondary)
+                        }
+                        TextButton({
+                            store.completed = null
+                            actions.detail(completed.scheduleId, completed.id)
+                        }) { Text(scheduleText("查看结果", "View result")) }
+                        IconButton({ store.completed = null }) {
+                            LobsterIcon(LobsterIconName.Close, 15.dp, contentDescription = scheduleText("关闭", "Close"))
+                        }
+                    }
+                }
                 if (detail) {
                     val item = store.detail
                     if (item != null) {
@@ -498,6 +513,15 @@ private fun ScheduleBadges(plan: CloudSchedule, store: CloudScheduleStore) {
 }
 
 @Composable
+internal fun ExpandableSchedulePrompt(prompt: String) {
+    var expanded by remember(prompt) { mutableStateOf(false) }
+    var clipped by remember(prompt) { mutableStateOf(false) }
+    Text(prompt, style = LobsterTypography.Body, maxLines = if (expanded) Int.MAX_VALUE else 3,
+        onTextLayout = { if (!expanded) clipped = it.hasVisualOverflow }, overflow = TextOverflow.Ellipsis)
+    if (expanded || clipped) TextButton({ expanded = !expanded }) { Text(scheduleExpandLabel(expanded)) }
+}
+
+@Composable
 private fun ScheduleDetail(plan: CloudSchedule, actions: ScheduleActions) {
     val store = actions.store
     val scope = rememberCoroutineScope()
@@ -506,13 +530,7 @@ private fun ScheduleDetail(plan: CloudSchedule, actions: ScheduleActions) {
             LobsterIcon(LobsterIconName.Cloud, 19.dp)
             Text(store.space + " · " + plan.status.label, style = LobsterTypography.Emphasis)
         }
-        plan.prompt?.let { prompt ->
-            var expanded by remember(prompt) { mutableStateOf(false) }
-            var clipped by remember(prompt) { mutableStateOf(false) }
-            Text(prompt, style = LobsterTypography.Body, maxLines = if (expanded) Int.MAX_VALUE else 3,
-                onTextLayout = { if (!expanded) clipped = it.hasVisualOverflow }, overflow = TextOverflow.Ellipsis)
-            if (expanded || clipped) TextButton({ expanded = !expanded }) { Text(scheduleExpandLabel(expanded)) }
-        }
+        plan.prompt?.let { ExpandableSchedulePrompt(it) }
         HorizontalDivider(thickness = .5.dp)
         plan.model?.let { Text(scheduleText("模型", "Model") + " · " + it.scheduleModelLabel(), style = LobsterTypography.SecondaryBody) }
         Text(plan.rule.summary + " · " + plan.rule.timeZone, style = LobsterTypography.SecondaryBody)
