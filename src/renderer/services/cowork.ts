@@ -568,12 +568,15 @@ class CoworkService {
         this.flushPendingStreamMessageUpdates(sessionId, { markRunning: false });
       }
       const coworkState = store.getState().cowork;
-      const previousStatus = coworkState.sessions.find(session => session.id === sessionId)?.status
-        ?? (coworkState.currentSession?.id === sessionId ? coworkState.currentSession.status : undefined);
+      const summary = coworkState.sessions.find(session => session.id === sessionId);
+      const active = coworkState.currentSession?.id === sessionId ? coworkState.currentSession : undefined;
+      const previousStatus = summary?.status ?? active?.status;
       if (previousStatus !== status) {
+        const platform = summary?.imPlatform ?? active?.imPlatform;
         this.logDiagnostic(
           'debug',
-          `received session status transition: session=${sessionId}; ${previousStatus ?? 'unknown'} -> ${status}.`,
+          `received session status transition: session=${sessionId}; ${previousStatus ?? 'unknown'} -> ${status}.`
+            + (platform ? ` IM platform=${platform} active=${Boolean(active)}` : ''),
         );
       }
       store.dispatch(updateSessionStatus({ sessionId, status }));
@@ -818,7 +821,11 @@ class CoworkService {
           `processed sessions change; active=${currentId ?? 'none'}; changed=${changeScope}; reloadActive=${shouldReloadCurrent}.`,
         );
         if (currentId && shouldReloadCurrent && !this.messageEditSessions.has(currentId)) {
-          void this.loadSession(currentId, { preserveLoadedRange: true }).catch((error: unknown) => {
+          void this.loadSession(currentId, { preserveLoadedRange: true }).then(session => {
+            if (session?.imPlatform && session.id === currentId) {
+              this.logDiagnostic('debug', `Refreshed IM session=${currentId} platform=${session.imPlatform} status=${session.status} messages=${session.messages.length}`);
+            }
+          }).catch((error: unknown) => {
             this.logDiagnostic(
               'error',
               `failed to refresh changed active session ${currentId}.`,
