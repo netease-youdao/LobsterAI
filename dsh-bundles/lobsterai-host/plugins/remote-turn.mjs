@@ -246,8 +246,11 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
   let consumedOwnMessage = false;
   let consumedLocalSteer = false;
   // A linked ID alone could be a later wake or a batch of next-turn inputs.
-  // Require both native next-step admission and consumption in the owned turn.
+  // Track native next-step admission, removal and consumption separately.
   const stepSteers = new Map();
+  const carriedSteps = new Map();
+  let claimedCarriedStep = false;
+  let settlementWake;
   const claimedSteers = new Set();
   const admissions = new Set();
   const duplicateSteers = new Set();
@@ -280,8 +283,10 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
     && (fromInbox
       ? hasMessageId(message) && queuedRelays.get(message.id) === message.source.senderSessionId
       : activeChildren.has(message.source.senderSessionId));
-  const linkedStepTurn = () => sharedTurn && onlyLinkedSteps && !foreignInput && consumedLocalSteer
+  const linkedStepTurn = (interrupted = false) => sharedTurn && onlyLinkedSteps && !foreignInput && consumedLocalSteer
     && claimedSteers.size === 0 && ownedTurn === lastTurn && !ambiguousChildren
+    && (!claimedCarriedStep || interrupted && !originalInputs.size && !turnChildren.size && !registeredJobs.size
+      && [...carriedSteps.values()].every(id => !duplicateSteers.has(id)))
     && [...turnChildren].every(id => turnCatalogChildren.has(id) && !externalChildren.has(id));
   // A user abort keeps the inbox. A second child may have posted its notice
   // during the turn woken by the first. Only the original stop can discard it.
@@ -350,6 +355,10 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       unknownReason = undefined;
       unknownForeignSources = undefined;
     } else if (!ambiguousChildren && isAuthorizedSettlement(message, inboxTarget)) {
+      const sender = message.source.senderSessionId;
+      if (carriedSteps.size && inboxTarget === 'next-turn' && sender && !externalChildren.has(sender)) {
+        settlementWake = { id: message.id, sender, consumed: false };
+      }
       ownedTurn = openTurn;
       status = 'running';
       parentTerminal = null;
@@ -357,7 +366,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       unknownForeignSources = undefined;
       if (inboxTarget) queuedSettlements.delete(message.id);
       else activeChildren.delete(message.source.senderSessionId);
-    } else if (!ambiguousChildren && (!sharedTurn || onlyLinkedSteps && !foreignInput) && isAuthorizedRelay(message, inboxTarget)) {
+    } else if (!ambiguousChildren && (!sharedTurn || onlyLinkedSteps && !claimedCarriedStep && !foreignInput) && isAuthorizedRelay(message, inboxTarget)) {
       ownedTurn = openTurn;
       status = 'running';
       parentTerminal = null;
@@ -370,6 +379,10 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
         foreignInput = true;
         recordForeignSource(turnForeignSources, message);
       } else if (inboxTarget === 'next-step' && stepSteers.get(message.id) === sourceId(message)) {
+        claimedSteers.add(message.id);
+      } else if (inboxTarget === 'next-step' && settlementWake?.consumed && carriedSteps.get(message.id) === sourceId(message)
+        && !deliveredSteers.has(sourceId(message))) {
+        claimedCarriedStep = true;
         claimedSteers.add(message.id);
       } else {
         onlyLinkedSteps = false;
@@ -540,7 +553,10 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       }
       if (data.inserted.some(owns)) { accepted = true; status = 'queued'; unknownReason = undefined; unknownForeignSources = undefined; }
     } else if (type === 'user/message') {
-      if (linkedSteers.has(sourceId(data))) deliveredSteers.add(sourceId(data));
+      if (linkedSteers.has(sourceId(data))) {
+        if (carriedSteps.has(data.id) && deliveredSteers.has(sourceId(data))) duplicateSteers.add(sourceId(data));
+        deliveredSteers.add(sourceId(data));
+      }
       if (!inherited && !inheritedIds.has(data.id) && !planNotices.has(data.id)
         && matchesPlanNotice(data, stepPlanMode)) {
         stepPlanMode = undefined;
@@ -549,17 +565,37 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       if (isStepContext(data, passiveIds) || attestedContext(data, passiveIds, originalInputs)) continue;
       if (inherited) inheritedIds.add(data.id);
       else {
+        if (settlementWake && data.id === settlementWake.id && data.source?.kind === 'subagent-settled'
+          && data.source.senderSessionId === settlementWake.sender && data.source.rpcId === undefined) {
+          settlementWake.consumed = true;
+        }
         if (owns(data)) { accepted = true; consumedOwnMessage = true; }
         claim(data);
         if (openTurn !== null && !inheritedIds.has(data.id) && data.source?.kind === 'user' && linkedSteers.has(sourceId(data))) {
           consumedLocalSteer = true;
-          if (stepSteers.get(data.id) === sourceId(data)) claimedSteers.delete(data.id);
+          if (stepSteers.get(data.id) === sourceId(data) || carriedSteps.get(data.id) === sourceId(data)) {
+            claimedSteers.delete(data.id);
+          }
         }
         if (replay && openTurn !== null && (ownedTurn === openTurn || consumedLocalSteer) && seq > afterSeq && turnRecords.length <= recordLimit
           && data.source?.kind === 'user' && linkedSteers.has(sourceId(data))) turnRecords.push(event);
       }
     } else if (!inherited && type === 'turn/start') {
       if (!Number.isSafeInteger(data.turn)) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.JournalInvalid };
+      // A child can wake the next turn while a previous next-step steer is still queued.
+      // Carry only that admission, for interruption proof after an independently owned wake.
+      carriedSteps.clear();
+      if (stepSteers.size && openTurn === null && ownedTurn === lastTurn && data.turn === lastTurn + 1
+        && parentTerminal === 'succeeded' && !ambiguousChildren && (!sharedTurn || linkedStepTurn())) {
+        for (const item of queues['next-step']) {
+          const rpcId = stepSteers.get(item.id);
+          if (rpcId && rpcId === sourceId(item) && !claimedMessages.has(item.id) && !duplicateSteers.has(rpcId)) {
+            carriedSteps.set(item.id, rpcId);
+          }
+        }
+      }
+      claimedCarriedStep = false;
+      settlementWake = undefined;
       turnRecords = [];
       originalInputs.clear();
       openTurn = data.turn;
@@ -584,7 +620,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       if (turnRecords.length <= recordLimit) turnRecords.push(event);
     } else if (!inherited && type === 'turn/end' && openTurn !== null) {
       if (data.turn !== openTurn) return { status: UNKNOWN, unknownReason: REMOTE_TURN_UNKNOWN_REASON.JournalInvalid };
-      const localSteps = linkedStepTurn();
+      const localSteps = linkedStepTurn(data.reason?.kind === 'interrupted');
       if (replay && (ownedTurn === openTurn || consumedLocalSteer)
         && (!sharedTurn || localSteps || !foreignInput && (ownedTurn === openTurn ? consumedOwnMessage : consumedLocalSteer) && !turnChildren.size && !ambiguousChildren)) {
         for (const row of turnRecords) {
@@ -675,7 +711,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       && !claimedSteers.size && !pendingPolicyMessages.size
       && new Set(queued.map(item => item.id)).size === queued.length
       && queued.every(item => passive(item) || isRecoverableSteer(item)));
-  const mayRepair = accepted && status === 'running' && !ambiguousChildren && !foreignInput && (!sharedTurn || localSteps)
+  const mayRepair = accepted && status === 'running' && !ambiguousChildren && !foreignInput && (!sharedTurn || linkedStepTurn(true))
     && ownedTurn !== null && ownedTurn === openTurn && !activeChildren.size && repairableQueue;
   const stoppedNotices = desktopStop && onlyStoppedNotices(queued);
   const finalStatus = localTurn ? 'running' : status;
