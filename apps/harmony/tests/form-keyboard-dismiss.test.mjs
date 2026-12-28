@@ -39,12 +39,13 @@ for(const [name,ids] of [
 }
 test('invoice keeps selection, field switching and submit validation focused across personal and corporate forms',()=>{
   const text=source('pages/Billing.ets');
+  assert.doesNotMatch(text,/invoice-type-choices/);
   const method=text.match(/  private dismissInvoiceKeyboard\(.*?\n  \}/s)[0];
   const view=runInNewContext(stripTypeScriptTypes('new class {'+method+'}'),{tapOutsideEditors:outside});
   let clears=0;view.panel='填写开票信息';view.editingInvoiceField='header';
   for(const enterprise of [false,true]){
     const ids=['invoice-close','invoice-header-choices','invoice-header','invoice-email','invoice-submit'];
-    if(enterprise) ids.push('invoice-tax','invoice-type-choices');
+    if(enterprise) ids.push('invoice-tax');
     const positions=new Map(ids.map((id,i)=>[id,40+i*60]));
     const context=ui(positions);context.getFocusController=()=>({clearFocus:()=>clears++});
     view.getUIContext=()=>context;view.enterprise=enterprise;

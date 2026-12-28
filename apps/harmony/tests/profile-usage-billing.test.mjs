@@ -26,7 +26,7 @@ test('invoice eligibility, batch size and signed amounts follow Android',() => {
   assert.equal(billStatus('unsupported'),'状态待确认');
 });
 test('invoice form validates personal and company fields separately',() => {
-  const base={enterprise:false,special:false,name:'张某',tax:'',email:'a@example.com'};
+  const base={enterprise:false,name:'张某',tax:'',email:'a@example.com'};
   assert.equal(invoiceValidation(base),'');
   assert.match(invoiceValidation({...base,enterprise:true}),/纳税人/);
   assert.match(invoiceValidation({...base,email:'x'}),/电子邮箱/);
