@@ -43,7 +43,17 @@ private fun problem(reason: String?) = when (reason) {
     "order_expired" -> checkoutLabel("订单已到期，正在核对关闭结果。", "The order has expired. Checking closure.")
     "presign_rejected" -> checkoutLabel("微信未能生成签约链接，可重试当前订单。", "WeChat could not prepare the signing link. Retry this order.")
     "quote_expired", "quote_changed", "terms_changed" -> checkoutLabel("确认信息已过期，请刷新后重新确认", "Details have expired. Refresh and confirm again.")
+    "wechat_debit_failed" -> checkoutLabel(
+        "微信扣款失败，原套餐未变。请检查付款方式和可用余额后重试。",
+        "WeChat could not charge your payment method. Your plan is unchanged. Check your payment method and available balance before retrying."
+    )
+    "refund_pending" -> checkoutLabel("原订阅退款仍需核对，请联系客服", "Contact support to check your previous subscription refund.")
+    "payment_conflict" -> checkoutLabel("原订阅付款仍需核对，请联系客服", "Contact support to check your previous subscription payment.")
     "purchase_in_progress", "payment_in_progress" -> checkoutLabel("有一笔购买正在处理", "A purchase is in progress")
+    "alipay_subscription" -> checkoutLabel(
+        "当前使用支付宝订阅，手机端暂不支持升级。请前往网页版使用支付宝升级。",
+        "You subscribed with Alipay. To upgrade, use Alipay on the website."
+    )
     "apple_subscription" -> checkoutLabel(
         "此账号已通过 App Store 订阅。请前往 App Store 管理订阅。",
         "You subscribed through the App Store. Manage your subscription in the App Store."
@@ -78,6 +88,7 @@ internal fun wechatOrderMessage(order: JSONObject): String {
         payment == "succeeded" && granted == "granted" -> checkoutLabel("会员权益已到账", "Membership benefits delivered")
         payment == "succeeded" -> checkoutLabel("已收款，正在确认权益到账", "Payment received. Checking your benefits.")
         order.value("cancellationStatus") == "pending" -> checkoutLabel("订单取消中，可先返回。关闭后即可重新订阅。", "Cancellation is pending. You can leave and subscribe again once the order closes.")
+        payment == "closed" && order.value("actionReason") == "wechat_debit_failed" -> problem(order.value("actionReason"))
         payment in setOf("closed", "failed") && order.value("operation") == "trial_upgrade" ->
             checkoutLabel("升级未完成，体验到期日不变。已关闭的自动续费不会恢复。", "Upgrade incomplete. Your trial end date is unchanged. Canceled renewals stay off.")
         payment in setOf("closed", "failed") -> checkoutLabel("订单已关闭或付款失败", "Order closed or payment failed")
@@ -262,7 +273,8 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
         }
         check(current.value("orderNo") == target)
         if (trackedNumber != target) return null
-        if (current.optBoolean("purchaseReplaced") && current.value("paymentStatus") == "closed" &&
+        if ((current.optBoolean("purchaseReplaced") || current.optBoolean("unsignedCheckoutExpired")) &&
+            current.value("paymentStatus") == "closed" &&
             current.value("supportReference") == null && current.isNull("paidAt")) {
             val latest = api.plans()
             if (trackedNumber == target && latest.pendingPurchase?.value("orderNo") != target) {
@@ -276,8 +288,8 @@ internal fun WechatCheckout(api: WechatSubscriptionApi, plan: PurchasePlan?,
             current.value("fulfillmentStatus") == "not_granted") {
             android.util.Log.i("LobsterCheckout", "order closure confirmed")
             releaseOrder(target)
-            message = if (current.value("operation") == "trial_upgrade") wechatOrderMessage(current)
-                else if (current.value("actionReason") in setOf("trial_wechat_already_claimed", "trial_unavailable")) problem(current.value("actionReason"))
+            message = if (current.value("operation") == "trial_upgrade" ||
+                current.value("actionReason") in setOf("trial_wechat_already_claimed", "trial_unavailable", "wechat_debit_failed")) wechatOrderMessage(current)
                 else checkoutLabel("订单已关闭，可重新订阅", "Order closed. You can subscribe again.")
             return null
         }
