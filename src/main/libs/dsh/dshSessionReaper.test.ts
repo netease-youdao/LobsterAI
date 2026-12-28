@@ -134,25 +134,20 @@ function createFakeReaperHarness() {
   const goalsMap = new Map<string, { phase: string; activation: string }>();
   const rootMap = new Map<string, FakeReaperAgent>();
 
+  const startAgent = async (agent: FakeReaperAgent) => {
+    agentsMap.set(agent.id, agent);
+    const dispose = vi.fn(async () => {
+      agentsMap.delete(agent.id);
+      for (const cb of listeners.get('agent/disposed') ?? []) cb({ agent });
+    });
+    return { agent, dispose };
+  };
   const agentsService = {
     list: () => [...agentsMap.values()],
     get: (id: string) => agentsMap.get(id),
-    create: async (agent: FakeReaperAgent) => {
-      agentsMap.set(agent.id, agent);
-      const dispose = vi.fn(async () => {
-        agentsMap.delete(agent.id);
-        for (const cb of listeners.get('agent/disposed') ?? []) cb({ agent });
-      });
-      return { agent, dispose };
-    },
-    resume: async (agent: FakeReaperAgent) => {
-      agentsMap.set(agent.id, agent);
-      const dispose = vi.fn(async () => {
-        agentsMap.delete(agent.id);
-        for (const cb of listeners.get('agent/disposed') ?? []) cb({ agent });
-      });
-      return { agent, dispose };
-    },
+    create: startAgent,
+    createFromData: startAgent,
+    resume: startAgent,
   };
 
   const services: Record<string, unknown> = {
@@ -187,6 +182,7 @@ function createFakeReaperHarness() {
   };
   return {
     agentsService,
+    startAgent,
     services,
     agentsMap,
     goalsMap,
@@ -203,6 +199,25 @@ describe('session-reaper plugin', () => {
   afterEach(() => {
     vi.useRealTimers();
     while (harnesses.length > 0) harnesses.pop()?.dispose();
+  });
+
+  test('reaps idle forks created from data once and preserves running imports and other wrappers', async () => {
+    vi.useFakeTimers();
+    const h = createFakeReaperHarness();
+    harnesses.push(h);
+    const fork = await h.agentsService.createFromData({ id: 'fork', status: 'idle' });
+    const active = await h.agentsService.createFromData({ id: 'import', status: 'running' });
+    vi.setSystemTime(Date.now() + DEFAULT_WARM_IDLE_TTL_MS + 1);
+    await h.state.reapIdleSessions({ maxLiveAgents: 0, warmSessions: 0 });
+    await h.state.reapIdleSessions({ maxLiveAgents: 0, warmSessions: 0 });
+    expect(fork.dispose).toHaveBeenCalledOnce();
+    expect(active.dispose).not.toHaveBeenCalled();
+    const laterWrapper = vi.fn(h.agentsService.resume);
+    h.agentsService.resume = laterWrapper;
+    h.dispose();
+    harnesses.pop();
+    expect(h.agentsService.createFromData).toBe(h.startAgent);
+    expect(h.agentsService.resume).toBe(laterWrapper);
   });
 
   test('keeps retained user PTYs alive and reaps the idle owner after the last tab closes', async () => {

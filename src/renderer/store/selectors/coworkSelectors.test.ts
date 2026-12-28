@@ -4,6 +4,8 @@ import { SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../../shared/cowork/c
 import { type CoworkPermissionRequest, CoworkSessionStatusValue } from '../../types/cowork';
 import type { RootState } from '../index';
 import {
+  selectCurrentDraftSnippets,
+  selectCurrentMessageRailIndex,
   selectFirstCurrentSessionPendingPermission,
   selectHasRunningCoworkSessions,
 } from './coworkSelectors';
@@ -17,10 +19,31 @@ const createState = (overrides: {
 } = {}): RootState => ({
   cowork: {
     sessions: overrides.sessions ?? [],
+    draftSelectedTextSnippets: {},
+    messageRailIndexBySessionId: {},
     currentSession: overrides.currentSession ?? null,
     isStreaming: overrides.isStreaming ?? false,
   },
 } as unknown as RootState);
+
+test('empty session selectors keep stable references and never reuse a previous task’s data', () => {
+  const home = createState();
+  const selected = createState({ currentSession: { id: 'a', status: CoworkSessionStatusValue.Completed } });
+  const snippets = selectCurrentDraftSnippets(home);
+  const rail = selectCurrentMessageRailIndex(home);
+  expect(selectCurrentDraftSnippets(selected)).toBe(snippets);
+  expect(selectCurrentMessageRailIndex(selected)).toBe(rail);
+  const populated = {
+    ...selected,
+    cowork: { ...selected.cowork, draftSelectedTextSnippets: { a: [] }, messageRailIndexBySessionId: { a: [] } },
+  };
+  expect(selectCurrentDraftSnippets(populated)).toBe(populated.cowork.draftSelectedTextSnippets.a);
+  expect(selectCurrentMessageRailIndex(populated)).toBe(populated.cowork.messageRailIndexBySessionId.a);
+  const switched = createState({ currentSession: { id: 'b', status: CoworkSessionStatusValue.Completed } });
+  const next = { ...populated, cowork: { ...populated.cowork, currentSession: switched.cowork.currentSession } };
+  expect(selectCurrentDraftSnippets(next)).toBe(snippets);
+  expect(selectCurrentMessageRailIndex(next)).toBe(rail);
+});
 
 describe('selectHasRunningCoworkSessions', () => {
   test('is false when nothing is loaded or every session is settled', () => {

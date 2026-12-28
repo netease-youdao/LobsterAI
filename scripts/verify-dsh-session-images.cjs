@@ -85,8 +85,26 @@ async function verifySessionImages(host, sessionId) {
       assert.deepEqual(turns.map(msg => Array.isArray(msg.content)
         ? msg.content.filter(part => part.type === 'image_url').length : 0), counts, marker);
       if (model === textModel) assert.match(JSON.stringify(turns[0].content), /Normalized copy \(read-only/);
-      if (model === visionModel && turns.length >= 3) assert.match(JSON.stringify(turns[2].content), /request preview 16x4097px/);
-      if (model === flashModel) assert.match(JSON.stringify(turns[2].content), /request preview 16x4096px/);
+      if (model !== textModel && turns.length >= 3) {
+        // RC.1 caps uncatalogued pi-ai routes at 2000 px per side. The plan's
+        // Flash metadata sets a different cap. Re-project from the same stored
+        // copy rather than reusing the smaller preview from a previous turn.
+        const [width, height] = model === flashModel ? [16, 4096] : [8, 2000];
+        const parts = turns[2].content;
+        const handle = parts.find(part => part.type === 'text' && part.text.includes('request preview'));
+        assert(handle?.text.includes(`request preview ${width}x${height}px`), `Unexpected preview size for ${marker}`);
+        assert(handle.text.includes('(16x4097px, image/jpeg)'), 'Normalized attachment dimensions changed');
+        const url = parts.find(part => part.type === 'image_url')?.image_url?.url;
+        const prefix = 'data:image/jpeg;base64,';
+        assert(url?.startsWith(prefix), 'Expected a JPEG request preview');
+        const jpeg = Buffer.from(url.slice(prefix.length), 'base64');
+        // A baseline or progressive JPEG frame stores precision, height, width.
+        assert([0xc0, 0xc2].some(kind => {
+          const frame = jpeg.indexOf(Buffer.from([0xff, kind]));
+          return frame >= 0 && frame + 9 <= jpeg.length && jpeg[frame + 4] === 8
+            && jpeg.readUInt16BE(frame + 5) === height && jpeg.readUInt16BE(frame + 7) === width;
+        }), `JPEG data did not match preview dimensions for ${marker}`);
+      }
     }
   } finally {
     server.close();

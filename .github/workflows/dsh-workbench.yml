@@ -1,0 +1,194 @@
+name: DSH workbench
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/dsh-workbench.yml'
+      - 'package*.json'
+      - 'dsh-bundles/**'
+      - 'scripts/*dsh*'
+      - 'scripts/dsh-patches/**'
+      - 'scripts/dsh-workbench/**'
+      - 'src/main/libs/dsh/**'
+      - 'src/main/libs/agentEngine/dsh*.ts'
+      - 'src/main/ipcHandlers/dshHost/**'
+      - 'src/main/dshWorkbenchPreload*.ts'
+      - 'src/main/im/imApprovalRelay*.ts'
+      - 'src/main/remote/workbenchRemoteContinuation.test.ts'
+      - 'src/shared/dshEngine/**'
+      - 'src/shared/cowork/userAttachmentLines.ts'
+      - 'src/renderer/utils/userMessageFileAttachments*.ts'
+      - 'src/renderer/components/cowork/fileAttachmentPresentation.ts'
+      - 'src/renderer/components/cowork/UserMessageFileAttachments.tsx'
+      - 'src/renderer/components/dsh/**'
+      - 'src/renderer/components/Sidebar.tsx'
+      - 'src/renderer/components/agentSidebar/**'
+      - 'src/renderer/components/cowork/CoworkSessionDetail.tsx'
+      - 'src/renderer/components/cowork/AssistantMessageItem.tsx'
+      - 'src/renderer/components/cowork/AssistantTurnBlock*.ts*'
+      - 'src/renderer/components/cowork/conversationExportCapture*.ts'
+      - 'src/renderer/components/Toast.tsx'
+      - 'src/renderer/components/Toast.test.ts'
+      - 'src/renderer/index.css'
+      - 'src/renderer/components/cowork/*ConversationSearch.ts*'
+      - 'src/renderer/components/cowork/conversationSearch*.ts'
+      - 'src/renderer/components/cowork/CoworkPromptInput.tsx'
+      - 'src/renderer/components/cowork/*PageFileDrop*'
+      - 'src/renderer/components/cowork/pageFileDrop*.ts'
+      - 'src/renderer/services/attachmentIntake*.ts'
+      - 'src/renderer/components/cowork/usePromptDraftSelection.ts'
+      - 'tests/dsh*.test.ts'
+  push:
+    branches: [main, 'release/**']
+    paths:
+      - 'package*.json'
+      - 'scripts/dsh-patches/**'
+      - 'dsh-bundles/**'
+      - 'scripts/dsh-workbench/**'
+      - '.github/workflows/dsh-workbench.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-workbench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suites:
+    # Queue both Mac jobs immediately. One-slot repositories can use the
+    # single-job plan without dropping a group or duplicating setup.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(vars.DSH_WORKBENCH_MAC_JOBS == '1' && '["all"]' || '["1","2"]') }}
+    outputs:
+      shard_1: ${{ steps.exercise.outputs.shard_1 }}
+      shard_2: ${{ steps.exercise.outputs.shard_2 }}
+      shard_all: ${{ steps.exercise.outputs.shard_all }}
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      WORKBENCH_CI_SHARD: ${{ matrix.shard }}
+      PORT: 5196
+      WORKBENCH_VITE_PORT: 5196
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        id: node
+        with:
+          node-version: '24.x'
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit --fund=false
+      - name: Select host runtime cache
+        id: runtime
+        run: echo "target=mac-$(node -p 'process.arch')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: restore
+        with:
+          path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
+          key: dsh-v1-${{ steps.runtime.outputs.target }}-${{ steps.node.outputs.node-version }}-${{ hashFiles('package.json', '.npmrc', 'scripts/*dsh*.cjs', 'scripts/dsh-patches/**') }}
+      # Revalidate the cached runtime, apply any required rebuild and recreate current.
+      - run: npm run dsh:runtime:host
+      - run: npm run dsh:runtime:verify
+      - run: npm run dsh:upgrade-check
+      # Only one trusted push job publishes the validated platform directory.
+      - uses: actions/cache/save@v4
+        if: github.event_name == 'push' && matrix.shard != '2' && steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
+          key: ${{ steps.restore.outputs.cache-primary-key }}
+      # Foundation E2E compiles desktop modules internally. Both shards need them.
+      - run: npm run dsh:e2e
+        if: matrix.shard != '1'
+      - run: npm run compile:electron
+        if: matrix.shard == '1'
+      - name: Check account boundaries, approvals, usage and conversation export
+        if: matrix.shard != '2'
+        run: >-
+          npm test -- --maxWorkers=2 dshWorkbench workbenchRemoteContinuation
+          imApprovalRelay dshImInboundHandler remoteSessionCreation remoteQuestionService
+          remoteHistoryBackfill remoteSessionDeletionClient workbenchHostReady dshSideChatManager
+          conversationExportCapture AssistantTurnBlock.test src/renderer/components/Toast.test.ts
+          previewDrop.test pageFileDrop attachmentIntake workbenchHandlers.test
+          workbenchAttachment userMessageFileAttachments dshProductShell
+          dshTypertClient.test dshStartupAndLegacySeeding
+      - run: npm run build:previews
+      - name: Exercise Electron against the pinned DSH runtime
+        id: exercise
+        run: |
+          # GitHub's macos-15 virtual display defaults to 1024x768, clamping the
+          # 1280x800 acceptance window to 976x684 and collapsing toolbars/turn rails.
+          clang -fobjc-arc -framework Foundation -framework CoreGraphics \
+            scripts/dsh-workbench/ci-display.m -o "$RUNNER_TEMP/ci-display"
+          READY_FILE="$RUNNER_TEMP/ci-display.ready"
+          rm -f "$READY_FILE"
+          "$RUNNER_TEMP/ci-display" --ready-file "$READY_FILE" &
+          DISPLAY_PID=$!
+          trap 'kill "$DISPLAY_PID" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 100); do
+            [ -f "$READY_FILE" ] && break
+            kill -0 "$DISPLAY_PID" 2>/dev/null || break
+            sleep 0.1
+          done
+          if ! grep -q '^ready ' "$READY_FILE"; then
+            echo "::error::Could not prepare a display for the 1280x800 acceptance window"
+            exit 1
+          fi
+          cat "$READY_FILE"
+          npx concurrently --kill-others --success first --names Vite,Electron \
+            "cross-env NODE_OPTIONS=--max-old-space-size=4096 vite --host 127.0.0.1 --port 5196 --strictPort" \
+            "npm run dsh:workbench:e2e -- ci"
+      - name: Save isolated test reports and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-workbench-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: output/playwright/workbench-*/
+          if-no-files-found: warn
+          retention-days: 7
+
+  desktop:
+    needs: suites
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    # This job reads only Actions metadata and never checks out PR code.
+    permissions:
+      actions: read
+    steps:
+      - name: Require the complete plan on the same runtime and patches
+        env:
+          RESULT: ${{ needs.suites.result }}
+          SINGLE: ${{ vars.DSH_WORKBENCH_MAC_JOBS == '1' }}
+          ALL: ${{ needs.suites.outputs.shard_all }}
+          FIRST: ${{ needs.suites.outputs.shard_1 }}
+          SECOND: ${{ needs.suites.outputs.shard_2 }}
+        run: |
+          test "$RESULT" = success || { echo "::error::Workbench jobs did not pass ($RESULT)"; exit 1; }
+          if [ "$SINGLE" = true ]; then
+            test -n "$ALL" || { echo "::error::Missing complete workbench result"; exit 1; }
+          else
+            if [ -z "$FIRST" ] || [ -z "$SECOND" ]; then
+              echo "::error::Missing workbench shard"
+              exit 1
+            fi
+            test "$FIRST" = "$SECOND" || { echo "::error::Workbench runtime or patches differ"; exit 1; }
+          fi
+      - name: Report macOS queue and execution times
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Job creation excludes time waiting for workflow approval. Timing
+          # data is diagnostic only, including on a partial re-run.
+          if rows=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.labels | index("macos-15")) | select(.started_at and .completed_at) |
+              (.started_at | fromdateiso8601) as $start |
+              "| \(.name) | \($start - (.created_at | fromdateiso8601)) | \((.completed_at | fromdateiso8601) - $start) |"'); then
+            printf '%s\n' '| macOS job | Queued (s) | Running (s) |' '| --- | ---: | ---: |' "$rows" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::Could not read job timings"
+          fi

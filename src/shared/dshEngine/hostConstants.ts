@@ -58,6 +58,7 @@ export const DSH_DELEGATE_MAX_DEPTH = 4;
 export const DSH_BRIDGE_SUBAGENT_BINDING_PATH = '/dsh-bridge/subagent-binding';
 export const DSH_BRIDGE_WEB_SEARCH_PATH = '/dsh-bridge/web-search';
 export const DSH_BRIDGE_DELIVERY_WITNESS_PATH = '/dsh-bridge/delivery-witness';
+export const DSH_BRIDGE_CUA_PATH = '/dsh-bridge/cua';
 export const DSH_BRIDGE_ASK_USER_PATH = '/dsh-bridge/ask-user';
 
 export const LOBSTER_HOST_IPC_HOSTNAME = 'lobsterai.ipc' as const;
@@ -168,6 +169,7 @@ export const DshOpsAction = {
   InspectBoundDesktopTurn: 'inspectBoundDesktopTurn',
   InspectDesktopTurn: 'inspectDesktopTurn',
   PluginToolChoices: 'pluginToolChoices',
+  PluginRuntimeInventory: 'pluginRuntimeInventory',
   WorkbenchModelSource: 'workbenchModelSource',
   PluginRecoveryIdle: 'pluginRecoveryIdle',
   BindSessionContext: 'bindSessionContext',

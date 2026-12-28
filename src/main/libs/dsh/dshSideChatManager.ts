@@ -909,11 +909,14 @@ export class DshSideChatManager extends EventEmitter {
         sideChatId: turn.sideChatId,
       });
 
+      // model-bridge treats a mismatched RPC as an external turn and replaces the billing trace.
+      const requestId = `sc-${randomUUID()}`;
       let modelSupportsImage = await this.bindContextAndModel(
         client,
         dshSessionId,
         parent,
         turn,
+        requestId,
         turnOptions?.modelOverride,
         turnOptions?.thinkingLevel,
       );
@@ -954,7 +957,6 @@ export class DshSideChatManager extends EventEmitter {
         return parts;
       };
 
-      const requestId = `sc-${randomUUID()}`;
       let followStream = client.followSession<Record<string, unknown>>(
         {
           address: { kind: 'session', sessionId: dshSessionId },
@@ -1004,11 +1006,13 @@ export class DshSideChatManager extends EventEmitter {
           parentSessionId: turn.parentSessionId,
           sideChatId: turn.sideChatId,
         });
+        const recoveryRequestId = `sc-${randomUUID()}`;
         modelSupportsImage = await this.bindContextAndModel(
           client,
           dshSessionId,
           parent,
           turn,
+          recoveryRequestId,
           turnOptions?.modelOverride,
           turnOptions?.thinkingLevel,
         );
@@ -1028,7 +1032,7 @@ export class DshSideChatManager extends EventEmitter {
         );
         const recoveryOutcome = await submitSideChatPrompt(
           dshSessionId,
-          `sc-${randomUUID()}`,
+          recoveryRequestId,
           recoveryPrompt,
           modelSupportsImage,
         );
@@ -1261,6 +1265,7 @@ export class DshSideChatManager extends EventEmitter {
     dshSessionId: string,
     parent: DshAdapterSessionRecord,
     turn: ActiveSideChatTurn,
+    requestId: string,
     modelOverride?: string | null,
     thinkingLevelOverride?: string | null,
   ): Promise<boolean> {
@@ -1302,6 +1307,7 @@ export class DshSideChatManager extends EventEmitter {
     const contextPayload: DshHostSessionContext = {
       sessionId: dshSessionId,
       sideChat: true,
+      requestId,
       agentId,
       coworkSessionId: parent.id,
       traceId: turn.traceId,

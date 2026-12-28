@@ -160,8 +160,10 @@ export async function listEnrichedPlugins(
   manager: DshHostManager,
   profileDir: string,
   runtimeDir: string,
+  extensionsOnly = false,
 ): Promise<{ plugins: DshEnrichedPluginEntry[]; hmrAvailable: boolean }> {
-  const fallbackPlugins = readInstalledProfilePlugins(profileDir);
+  const profile = readInstalledProfilePlugins(profileDir);
+  const fallbackPlugins = extensionsOnly ? profile.filter(plugin => !plugin.managed) : profile;
   const client = getLivePluginClient(manager);
   if (!client) {
     return {
@@ -177,7 +179,10 @@ export async function listEnrichedPlugins(
   const inventory = client.listPluginInventory?.().catch((): undefined => undefined);
   let liveBundles: DshPluginBundleInfo[] | null = null;
   try {
-    liveBundles = await client.listPluginBundles();
+    // Managed bundles cannot contribute sidebar or session extensions. Their
+    // per-row translations are expensive to resolve while the Host is starting.
+    const names = extensionsOnly && profile.length ? fallbackPlugins.map(plugin => plugin.name) : undefined;
+    liveBundles = names ? await client.listPluginBundles(names) : await client.listPluginBundles();
   } catch (error) {
     console.warn('[DSH Host] pluginManager/listBundles failed; falling back to profile manifest:', error);
   }
@@ -289,8 +294,9 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     manager: DshHostManager,
     profileDir: string,
     runtimeDir: string,
+    extensionsOnly = false,
   ): Promise<{ plugins: DshEnrichedPluginEntry[]; hmrAvailable: boolean }> => {
-    const result = await listEnrichedPlugins(manager, profileDir, runtimeDir);
+    const result = await listEnrichedPlugins(manager, profileDir, runtimeDir, extensionsOnly);
     const registry = deps.getSessionExtensionRegistry?.();
     if (registry) {
       const status = typeof manager.getStatus === 'function' ? manager.getStatus() : null;
@@ -311,7 +317,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     runtimeDir: string,
   ): Promise<void> => {
     if (!inFlightExtensionListRefresh) {
-      inFlightExtensionListRefresh = loadEnrichedPlugins(manager, profileDir, runtimeDir)
+      inFlightExtensionListRefresh = loadEnrichedPlugins(manager, profileDir, runtimeDir, true)
         .then((): void => undefined)
         .finally(() => {
           inFlightExtensionListRefresh = null;
@@ -387,7 +393,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     return canReadDesktop(event) && manager === deps.getHostManager() ? list : unavailable;
   });
 
-  ipcMain.handle(DshHostIpc.ListPlugins, async () => {
+  ipcMain.handle(DshHostIpc.ListPlugins, async (_event, options?: { extensionsOnly?: boolean }) => {
     const manager = deps.getHostManager();
     if (!manager) return { ok: false, plugins: [], hmrAvailable: false };
     const status = manager.getStatus();
@@ -395,6 +401,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
       manager,
       status.profileDir,
       deps.getRuntimeDir(),
+      options?.extensionsOnly === true,
     );
     return {
       ok: true,

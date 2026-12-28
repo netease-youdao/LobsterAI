@@ -417,9 +417,14 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
           throw new Error(syncResult.error || 'OpenClaw config sync failed after Computer Use install');
         }
         promptComputerUseAccessibilityPermission();
+      } else {
+        // Watching is paused across the copy. Refresh the Host's skill catalog
+        // before the renderer can immediately select the new kit.
+        const sync = await syncOpenClawConfig({ reason: 'kit-installed', expectedImpact: 'sync' });
+        if (!sync.success) console.warn('[KitStore] Skill refresh after install deferred:', sync.error);
       }
 
-      // 7. Notify after all installation work and Computer Use config sync are complete.
+      // 7. Publish the persisted result after the Host refresh.
       skillManager.startWatching();
       skillWatchingRestarted = true;
       notifySkillsChanged();
@@ -503,6 +508,9 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
         if (!syncResult.success) {
           throw new Error(syncResult.error || 'OpenClaw config sync failed after Computer Use uninstall');
         }
+      } else {
+        const sync = await syncOpenClawConfig({ reason: 'kit-uninstalled', expectedImpact: 'sync' });
+        if (!sync.success) console.warn('[KitStore] Skill refresh after uninstall deferred:', sync.error);
       }
       // Notify
       skillManager.startWatching();

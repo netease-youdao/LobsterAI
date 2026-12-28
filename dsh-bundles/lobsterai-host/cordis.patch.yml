@@ -214,6 +214,9 @@
               - id: compaction-basic
                 name: '@lobsterai/dsh-bundle/plugins/compaction-engine.mjs'
                 config:
+                  # Keep LobsterAI’s existing pressure and recent-history policy.
+                  thresholdRatio: 0.8
+                  retainTail: true
                   headroomTokens: 8192
                   maxTokens: 65536
               - id: command-compact
@@ -286,6 +289,9 @@
 
     - id: lobster-workbench
       name: './plugins/workbench/host.mjs'
+
+    - id: lobster-product-shell
+      name: './plugins/product-shell/host.mjs'
 
     - id: client-ui-stats
       name: '@deepseek-ai/dsh-experimental-client-ui-stats'

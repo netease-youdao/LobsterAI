@@ -36,7 +36,7 @@ export async function findProfileBackupDirectory(profile: string): Promise<strin
       if (!(await fs.promises.lstat(folder)).isDirectory()) return;
     }
     const entries = await fs.promises.readdir(dir, { withFileTypes: true });
-    if (entries.some(entry => entry.isFile() && /^(?:(?:manifest|home|profile)-\d+-[a-f0-9-]+\.bak|workspace-\d+-[a-f0-9-]+\.json\.bak)$/.test(entry.name))) return dir;
+    if (entries.some(entry => entry.isFile() && /^(?:(?:manifest|home|profile)-\d+-[a-f0-9-]+\.bak|workspace-\d+-[a-f0-9-]+\.json\.bak|pre-v3-(?:workspace|schedule)\.json\.bak)$/.test(entry.name))) return dir;
   } catch {
     // Missing or inaccessible backup storage must not hide the repair controls.
   }

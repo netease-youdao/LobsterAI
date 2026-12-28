@@ -6,12 +6,19 @@ import { pathToFileURL } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
 
 const entry = path.resolve('vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-workspace/lib/index.js');
-type Workspace = { path: string; sessionIds: string[] };
+type Workspace = { path?: string; defaultEnvironmentId?: string; sessionIds: string[] };
+const environments = new WeakMap<Map<string, Workspace>, Map<string, unknown>>();
 type Header = { id: string; cwd: string };
 
 async function start(records: Map<string, Workspace>, headers: Header[]) {
   const { WorkspaceRegistry } = await import(pathToFileURL(entry).href);
+  const resources = environments.get(records) ?? new Map();
+  environments.set(records, resources);
+  const environmentTable = Object.assign(resources, {
+    async put(id: string, value: unknown) { resources.set(id, value); },
+  });
   const table = Object.assign(records, {
+    async put(id: string, value: Workspace) { records.set(id, value); },
     async update(id: string, change: (current: Workspace) => Workspace) {
       const next = change(records.get(id)!);
       records.set(id, next);
@@ -24,7 +31,9 @@ async function start(records: Map<string, Workspace>, headers: Header[]) {
     effect: vi.fn(),
     get: vi.fn(),
     logger: { warn: vi.fn() },
-    storageDomain: { open: async () => ({ table: () => table, global: { get: () => state } }) },
+    storageDomain: { open: async () => ({
+      table: (name: string) => name === 'environments' ? environmentTable : table, global: { get: () => state },
+    }) },
     sessionPersistence: { list: async () => headers.map(header => ({ header })) },
   });
   await registry[WorkspaceRegistry.init]();
@@ -76,9 +85,47 @@ describe.skipIf(!existsSync(entry))('DSH workspace membership recovery', () => {
     expect(records.get('second')?.sessionIds).toEqual([]);
   });
 
-  test('still rejects conflicting workspace paths', async () => {
-    const record = { path: process.cwd(), sessionIds: ['duplicate'] };
-    await expect(start(new Map([['first', record], ['second', record]]), []))
-      .rejects.toThrow('is claimed by both workspace');
+  test('two workspace ids may share a root but an ambiguous duplicate remains hidden', async () => {
+    const cwd = realpathSync(process.cwd());
+    const records = new Map<string, Workspace>([
+      ['first', { path: cwd, sessionIds: ['duplicate', 'one'] }],
+      ['second', { path: cwd, sessionIds: ['duplicate', 'two'] }],
+    ]);
+    const [a, b] = await start(records, [
+      { id: 'duplicate', cwd }, { id: 'one', cwd: path.dirname(cwd) }, { id: 'two', cwd },
+    ]);
+    expect(a.defaultEnvironmentId).not.toBe(b.defaultEnvironmentId);
+    expect(a.sessionIds).toEqual(['one']);
+    expect(b.sessionIds).toEqual(['two']);
+    expect(a.accounts('duplicate')).toBe(false);
+    await expect(a.attachSession('duplicate')).rejects.toThrow('ambiguous');
+    await expect(b.attachSession('one')).rejects.toThrow(/already|owned|accounts|belongs/);
+    expect(records.get('first')?.sessionIds).toEqual(['duplicate', 'one']);
+    expect(records.get('second')?.sessionIds).toEqual(['duplicate', 'two']);
+  });
+
+  test('keeps declared v3 membership when the session cwd changes after migration', async () => {
+    const home = realpathSync(process.cwd());
+    const other = path.dirname(home);
+    const records = new Map<string, Workspace>([
+      ['home', { path: home, sessionIds: ['stable'] }],
+      ['other', { path: other, sessionIds: [] }],
+    ]);
+    await start(records, [{ id: 'stable', cwd: home }]);
+    expect(records.get('home')?.defaultEnvironmentId).toBeTruthy();
+    const [a, b] = await start(records, [{ id: 'stable', cwd: other }]);
+    expect(a.sessionIds).toEqual(['stable']);
+    expect(b.sessionIds).toEqual([]);
+  });
+
+  test('the v3 validator rejects two workspaces sharing one environment id', async () => {
+    const cwd = realpathSync(process.cwd());
+    const records = new Map<string, Workspace>([
+      ['first', { path: cwd, sessionIds: [] }],
+      ['second', { path: cwd, sessionIds: [] }],
+    ]);
+    await start(records, []);
+    records.get('second')!.defaultEnvironmentId = records.get('first')!.defaultEnvironmentId;
+    await expect(start(records, [])).rejects.toThrow('is named by both workspace');
   });
 });

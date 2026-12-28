@@ -80,6 +80,7 @@ import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
 import { DailyCheckInHeaderEntry } from '../DailyCheckInActivity';
 import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
+import { WorkbenchCommandProvider } from '../dsh/WorkbenchCommandContext';
 import HomeCreditsBadge from '../HomeCreditsBadge';
 import HomeShowcaseHub from '../homeShowcase/HomeShowcaseHub';
 import ComposeIcon from '../icons/ComposeIcon';
@@ -140,6 +141,7 @@ const logCoworkViewModel = (message: string, level: 'debug' | 'warn' = 'debug'):
 };
 
 export interface CoworkViewProps {
+  renderWorkbench?: (onCategory: (entry: HomeShowcasePrimaryEntryId) => void) => React.ReactNode;
   onShowSkills?: () => void;
   onShowKits?: () => void;
   isSidebarCollapsed?: boolean;
@@ -161,6 +163,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   minimizedPermission,
   onRestorePermission,
   onRespondToPermission,
+  renderWorkbench,
 }) => {
   const dispatch = useDispatch();
   const isMac = window.electron.platform === 'darwin';
@@ -345,7 +348,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     isHomeView,
   ]);
 
-  const buildCapabilitySelection = useCallback((skillIds: string[], kitIds: string[]) => {
+  // This helper only runs inside the current render's submit handlers. Caching
+  // it alongside the stop handler links old skill and session snapshots.
+  const buildCapabilitySelection = (skillIds: string[], kitIds: string[]) => {
     return buildCoworkCapabilitySelection(
       skillIds,
       kitIds,
@@ -353,7 +358,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       installedKits,
       marketplaceKits,
     );
-  }, [installedKits, marketplaceKits, skills]);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -938,7 +943,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     }
   }, [activeSkillIds, dispatch, quickActions, selectedActionId, skills]);
 
-  const handleSelectPptDraft = useCallback((draft: PptHomeDraft, starter: PptStarterPrompt) => {
+  const handleSelectPptDraft = (draft: PptHomeDraft, starter: PptStarterPrompt) => {
     setPptHomeDraft(draft);
     const pptSkill = skills.find(skill => skill.id === 'pptx');
     if (pptSkill) {
@@ -954,7 +959,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       end: starter.selectEnd,
     });
     promptInputRef.current?.focus();
-  }, [dispatch, skills]);
+  };
 
   useEffect(() => {
     setPptHomeDraft(null);
@@ -1133,6 +1138,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   const isAgentHome = !isDefaultAgentId(currentAgentId) && Boolean(currentAgent) && !selectedActionId;
 
   return (
+    <WorkbenchCommandProvider>
     <div data-skin-cowork="true" className="relative flex-1 flex flex-col bg-background h-full overflow-hidden">
       <SessionSwipeNavigator />
       <SkinBackdrop
@@ -1468,6 +1474,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           <ImageStudioHost sessionId={homePanel.sessionId} />
         </ArtifactFileShareProvider>
       )}
+      {/* Let the product keep ownership of template drafts and non-default Agent homes. */}
+      {renderWorkbench && !activeDelegatedRun && !sessionNavigationTargetId && !modelAccessPrompt
+        && (currentSession || (!isAgentHome && !selectedActionId && !pptHomeDraft && !homePanel.isPanelOpen))
+        && renderWorkbench(handleHomeCategorySelect)}
       {modelAccessPrompt && (
         <ModelAccessPromptModal
           promptKind={modelAccessPrompt}
@@ -1482,6 +1492,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         }}
       />
     </div>
+    </WorkbenchCommandProvider>
   );
 };
 

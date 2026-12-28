@@ -170,6 +170,8 @@ import { ImageEditDraftCard } from '../artifacts/imageEditor/ImageEditDraftCard'
 import { useImageEditSubmission } from '../artifacts/imageEditor/useImageEditSubmission';
 import Modal from '../common/Modal';
 import { PromptFoldedTool, PromptSubmenuSide, resolvePromptSubmenuSide } from '../common/promptSubmenu';
+import { useWorkbenchCommands } from '../dsh/useWorkbenchCommands';
+import { useWorkbenchFileDrop } from '../dsh/workbenchComposer';
 import AgentPickerPopover, { type AgentPickerOption } from '../experts/AgentPickerPopover';
 import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
@@ -267,6 +269,8 @@ import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
 import { matchesSendShortcut } from './sendShortcut';
 import { usePersistAgentModelSelection } from './usePersistAgentModelSelection';
+import { usePromptDraftCommit } from './usePromptDraftCommit';
+import { usePromptDraftSelection } from './usePromptDraftSelection';
 import { useCoworkVoiceInput } from './voiceInput/useCoworkVoiceInput';
 import { useVoiceInputShortcut } from './voiceInput/useVoiceInputShortcut';
 import VoiceInputButton from './voiceInput/VoiceInputButton';
@@ -552,7 +556,7 @@ const EMPTY_SELECTED_TEXT_SNIPPETS: CoworkSelectedTextSnippet[] = [];
 const EMPTY_BROWSER_ANNOTATION_BATCHES: CoworkBrowserAnnotationBatch[] = [];
 const EMPTY_STEERS: CoworkPendingSteer[] = [];
 
-const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputProps>(
+const PromptEditor = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputProps>(
   (props, ref) => {
     const {
       onSubmit,
@@ -1206,25 +1210,6 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     onToggle: handleVoiceInputClick,
   });
 
-  // Load skills on mount
-  useEffect(() => {
-    const loadSkills = async () => {
-      const loadedSkills = await skillService.loadSkills();
-      dispatch(setSkills(loadedSkills));
-    };
-    loadSkills();
-  }, [dispatch]);
-
-  useEffect(() => {
-    const unsubscribe = skillService.onSkillsChanged(async () => {
-      const loadedSkills = await skillService.loadSkills();
-      dispatch(setSkills(loadedSkills));
-    });
-    return () => {
-      unsubscribe();
-    };
-  }, [dispatch]);
-
   // Auto-resize textarea with an animated height transition to avoid layout jumps.
   const resizeTextarea = useCallback(() => {
     const textarea = textareaRef.current;
@@ -1385,22 +1370,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey]); // intentionally omit other deps to only trigger on session switch
 
-  useEffect(() => {
-    if (value !== draftPrompt) {
-      const timer = setTimeout(() => {
-        dispatch(setDraftPrompt({ sessionId: draftKey, draft: value }));
-      }, 300);
-      return () => clearTimeout(timer);
-    }
-  }, [value, draftPrompt, dispatch, draftKey]);
-
-  useEffect(() => {
-    if (!sessionId || steerValue === steerDraft) return undefined;
-    const timer = setTimeout(() => {
-      dispatch(setSteerDraft({ sessionId, draft: steerValue }));
-    }, 300);
-    return () => clearTimeout(timer);
-  }, [dispatch, sessionId, steerDraft, steerValue]);
+  usePromptDraftCommit(draftKey, value, draftPrompt, authAccountGeneration);
+  usePromptDraftCommit(sessionId, steerValue, steerDraft, authAccountGeneration, true);
+  usePromptDraftSelection(textareaRef, draftKey, authAccountGeneration, value, draftPrompt, steerInputActive);
 
   useEffect(() => {
     if (!(steerInputActive ? steerValue : value)) {
@@ -1635,8 +1607,22 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     inputSourceOverrideRef.current = null;
   }, [dispatch, draftKey]);
 
+  const commands = useWorkbenchCommands({
+    textarea: textareaRef, sessionId, cwd: workingDirectory, agentPreset: dshAgentPreset,
+    value, setValue, enabled: import.meta.env.DEV && isLarge && !draftKeyOverride && !remoteManaged
+      && !steerInputActive && !goalInputActive && !voiceInputLocksEditing && !disabled,
+    busy: isStreaming || modelChangePending || !!stopPhase,
+    hasContext: Boolean(attachments.length || selectedTextSnippets.length),
+    unsupportedContext: Boolean(browserAnnotationBatches.length || activeKitIds.length || activeSkillIds.length
+      || attachments.some(file => file.imageEdit || file.isDirectory)),
+    attachments, hasFiles: attachments.some(file => !file.pastedText),
+    revision: currentDraft, clearDraft: clearSubmittedDraft,
+    prepare: () => preparePromptPayload({ basePrompt: value, attachments, selectedTextSnippets, submitMethod: 'keyboard' }),
+  });
+
   const handleSubmit = useCallback(async (submitMethod: 'button' | 'keyboard' | 'voice' = 'button', retry?: FollowUpSubmission) => {
     if (sessionId && store.getState().cowork.stopRequests[sessionId]) return;
+    if (!retry && commands.handles) return commands.submit();
     const draft = retry?.draft ?? currentDraft;
     const { text: value, attachments, selectedTextSnippets, browserAnnotationBatches } = draft;
     if (retry && (retry.sessionId !== sessionId || retry.phase !== FollowUpPhase.Failed || isStreaming
@@ -2293,7 +2279,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
       clearSubmittedDraft();
       resetGoalInput(false);
     }
-  }, [availableCollaborators, currentDraft, clearSubmittedDraft, onFollowUpBegin, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, modelChangePending, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, showFolderSelector, workingDirectory, dispatch, draftKey, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, isRealSession, hasNativePlanState, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
+  }, [commands, availableCollaborators, currentDraft, clearSubmittedDraft, onFollowUpBegin, steerInputActive, steerValue, isVoiceRecording, stopVoiceRecordingAndRecognize, goalInputActive, goalInputMode, resetGoalInput, isStreaming, canSteer, remoteManaged, disabled, submitDisabled, modelChangePending, onSubmit, onGoalCommand, onBtwCommand, currentSession, agents, currentAgentId, activeSkillIds, skills, activeKitIds, marketplaceKits, installedKits, showFolderSelector, workingDirectory, dispatch, draftKey, pendingSteers.length, resolveSubmitModelAccessPrompt, isLoggedIn, hasAccessibleUserModel, narrow, isPlanMode, isRealSession, hasNativePlanState, planConfirmation, reportPromptControl, getPromptCapabilityAnalyticsParams, getPromptContextAnalyticsParams, getPromptInputSource, goal, sessionId, preparePromptPayload, modelSupportsImage, queuedMediaSelection, authOwnerAccountKey, authAccountGeneration, effectiveModelIsAvailable, modelSelectionRefreshPending, effectiveSelectedModel?.id, effectiveSelectedModel?.providerKey]);
   handleSubmitRef.current = handleSubmit;
   useImageEditSubmission({ sessionId, onSubmit, isStreaming, modelSupportsImage,
     blocked: disabled || submitDisabled || modelChangePending || remoteManaged || isVoiceRecording
@@ -2383,7 +2369,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const isComposing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
 
-    if (inlineContextChips.handleKeyDown(event, isComposing)) return;
+    if (commands.keyDown(event) || inlineContextChips.handleKeyDown(event, isComposing)) return;
 
     if (event.key === 'Backspace' && !isComposing) {
       const textarea = event.currentTarget;
@@ -3103,6 +3089,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     textareaRef.current?.focus();
   }, [canAcceptFileDrop, handleIncomingFiles]);
 
+  useWorkbenchFileDrop(enablePageFileDrop && canAcceptFileDrop ? sessionId : undefined, promptRootRef, handlePageDropFiles);
   const isPageDraggingFiles = usePageFileDrop({
     enabled: enablePageFileDrop && canAcceptFileDrop,
     anchorRef: promptRootRef,
@@ -3676,8 +3663,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
     </button>
   );
 
-  const canUseSubmitButton = canSubmit
-    && (!isStreaming || streamingSubmitCanRun);
+  const canUseSubmitButton = commands.handles
+    ? !commands.running && !stopPhase && !isStreaming && !modelChangePending
+    : canSubmit && (!isStreaming || streamingSubmitCanRun);
   const largeSubmitButton = (
     <button
       type="button"
@@ -4146,6 +4134,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
         <textarea
           ref={textareaRef}
           data-onboarding-target={isLarge && useHomeContextLayout ? 'home-prompt-textarea' : undefined}
+          {...commands.inputProps}
           value={activeTextareaValue}
         onChange={handleTextareaChange}
         onFocus={handleTextareaFocus}
@@ -4312,7 +4301,9 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   );
 
   return (
-    <div ref={promptRootRef} data-skin-prompt-input="true" data-model-access-anchor={narrow || undefined} className="relative">
+    <div ref={promptRootRef} data-skin-prompt-input="true" data-model-access-anchor={narrow || undefined}
+      data-workbench-picker={(import.meta.env.DEV && (mentionPickerOpen || commands.open)) || undefined} className="relative">
+      {commands.content}
       <CoworkPageFileDropOverlay visible={isPageDraggingFiles} />
       {goalEditModalOpen && (
         <Modal
@@ -4775,6 +4766,30 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }
 );
 
+PromptEditor.displayName = 'PromptEditor';
+
+// Keep the editor and pending edits across UI mode changes. A different
+// account or draft gets fresh callbacks, while the skill catalog stays shared.
+const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputProps>((props, ref) => {
+  const dispatch = useDispatch<AppDispatch>();
+  const generation = useSelector((state: RootState) => state.auth.accountGeneration);
+  useEffect(() => {
+    let active = true;
+    const load = async () => {
+      const skills = await skillService.loadSkills();
+      if (active) dispatch(setSkills(skills));
+    };
+    void load();
+    const unsubscribe = skillService.onSkillsChanged(load);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [dispatch, generation]);
+
+  const draft = props.draftKeyOverride || props.sessionId || '__home__';
+  return <PromptEditor key={`${generation}:${draft}`} {...props} ref={ref} />;
+});
 CoworkPromptInput.displayName = 'CoworkPromptInput';
 
 export default CoworkPromptInput;

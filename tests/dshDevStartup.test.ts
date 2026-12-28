@@ -12,7 +12,14 @@ import { dsh, scripts } from '../package.json';
 const require = createRequire(import.meta.url);
 const { BUILDER_VERSION, PATCH_SENTINELS } = require('../scripts/build-dsh-runtime.cjs') as {
   BUILDER_VERSION: number;
-  PATCH_SENTINELS: Array<{ patch: string; file: string; expect: string; occurrences?: number; minOccurrences?: number }>;
+  PATCH_SENTINELS: Array<{
+    patch: string;
+    platform?: NodeJS.Platform;
+    file: string;
+    expect: string;
+    occurrences?: number;
+    minOccurrences?: number;
+  }>;
 };
 
 function hostTargetId(): string {
@@ -68,6 +75,8 @@ describe('DSH development startup', () => {
       }
       const sentinelContents = new Map<string, string[]>();
       for (const sentinel of PATCH_SENTINELS) {
+        // The builder checks only the active platform. Several targets share the same patch sites.
+        if (sentinel.platform && sentinel.platform !== process.platform) continue;
         const count = sentinel.occurrences ?? sentinel.minOccurrences ?? 1;
         const lines = sentinelContents.get(sentinel.file) ?? [];
         for (let i = 0; i < count; i += 1) lines.push(sentinel.expect);
@@ -87,7 +96,8 @@ describe('DSH development startup', () => {
       }));
       const manifest = path.join(runtime, 'package.json');
       fs.writeFileSync(manifest, JSON.stringify({ name: dsh.npm, version: dsh.version }));
-      expect(run().status).toBe(0);
+      const valid = run();
+      expect(valid.status, valid.stderr || valid.stdout).toBe(0);
 
       fs.writeFileSync(manifest, JSON.stringify({ name: dsh.npm, version: '0.0.0-stale' }));
       const stale = run();

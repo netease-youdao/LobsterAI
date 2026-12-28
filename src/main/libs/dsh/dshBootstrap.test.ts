@@ -13,6 +13,7 @@ const cronBackfillMock = vi.hoisted(() => vi.fn(async () => ({
 })));
 
 vi.mock('electron', () => ({
+  sharedTexture: {},
   app: {
     isPackaged: false,
     getAppPath: () => process.cwd(),
@@ -27,6 +28,12 @@ vi.mock('electron', () => ({
     decryptString: (b: Buffer) => b.toString('utf8'),
   },
 }));
+
+vi.mock('./cuaExperiment', () => ({
+  officialCuaEnabled: vi.fn(() => false),
+  prepareCuaExperiment: () => ({ native: 'native' }),
+}));
+vi.mock('./cuaPresentation', () => ({ CuaPresentation: class {} }));
 
 vi.mock('../dshOrphanReaper', () => ({
   reapOrphanedDshRuntimes: orphanReapMock,
@@ -60,6 +67,7 @@ import {
 import { OpenClawRepairStage } from '../../../shared/openclawEngine/repair';
 import { type DecisionModelConfig, DEFAULT_DECISION_MODEL_CONFIG } from '../decisionModelConfig';
 import { type LoopbackBlockCheck, LoopbackSelfTestOutcome } from '../loopbackSelfTest';
+import { officialCuaEnabled } from './cuaExperiment';
 import {
   createSingleFlightAsyncTracker,
   DshBootstrap,
@@ -128,6 +136,20 @@ afterEach(() => {
   vi.clearAllMocks();
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+test.each([true, false])('binds the Host texture receiver only to the trial preview (trial %s)', async enabled => {
+  vi.mocked(officialCuaEnabled).mockReturnValueOnce(enabled);
+  const { bootstrap, db } = createTestBootstrap();
+  try {
+    const receiver = bootstrap.hostManager['options'].presentation;
+    expect(!!receiver).toBe(enabled);
+    expect(bootstrap.previewWorkbench['presentation']).toBe(receiver);
+    expect(bootstrap.workbench['presentation']).toBeUndefined();
+  } finally {
+    await bootstrap.stop();
+    db.close();
   }
 });
 

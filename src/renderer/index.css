@@ -132,6 +132,12 @@ blockquote {
   content-visibility: visible;
 }
 
+/* capturePage also sees notifications in portals outside the transcript.
+   Keep their timers and actions intact while stitching the conversation. */
+body:has(.cowork-export-capturing) [data-app-toast] {
+  visibility: hidden;
+}
+
 @media print {
   .markdown-content-chunk {
     content-visibility: visible;
@@ -513,6 +519,12 @@ select::-ms-expand {
 }
 
 .non-draggable * {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.draggable[inert],
+.draggable[inert] * {
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }

@@ -45,7 +45,8 @@ export function observeWordPanelBounds(element: HTMLElement, send: (bounds: Word
   window.addEventListener('scroll', schedule, true);
   window.addEventListener('transitionrun', schedule, true);
   window.addEventListener('transitionend', schedule, true);
-  schedule();
+  // Place the native view in the same commit as present(). Keep subsequent changes coalesced.
+  measure();
   return () => {
     cancelAnimationFrame(frame);
     observer.disconnect();

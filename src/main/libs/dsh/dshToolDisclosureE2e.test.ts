@@ -13,9 +13,11 @@ import { WorkbenchModelSource } from '../../../shared/dshEngine/workbench';
 import { userContextWindowSelection } from '../../../shared/providers/modelContextWindow';
 import { RemoteStore } from '../../remote/remoteStore';
 import { DshHostManager } from './dshHostManager';
+import { profileRecoveryDirectory } from './dshProfileRecovery';
 import { DshRemoteInteractions } from './dshRemoteInteractions';
 import type { DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
 import { type DshWaterfallEvent, type DshWaterfallOutcome, DshWaterfallReceipt } from './dshTypertClient';
+import { PreviewRpc } from './previewPolicy';
 
 const ROOT_DIR = process.cwd();
 const RUNTIME_DIR = path.join(ROOT_DIR, 'vendor', 'dsh-runtime', 'current');
@@ -701,9 +703,13 @@ test.skipIf(!HAS_DSH_RUNTIME)('a moved session can continue and new sessions run
       old: { ...record, path: old, title: 'Old', sessionIds: [moved, archived, stale] },
       current: { ...record, path: cwd, title: 'Current', sessionIds: [moved, moved] },
     } } }));
+    const legacy = fs.readFileSync(file);
     await manager.start();
+    const backup = path.join(profileRecoveryDirectory(manager.getStatus().profileDir), 'pre-v3-workspace.json.bak');
+    expect(fs.readFileSync(backup)).toEqual(legacy);
     await manager.syncAgents([{ id: 'main', name: 'main', enabled: true }], [cwd], [{ sessionId: stale, cwd }]);
     const repaired = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(repaired.unit.version).toBe(3);
     expect(repaired.global).toMatchObject(global);
     expect(repaired.tables.workspaces.old.sessionIds).toEqual([archived]);
     expect(repaired.tables.workspaces.current.sessionIds).toEqual([stale, moved]);
@@ -711,8 +717,26 @@ test.skipIf(!HAS_DSH_RUNTIME)('a moved session can continue and new sessions run
     await send(await create(), 'fresh');
     const beforeRestart = fs.readFileSync(file, 'utf8');
     await manager.restart();
+    const cold = (lobsterSessionId: string) => manager.getClient().call<{ items: { sessionId: string }[] }>(
+      PreviewRpc.List, { _request: { lobsterSessionId } },
+    );
+    expect((await cold(moved)).items.map(row => row.sessionId)).toEqual([moved]);
+    expect((await cold('session-missing')).items).toEqual([]);
     expect((await manager.getClient().listSessions()).items.some(row => row.sessionId === moved)).toBe(true);
     expect(fs.readFileSync(file, 'utf8')).toBe(beforeRestart);
+    expect(fs.readFileSync(backup)).toEqual(legacy);
+    const client = manager.getClient();
+    const baseline = await manager.getRuntimeMemoryStats();
+    expect(baseline?.liveAgents).toBeDefined();
+    const fork = await client.forkSession({ sessionId: moved });
+    expect((await manager.getRuntimeMemoryStats())?.liveAgents).toBe(baseline!.liveAgents! + 1);
+    const sweep = await client.callOps<{ reaped: string[] }>(DshOpsAction.ReapIdleSessions,
+      { idleTtlMs: 0, warmSessions: 0 });
+    expect(sweep.reaped).toContain(fork.sessionId);
+    expect((await manager.getRuntimeMemoryStats())?.liveAgents).toBe(baseline!.liveAgents);
+    await send(fork.sessionId, 'resumed-fork');
+    await manager.deleteSessionFiles(fork.sessionId);
+    expect((await manager.getRuntimeMemoryStats())?.liveAgents).toBe(baseline!.liveAgents);
   } finally { await manager.stop(); }
 }, 120_000);
 

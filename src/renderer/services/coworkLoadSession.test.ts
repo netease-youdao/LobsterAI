@@ -123,6 +123,33 @@ describe('coworkService message edit projection', () => {
 });
 
 describe('coworkService.loadSession', () => {
+  test('requests catch-up only after accepting the selected local history', async () => {
+    const session = makeSession(makeMessages(4), 0, 4);
+    const getSession = vi.fn(async () => ({ success: true, session, syncHistoryOnView: true }));
+    const markSessionViewed = vi.fn(async () => store.getState().cowork.currentSessionId);
+    vi.stubGlobal('window', { electron: { cowork: {
+      getSession, markSessionViewed, remoteManaged: vi.fn(async () => ({ remoteManaged: false })),
+    } } });
+    await coworkService.loadSession(session.id, { preferLocalHistory: true });
+    expect(getSession).toHaveBeenCalledExactlyOnceWith(session.id, { preferLocalHistory: true });
+    expect(markSessionViewed).toHaveBeenCalledExactlyOnceWith(session.id, true);
+    await expect(markSessionViewed.mock.results[0].value).resolves.toBe(session.id);
+  });
+
+  test('does not acknowledge an obsolete local read after selecting another task', async () => {
+    const session = makeSession(makeMessages(4), 0, 4);
+    const markSessionViewed = vi.fn();
+    let current = true;
+    vi.stubGlobal('window', { electron: { cowork: {
+      getSession: vi.fn(async () => {
+        current = false;
+        return { success: true, session, syncHistoryOnView: true };
+      }),
+      markSessionViewed,
+    } } });
+    await expect(coworkService.loadSession(session.id, { preferLocalHistory: true, isCurrent: () => current })).resolves.toBeNull();
+    expect(markSessionViewed).not.toHaveBeenCalled();
+  });
   test('preserves history already loaded before the default 30-message window', async () => {
     const allMessages = makeMessages(39);
     const defaultPageSession = makeSession(allMessages.slice(9), 9, 39);
