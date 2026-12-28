@@ -26,6 +26,7 @@ import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths';
 import { attachSessionToWorkspace, createAgentWorkspaceSync } from './agent-workspace-sync.mjs';
 import { desktopCommands } from './desktop-commands.mjs';
+import { installLegacyAgentRoots } from './legacy-agent-roots.mjs';
 import { createMcpSseBridge } from './mcp-sse-bridge.mjs';
 import { reconcileMcpServers } from './mcp-sync-helpers.mjs';
 import { normalizeMcpToolFilter } from './mcp-tool-filter-helpers.mjs';
@@ -119,6 +120,9 @@ async function removeSessionDirectories(sessionId) {
 }
 
 export function apply(ctx) {
+  ctx.inject?.(['agents'], scope => {
+    scope.effect(() => installLegacyAgentRoots(scope.agents));
+  });
   const state = getHostState(ctx);
   const syncAgentWorkspaces = createAgentWorkspaceSync(ctx, dshHomePath('lobsterai-agent-workspaces.json'));
   /** @type {Map<string, { fingerprint: string, dispose: () => unknown }>} */
@@ -762,6 +766,13 @@ export function apply(ctx) {
             const agent = ctx.get('agents')?.get(payload.sessionId);
             const selection = agent?.model?.current?.();
             return jsonResponse({ ok: true, result: state.workbenchModelSource?.(selection) ?? 'unknown' });
+          }
+          case 'pluginRuntimeInventory': {
+            // The desktop needs live entry / preset states for health checks.
+            // Bundle titles and icons already come from pluginManager.listBundles.
+            const { readPluginInventory } = await import('@deepseek-ai/dsh-host-plugin-inventory');
+            const inventory = await readPluginInventory(ctx, () => undefined);
+            return jsonResponse({ ok: true, result: inventory });
           }
           case 'pluginToolChoices':
             return jsonResponse({ ok: true, result: await state.pluginToolChoices?.(payload) ?? [] });

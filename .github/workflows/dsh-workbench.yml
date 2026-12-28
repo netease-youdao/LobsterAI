@@ -1,0 +1,100 @@
+name: DSH workbench
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/dsh-workbench.yml'
+      - 'package*.json'
+      - 'dsh-bundles/**'
+      - 'scripts/*dsh*'
+      - 'scripts/dsh-patches/**'
+      - 'scripts/dsh-workbench/**'
+      - 'src/main/libs/dsh/**'
+      - 'src/main/libs/agentEngine/dsh*.ts'
+      - 'src/main/ipcHandlers/dshHost/**'
+      - 'src/main/dshWorkbenchPreload*.ts'
+      - 'src/main/im/imApprovalRelay*.ts'
+      - 'src/main/remote/workbenchRemoteContinuation.test.ts'
+      - 'src/shared/dshEngine/**'
+      - 'src/shared/cowork/userAttachmentLines.ts'
+      - 'src/renderer/utils/userMessageFileAttachments*.ts'
+      - 'src/renderer/components/cowork/fileAttachmentPresentation.ts'
+      - 'src/renderer/components/cowork/UserMessageFileAttachments.tsx'
+      - 'src/renderer/components/dsh/**'
+      - 'src/renderer/components/Sidebar.tsx'
+      - 'src/renderer/components/agentSidebar/**'
+      - 'src/renderer/components/cowork/CoworkSessionDetail.tsx'
+      - 'src/renderer/components/cowork/AssistantMessageItem.tsx'
+      - 'src/renderer/components/cowork/AssistantTurnBlock*.ts*'
+      - 'src/renderer/components/cowork/conversationExportCapture*.ts'
+      - 'src/renderer/components/Toast.tsx'
+      - 'src/renderer/components/Toast.test.ts'
+      - 'src/renderer/index.css'
+      - 'src/renderer/components/cowork/*ConversationSearch.ts*'
+      - 'src/renderer/components/cowork/conversationSearch*.ts'
+      - 'src/renderer/components/cowork/CoworkPromptInput.tsx'
+      - 'src/renderer/components/cowork/*PageFileDrop*'
+      - 'src/renderer/components/cowork/pageFileDrop*.ts'
+      - 'src/renderer/services/attachmentIntake*.ts'
+      - 'src/renderer/components/cowork/usePromptDraftSelection.ts'
+      - 'tests/dsh*.test.ts'
+  push:
+    branches: [main, 'release/**']
+    paths:
+      - 'package*.json'
+      - 'scripts/dsh-patches/**'
+      - 'dsh-bundles/**'
+      - 'scripts/dsh-workbench/**'
+      - '.github/workflows/dsh-workbench.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dsh-workbench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      PORT: 5196
+      WORKBENCH_VITE_PORT: 5196
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit --fund=false
+      - run: npm run dsh:runtime:host
+      - run: npm run dsh:runtime:verify
+      - run: npm run dsh:upgrade-check
+      - run: npm run dsh:e2e
+      - name: Check account boundaries, approvals, usage and conversation export
+        run: >-
+          npm test -- --maxWorkers=2 dshWorkbench workbenchRemoteContinuation
+          imApprovalRelay dshImInboundHandler remoteSessionCreation remoteQuestionService
+          remoteHistoryBackfill remoteSessionDeletionClient workbenchHostReady dshSideChatManager
+          conversationExportCapture AssistantTurnBlock.test src/renderer/components/Toast.test.ts
+          previewDrop.test pageFileDrop attachmentIntake workbenchHandlers.test
+          workbenchAttachment userMessageFileAttachments dshProductShell
+          dshTypertClient.test dshStartupAndLegacySeeding
+      - run: npm run build:previews
+      - name: Exercise Electron against the pinned DSH runtime
+        run: |
+          npx concurrently --kill-others --success first --names Vite,Electron \
+            "vite --host 127.0.0.1 --port 5196 --strictPort" \
+            "npm run dsh:workbench:e2e -- ci"
+      - name: Save isolated test reports and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-workbench-${{ github.run_attempt }}
+          path: output/playwright/workbench-*/
+          if-no-files-found: warn
+          retention-days: 7

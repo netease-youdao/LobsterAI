@@ -35,6 +35,7 @@ import { t } from '../i18n';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { AskUserBridge } from '../libs/askUserBridge';
 import { ensureElectronNodeShim, getElectronNodeRuntimePath } from '../libs/coworkUtil';
+import { officialCuaEnabled } from '../libs/dsh/cuaExperiment';
 import {
   type AskUserOptions,
   type AskUserRequest,
@@ -1058,7 +1059,7 @@ export class McpRuntime {
     }
 
     const askUserCallbackUrl = this.getAskUserCallbackUrl();
-    const shouldEnableComputerUse = askUserCallbackUrl !== null
+    const shouldEnableComputerUse = !officialCuaEnabled(app.isPackaged) && askUserCallbackUrl !== null
       && isComputerUseKitInstalled(this.deps.getStore())
       && isComputerUseSkillEnabled(this.deps.getStore());
     if (shouldEnableComputerUse) {

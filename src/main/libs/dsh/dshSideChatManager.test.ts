@@ -230,6 +230,37 @@ describe('DshSideChatManager', () => {
     expect(emittedMessages.length).toBe(7);
   });
 
+  test('binds the prompt RPC to its stored side-chat trace, including a re-fork after session loss', async () => {
+    const promptSession = vi.fn()
+      .mockResolvedValueOnce({ accepted: true })
+      .mockRejectedValueOnce(Object.assign(new Error('missing session'), { code: 'session/not-found' }))
+      .mockResolvedValueOnce({ accepted: true });
+    const forkSession = vi.fn()
+      .mockResolvedValueOnce({ sessionId: 'first-fork' })
+      .mockResolvedValueOnce({ sessionId: 'recreated-fork' });
+    const { manager, hostManager, sideChatStore } = createTestHarness({ promptSession, forkSession });
+    const { id } = manager.createSideChat({ parentSessionId: 'parent-1' });
+    for (const prompt of ['First question', 'Continue']) {
+      await manager.sendMessage({ parentSessionId: 'parent-1', sideChatId: id, prompt });
+      await vi.waitFor(() => expect(sideChatStore.getSideChatSummary(id)?.status).toBe(CoworkSideChatStatus.Idle));
+    }
+    const users = sideChatStore.getSideChat(id)!.messages.filter(m => m.type === CoworkSideChatMessageType.User);
+    const traces = users.map(m => (m.metadata?.llmTrace as { traceId: string }).traceId);
+    expect(new Set(traces).size).toBe(2);
+    expect(promptSession).toHaveBeenCalledTimes(3);
+    const ids = new Set<string>();
+    for (const [index, [request]] of promptSession.mock.calls.entries()) {
+      expect(request.requestId).toMatch(/^sc-/);
+      ids.add(request.requestId);
+      expect(hostManager.bindSessionContext).toHaveBeenNthCalledWith(index + 1, expect.objectContaining({
+        sessionId: request.sessionId,
+        requestId: request.requestId,
+        traceId: traces[index === 0 ? 0 : 1],
+      }));
+    }
+    expect(ids.size).toBe(3);
+  });
+
   test('falls back to explicit atSeq fork when parent turn 1 is still in progress (session/fork-unavailable)', async () => {
     const forkMock = vi.fn()
       .mockRejectedValueOnce(Object.assign(new Error('session/fork-unavailable'), { code: 'session/fork-unavailable' }))

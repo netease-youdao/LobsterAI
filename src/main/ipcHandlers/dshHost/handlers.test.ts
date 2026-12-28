@@ -16,6 +16,7 @@ import {
   DshPermissionPreset,
   DshPluginApplicationStatus,
   DshPluginAvailability,
+  DshPluginHealth,
   DshPluginPanelKind,
   DshPluginSurface,
   DshPluginUpdateKind,
@@ -667,6 +668,64 @@ describe('registerDshHostHandlers plugin IPC', () => {
 });
 
 describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
+  test('keeps a rejected package in settings without advertising its unregistered client slots', () => {
+    const profileDir = createTempDir();
+    const name = '@acme/design';
+    const dir = path.join(profileDir, 'node_modules', name);
+    fs.mkdirSync(path.join(dir, 'locale'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      name, version: '1.0.0', exports: { './client': './client.js' },
+      dsh: { client: { platform: 'web', slots: { conversationViews: [{ id: 'design' }] } } },
+    }));
+    fs.writeFileSync(path.join(dir, 'locale', 'zh.json'), JSON.stringify({ meta: { title: '设计' } }));
+    fs.writeFileSync(path.join(dir, 'client.js'), 'ctx.slots.inject("main", { id: "design" })');
+    const list = (version: string) => buildEnrichedPluginEntries({
+      profileDir,
+      fallbackPlugins: [{ name, specifier: '^1.0.0', managed: false, enabled: true }],
+      liveBundles: [{
+        name, version, availability: 'profile', official: false, enabled: true, installed: true,
+        removable: true, optional: false, rows: [], overrides: [],
+        error: { code: 'incompatible-version', diagnostic: 'requires a different DSH version' },
+      }],
+    })[0];
+    const entry = list('1.0.0');
+    expect(entry).toMatchObject({
+      enabled: true, removable: true, title: { zh: '设计' }, health: DshPluginHealth.Failed,
+      errorCode: 'incompatible-version', isThemePlugin: false, surface: DshPluginSurface.Native,
+    });
+    expect(entry.panelId).toBeUndefined();
+    expect(entry.sessionCapabilities).toBeUndefined();
+    expect(list('1.0.1').title).toBeUndefined();
+  });
+
+  test('refreshes cached client hints on row, manifest, same-size code and file changes', () => {
+    const localDir = createTempDir();
+    const file = path.join(localDir, 'client.js');
+    const manifest = (id: string) => fs.writeFileSync(path.join(localDir, 'package.json'), JSON.stringify({
+      name: 'sample', version: '1.0.0', exports: { './client': './client.js' },
+      dsh: { client: { platform: 'web', slots: { conversationViews: [{ id }] } } },
+    }));
+    const inspect = (rowId: string) => classifyBundleSurface({
+      localDir, rows: [{ moduleName: './client', rowId }],
+    });
+    manifest('first');
+    fs.writeFileSync(file, 'ctx.slots.inject("main", cb)');
+    const original = inspect('initial');
+    expect(original).toMatchObject({
+      panelId: 'initial', sessionCapabilities: { conversationViews: [{ id: 'first' }] },
+    });
+    original.sessionCapabilities!.conversationViews!.pop();
+    expect(inspect('initial').sessionCapabilities?.conversationViews).toEqual([{ id: 'first' }]);
+    expect(inspect('other').panelId).toBe('other');
+    manifest('next');
+    expect(inspect('other').sessionCapabilities?.conversationViews).toEqual([{ id: 'next' }]);
+    fs.writeFileSync(file, 'ctx.slots.inject("none", cb)');
+    expect(inspect('other').panelId).toBeUndefined();
+    fs.rmSync(file);
+    expect(inspect('initial')).toMatchObject({ sessionCapabilities: { conversationViews: [{ id: 'next' }] } });
+    expect(inspect('initial').panelId).toBeUndefined();
+  });
+
   test('classifies native host, hybrid host+web, and web-only theme bundles accurately', () => {
     const profileDir = createTempDir();
     const nm = path.join(profileDir, 'node_modules');

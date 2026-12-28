@@ -11,7 +11,7 @@
 // - `DshChannelsBridge` (retained IM platforms via `@lobsterai/dsh-channels`)
 // - Shared DSH plugin workbench (embedded and standalone)
 import type Database from 'better-sqlite3';
-import { app, BrowserWindow, safeStorage, session } from 'electron';
+import { app, BrowserWindow, safeStorage, session, sharedTexture } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -23,6 +23,7 @@ import type {
   ScheduledTaskRunEvent,
   ScheduledTaskStatusEvent,
 } from '../../../scheduledTask/types';
+import { AgentId } from '../../../shared/agent/constants';
 import { type CleanupCapabilityKind } from '../../../shared/contextCleanup/constants';
 import {
   CoworkIpcChannel,
@@ -133,6 +134,9 @@ import {
 } from '../loopbackSelfTest';
 import { appendPythonRuntimeToEnv } from '../pythonRuntime';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { officialCuaEnabled, prepareCuaExperiment } from './cuaExperiment';
+import { CuaPresentation } from './cuaPresentation';
+import { probeWindowsAdapter } from './cuaWindowsAdapter';
 import { createConfigBatch } from './dshConfigRetry';
 import { DshDelegatedMemoryRecorder } from './dshDelegatedMemoryRecorder';
 import { DshDelegatedRunPromoter } from './dshDelegatedRunPromoter';
@@ -173,6 +177,7 @@ import {
   LocalDshSessionDeletions,
 } from './localDshSessionDeletions';
 import { SessionExtensionRegistry } from './sessionExtensionRegistry';
+import { WorkbenchEditorLinks } from './workbenchEditorLinks';
 
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
@@ -620,6 +625,8 @@ export class DshBootstrap {
     dispose: () => void;
   };
   readonly workbench: DshWorkbench;
+  // Never replace a detached or embedded plugin window when previewing the shell.
+  readonly previewWorkbench: DshWorkbench;
   readonly sessionExtensionRegistry: SessionExtensionRegistry;
   private lastImInstances: DshChannelInstanceConfig[] | null = null;
   private startPromise: Promise<DshCompatEngineStatus> | null = null;
@@ -643,17 +650,27 @@ export class DshBootstrap {
 
   constructor(options: DshBootstrapOptions) {
     this.options = options;
-    this.workbench = new DshWorkbench(
-      options.ecosystemWindowTitle ?? 'DeepSeek Harness',
-      (payload) => {
-        this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
-      },
-    );
     const bundled = options.runtimePaths ?? resolveBundledDshPaths({
       isPackaged: app.isPackaged,
       appRootDir: app.getAppPath(),
       resourcesDir: process.resourcesPath,
     });
+    const trial = officialCuaEnabled(app.isPackaged)
+      ? prepareCuaExperiment(app.getAppPath(), bundled.hostBundleDir) : undefined;
+    const presentation = trial && new CuaPresentation(
+      trial.native, sharedTexture, () => app.getGPUFeatureStatus().gpu_compositing?.startsWith('enabled') === true,
+      undefined, process.platform === 'win32' ? probeWindowsAdapter : undefined,
+    );
+    const editorLinks = new WorkbenchEditorLinks(options.db, safeStorage);
+    this.workbench = new DshWorkbench(
+      options.ecosystemWindowTitle ?? 'DeepSeek Harness',
+      (payload) => {
+        this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+      },
+      undefined,
+      editorLinks,
+    );
+    this.previewWorkbench = new DshWorkbench('LobsterAI', undefined, presentation, editorLinks, bundled.runtimeDir);
     this.runtimeDir = bundled.runtimeDir;
     this.hostBundleDir = bundled.hostBundleDir;
     this.channelsBundleDir = bundled.channelsBundleDir;
@@ -731,6 +748,7 @@ export class DshBootstrap {
     });
 
     this.hostManager = new DshHostManager({
+      presentation,
       userDataDir: options.userDataDir,
       runtimeDir: this.runtimeDir,
       hostBundleDir: this.hostBundleDir,
@@ -978,6 +996,7 @@ export class DshBootstrap {
           }
         },
         hasStoredMessage: options.coworkStore.hasStoredMessage,
+        getLatestUserMessage: options.coworkStore.getLatestUserMessage,
         suppressLegacyDshReimport: options.coworkStore.suppressLegacyDshReimport,
         getMaxMessageTimestamp: options.coworkStore.getMaxMessageTimestamp,
         listAgents: options.coworkStore.listAgents,
@@ -1083,6 +1102,7 @@ export class DshBootstrap {
     this.hostManager.on('phaseChange', (_phase, hostStatus: DshHostStatus) => {
       if (hostStatus.phase !== DshHostPhase.Ready) {
         this.workbench.dispose();
+        this.previewWorkbench.dispose();
         if (this.hostManager.isBaseProfile?.()) {
           this.sessionExtensionRegistry.syncPlugins({
             runtimeVersion: hostStatus.runtimeVersion,
@@ -1296,7 +1316,7 @@ export class DshBootstrap {
   async refreshSessionExtensions(): Promise<SessionExtensionCatalogSnapshot> {
     try {
       const status = this.hostManager.getStatus();
-      const { plugins, hmrAvailable } = await listEnrichedPlugins(this.hostManager, status.profileDir, this.runtimeDir);
+      const { plugins, hmrAvailable } = await listEnrichedPlugins(this.hostManager, status.profileDir, this.runtimeDir, true);
       const safeMode = Boolean(this.hostManager.isBaseProfile?.());
       return this.sessionExtensionRegistry.syncPlugins({
         runtimeVersion: status.runtimeVersion ?? '',
@@ -2065,7 +2085,10 @@ export class DshBootstrap {
           agent => agent.workingDirectory || this.options.getDefaultCwd(agent.id),
         ))];
         const knownSessions = this.listActiveDshSessionsForWorkspaceSync();
-        batch.add(() => manager.syncAgents(agents, workspaceDirectories, knownSessions));
+        const roster = agents.map(agent => agent.id === AgentId.Main && !agent.workingDirectory?.trim()
+          ? { ...agent, workingDirectory: this.options.getDefaultCwd(agent.id) }
+          : agent);
+        batch.add(() => manager.syncAgents(roster, workspaceDirectories, knownSessions));
       }
 
       let needsReauthIds: string[] = [];
@@ -2204,6 +2227,7 @@ export class DshBootstrap {
 
   closeEcosystemWindow(): void {
     this.workbench.dispose();
+    this.previewWorkbench.dispose();
   }
 
   private async executeScheduledTask(

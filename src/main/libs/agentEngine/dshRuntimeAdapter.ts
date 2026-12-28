@@ -270,6 +270,7 @@ export interface DshCoworkStorePort {
   messageVersions?: CoworkMessageVersionStore;
   getSession(sessionId: string, messageLimit?: number): DshAdapterSessionRecord | null | undefined;
   getTranscriptPageRows?(sessionId: string, requestId: string, seqs: number[], linkedSteerCount: number, resultCallIds: string[]): CoworkMessage[];
+  getClaudeSessionId?(sessionId: string): string | null;
   getSessionIdByClaudeSessionId?(claudeSessionId: string): string | null;
   getLatestUserMessage?(sessionId: string): CoworkMessage | null;
   getMessage?(sessionId: string, messageId: string): CoworkMessage | null;
@@ -1377,6 +1378,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       checkAccount: options.checkAccount,
       requestId: options.requestId,
       onAccepted: options.onAccepted,
+      workbenchTurn: options.workbenchTurn,
       skipInitialUserMessage: options.skipInitialUserMessage,
       userMessageContent: options.userMessageContent,
       skillIds: options.skillIds,
@@ -4008,9 +4010,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   resolveExistingDshSessionId(coworkSessionId: string): string | null {
     const active = this.activeTurns.get(coworkSessionId);
     if (active) return active.dshSessionId;
-    const session = this.store.getSession(coworkSessionId, 0);
-    if (session && isDshBackedSessionId(session.claudeSessionId)) {
-      const dshSessionId = stripDshSessionPrefix(session.claudeSessionId!);
+    const storedId = this.store.getClaudeSessionId
+      ? this.store.getClaudeSessionId(coworkSessionId)
+      : this.store.getSession(coworkSessionId, 0)?.claudeSessionId;
+    if (storedId && isDshBackedSessionId(storedId)) {
+      const dshSessionId = stripDshSessionPrefix(storedId);
       this.dshToCoworkSession.set(dshSessionId, coworkSessionId);
       return dshSessionId;
     }
@@ -4030,6 +4034,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       retryContext?: Record<string, unknown>;
       requestId?: string;
       onAccepted?: () => void;
+      workbenchTurn?: CoworkContinueOptions['workbenchTurn'];
       checkAccount?: () => void;
       skipInitialUserMessage?: boolean;
       userMessageContent?: string;
@@ -4147,6 +4152,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           ...params.retryContext,
           llmTrace,
           requestId,
+          ...(params.workbenchTurn ? { workbenchRequestKey: params.workbenchTurn.requestKey } : {}),
           ...editMetadata,
           ...(localMediaAttachments ? { localMediaAttachments } : {}),
           ...(imageAttachmentPreviews ? { imageAttachmentPreviews } : {}),
@@ -4257,7 +4263,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
             ? { agentPreset: requestedAgentPreset }
             : {}),
-        }))).sessionId;
+        }, abortController.signal))).sessionId;
         if (abortController.signal.aborted) return;
         params.checkAccount?.();
         if (this.store.getSession(sessionId, 0)?.claudeSessionId !== previousClaudeSessionId) throw new Error('Original session history changed');
@@ -4682,7 +4688,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           dshSessionId,
           modelSupportsImage,
           uploader: client,
-          baseParts: baseContentParts,
+          baseParts: params.workbenchTurn?.prepare(dshSessionId, requestId, baseContentParts) ?? baseContentParts,
           signal: abortController.signal,
           submit: (parts) => {
             turn.admission = admitDshPrompt(client, {

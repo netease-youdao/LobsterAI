@@ -566,12 +566,14 @@ const AgentTaskRow: React.FC<AgentTaskRowProps> = ({
     </div>
   ) : null;
 
+  // Interpolating the selected font weight makes Chromium shape a different
+  // variable font on each frame. Keep the weight change instant when switching.
   return (
     <div
       ref={rowRef}
       className={`group relative flex w-full items-center gap-2 rounded-[9px] ${
         isActivityRow ? 'min-h-[48px] py-1.5' : 'min-h-[32px] py-1'
-      } ${leftPaddingClassName} pr-2 ${textSizeClassName} transition-all duration-150 ${
+      } ${leftPaddingClassName} pr-2 ${textSizeClassName} transition-colors duration-150 ${
         effectiveSelectionDisabled
           ? 'cursor-default font-normal text-foreground/30'
           : task.isSelected && !hasActiveSubagent

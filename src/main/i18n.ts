@@ -99,6 +99,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     sessionDeletionStopUnconfirmed: '尚未确认任务已停止，暂未删除。请稍后重试。',
     sessionDeletionTargetChanged: '任务已变化，请刷新后重新确认删除。',
     coworkSessionCommandBusy: '当前任务正在处理其他操作，请稍后重试。',
+    workbenchUnavailable: '未能确认工作台任务，请重新打开任务后再试。',
+    workbenchSendFailed: '消息未能发送，请检查模型和登录状态后重试。',
+    workbenchReceiptPending: '这条消息已有发送记录，正在等待确认。请先查看原任务的处理状态。',
+    workbenchAttachment: '请查看附件。',
+    workbenchBetterSidebar: 'Better Sidebar · {title}（只读）',
     remoteSessionRecoveryRequired: '模型设置尚未确认，请稍后重试。如果更新仍未完成，可重启桌面应用后重试。原任务不会自动重新执行。',
     remoteTurnStillActive: '上轮回复已结束，仍有待处理的消息或子任务。本次消息未发送，请稍后重试。',
     remoteTurnRecoveryRequired: '上轮任务的执行状态尚未确认。本次操作未生效，请稍后重试。原任务不会自动重新执行。',
@@ -276,6 +281,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
 
     // Cowork error messages (shared with renderer via classifyErrorKey)
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请检查配置。',
+    workbenchChooseAgent: '请先确认此会话属于哪个智能体。',
     coworkErrorSubagentSummaryFailed: '子任务已完成，但主 Agent 未能恢复汇总。请继续对话以重试汇总。',
     coworkSessionModelOverrideUnavailable:
       '此对话选择的模型 {model} 已不可用（服务商或模型已被移除或停用），已切换回 Agent 默认模型。',
@@ -755,6 +761,11 @@ const translations: Record<LanguageType, Record<string, string>> = {
     sessionDeletionStopUnconfirmed: 'The task has not been confirmed stopped and was not deleted. Try again shortly.',
     sessionDeletionTargetChanged: 'The task changed. Refresh and confirm deletion again.',
     coworkSessionCommandBusy: 'The task is processing another operation. Try again shortly.',
+    workbenchUnavailable: 'Could not verify the workbench session. Reopen the task and try again.',
+    workbenchSendFailed: 'Could not send the message. Check your model and sign-in status, then retry.',
+    workbenchReceiptPending: 'This message has a pending submission. Check the status in the original task.',
+    workbenchAttachment: 'Please review the attachment.',
+    workbenchBetterSidebar: 'Better Sidebar · {title} (read-only)',
     remoteSessionRecoveryRequired: 'Model settings are still pending. Retry later or restart the app if the update remains pending. The original task will not be replayed.',
     remoteTurnStillActive: 'The last reply ended with messages or subtasks still pending. Your message was not sent. Please retry later.',
     remoteTurnRecoveryRequired: 'The previous task is still being checked. This action did not take effect. Retry later. The original task will not be replayed.',
@@ -942,6 +953,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
 
     // Cowork error messages
     coworkErrorAuthInvalid: 'Invalid or expired API key. Please check your configuration.',
+    workbenchChooseAgent: 'Choose which agent owns this conversation before continuing.',
     coworkErrorSubagentSummaryFailed: 'Subtasks finished, but the main agent could not resume the summary. Send a follow-up to retry.',
     coworkSessionModelOverrideUnavailable:
       "The model {model} selected for this conversation is no longer available because its provider or model was removed or disabled. Switched back to the agent's default model.",

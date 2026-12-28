@@ -289,7 +289,19 @@ export function getSidebarPluginPanels(
   }));
 }
 
+// An earlier panel or a detached guest cannot acknowledge a new target.
+export function currentEmbeddedPanel(url: string | undefined, initialUrl: string, key: string): URLSearchParams | null {
+  if (!url || !URL.canParse(url) || !URL.canParse(initialUrl)) return null;
+  const target = new URL(url);
+  if (target.origin !== new URL(initialUrl).origin || target.origin === 'null') return null;
+  const params = new URLSearchParams(target.hash.slice(1));
+  const id = params.get('panel');
+  if (params.get('lobster-embed') !== '1' || params.has('full') || !id) return null;
+  return `${params.get('panelKind') ?? DshPluginPanelKind.Main}:${id}` === key ? params : null;
+}
+
 export function buildDshEmbeddedPluginHash(options: {
+  productComposer?: boolean;
   panelId: string;
   panelKind?: DshPluginPanelKind;
   theme: 'light' | 'dark';
@@ -298,6 +310,7 @@ export function buildDshEmbeddedPluginHash(options: {
   const entries: Record<string, string> = {
     'lobster-embed': '1',
     panel: options.panelId,
+    ...(options.productComposer ? { composer: 'product' } : {}),
     ...(options.panelKind && options.panelKind !== DshPluginPanelKind.Main
       ? { panelKind: options.panelKind }
       : {}),
@@ -311,6 +324,7 @@ export function buildDshEmbeddedPluginHash(options: {
 export function buildDshEmbeddedPluginUrl(
   baseUrl: string,
   options: {
+    productComposer?: boolean;
     panelId: string;
     panelKind?: DshPluginPanelKind;
     theme: 'light' | 'dark';

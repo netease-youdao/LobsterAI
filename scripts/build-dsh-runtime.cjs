@@ -83,6 +83,102 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  {
+    patch: '41-bundled-overlays.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-app-boot/lib/index.js',
+    expect: 'return lobsterBundledOverlay(file, content) ?? parsePatchList(',
+    occurrences: 1,
+  },
+  {
+    patch: '40-workbench-viewport.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js',
+    expect: 'useLobsterViewport(react,sessionId,scroll,hasMore&&!running&&!loadingOlder',
+    occurrences: 1,
+  },
+  {
+    patch: '40-workbench-viewport.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js',
+    expect: 'this.historyRequested=true;input.loadOlder(this.historyIntent===`auto`)',
+    occurrences: 1,
+  },
+  {
+    patch: '40-workbench-viewport.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js',
+    expect: 'lobsterFill:()=>session.loadOlder(),loadOlder:auto=>{session.loadOlder(auto===true&&typeof window!==`undefined`&&window.lobsterWorkbenchPreview?{deferConsumption:true,lobsterScroll:true}:{deferConsumption:true})}',
+    occurrences: 1,
+  },
+  {
+    patch: '39-workbench-history.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js',
+    expect: 'const request=this.prepareOlder(options?.lobsterScroll===true);await request?.promise',
+    occurrences: 1,
+  },
+  {
+    patch: '39-workbench-history.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js',
+    expect: 'await events.open(lobsterHistory.open(this.sessionId))',
+    occurrences: 1,
+  },
+  {
+    patch: '39-workbench-history.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js',
+    expect: 'await events.prepend({beforeSeq:request.beforeSeq,...lobsterHistory.older(lobsterScroll)})',
+    occurrences: 1,
+  },
+  {
+    patch: '39-workbench-history.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js',
+    expect: 'if(entries.length)lobsterHistory.remember(this)',
+    occurrences: 1,
+  },
+  {
+    patch: '37-workbench-submission.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js',
+    expect: 'const lobsterSubmitted=',
+    occurrences: 1,
+  },
+  {
+    patch: '36-workbench-navigation.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-ui-workspace/lib/client.js',
+    expect: 'const lobsterOwnsSelection=',
+    occurrences: 1,
+  },
+  {
+    patch: '35-workbench-highlighting.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/client.js',
+    expect: 'lobsterLazyHighlight',
+    occurrences: 3,
+  },
+  {
+    patch: '34-workbench-session-list.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/typert.host.js',
+    expect: "'lobsterSessionId': z.string().min(1).max(256).readonly().optional()",
+    occurrences: 2,
+  },
+  {
+    patch: '34-workbench-session-list.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js',
+    expect: 'await this.listState.list(signal, _request?.lobsterSessionId)).filter',
+    occurrences: 1,
+  },
+  {
+    patch: '34-workbench-session-list.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js',
+    expect: 'this.ctx.sessionQuery.filterSessions([{ kind: "id", values: [lobsterSessionId] }], signal)',
+    occurrences: 1,
+  },
+  {
+    patch: '33-workbench-scroll.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-ui-chat/lib/client.js',
+    expect: 'lobsterReadingUp',
+    occurrences: 3,
+  },
+  {
+    patch: '32-client-script-bytes.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-modules/lib/index.js',
+    expect: 'lobsterValidUtf8(bytes.subarray(0, split))',
+    occurrences: 1,
+  },
   ...[
     ['runner.js', 'sendMessage(this.host, { type: "lobster-job-owned" })'],
     ['index.js', 'if (owner.lobsterEscalationPending) owner.signal("SIGKILL");'],
@@ -159,18 +255,18 @@ const PATCH_SENTINELS = [
     expect: 'SessionPathMismatchError',
     occurrences: 3,
   },
-  ...[
+  ...['win32', 'darwin'].flatMap(platform => [
     ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, 8);', 1],
     ['dsh-otel/lib/index.js', 'requireReporter("./lobsterai-reporters.mjs")', 2],
     ['dsh-otel/lib/lobsterai-reporters.mjs', 'export { EventLogReporter, SessionLogReporter };', 1],
     ['dsh-plugin-manager/lib/index.js', '(await import("execa")).execa(', 7],
   ].map(([file, expect, occurrences]) => ({
-    patch: '26-win32-cold-start.cjs',
-    platform: 'win32',
+    patch: `26-${platform}-cold-start.cjs`,
+    platform,
     file: 'node_modules/@deepseek-ai/' + file,
     expect,
     occurrences,
-  })),
+  }))),
   {
     patch: '25-openai-stream-error.cjs',
     file: 'node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js',
@@ -202,9 +298,10 @@ const PATCH_SENTINELS = [
     occurrences: 1,
   },
   ...[
-    'await this.repairSessionMembership(duplicates)',
+    'await reconcileLegacyDirectories(this, legacy, duplicates)',
+    'await repairWorkspaceMembership(this, duplicates)',
     'deferredMembership: new Set()',
-    'await this.host.detachPreviousWorkspace(sessionId, this.id)',
+    'await this.host.repairDeferred(sessionId, this.id)',
     'await confirmedWorkspaceDeletions(this)',
     'forgetDeletedSession(id) {',
   ].map(expect => ({
@@ -216,7 +313,13 @@ const PATCH_SENTINELS = [
   {
     patch: '22-workspace-membership.cjs',
     file: 'node_modules/@deepseek-ai/dsh-api-workspace-controller/lib/index.js',
-    expect: '!host.deferredMembership.has(id) || host.candidateMatches(id, change.value.path)',
+    expect: 'sessionIds: record.sessionIds.filter(id => this.ctx.workspaceRegistry.host.sessionIndexed(id))',
+    occurrences: 1,
+  },
+  {
+    patch: '22-workspace-membership.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace/lib/workspace-membership.mjs',
+    expect: 'export async function repairWorkspaceMembership(',
     occurrences: 1,
   },
   {
@@ -307,12 +410,6 @@ const PATCH_SENTINELS = [
     expect: 'const task = Promise.resolve(fiber.dispose()).catch((error) => {',
     occurrences: 1,
   },
-  {
-    patch: '16-worktree-snapshot-filters.cjs',
-    file: 'node_modules/@deepseek-ai/dsh-workspace-changes/lib/index.js',
-    expect: 'const added = await addWorkspaceFiles(git, workspace, env, pathspec, signal);',
-    occurrences: 1,
-  },
   ...[
     ['dsh-tool-fs', 'lobsteraiReadImage: true'],
     ['dsh-llm', 'projectedMessages = projectRepeatedImageReads(projectedMessages)'],
@@ -324,6 +421,12 @@ const PATCH_SENTINELS = [
     expect,
     occurrences: 1,
   })),
+  {
+    patch: '16-worktree-sparse-filters.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-workspace-changes/lib/index.js',
+    expect: 'const visibleFiles = tagged.filter(',
+    occurrences: 1,
+  },
   ...[
     ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorder.settled(), exec.signal)'],
     ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorders.get(agent.session)?.stopping(turn), signal)'],

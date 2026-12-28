@@ -396,7 +396,7 @@ const Sidebar: React.FC<SidebarProps> = ({
 
     const loadPlugins = async (broadcastToApp = false) => {
       try {
-        const res = await dshHostService.listPlugins();
+        const res = await dshHostService.listPlugins({ extensionsOnly: !broadcastToApp });
         if (!active) return;
         if (res?.ok) {
           const nextPlugins = res.plugins ?? [];
@@ -1047,6 +1047,7 @@ const Sidebar: React.FC<SidebarProps> = ({
           onScroll={handleAgentScroll}
         >
           <MyAgentSidebarTree
+            key={accountGeneration}
             isBatchMode={isBatchMode}
             batchAgentId={batchAgentId}
             deletedSessionIds={deletedSessionIds}

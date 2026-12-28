@@ -134,6 +134,26 @@ test('retries a directory that appears on disk later and attaches top-level sess
   expect(await attachSessionToWorkspace(ctx, 'sess-2', missing)).toBe(false);
 });
 
+test('never guesses ownership of new or historical sessions sharing a v3 directory', async () => {
+  const { createAgentWorkspaceSync, attachSessionToWorkspace } = await import(helper);
+  const { ctx, statePath, registry, history } = await fixture();
+  const owner = { attachSession: vi.fn() };
+  const other = { attachSession: vi.fn() };
+  const findByMainDirectory = vi.fn(async () => [owner, other]);
+  const resolveByPath = vi.fn(async () => owner);
+  Object.assign(registry, { findByMainDirectory, resolveByPath });
+  const sync = createAgentWorkspaceSync(ctx, statePath);
+  const result = await sync([history], [{ sessionId: 'old', cwd: history }]);
+  expect(result.attachedSessionsCount).toBe(0);
+  expect(await attachSessionToWorkspace(ctx, 'new', history)).toBe(false);
+  expect(owner.attachSession).not.toHaveBeenCalled();
+  expect(other.attachSession).not.toHaveBeenCalled();
+  expect(resolveByPath).not.toHaveBeenCalled();
+  findByMainDirectory.mockResolvedValue([other]);
+  expect(await attachSessionToWorkspace(ctx, 'new', history)).toBe(true);
+  expect(other.attachSession).toHaveBeenCalledWith('new');
+});
+
 test('reconciles historical knownSessions into matching workspaces without disturbing live order or archived sessions', async () => {
   const { createAgentWorkspaceSync } = await import(helper);
   const { ctx, statePath, registry, idle, history, rows } = await fixture();
@@ -325,6 +345,75 @@ test('waits until title and sessionListMetadata projection units are registered 
   });
   expect(cache.warmColdListProjections).toHaveBeenCalledWith(data, ['title', 'sessionListMetadata']);
   expect(data.close).toHaveBeenCalledOnce();
+});
+
+async function startupFixture() {
+  const { createAgentWorkspaceSync } = await import(helper);
+  const { statePath, registry, history } = await fixture();
+  const header = { id: 'indexed', cwd: history, createdAt: 1 };
+  const headers = new Map([[header.id, header]]);
+  const persisted = [header];
+  const list = vi.fn(async () => persisted.map(value => ({ header: value })));
+  const close = vi.fn(async () => {});
+  const open = vi.fn(async (id: string) => ({ header: persisted.find(value => value.id === id), close }));
+  const warm = vi.fn(async () => true);
+  const services: Record<string, unknown> = {
+    workspaceRegistry: { ...registry, headers },
+    sessionPersistence: { list },
+    sessionProjectionCache: { warmColdListProjections: warm },
+    sessionData: { open },
+    sessionProjections: {
+      summaryKeys: () => new Set(['title', 'sessionListMetadata']),
+      getProjectionsFromCache: vi.fn(() => undefined),
+    },
+  };
+  const callbacks: Array<() => void> = [];
+  const sync = createAgentWorkspaceSync({
+    get: (key: string) => services[key],
+    inject(keys: string[], cb: () => void) {
+      if (keys.includes('sessionQuery')) callbacks.push(cb);
+    },
+    logger: { info: vi.fn(), warn: vi.fn() },
+  }, statePath);
+  return { start: () => callbacks.forEach(cb => cb()), sync: () => sync([history], []), header, headers, persisted, list, open, close, warm };
+}
+
+test('only startup uses indexed headers and overlapping sync waits for the same read', async () => {
+  const f = await startupFixture();
+  let finish!: (ok: boolean) => void;
+  const hold = new Promise<boolean>(resolve => { finish = resolve; });
+  f.warm.mockImplementationOnce(() => hold);
+  f.start();
+  await vi.waitFor(() => expect(f.warm).toHaveBeenCalledOnce());
+  expect(f.list).not.toHaveBeenCalled();
+  const done = vi.fn();
+  const syncing = f.sync().then(done);
+  await vi.waitFor(() => expect(f.list).toHaveBeenCalledOnce());
+  expect(done).not.toHaveBeenCalled();
+  expect(f.open).toHaveBeenCalledOnce();
+  finish(true);
+  await syncing;
+  expect(f.close).toHaveBeenCalledOnce();
+  expect(f.open).toHaveBeenCalledOnce();
+
+  // A freshly imported session need not be in the index or a workspace yet.
+  f.persisted.push({ ...f.header, id: 'imported', createdAt: 2 });
+  expect(await f.sync()).toMatchObject({ warmedProjectionsCount: 1 });
+  expect(f.list).toHaveBeenCalledTimes(2);
+  expect(f.open).toHaveBeenLastCalledWith('imported', { mode: 'read' });
+  expect(f.close).toHaveBeenCalledTimes(2);
+});
+
+test('an invalid startup index falls back to storage and a failed warm-up can retry', async () => {
+  const f = await startupFixture();
+  f.headers.set('wrong-key', f.header);
+  f.warm.mockRejectedValueOnce(new Error('retry later'));
+  f.start();
+  await vi.waitFor(() => expect(f.close).toHaveBeenCalledOnce());
+  expect(f.list).toHaveBeenCalledOnce();
+  expect(await f.sync()).toMatchObject({ warmedProjectionsCount: 1 });
+  expect(f.open).toHaveBeenCalledTimes(2);
+  expect(f.close).toHaveBeenCalledTimes(2);
 });
 
 test.skipIf(!existsSync(cacheModule))('cold checkpoints preserve other rows and never promote synthetic or stale events', async () => {

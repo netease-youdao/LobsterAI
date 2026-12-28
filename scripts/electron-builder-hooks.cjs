@@ -471,12 +471,14 @@ async function beforePack(context) {
 }
 
 async function afterPack(context) {
+  const { preparePackagedCua, verifyMacCuaSignatures } = require('./dsh-workbench/cua-package.cjs');
   if (isMacTarget(context)) {
     verifyPackagedMacSkills(context, context.packager.projectDir);
   }
 
   if (isWindowsTarget(context)) {
     verifyPackagedDshRuntimeAsar(path.join(context.appOutDir, 'resources'), { isWindows: true });
+    preparePackagedCua(path.join(context.appOutDir, 'resources'), 'win32-' + resolveTargetArch(context));
     writeWindowsPayloadSizeFragment(context);
   }
 
@@ -488,6 +490,7 @@ async function afterPack(context) {
       const resourcesDir = path.join(appPath, 'Contents', 'Resources');
       verifyPackagedDshRuntimeAsar(resourcesDir);
       removeAllBinDirsInResourceTree(path.join(resourcesDir, 'app.asar.unpacked'), 'app.asar.unpacked');
+      verifyMacCuaSignatures(preparePackagedCua(resourcesDir, 'darwin-' + resolveTargetArch(context)));
       applyMacIconFix(appPath);
     } else {
       console.warn(`[electron-builder-hooks] App not found at ${appPath}, skipping macOS post-pack steps`);

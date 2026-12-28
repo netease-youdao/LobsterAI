@@ -700,7 +700,7 @@ export function selectOpenTurnHistory({ nodes, start, end, turnStart, eventType,
 
 /**
  * Decide whether the post-compaction session surface fits within `contextWindow`
- * so `agent/request-error` skips futile retries when the remaining single turn
+ * so `agent/request-finish` skips futile retries when the remaining single turn
  * input itself still exceeds the window.
  *
  * @param {{

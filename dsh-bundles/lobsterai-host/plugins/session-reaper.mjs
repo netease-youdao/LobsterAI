@@ -1,7 +1,7 @@
 /**
  * @lobsterai/dsh-bundle — Idle Session/Agent & Persistent Shell Reaper Plugin
  *
- * Captures `AgentHandle.dispose` from `ctx.agents.create` / `ctx.agents.resume`,
+ * Captures `AgentHandle.dispose` from create, createFromData and resume,
  * tracks per-session activity timestamps, and periodically disposes genuinely
  * idle live Agents (releasing their Session event arrays, projections, file
  * locks, and any owner-scoped persistent PTY shells).
@@ -125,11 +125,9 @@ export function apply(ctx) {
     }
   };
 
-  // Wrap ctx.agents.create / ctx.agents.resume so we retain AgentHandle.dispose
-  // without altering return values or throwing on teardown.
+  // The registry publishes bare Agents. Only the caller-owned handle carries dispose.
   const agentsService = ctx.agents;
-  const origCreate = typeof agentsService?.create === 'function' ? agentsService.create.bind(agentsService) : null;
-  const origResume = typeof agentsService?.resume === 'function' ? agentsService.resume.bind(agentsService) : null;
+  const restoreFactories = [];
 
   const trackHandle = (handle) => {
     const id = handle?.agent?.id;
@@ -142,11 +140,15 @@ export function apply(ctx) {
     return handle;
   };
 
-  if (origCreate) {
-    agentsService.create = async (...args) => trackHandle(await origCreate(...args));
-  }
-  if (origResume) {
-    agentsService.resume = async (...args) => trackHandle(await origResume(...args));
+  // DSH 0.4 starts imported and forked sessions via createFromData, bypassing create.
+  for (const name of ['create', 'createFromData', 'resume']) {
+    const original = agentsService?.[name];
+    if (typeof original !== 'function') continue;
+    const wrapped = async (...args) => trackHandle(await original.apply(agentsService, args));
+    agentsService[name] = wrapped;
+    restoreFactories.push(() => {
+      if (agentsService[name] === wrapped) agentsService[name] = original;
+    });
   }
 
   ctx.on('agent/created', ({ agent }) => {
@@ -437,8 +439,7 @@ export function apply(ctx) {
 
   ctx.effect(() => () => {
     clearInterval(timer);
-    if (origCreate && agentsService) agentsService.create = origCreate;
-    if (origResume && agentsService) agentsService.resume = origResume;
+    for (const restore of restoreFactories) restore();
     agentDisposers.clear();
     lastActivityBySession.clear();
     disposingIds.clear();

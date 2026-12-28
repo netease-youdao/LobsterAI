@@ -6,6 +6,8 @@ window.__ModuleLoader__.load({
     const channel = {
       ready: 'dshHost:workbench:ready',
       navigate: 'dshHost:workbench:navigate',
+      openPreviewTab: 'dshHost:workbench:openPreviewTab',
+      interaction: 'dshHost:workbench:previewInteraction',
       reply: 'dshHost:workbench:reply',
       runtimeCatalog: 'dshHost:sessionExtensions:runtimeCatalog',
     };
@@ -91,12 +93,40 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
+      const preview = window.lobsterWorkbenchPreview;
       const post = data => window.postMessage(data, window.location.origin);
       const mounted = () => ctx.sidebarRight.mounted.getSnapshot();
       let generation = 0;
       let localeService = null;
       let lastCatalogSignature = '';
       let catalogTimer = null;
+      let watchFiles;
+      // RC.1 retains the tab after its dock has been collapsed. Membership
+      // alone does not mean its content is visible. Only signal revocation
+      // from this page. The trusted Artifact picker owns every grant.
+      function trackFiles(sessionId, occurrence) {
+        if (!occurrence || typeof MutationObserver !== 'function') return;
+        watchFiles?.disconnect();
+        const check = () => {
+          if (!watchFiles || mounted() !== sessionId) return;
+          const right = ctx.sidebarRight;
+          const shown = id => right.isShowingIn?.(sessionId, id)
+            ?? (right.isExpanded() && right.active()?.id === id);
+          // Opening a file selects a *different* editor occurrence in RC.1.
+          // Its hidden tree stays mounted even after the whole dock closes.
+          if (shown(occurrence) || right.openTabs?.getSnapshot().some(tab => tab.sessionId === sessionId
+            && tab.kind === 'editor' && shown(tab.tabId))) return;
+          watchFiles.disconnect();
+          watchFiles = undefined;
+          post({ type: channel.interaction, sessionId, pluginPanelOpen: false });
+        };
+        watchFiles = new MutationObserver(check);
+        watchFiles.observe(document.body, {
+          childList: true, subtree: true, attributes: true,
+          attributeFilter: ['data-sidebar-right-open', 'aria-selected', 'data-state'],
+        });
+        check();
+      }
 
       function readLocale() {
         try {
@@ -144,18 +174,30 @@ window.__ModuleLoader__.load({
         const wait = () => new Promise(resolve => window.setTimeout(resolve, 40));
         let tabMatched = false;
         try {
-          // Initial workspace restoration can replace an early selection. Wait for
-          // the actual host catalog before touching the active session.
-          for (let i = 0; i < 120 && current === generation && !listed(); i++) await wait();
-          if (current !== generation || !listed()) return;
-          if (!matched()) ctx.uiWorkspace.openSession(sessionId);
-          for (let i = 0; i < 100 && current === generation && !matched(); i++) await wait();
-          if (!matched()) return;
-          // Selection precedes React committing the session's right pane on cold open.
-          await wait();
+          if (preview) {
+            // Only product-shell can switch sessions in a preview. A late
+            // click must never bring the previous session back.
+            if (!matched() || !(await preview.canOpen(sessionId))) return;
+          } else {
+            // Initial workspace restoration can replace an early selection. Wait for
+            // the actual host catalog before touching the active session.
+            for (let i = 0; i < 120 && current === generation && !listed(); i++) await wait();
+            if (current !== generation || !listed()) return;
+            if (!matched()) ctx.uiWorkspace.openSession(sessionId);
+            for (let i = 0; i < 100 && current === generation && !matched(); i++) await wait();
+            if (!matched()) return;
+            // Selection precedes React committing the session's right pane on cold open.
+            await wait();
+          }
           if (!matched() || !tabId) return;
           const tab = pages(ctx).find(item => item.id === tabId);
           if (!tab) return;
+          if (preview && request.placement === 'hide') {
+            if (ctx.sidebarRight.isFullscreen?.()) ctx.sidebarRight.exitFullscreen?.();
+            if (ctx.sidebarRight.isExpanded()) ctx.sidebarRight.toggleExpanded();
+            tabMatched = !ctx.sidebarRight.isExpanded();
+            return;
+          }
           const selected = () => ctx.sidebarRight.active()?.kind === tab.kind && ctx.sidebarRight.isExpanded();
           for (let i = 0; i < 20 && matched() && !selected(); i++) {
             if (!pages(ctx).some(item => item.id === tab.id && item.kind === tab.kind)) return;
@@ -170,6 +212,25 @@ window.__ModuleLoader__.load({
           }
           for (let i = 0; i < 20 && matched() && !selected(); i++) await wait();
           tabMatched = matched() && selected();
+          // A narrow column cannot fit both the transcript and a useful
+          // plugin page. Fill that column only. The document and the
+          // trusted composer outside it remain visible and editable.
+          if (preview && tabMatched && tabId === 'dsh-better-sidebar:files') {
+            trackFiles(sessionId, ctx.sidebarRight.active()?.id);
+          }
+          if (preview && tabMatched && request.placement === 'beside' && window.innerWidth < 760) {
+            ctx.sidebarRight.enterFullscreen?.();
+          }
+          if (preview && tabMatched && request.placement === 'float') {
+            if (ctx.sidebarRight.isFullscreen?.()) ctx.sidebarRight.exitFullscreen?.();
+            const active = ctx.sidebarRight.active();
+            if (!active?.id || typeof ctx.sidebarRight.float !== 'function') {
+              tabMatched = false;
+              return;
+            }
+            ctx.sidebarRight.float(active.id);
+            if (ctx.sidebarRight.isExpanded()) ctx.sidebarRight.toggleExpanded();
+          }
         } catch { /* Report only confirmed UI state. */ }
         finally {
           if (current === generation) {
@@ -185,14 +246,23 @@ window.__ModuleLoader__.load({
 
       ctx.effect(() => {
         const receive = event => {
-          if (event.origin !== window.location.origin || event.source !== window || event.data?.type !== channel.navigate) return;
+          if (event.origin !== window.location.origin || event.source !== window) return;
+          if (preview && event.data?.type === channel.navigate) {
+            generation++;
+            watchFiles?.disconnect();
+            watchFiles = undefined;
+            return;
+          }
+          if (event.data?.type !== (preview ? channel.openPreviewTab : channel.navigate)) return;
           const request = event.data.request;
           generation++;
-          if (request && typeof request.id === 'string' && typeof request.sessionId === 'string') {
+          if (request && !request.preview && typeof request.id === 'string' && typeof request.sessionId === 'string') {
             void navigate(request, generation);
           }
         };
         const unsubs = [];
+        const stopTabs = ctx.sidebarRightTabs.subscribe?.(scheduleCatalog);
+        if (typeof stopTabs === 'function') unsubs.push(stopTabs);
         if (typeof ctx.slots?.subscribe === 'function') {
           for (const slotName of [
             'conversation.view',
@@ -223,6 +293,8 @@ window.__ModuleLoader__.load({
         publishCatalog();
         return () => {
           generation++;
+          watchFiles?.disconnect();
+          watchFiles = undefined;
           if (catalogTimer !== null && typeof window.clearTimeout === 'function') {
             window.clearTimeout(catalogTimer);
             catalogTimer = null;

@@ -3,14 +3,28 @@ import { EventEmitter } from 'node:events';
 import type { BrowserWindow } from 'electron';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
-import { WorkbenchIpc, type WorkbenchRequest } from '../../../shared/dshEngine/workbench';
-import { DshWorkbench } from './dshWorkbench';
+import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
+import { BETTER_SIDEBAR_FILES, BETTER_SIDEBAR_PREFIX, SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
+import {
+  PREVIEW_ARGUMENT,
+  PreviewAction,
+  PreviewTurnCommandKind,
+  WorkbenchIpc,
+  type WorkbenchRequest,
+} from '../../../shared/dshEngine/workbench';
+import { DshWorkbench, isWorkbenchPreviewContents } from './dshWorkbench';
+import { WorkbenchOutcome } from './workbenchDiagnostics';
 
-const { createView, createWindow } = vi.hoisted(() => ({ createView: vi.fn(), createWindow: vi.fn() }));
+const { createView, createWindow, openExternal } = vi.hoisted(() => ({
+  createView: vi.fn(),
+  createWindow: vi.fn(),
+  openExternal: vi.fn(async () => undefined),
+}));
 vi.mock('electron', () => ({
-  WebContentsView: class { constructor() { return createView(); } },
+  WebContentsView: class { constructor(options: unknown) { return createView(options); } },
   BaseWindow: class { constructor() { return createWindow(); } },
+  session: { fromPartition: (name: string, options: { cache: boolean }) => ({ name, options }) },
+  shell: { openExternal },
 }));
 
 const url = 'http://127.0.0.1:4555/';
@@ -33,11 +47,17 @@ function fixture() {
   const owner = fakeWindow();
   const detached = fakeWindow();
   const wc = Object.assign(new EventEmitter(), {
-    mainFrame: {}, ipc: new EventEmitter(), getURL: () => url,
+    getZoomFactor: () => 1, setZoomFactor: vi.fn(), setBackgroundThrottling: vi.fn(), capturePage: vi.fn(),
+    mainFrame: {}, ipc: Object.assign(new EventEmitter(), { handle: vi.fn() }), getURL: () => url,
+    session: Object.assign(new EventEmitter(), {
+      setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn(),
+      webRequest: { onBeforeRequest: vi.fn(), onBeforeSendHeaders: vi.fn() },
+      protocol: { handle: vi.fn(), unhandle: vi.fn() },
+    }),
     setWindowOpenHandler: vi.fn(), isDestroyed: () => false, focus: vi.fn(), send: vi.fn(),
     loadURL: vi.fn(async () => undefined), close: vi.fn(),
   });
-  const view = { webContents: wc, setVisible: vi.fn(), setBounds: vi.fn() };
+  const view = { webContents: wc, setVisible: vi.fn(), setBounds: vi.fn(), getVisible: vi.fn(() => true) };
   createView.mockReturnValue(view);
   createWindow.mockReturnValue(detached);
   const bench = new DshWorkbench('Test');
@@ -56,9 +76,413 @@ describe('DSH view lifecycle', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); });
 
+  test('a file drop and successful submission belong to one confirmed desktop composer', async () => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    let allowed = true;
+    const open = (nativeInput: boolean) => f.bench.open(owner, url, target, 'selected', () => f.state.valid, {
+      preview: { nativeInput, language: 'zh', dark: false, collapsed: false, mac: true },
+      canOpen: id => allowed && id === 'selected',
+    });
+    const opening = open(false);
+    f.ready();
+    const navigation = f.id();
+    const files = [{ path: '/tmp/notes.txt', name: 'notes.txt', type: 'text/plain' }];
+    const drop = (nonce = navigation, sender = f.event) => f.wc.ipc.emit(WorkbenchIpc.PreviewDrop, sender, nonce, files);
+    const follow = () => f.bench.followSubmission(owner, target.viewId);
+    drop();
+    follow();
+    f.reply(navigation);
+    expect((await opening).ok).toBe(true);
+    f.view.getVisible.mockReturnValueOnce(false);
+    drop();
+    drop('stale');
+    drop(navigation, { ...f.event, senderFrame: {} });
+    f.wc.ipc.emit(WorkbenchIpc.PreviewDrop, f.event, navigation, [{ ...files[0], path: '../notes.txt' }]);
+    f.bench.followSubmission(f.detached as unknown as BrowserWindow, target.viewId);
+    f.bench.followSubmission(owner, 'stale');
+    allowed = false;
+    drop();
+    follow();
+    allowed = true;
+    f.state.valid = false;
+    drop();
+    follow();
+    f.state.valid = true;
+    expect(f.owner.webContents.send).not.toHaveBeenCalledWith(WorkbenchIpc.PreviewInteraction, target.viewId, { droppedFiles: files });
+    expect(f.wc.send).not.toHaveBeenCalledWith(WorkbenchIpc.PreviewSubmitted, expect.anything());
+    drop();
+    follow();
+    expect(f.owner.webContents.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewInteraction, target.viewId, { droppedFiles: files });
+    expect(f.wc.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewSubmitted, navigation);
+    const hint = '/tmp/notes.txt';
+    const reveal = (nonce: string, file = hint) => f.wc.ipc.emit(WorkbenchIpc.PreviewAttachment, f.event, nonce, file);
+    f.owner.webContents.send.mockClear();
+    reveal('other');
+    reveal(navigation, '../notes.txt');
+    allowed = false;
+    reveal(navigation);
+    expect(f.owner.webContents.send).not.toHaveBeenCalled();
+    allowed = true;
+    reveal(navigation);
+    expect(f.owner.webContents.send).toHaveBeenCalledExactlyOnceWith(
+      WorkbenchIpc.PreviewInteraction, target.viewId, { attachmentHint: hint },
+    );
+    const native = open(true);
+    const editor = f.id();
+    f.reply(editor);
+    expect((await native).ok).toBe(true);
+    f.owner.webContents.send.mockClear();
+    f.wc.send.mockClear();
+    drop();
+    drop(editor);
+    reveal(editor);
+    follow();
+    expect(f.owner.webContents.send).not.toHaveBeenCalled();
+    expect(f.wc.send).not.toHaveBeenCalled();
+  });
+
+  test.each([true, false])('reveals a staged switch after layout and selection (layout first %s)', async layoutFirst => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const opening = f.bench.open(owner, url, target, 'selected', () => f.state.valid,
+      { staged: true, preview, canOpen: id => id === 'selected' });
+    f.ready();
+    f.bench.commitPreview(f.detached as unknown as BrowserWindow, target.viewId);
+    f.bench.commitPreview(owner, 'stale');
+    if (layoutFirst) f.bench.commitPreview(owner, target.viewId);
+    else f.reply();
+    expect(f.view.setVisible).not.toHaveBeenCalledWith(true);
+    expect(f.bench.commandSession(target.viewId)).toBeNull();
+    if (layoutFirst) f.reply();
+    else f.bench.commitPreview(owner, target.viewId);
+    expect((await opening).ok).toBe(true);
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(true);
+    expect(f.bench.commandSession(target.viewId)).toBe('selected');
+    expect(f.wc.focus).not.toHaveBeenCalled();
+    f.bench.dispose();
+  });
+
+  test('drops stale layout confirmations and rechecks the binding before revealing a prepared view', async () => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    let allowed = true;
+    const open = (viewId: string) => f.bench.open(owner, url, { ...target, viewId }, viewId,
+      () => f.state.valid, { staged: true, preview, canOpen: id => allowed && id === viewId });
+    const first = open('first');
+    f.ready();
+    const nonce = f.id();
+    f.reply(nonce);
+    const next = open('next');
+    expect((await first).ok).toBe(false);
+    f.reply(nonce);
+    f.reply();
+    f.bench.commitPreview(owner, 'first');
+    expect(f.bench.commandSession('next')).toBeNull();
+    allowed = false;
+    f.bench.commitPreview(owner, 'next');
+    expect((await next).ok).toBe(false);
+    expect(f.view.setVisible).not.toHaveBeenCalledWith(true);
+    allowed = true;
+    const expired = open('expired');
+    f.reply();
+    f.reply();
+    await vi.advanceTimersByTimeAsync(15_000);
+    f.bench.commitPreview(owner, 'expired');
+    expect((await expired).ok).toBe(false);
+    expect(f.view.setVisible).not.toHaveBeenCalledWith(true);
+    f.bench.dispose();
+  });
+
+  test('tracks only the current attempt across rapid switches, timeout and a lost child renderer', async () => {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const open = (id: string) => f.bench.open(f.owner as unknown as BrowserWindow, url,
+      { ...target, viewId: id }, id, () => true, { preview, canOpen: session => session === id });
+    expect(isWorkbenchPreviewContents(f.wc as unknown as BrowserWindow['webContents'])).toBe(false);
+    const first = open('private-first');
+    expect(isWorkbenchPreviewContents(f.wc as unknown as BrowserWindow['webContents'])).toBe(true);
+    expect(isWorkbenchPreviewContents(f.owner.webContents as unknown as BrowserWindow['webContents'])).toBe(false);
+    f.ready();
+    const stale = f.id();
+    const second = open('private-second');
+    expect(await first).toEqual({ ok: false });
+    f.reply(stale);
+    expect(f.view.setVisible).not.toHaveBeenCalledWith(true);
+    f.reply();
+    expect((await second).ok).toBe(true);
+    const timedOut = open('private-third');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(await timedOut).toEqual({ ok: false });
+    const last = open('private-last');
+    f.wc.emit('render-process-gone', {}, { reason: 'private-crash' });
+    expect(await last).toEqual({ ok: false });
+    f.wc.emit('destroyed');
+    expect(f.wc.close).toHaveBeenCalledOnce();
+    const stats = f.bench.diagnostics.snapshot();
+    expect(stats.counts).toEqual({
+      [WorkbenchOutcome.Superseded]: 1,
+      [WorkbenchOutcome.Mounted]: 1,
+      [WorkbenchOutcome.Timeout]: 1,
+      [WorkbenchOutcome.RendererGone]: 1,
+    });
+    expect(stats.stale).toBe(1);
+    expect(JSON.stringify(stats)).not.toContain('private');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  test('distinguishes Better Sidebar files and withholds its unsupported panes in the preview', async () => {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const result = f.bench.open(f.owner as unknown as BrowserWindow, url, target, 'a',
+      () => f.state.valid, { preview, canOpen: id => id === 'a' });
+    const git = BETTER_SIDEBAR_PREFIX + 'git';
+    const tabs = [{ id: BETTER_SIDEBAR_FILES, title: 'Files' }, { id: git, title: 'Git' }, tab];
+    f.wc.ipc.emit(SessionExtensionIpc.RuntimeCatalog, f.event, { tabs, hasTabsInfo: true });
+    f.ready();
+    f.reply();
+    expect(await result).toMatchObject({ ok: true, tabs: [
+      { id: BETTER_SIDEBAR_FILES, title: 'Better Sidebar · Files（只读）' }, tab,
+    ] });
+    expect(await f.bench.openPreviewTab(target.viewId, git)).toBe(false);
+    const opened = f.bench.openPreviewTab(target.viewId, BETTER_SIDEBAR_FILES);
+    f.reply();
+    expect(await opened).toBe(true);
+  });
+
+  test('opens live preview pages without replacing the mounted conversation or trusting stale replies', async () => {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    let allowed = true;
+    const result = f.bench.open(f.owner as unknown as BrowserWindow, url, target, 'a',
+      () => f.state.valid, { preview, canOpen: id => allowed && id === 'a' });
+    const catalog = (tabs: unknown[]) => f.wc.ipc.emit(SessionExtensionIpc.RuntimeCatalog, f.event, { tabs, hasTabsInfo: true });
+    catalog([{ ...tab, title: ' Ta\u0000b ' }, { ...tab, id: '@deepseek-ai/files' }, { ...tab, id: 'invalid id' }]);
+    expect(await f.bench.openPreviewTab(target.viewId, tab.id)).toBe(false);
+    f.ready();
+    f.reply();
+    expect(await result).toMatchObject({ ok: true, tabs: [tab] });
+    expect(await f.bench.openPreviewTab('other', tab.id)).toBe(false);
+    expect(await f.bench.openPreviewTab(target.viewId, '@deepseek-ai/files')).toBe(false);
+    const open = () => f.bench.openPreviewTab(target.viewId, tab.id);
+    const first = open();
+    const nonce = f.id();
+    expect(f.wc.send).toHaveBeenLastCalledWith(WorkbenchIpc.OpenPreviewTab,
+      { id: nonce, sessionId: 'a', tabId: tab.id });
+    expect(f.bench.commandSession(target.viewId)).toBe('a');
+    expect(await open()).toBe(false);
+    f.reply(nonce, { ...f.event, senderFrame: {} });
+    catalog([]);
+    expect(f.owner.webContents.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewInteraction, target.viewId, { tabs: [] });
+    f.reply(nonce);
+    expect(await first).toBe(false);
+    expect(await open()).toBe(false);
+    catalog([tab]);
+    const second = open();
+    f.reply();
+    expect(await second).toBe(true);
+    expect(f.owner.contentView.addChildView).toHaveBeenCalledOnce();
+    expect(f.wc.loadURL).toHaveBeenCalledOnce();
+    const revoked = open();
+    allowed = false;
+    f.reply();
+    expect(await revoked).toBe(false);
+    expect(await open()).toBe(false);
+    allowed = true;
+    const timeout = open();
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(await timeout).toBe(false);
+    const closed = open();
+    f.bench.hide(target.viewId);
+    expect(await closed).toBe(false);
+    expect(await open()).toBe(false);
+  });
+
+  test('keeps focus in the product editor and only covers a confirmed view while its menu is open', async () => {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const result = f.bench.open(f.owner as unknown as BrowserWindow, url, { ...target, top: 0 }, 'a',
+      () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: id => id === 'a' });
+    f.ready();
+    expect(await f.bench.cover(target.viewId, true)).toBeNull();
+    f.reply();
+    expect((await result).ok).toBe(true);
+    expect(f.wc.focus).not.toHaveBeenCalled();
+    expect(f.bench.commandSession(target.viewId)).toBe('a');
+    expect(f.bench.commandSession('wrong')).toBeNull();
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 390, y: 0, width: 810, height: 608 });
+    f.bench.resize(target.viewId, 0, 260, 128, 320);
+    expect(f.wc.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewSidebar, false, true);
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 390, y: 0, width: 330, height: 608 });
+    f.bench.resize('old', 0, 260, 128, 0);
+    expect(f.wc.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewSidebar, false, true);
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 390, y: 0, width: 330, height: 608 });
+    f.bench.resize(target.viewId, 0, 260, 128, 0);
+    expect(f.wc.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewSidebar, false, false);
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 390, y: 0, width: 810, height: 608 });
+    expect(await f.bench.cover('old', true)).toBeNull();
+    expect(f.wc.capturePage).not.toHaveBeenCalled();
+    f.wc.capturePage.mockResolvedValue({ isEmpty: () => false, toDataURL: () => 'frame' });
+    expect(await f.bench.cover(target.viewId, true)).toBe('frame');
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(false);
+    await f.bench.cover(target.viewId, false);
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(true);
+    const slow = f.bench.cover(target.viewId, true);
+    await f.bench.cover(target.viewId, false);
+    expect(await slow).toBeNull();
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(true);
+    const closing = f.bench.cover(target.viewId, true);
+    f.bench.hide(target.viewId);
+    expect(await closing).toBeNull();
+    expect(f.bench.commandSession(target.viewId)).toBeNull();
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(false);
+    f.bench.dispose();
+  });
+
+  test('keeps a preview hidden if binding access is lost before navigation completes', async () => {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    let allowed = true;
+    const opening = f.bench.open(f.owner as unknown as BrowserWindow, url, target, 'a',
+      () => f.state.valid, { preview, canOpen: () => allowed });
+    f.ready();
+    allowed = false;
+    f.reply();
+    expect(await opening).toEqual({ ok: false });
+    expect(f.view.setVisible).not.toHaveBeenCalledWith(true);
+    expect(f.bench.commandSession(target.viewId)).toBeNull();
+    f.bench.dispose();
+  });
+
+  test('rejects subframe, wrong task and late Office open requests', async () => {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const documentPath = vi.fn(async () => '/workspace/report.docx');
+    const canOpen = (id: string) => id === 'a';
+    const opening = f.bench.open(f.owner as unknown as BrowserWindow, url, target, 'a',
+      () => f.state.valid, { preview, canOpen, actions: {
+        current: () => f.state.valid, canOpen, canUseDraft: () => false, documentPath,
+        prompt: vi.fn(), model: vi.fn(), permission: vi.fn(),
+      } });
+    f.ready();
+    f.reply();
+    expect((await opening).ok).toBe(true);
+    f.wc.ipc.emit(WorkbenchIpc.PreviewDocument, { ...f.event, senderFrame: {} }, 'a', 'report.docx');
+    f.wc.ipc.emit(WorkbenchIpc.PreviewDocument, f.event, 'other', 'report.docx');
+    expect(documentPath).not.toHaveBeenCalled();
+    f.wc.ipc.emit(WorkbenchIpc.PreviewDocument, f.event, 'a', 'report.docx');
+    expect(documentPath).toHaveBeenCalledOnce();
+    f.bench.hide(target.viewId);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.owner.webContents.send).not.toHaveBeenCalledWith(
+      WorkbenchIpc.PreviewInteraction, target.viewId, expect.objectContaining({ documentPath: expect.any(String) }),
+    );
+    f.bench.dispose();
+  });
+
+  test('switches preview sessions in place on the same window without detaching the child view', async () => {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const first = f.bench.open(f.owner as unknown as BrowserWindow, url, { ...target, viewId: 'view-a', top: 0 }, 'a',
+      () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: id => id === 'a' });
+    f.ready();
+    f.reply();
+    expect((await first).ok).toBe(true);
+    expect(f.owner.contentView.addChildView).toHaveBeenCalledOnce();
+    expect(f.owner.contentView.removeChildView).not.toHaveBeenCalled();
+
+    const second = f.bench.open(f.owner as unknown as BrowserWindow, url, { ...target, viewId: 'view-b', top: 0 }, 'b',
+      () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: id => id === 'b' });
+    expect(f.owner.contentView.addChildView).toHaveBeenCalledOnce();
+    expect(f.owner.contentView.removeChildView).not.toHaveBeenCalled();
+    expect(f.owner.webContents.send).toHaveBeenCalledWith(WorkbenchIpc.Closed, 'view-a');
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(false);
+    expect(f.bench.commandSession('view-a')).toBeNull();
+    expect(f.bench.commandSession('view-b')).toBeNull();
+    f.reply();
+    expect((await second).ok).toBe(true);
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(true);
+    expect(f.bench.commandSession('view-b')).toBe('b');
+    f.bench.dispose();
+    expect(f.owner.listenerCount('resize')).toBe(0);
+  });
+
+  test('requests uncompressed startup batches only on the active loopback Host', () => {
+    const f = fixture();
+    f.bench.warm(f.owner as unknown as BrowserWindow, url, () => true);
+    const send = f.wc.session.webRequest.onBeforeSendHeaders.mock.calls[0][0];
+    const encoding = (resource: string, method = 'GET') => {
+      const requestHeaders = { 'accept-encoding': 'gzip', Origin: url };
+      const done = vi.fn();
+      send({ requestHeaders, url: resource, method }, done);
+      expect(done).toHaveBeenCalledWith({ requestHeaders });
+      return requestHeaders['accept-encoding'];
+    };
+    const batch = '/plugins/??@deepseek-ai/library/client.js&rev=1';
+    expect(encoding(new URL(batch, url).href)).toBe('identity');
+    expect(encoding(new URL(batch, url).href, 'POST')).toBe('gzip');
+    expect(encoding('http://127.0.0.1:4556' + batch)).toBe('gzip');
+    expect(encoding(url + 'api/session/list')).toBe('gzip');
+    expect(encoding(url + 'plugins/example/upload')).toBe('gzip');
+    f.bench.dispose();
+  });
+
+  test('isolates the opt-in home and rejects unconfirmed, stale or hidden page actions', async () => {
+    const f = fixture();
+    const preview = { nativeInput: true, language: 'zh', dark: false, collapsed: false, mac: true };
+    const result = f.bench.open(f.owner as unknown as BrowserWindow, url + '?locale=zh#test', { ...target, coworkSessionId: '', top: 0 }, '',
+      () => f.state.valid, { preview, left: 260, canOpen: id => id === 'listed' });
+    expect(f.wc.loadURL).toHaveBeenCalledWith(url + '?locale=zh&dsh-layout=desktop#test');
+    expect(f.wc.setZoomFactor).toHaveBeenCalledWith(1.5);
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 390, y: 0, width: 810, height: 800 });
+    expect(createView.mock.calls[0][0].webPreferences).toMatchObject({
+      session: { name: expect.stringMatching(/^lobster-preview-/), options: { cache: false } },
+      additionalArguments: [PREVIEW_ARGUMENT],
+      contextIsolation: true, sandbox: true,
+    });
+    expect(f.wc.session.webRequest.onBeforeRequest).toHaveBeenCalledOnce();
+    const canOpen = f.wc.ipc.handle.mock.calls[0][1];
+    expect(canOpen(f.event, 'listed')).toBe(true);
+    expect(canOpen(f.event, 'other')).toBe(false);
+    expect(canOpen({ ...f.event, senderFrame: {} }, 'listed')).toBe(false);
+    const action = (value: string) => f.wc.ipc.emit(WorkbenchIpc.PreviewAction, f.event, value);
+    action(PreviewAction.Settings);
+    f.ready();
+    expect(f.wc.send.mock.lastCall?.[1]).toMatchObject({ preview, sessionId: '' });
+    expect(f.wc.focus).not.toHaveBeenCalled();
+    f.reply();
+    expect((await result).ok).toBe(true);
+    expect(f.wc.focus).toHaveBeenCalledOnce();
+    expect(f.bench.detach(target.viewId)).toBe(false);
+    f.bench.resize(target.viewId, 0, 0);
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 1200, height: 800 });
+    expect(f.wc.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewSidebar, true, false);
+    f.bench.resize(target.viewId, 0, 260, 128);
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 390, y: 0, width: 810, height: 608 });
+    action('arbitrary');
+    expect(f.owner.webContents.send).not.toHaveBeenCalled();
+    action(PreviewAction.Settings);
+    expect(f.owner.webContents.send).toHaveBeenCalledWith(WorkbenchIpc.PreviewAction, target.viewId, PreviewAction.Settings);
+    f.state.valid = false;
+    expect(canOpen(f.event, 'listed')).toBe(false);
+    action(PreviewAction.Settings);
+    f.bench.hide(target.viewId);
+    f.state.valid = true;
+    action(PreviewAction.Settings);
+    expect(f.owner.webContents.send).toHaveBeenCalledOnce();
+    f.bench.dispose();
+    expect(f.wc.close).toHaveBeenCalledOnce();
+  });
+
   test('only the current request and expected top frame can reveal the view', async () => {
     const f = fixture();
     const first = f.open();
+    const prefs = createView.mock.calls[0][0].webPreferences;
+    expect(prefs.partition).toBe(DSH_ECOSYSTEM_PARTITION);
+    expect(prefs).not.toHaveProperty('session');
+    expect(prefs).not.toHaveProperty('focusOnNavigation');
     expect(f.wc.send).not.toHaveBeenCalled();
     f.ready();
     const stale = f.id();
@@ -79,6 +503,7 @@ describe('DSH view lifecycle', () => {
   test('keeps the same document across resize, hide, detach and reattachment', async () => {
     const f = fixture();
     const first = f.open();
+    expect(f.wc.loadURL).toHaveBeenCalledWith(url);
     f.ready();
     expect(f.bench.detach(target.viewId)).toBe(false);
     expect(f.bench.mountedSession(target.viewId)).toBeNull();
@@ -143,15 +568,65 @@ describe('DSH view lifecycle', () => {
     f.wc.emit('will-navigate', blocked, 'http://127.0.0.1:4888/');
     f.wc.emit('will-redirect', blocked, 'https://example.org/', false, true);
     expect(blocked.preventDefault).toHaveBeenCalledTimes(2);
+    expect(openExternal).toHaveBeenCalledExactlyOnceWith('http://127.0.0.1:4888/');
+    openExternal.mockClear();
     expect(f.wc.setWindowOpenHandler.mock.calls[0][0]()).toEqual({ action: 'deny' });
+    expect(openExternal).not.toHaveBeenCalled();
     expect(f.detached.emit('closed')).toBe(true);
     expect(f.wc.close).toHaveBeenCalledOnce();
+  });
+
+  test('opens safe external links in the system browser only while the view is active and confirmed', async () => {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const opened = f.bench.open(f.owner as unknown as BrowserWindow, url, { ...target, top: 0 }, 'a',
+      () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: id => id === 'a' });
+    const handler = f.wc.setWindowOpenHandler.mock.calls[0][0];
+
+    // Before confirmation, external links are denied without launching the browser.
+    expect(handler({ url: 'https://code.claude.com/docs' })).toEqual({ action: 'deny' });
+    expect(openExternal).not.toHaveBeenCalled();
+
+    f.ready();
+    f.reply();
+    expect((await opened).ok).toBe(true);
+
+    // Safe external http(s) links open externally while denying popup windows.
+    expect(handler({ url: 'https://code.claude.com/docs/en/claude-projects.md' })).toEqual({ action: 'deny' });
+    expect(openExternal).toHaveBeenLastCalledWith('https://code.claude.com/docs/en/claude-projects.md');
+
+    // mailto: links arrive through will-navigate and open externally without navigating the view.
+    const mailEvent = { preventDefault: vi.fn(), isMainFrame: true };
+    f.wc.emit('will-navigate', mailEvent, 'mailto:hello@example.com');
+    expect(mailEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(openExternal).toHaveBeenLastCalledWith('mailto:hello@example.com');
+
+    // Unsafe schemes, same-origin host URLs, and subframe navigations never open externally.
+    openExternal.mockClear();
+    for (const unsafe of ['javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,hi', url + 'chat']) {
+      expect(handler({ url: unsafe })).toEqual({ action: 'deny' });
+    }
+    const subEvent = { preventDefault: vi.fn(), isMainFrame: false };
+    f.wc.emit('will-navigate', subEvent, 'https://example.org/');
+    expect(subEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(openExternal).not.toHaveBeenCalled();
+
+    // Once stale or hidden, external links are ignored.
+    f.state.valid = false;
+    expect(handler({ url: 'https://example.org/' })).toEqual({ action: 'deny' });
+    f.state.valid = true;
+    f.bench.hide(target.viewId);
+    expect(handler({ url: 'https://example.org/' })).toEqual({ action: 'deny' });
+    expect(openExternal).not.toHaveBeenCalled();
+    f.bench.dispose();
   });
 
   test('allows an authorized initial tabId on cold open and forwards verified runtime catalogs', async () => {
     const onCatalog = vi.fn();
     const owner = fakeWindow();
     const wc = Object.assign(new EventEmitter(), {
+      getZoomFactor: () => 1, setZoomFactor: vi.fn(),
+      session: { webRequest: { onBeforeRequest: vi.fn() } },
       mainFrame: {}, ipc: new EventEmitter(), getURL: () => url,
       setWindowOpenHandler: vi.fn(), isDestroyed: () => false, focus: vi.fn(), send: vi.fn(),
       loadURL: vi.fn(async () => undefined), close: vi.fn(),
@@ -184,5 +659,179 @@ describe('DSH view lifecycle', () => {
     wc.ipc.emit(SessionExtensionIpc.RuntimeCatalog, event, payload);
     expect(onCatalog).toHaveBeenCalledWith(payload);
     bench.dispose();
+  });
+
+  test('the preload may queue a selection but cannot confirm it before the client is ready', async () => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const open = (id: string) => f.bench.open(owner, url, { ...target, viewId: id }, id,
+      () => f.state.valid, { preview, canOpen: value => value === id });
+    const first = open('one');
+    expect(f.wc.send).not.toHaveBeenCalledWith(WorkbenchIpc.Navigate, expect.anything());
+    f.wc.emit('dom-ready');
+    const stale = f.id();
+    expect(stale).toBeDefined();
+    f.reply(stale);
+    expect(f.bench.commandSession('one')).toBeNull();
+    const second = open('two');
+    expect((await first).ok).toBe(false);
+    const latest = f.id();
+    expect(latest).not.toBe(stale);
+    f.ready();
+    f.reply(stale);
+    expect(f.bench.commandSession('two')).toBeNull();
+    f.reply(latest);
+    expect((await second).ok).toBe(true);
+    expect(f.bench.commandSession('two')).toBe('two');
+  });
+
+  test('repeated warm requests reuse a preview but rebuilding after idle release gets a fresh cacheless partition', () => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const warm = () => f.bench.warm(owner, url, () => f.state.valid);
+    warm();
+    f.ready();
+    warm();
+    expect(createView).toHaveBeenCalledOnce();
+    expect(f.bench.releaseIdle(owner)).toBe(true);
+    warm();
+    const prefs = createView.mock.calls.map(([options]) => options.webPreferences);
+    expect(prefs).toHaveLength(2);
+    for (const item of prefs) {
+      expect(item).not.toHaveProperty('partition');
+      expect(item.session).toEqual({ name: expect.stringMatching(/^lobster-preview-/), options: { cache: false } });
+    }
+    expect(prefs[0].session.name).not.toBe(prefs[1].session.name);
+    f.bench.dispose();
+  });
+
+  test('partitions share permission and download guards without retaining a per-view closure', () => {
+    const guards = () => {
+      const f = fixture();
+      f.bench.warm(f.owner as unknown as BrowserWindow, url, () => f.state.valid);
+      const { session } = f.wc;
+      f.bench.dispose();
+      f.wc.emit('destroyed');
+      const check = session.setPermissionCheckHandler.mock.calls[0][0];
+      const request = session.setPermissionRequestHandler.mock.calls[0][0];
+      const reply = vi.fn();
+      expect(check()).toBe(false);
+      request(f.wc, 'media', reply);
+      expect(reply).toHaveBeenCalledWith(false);
+      const preventDefault = vi.fn();
+      session.emit('will-download', { preventDefault });
+      expect(preventDefault).toHaveBeenCalledOnce();
+      return { check, request, download: session.listeners('will-download')[0] };
+    };
+    const first = guards();
+    const second = guards();
+    expect(second.check).toBe(first.check);
+    expect(second.request).toBe(first.request);
+    expect(second.download).toBe(first.download);
+  });
+
+  test('Home releases only an idle, current preview belonging to this window', () => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    f.bench.warm(owner, url, () => f.state.valid);
+    expect(f.bench.releaseIdle(owner)).toBe(false);
+    f.ready();
+    expect(f.bench.releaseIdle(f.detached as unknown as BrowserWindow)).toBe(false);
+    f.state.valid = false;
+    expect(f.bench.releaseIdle(owner)).toBe(false);
+    f.state.valid = true;
+    expect(f.bench.releaseIdle(owner)).toBe(true);
+    expect(f.bench.releaseIdle(owner)).toBe(false);
+    expect(f.wc.close).toHaveBeenCalledOnce();
+  });
+
+  test.each(['reader', 'editor', 'tab', 'click', 'scroll', 'input'])(
+    'a late Home release respects pending navigation, visible pages and retained %s state', async mode => {
+      const f = fixture();
+      const owner = f.owner as unknown as BrowserWindow;
+      const preview = { nativeInput: mode === 'editor', language: 'zh', dark: false, collapsed: false, mac: true };
+      const opened = f.bench.open(owner, url, { ...target, tabId: mode === 'tab' ? tab.id : undefined }, 'a',
+        () => f.state.valid, { preview, allowInitialTab: true, canOpen: id => id === 'a' });
+      f.ready();
+      expect(f.bench.releaseIdle(owner)).toBe(false);
+      f.reply();
+      expect((await opened).ok).toBe(true);
+      expect(f.bench.releaseIdle(owner)).toBe(false);
+      f.wc.emit('before-mouse-event', {}, { type: 'mouseMove' });
+      if (mode === 'click') f.wc.emit('before-mouse-event', {}, { type: 'mouseDown' });
+      if (mode === 'scroll') f.wc.emit('before-mouse-event', {}, { type: 'mouseWheel' });
+      if (mode === 'input') f.wc.emit('before-input-event', {});
+      f.bench.hide(target.viewId);
+      expect(f.wc.close).not.toHaveBeenCalled();
+      expect(f.bench.releaseIdle(owner)).toBe(mode === 'reader');
+      expect(f.wc.close).toHaveBeenCalledTimes(mode === 'reader' ? 1 : 0);
+    },
+  );
+
+  test('pre-warms the hidden preview view, reuses it on open, and gates turn metadata and commands', async () => {
+    const f = fixture();
+    expect(f.bench.warm(f.owner as unknown as BrowserWindow, url, () => f.state.valid)).toBe(true);
+    expect(createView).toHaveBeenCalledOnce();
+    expect(createView.mock.calls[0][0].webPreferences).toMatchObject({
+      backgroundThrottling: false, focusOnNavigation: false,
+    });
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(false);
+    expect(f.owner.contentView.addChildView).not.toHaveBeenCalled();
+
+    // Idle warmed view pauses background throttling once Ready arrives.
+    f.ready();
+    expect(f.wc.setBackgroundThrottling).toHaveBeenLastCalledWith(true);
+
+    // Before open/confirm, turn metadata and turn commands are ignored.
+    const footerState = {
+      sessionId: 'local-a', speechMessageId: null, speechStatus: 'idle', isLoggedIn: true, turns: [],
+    };
+    f.bench.sendTurnMeta(target.viewId, footerState);
+    f.wc.ipc.emit(WorkbenchIpc.PreviewTurnCommand, f.event, {
+      kind: PreviewTurnCommandKind.ToggleSpeech, messageId: 'm1', text: 'hello',
+    });
+    expect(f.wc.send).not.toHaveBeenCalledWith(WorkbenchIpc.PreviewTurnMeta, expect.anything());
+    expect(f.owner.webContents.send).not.toHaveBeenCalledWith(WorkbenchIpc.PreviewTurnCommand, expect.anything(), expect.anything());
+
+    // Opening reuses the warmed view and disables background throttling for fast session switch.
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const opened = f.bench.open(f.owner as unknown as BrowserWindow, url, { ...target, top: 0 }, 'a',
+      () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: id => id === 'a' });
+    expect(createView).toHaveBeenCalledOnce();
+    expect(f.wc.setBackgroundThrottling).toHaveBeenLastCalledWith(false);
+    f.reply();
+    expect((await opened).ok).toBe(true);
+
+    // Confirmed preview view receives turn metadata and forwards validated commands only.
+    f.bench.sendTurnMeta(target.viewId, footerState);
+    expect(f.wc.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewTurnMeta, footerState);
+    f.wc.ipc.emit(WorkbenchIpc.PreviewTurnCommand, f.event, {
+      kind: PreviewTurnCommandKind.ToggleSpeech, messageId: 'm1', text: 'hello',
+    });
+    expect(f.owner.webContents.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewTurnCommand, target.viewId, {
+      kind: PreviewTurnCommandKind.ToggleSpeech, messageId: 'm1', text: 'hello',
+    });
+    f.wc.ipc.emit(WorkbenchIpc.PreviewTurnCommand, f.event, {
+      kind: PreviewTurnCommandKind.RefreshTurnUsage, userMessageId: 'u1',
+    });
+    expect(f.owner.webContents.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewTurnCommand, target.viewId, {
+      kind: PreviewTurnCommandKind.RefreshTurnUsage, userMessageId: 'u1',
+    });
+
+    // Invalid payloads and non-main-frame commands are dropped.
+    f.owner.webContents.send.mockClear();
+    f.wc.ipc.emit(WorkbenchIpc.PreviewTurnCommand, { ...f.event, senderFrame: {} }, {
+      kind: PreviewTurnCommandKind.ToggleSpeech, messageId: 'm1', text: 'hello',
+    });
+    f.wc.ipc.emit(WorkbenchIpc.PreviewTurnCommand, f.event, {
+      kind: 'unknown', messageId: 'm1',
+    });
+    expect(f.owner.webContents.send).not.toHaveBeenCalled();
+
+    // Hiding re-enables background throttling while keeping the warmed view alive.
+    f.bench.hide(target.viewId);
+    expect(f.wc.setBackgroundThrottling).toHaveBeenLastCalledWith(true);
+    f.bench.dispose();
   });
 });

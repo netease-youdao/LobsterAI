@@ -87,6 +87,7 @@ function createHarness(options: {
   };
 
   const coworkStore: DshExternalSyncCoworkStorePort = {
+    getLatestUserMessage: id => sessions.get(id)?.messages.findLast(message => message.type === 'user') ?? null,
     getSession: (sessionId) => sessions.get(sessionId) ?? null,
     getSessionIdByClaudeSessionId: (claudeSessionId) => {
       for (const s of sessions.values()) {
@@ -226,6 +227,114 @@ async function flushMicrotasks(ticks = 6): Promise<void> {
 }
 
 describe('DshExternalSessionSync', () => {
+  test('only accepts a settled, current desktop binding as a local history snapshot', async () => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    const local = () => h.sync.hasLocalHistory('local', 'dsh:host');
+    h.seedSession({ id: 'local', claudeSessionId: 'dsh:host', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'host' });
+    expect(local()).toBe(false);
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    expect(local()).toBe(false);
+    h.bindingStore.advanceSyncedSeq('host', 5);
+    expect(local()).toBe(true);
+    expect(h.sync.hasLocalHistory('local', 'dsh:old')).toBe(false);
+    h.localActive.add('local');
+    expect(local()).toBe(false);
+    h.localActive.clear();
+    h.internalDsh.add('host');
+    expect(local()).toBe(false);
+    h.internalDsh.clear();
+    const finish = h.sync.beginRollbackBinding('host');
+    expect(local()).toBe(false);
+    finish();
+    await flushMicrotasks();
+    expect(local()).toBe(true);
+    client.listSessions.mockResolvedValue({ items: [
+      { sessionId: 'host', blank: false, running: false, projections: { asOfSeq: 8, values: {} } },
+    ] });
+    await h.sync.reconcileAllSessions(client as unknown as DshExternalSyncClient);
+    expect(local()).toBe(false);
+    h.bindingStore.advanceSyncedSeq('host', 8);
+    expect(local()).toBe(true);
+    h.sync.detachClient();
+    expect(local()).toBe(false);
+  });
+
+  test('skips only a matching live sequence for the selected desktop binding', async () => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    h.seedSession({ id: 'local', claudeSessionId: 'dsh:host', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'host', syncedSeq: 10 });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    const opening = vi.fn().mockResolvedValue(10);
+    await h.sync.reconcileByCoworkSessionId('local', opening);
+    expect(opening).toHaveBeenCalledExactlyOnceWith('host');
+    expect(client.getSessionEvents).not.toHaveBeenCalled();
+    for (const value of [9, 11, undefined]) {
+      await h.sync.reconcileByCoworkSessionId('local', async () => value);
+    }
+    await h.sync.reconcileByCoworkSessionId('local', async () => { throw new Error('offline'); });
+    expect(client.getSessionEvents).toHaveBeenCalledTimes(4);
+    expect(h.bindingStore.getByDshSessionId('host')?.syncedSeq).toBe(10);
+  });
+
+  test.each(['deleted', 'reassigned', 'detached', 'active'])('drops a late sequence when the task is %s', async change => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    h.seedSession({ id: 'local', claudeSessionId: 'dsh:host', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'host', syncedSeq: 10 });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    const next = Promise.withResolvers<number>();
+    const done = h.sync.reconcileByCoworkSessionId('local', () => next.promise);
+    if (change === 'detached') h.sync.detachClient();
+    if (change === 'active') h.localActive.add('local');
+    if (change === 'deleted' || change === 'reassigned') h.bindingStore.deleteByCoworkSessionId('local');
+    if (change === 'reassigned') h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'next' });
+    next.resolve(11);
+    await done;
+    expect(client.getSessionEvents).not.toHaveBeenCalled();
+    expect(h.emitted.messages).toHaveLength(0);
+  });
+
+  test('checks a synchronized log with a one-message page and fetches a gap at the same cursor', async () => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    h.seedSession({ id: 'local', claudeSessionId: 'dsh:host', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'host', syncedSeq: 10 });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    const record = (seq: number) => ({
+      event: {
+        seq, type: DshDurableEventType.AssistantMessage, time: 1000 + seq,
+        data: { message: { content: [{ type: 'text', text: 'Remote answer ' + seq }] } },
+      },
+    });
+    client.getSessionEvents.mockResolvedValueOnce({ records: [record(10)], hasMore: true });
+    await h.sync.reconcileByCoworkSessionId('local');
+    expect(client.getSessionEvents).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'session', sessionId: 'host' }, { maxMessages: 1 },
+    );
+    expect(h.emitted.messages).toHaveLength(0);
+    const tail = { records: [record(13)], hasMore: true, cursor: 13 };
+    client.getSessionEvents.mockResolvedValueOnce(tail).mockRejectedValueOnce(new Error('offline'));
+    await h.sync.reconcileByCoworkSessionId('local');
+    expect(h.bindingStore.getByDshSessionId('host')?.syncedSeq).toBe(10);
+    expect(h.emitted.messages).toHaveLength(0);
+    client.getSessionEvents.mockResolvedValueOnce(tail).mockResolvedValueOnce({
+      records: [record(10), record(11), record(12), record(13)], hasMore: true,
+    });
+    await h.sync.reconcileByCoworkSessionId('local');
+    expect(client.getSessionEvents).toHaveBeenLastCalledWith(
+      { kind: 'session', sessionId: 'host' }, { maxMessages: 100, throughSeq: 13 },
+    );
+    expect(h.emitted.messages.map(item => item.message.content)).toEqual(['Remote answer 11', 'Remote answer 12', 'Remote answer 13']);
+    expect(h.emitted.sessionsChanged).toContainEqual(['local']);
+    expect(h.bindingStore.getByDshSessionId('host')?.syncedSeq).toBe(13);
+  });
   test.each([false, true])('resolves a rollback fork before importing new journals (running=%s)', async (running) => {
     const h = createHarness();
     h.seedSession({ id: 'desktop', claudeSessionId: 'dsh:source', title: 'Existing conversation' });
@@ -454,6 +563,30 @@ describe('DshExternalSessionSync', () => {
     client.getSessionEvents.mockClear();
     await h.sync.reconcileAllSessions(client as unknown as DshExternalSyncClient);
     expect(client.getSessionEvents).not.toHaveBeenCalled();
+  });
+
+  test('links only external manual retries to the same visible turn across replay', async () => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    const sessionId = 'retry-case';
+    h.sync.recordLocalRequestId(sessionId, 'desktop');
+    client.listSessions.mockResolvedValue({ items: [{ sessionId, cwd: '/work', blank: false, running: false }] });
+    const records = ['first', 'desktop', 'second', 'third'].map((rpcId, i) => ({
+      event: {
+        seq: i + 1, time: 2000 + i, type: DshDurableEventType.UserMessage,
+        data: { source: { kind: i ? 'retry' : 'user', rpcId }, content: i ? [] : [{ type: 'text', text: 'report' }] },
+      },
+    }));
+    client.getSessionEvents.mockResolvedValue({ records, hasMore: false });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(h.bindingStore.getByDshSessionId(sessionId)?.syncedSeq).toBe(4));
+    await h.sync.reconcileAllSessions(client as unknown as DshExternalSyncClient);
+    const [session] = h.sessions.values();
+    expect(session.messages).toHaveLength(1);
+    const traces = [1, 3, 4].map(seq => deriveExternalTurnTraceId(sessionId, seq));
+    expect(session.messages[0].metadata?.llmTrace).toMatchObject({ traceId: traces[0], relatedTraceIds: traces.slice(1) });
+    expect(h.emitted.registeredTurnUsages.map(turn => turn.traceId)).toEqual(traces);
+    h.sync.dispose();
   });
 
   test('suppresses local rpcId echo and skips pre-migration historical messages on first catch-up', async () => {

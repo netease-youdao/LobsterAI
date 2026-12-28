@@ -70,6 +70,8 @@ export interface StageFromPathRequest {
   allowClipboardFallback?: boolean;
   /** Optional active session ID to enable eager background DSH pre-upload. */
   sessionId?: string;
+  /** Plugin commands consume a DSH file receipt even for workspace-local files. */
+  commandAttachment?: boolean;
   /** Optional active workspace root; readable files outside it (<= 50 MiB) stage into DSH verbatim. */
   workspaceDir?: string;
 }

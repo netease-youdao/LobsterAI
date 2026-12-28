@@ -4,6 +4,7 @@
 // Zero Electron imports — directly unit-testable under Node Vitest.
 
 import { createHash } from 'crypto';
+import { realpathSync } from 'fs';
 import * as path from 'path';
 
 import { AgentId } from '../../../shared/agent/constants';
@@ -20,6 +21,7 @@ export const DshExternalMessagePartKind = {
   ToolResult: 'tool_result',
   TurnError: 'turn_error',
 } as const;
+export const DshExternalRetry = 'retry' as const;
 export type DshExternalMessagePartKind =
   typeof DshExternalMessagePartKind[keyof typeof DshExternalMessagePartKind];
 
@@ -63,6 +65,7 @@ export interface TranslatedExternalMessage {
 }
 
 export type TranslatedDshDurableEvent =
+  | { kind: typeof DshExternalRetry; seq: number; timestamp: number; rpcId: string; traceId: string }
   | { kind: 'messages'; seq: number; messages: TranslatedExternalMessage[] }
   | { kind: 'title'; seq: number; title: string }
   | { kind: 'turnStart'; seq: number }
@@ -294,14 +297,20 @@ export function translateDshDurableEvent(
       // Only mirror genuine user-authored prompts (`source.kind === 'user'`),
       // skipping internal goal-loop, subagent-settlement, and synthetic system messages.
       const source = record(data.source);
-      if (source.kind !== 'user') {
-        return { kind: 'ignore', seq };
-      }
       // Skip non-append replacement records so compaction/rewrite doesn't duplicate prompts.
       if (!isDshTranscriptAppend(event)) {
         return { kind: 'ignore', seq };
       }
+      const rpcId = typeof source.rpcId === 'string' ? source.rpcId.trim() || undefined : undefined;
       const messageObj = record(data.message);
+      if (source.kind === DshExternalRetry && rpcId) {
+        const content = data.content ?? messageObj.content;
+        const traceId = deriveExternalTurnTraceId(dshSessionId, seq);
+        if (Array.isArray(content) && !content.length && traceId) {
+          return { kind: DshExternalRetry, seq, timestamp, rpcId, traceId };
+        }
+      }
+      if (source.kind !== 'user') return { kind: 'ignore', seq };
       const rawContent = messageObj.content ?? data.content;
       const text = extractExternalTextFromBlocks(rawContent).trim();
       const { imageRefs, fileRefs } = extractExternalAttachmentsFromBlocks(rawContent);
@@ -312,9 +321,6 @@ export function translateDshDurableEvent(
       if (!finalText && imageRefs.length === 0) {
         return { kind: 'ignore', seq };
       }
-      const rpcId = typeof source.rpcId === 'string' && source.rpcId.trim()
-        ? source.rpcId.trim()
-        : undefined;
       const traceId = deriveExternalTurnTraceId(dshSessionId, seq);
       return {
         kind: 'messages',
@@ -528,7 +534,17 @@ export function deriveExternalSessionTitle(options: {
 
 function normalizePathForCompare(raw: string, platform: NodeJS.Platform): string {
   const pathImpl = platform === 'win32' ? path.win32 : path.posix;
-  const resolved = pathImpl.resolve(raw.trim()).replace(/[\\/]+$/, '');
+  let resolved = pathImpl.resolve(raw.trim());
+  // DSH reports canonical directories. The desktop may still hold a user
+  // selected symlink (e.g. /var and /private/var on macOS).
+  if (platform === process.platform && pathImpl.isAbsolute(raw.trim())) {
+    try {
+      resolved = realpathSync.native(resolved);
+    } catch {
+      // Historical sessions can reference offline or deleted directories.
+    }
+  }
+  if (resolved !== pathImpl.parse(resolved).root) resolved = resolved.replace(/[\\/]+$/, '');
   return platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
 
@@ -543,19 +559,19 @@ function isPathInsideDir(target: string, dir: string, sep: string): boolean {
  * configured agents (exact working directory match first, then deepest
  * containing agent directory), falling back to `'main'`.
  *
- * Main can inherit the Cowork working directory. Prefer it when multiple
- * agents share that directory and the external session gives only a cwd.
+ * Main can inherit the Cowork working directory. Retain all ties at the
+ * deepest match so the importer can defer ownership to the user.
  */
-export function resolveAgentIdForExternalCwd(
+export function externalAgentCandidates(
   cwd: string | null | undefined,
   agents: readonly ExternalCwdAgentCandidate[],
   platform: NodeJS.Platform = process.platform,
   defaultMainWorkingDirectory?: string | null,
-): string {
-  if (typeof cwd !== 'string' || !cwd.trim()) return AgentId.Main;
+): string[] {
+  if (typeof cwd !== 'string' || !cwd.trim()) return [];
   const target = normalizePathForCompare(cwd, platform);
   const sep = platform === 'win32' ? '\\' : '/';
-  let bestAgentId: string | null = null;
+  const matches = new Set<string>();
   let bestDepth = -1;
 
   for (const agent of agents) {
@@ -565,19 +581,23 @@ export function resolveAgentIdForExternalCwd(
     if (!rawDir) continue;
     const candidateDir = normalizePathForCompare(rawDir, platform);
     if (!isPathInsideDir(target, candidateDir, sep)) continue;
-    if (candidateDir === target) {
-      if (agent.id === AgentId.Main) return AgentId.Main;
-      bestAgentId = agent.id;
+    if (candidateDir.length > bestDepth) {
       bestDepth = candidateDir.length;
-      continue;
+      matches.clear();
     }
-    if (candidateDir.length > bestDepth || (candidateDir.length === bestDepth && agent.id === AgentId.Main)) {
-      bestDepth = candidateDir.length;
-      bestAgentId = agent.id;
-    }
+    if (candidateDir.length === bestDepth) matches.add(agent.id);
   }
+  return [...matches];
+}
 
-  return bestAgentId ?? AgentId.Main;
+export function resolveAgentIdForExternalCwd(
+  cwd: string | null | undefined,
+  agents: readonly ExternalCwdAgentCandidate[],
+  platform: NodeJS.Platform = process.platform,
+  defaultMainWorkingDirectory?: string | null,
+): string {
+  const matches = externalAgentCandidates(cwd, agents, platform, defaultMainWorkingDirectory);
+  return matches.length === 1 ? matches[0] : AgentId.Main;
 }
 
 export function isEligibleExternalDshSummary(

@@ -5,6 +5,7 @@ import * as vm from 'vm';
 
 import { buildDshSessionViewHash, buildDshSessionViewTargetKey } from '../src/renderer/components/cowork/sessionObservability';
 import { BuiltinSessionViewId } from '../src/shared/dshEngine/sessionExtensions';
+import { WorkbenchIpc } from '../src/shared/dshEngine/workbench';
 
 const EMBED_SHELL_CLIENT_PATH = path.resolve(
   __dirname,
@@ -125,7 +126,8 @@ function createEmbedShellHarness(initialHash: string) {
   };
 
   const mockWindow = {
-    location: { hash: initialHash },
+    location: { hash: initialHash, origin: 'http://127.0.0.1:8011' },
+    postMessage: vi.fn(),
     sessionStorage: {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => {
@@ -211,6 +213,8 @@ function createEmbedShellHarness(initialHash: string) {
 
   return {
     apply: () => loadedModule!.apply(ctx),
+    postMessage: mockWindow.postMessage,
+    origin: mockWindow.location.origin,
     services,
     mounted,
     stores,
@@ -244,6 +248,69 @@ beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
 describe('lobster-embed-shell client.js', () => {
+  test('hands only unscoped template text to the product composer and restores the native method', () => {
+    const hash = '#lobster-embed=1&panel=gallery&composer=product';
+    const harness = createEmbedShellHarness(hash);
+    const startSession = vi.fn((_id: string | undefined, _options: Record<string, string>) => 'native');
+    const workspace = { startSession };
+    Object.assign(harness.services, { uiWorkspace: workspace, sidebarRight: {} });
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }]);
+    harness.apply();
+    const prompt = '/template notes';
+    workspace.startSession(undefined, { prompt });
+    expect(startSession).not.toHaveBeenCalled();
+    expect(harness.postMessage).toHaveBeenCalledWith({
+      type: WorkbenchIpc.EmbeddedDraft, panel: 'gallery', draft: prompt,
+    }, harness.origin);
+    expect(workspace.startSession('existing', { prompt })).toBe('native');
+    expect(workspace.startSession(undefined, { prompt, workingDirectory: '/tmp' })).toBe('native');
+    harness.setHash(hash + '&full=1');
+    expect(workspace.startSession(undefined, { prompt })).toBe('native');
+    expect(startSession.mock.contexts.every(receiver => receiver === workspace)).toBe(true);
+    expect(harness.postMessage.mock.calls.filter(([msg]) => msg.type === WorkbenchIpc.EmbeddedDraft)).toHaveLength(1);
+    harness.cleanup();
+    expect(workspace.startSession).toBe(startSession);
+  });
+
+  test('honors a target set after startup and installs the draft bridge only once', () => {
+    const harness = createEmbedShellHarness('');
+    const original = vi.fn((_id: undefined, _options: { prompt: string }) => 'native');
+    const workspace = { startSession: original };
+    Object.assign(harness.services, { uiWorkspace: workspace, sidebarRight: {} });
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }, { options: { key: 'stats' } }]);
+    harness.apply();
+    harness.setHash('#panel=gallery');
+    harness.setHash('#lobster-embed=0&panel=gallery');
+    expect(harness.getStyleText()).toBe('');
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    expect(workspace.startSession).toBe(original);
+    harness.setHash('#lobster-embed=1&panel=gallery&composer=product');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+    expect(harness.dataset.lobsterEmbedTarget).toBe('main:gallery');
+    const bridge = workspace.startSession;
+    expect(bridge).not.toBe(original);
+    harness.setHash('#lobster-embed=1&panel=stats&composer=product');
+    expect(harness.dataset.lobsterEmbedTarget).toBe('main:stats');
+    expect(workspace.startSession).toBe(bridge);
+    workspace.startSession(undefined, { prompt: '/template' });
+    expect(harness.postMessage).toHaveBeenCalledWith({
+      type: WorkbenchIpc.EmbeddedDraft, panel: 'stats', draft: '/template',
+    }, harness.origin);
+    expect(original).not.toHaveBeenCalled();
+    harness.cleanup();
+    expect(workspace.startSession).toBe(original);
+  });
+
+  test('stops waiting for a late guest target when the page is disposed', () => {
+    const harness = createEmbedShellHarness('');
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }]);
+    harness.apply();
+    harness.cleanup();
+    harness.setHash('#lobster-embed=1&panel=gallery');
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    expect(harness.getStyleText()).toBe('');
+  });
+
   test('reports a missing target and accepts a late registration', () => {
     const harness = createEmbedShellHarness('#lobster-embed=1&panel=late');
     harness.apply();

@@ -2,12 +2,56 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { assertProfileDirectory } from './dshProfileFiles';
+import { assertProfileDirectory, profileFileStat, readProfileFile, writeProfileFile } from './dshProfileFiles';
 import { profileRecoveryDirectory } from './dshProfileRecovery';
 
 export const DSH_STORAGES_DIR_NAME = 'storages';
 export const DSH_WORKSPACE_STORAGE_FILENAME = 'workspace.json';
 export const DSH_AGENT_WORKSPACES_STATE_FILENAME = 'lobsterai-agent-workspaces.json';
+
+const LEGACY_DOMAINS = [DSH_WORKSPACE_STORAGE_FILENAME, 'schedule.json'] as const;
+
+// DSH serializes its unit header first. Read only the header on normal v3 boots.
+// Nonstandard key order goes through the full check before the first conversion.
+function isCurrentStorage(file: string): boolean {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    const header = Buffer.alloc(256);
+    const bytes = fs.readSync(fd, header, 0, header.length, 0);
+    return /^\s*\{\s*"unit"\s*:\s*\{\s*"name"\s*:\s*"(?:workspace|schedule)"\s*,\s*"version"\s*:\s*3\s*\}/.test(
+      header.toString('utf8', 0, bytes),
+    );
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Keep the pre-0.4 JSON indexes before DSH rewrites them. Never restore over newer data. */
+export function preserveLegacyWorkspaceStorage(dshHomeDir: string, profileDir: string): void {
+  const storages = path.join(dshHomeDir, DSH_STORAGES_DIR_NAME);
+  assertProfileDirectory(dshHomeDir);
+  assertProfileDirectory(storages);
+  const recovery = profileRecoveryDirectory(profileDir);
+  for (const name of LEGACY_DOMAINS) {
+    const file = path.join(storages, name);
+    if (!profileFileStat(file) || isCurrentStorage(file)) continue;
+    for (const dir of [path.dirname(profileDir), profileDir, recovery]) assertProfileDirectory(dir);
+    const backup = path.join(recovery, 'pre-v3-' + name + '.bak');
+    if (profileFileStat(backup)) continue;
+    const image = readProfileFile(file, Number.MAX_SAFE_INTEGER);
+    if (!image) continue;
+    let unit;
+    try {
+      unit = JSON.parse(image.data.toString('utf8'))?.unit;
+    } catch {
+      // Keep the original corruption diagnostic and quarantine flow.
+      continue;
+    }
+    if (unit?.name !== path.basename(name, '.json') || ![1, 2].includes(unit.version)) continue;
+    fs.mkdirSync(recovery, { recursive: true, mode: 0o700 });
+    writeProfileFile(backup, image.data, null);
+  }
+}
 
 export const WorkspaceIndexQuarantineReason = {
   Quarantined: 'quarantined',

@@ -483,13 +483,69 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       return Boolean(currentState.panel);
     }
 
+    // DSH uses startSession for plugin "use this template" actions. Only
+    // unscoped text drafts can move to the product composer. Preserve every
+    // other argument and the native receiver, including on plugin disposal.
+    function installDraftBridge(scope) {
+      const workspace = scope.uiWorkspace;
+      const start = workspace.startSession;
+      if (typeof start !== 'function') return;
+      const own = Object.getOwnPropertyDescriptor(workspace, 'startSession');
+      function startSession(id, options) {
+        const draft = options?.prompt;
+        if (id === undefined && typeof draft === 'string' && draft.trim() && draft.length <= 65536
+          && !draft.includes('\0') && Object.keys(options).every(key => ['prompt', 'whenDraftExists', 'clearPreviousDraft'].includes(key))) {
+          const hash = new URLSearchParams(window.location.hash.slice(1));
+          const panel = hash.get('panel');
+          if (panel && hash.get('lobster-embed') === '1' && hash.get('composer') === 'product' && !hash.has('full')) {
+            window.postMessage({ type: 'dshHost:workbench:embeddedDraft', panel, draft }, window.location.origin);
+            return;
+          }
+          const sessionId = window.lobsterWorkbenchPreview && scope.sidebarRight?.mounted.getSnapshot();
+          if (sessionId && document.body.hasAttribute('data-lob-product-input')) {
+            window.postMessage({ type: 'dshHost:workbench:previewInteraction', sessionId, draft }, window.location.origin);
+            return;
+          }
+        }
+        return start.apply(this, arguments);
+      }
+      workspace.startSession = startSession;
+      return () => {
+        if (workspace.startSession !== startSession) return;
+        if (own) Object.defineProperty(workspace, 'startSession', own);
+        else delete workspace.startSession;
+      };
+    }
+
     exports.inject = ['slots', 'layout'];
 
     exports.apply = function apply(ctx) {
       if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
-      let state = readEmbedState();
-      if (!state) return;
+      const state = readEmbedState();
+      if (state) return mountEmbed(ctx, state);
+      if (window.lobsterWorkbenchPreview) {
+        ctx.inject?.(['uiWorkspace', 'sidebarRight'], installDraftBridge);
+        return;
+      }
+
+      // A guest can finish loading before the parent restores its target
+      // after the auth redirect. Only an explicit embed hash may opt in.
+      ctx.effect(() => {
+        const stop = () => window.removeEventListener('hashchange', onTarget);
+        const onTarget = () => {
+          const target = parseEmbedParamsFromHash(window.location.hash);
+          if (!target?.active) return;
+          stop();
+          mountEmbed(ctx, target);
+        };
+        window.addEventListener('hashchange', onTarget);
+        return stop;
+      });
+    };
+
+    function mountEmbed(ctx, state) {
+      ctx.inject?.(['uiWorkspace', 'sidebarRight'], installDraftBridge);
 
       let readyTimer = null;
       let sessionViewSyncTimer = null;
@@ -1118,7 +1174,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           removeStyles();
         };
       }, 'lobster-embed-shell: chromeless panel host');
-    };
+    }
 
     return module.exports;
   },
