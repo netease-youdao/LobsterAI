@@ -81,7 +81,7 @@ function fixture(source: string = OWNERSHIP_BATCH_SOURCE, overrides: Partial<Dsh
   const transcribeVoice = vi.fn(async () => 'hello');
   const handler = new DshImInboundHandler({
     ...deps, runtime, sendReply, notifySessionsChanged, transcribeVoice,
-    receiptStore: imStore.getCommandReceiptStore(), mediaCoalesceMs: 0, turnTimeoutMs: 500,
+    receiptStore: imStore.getCommandReceiptStore(), mediaCoalesceMs: 0,
   });
   cleanup.push(() => { handler.dispose(); db.close(); });
   const send = (text = event.text, extra: Partial<DshImInboundEvent> = {}) => handler.enqueue({ ...event, text, ...extra });

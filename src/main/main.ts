@@ -17098,6 +17098,8 @@ if (!gotTheLock) {
     webSearchHost?.dispose();
 
     // Stop all IM gateways gracefully.
+    imInboundHandler?.dispose();
+    imInboundHandler = undefined;
     if (imGatewayManager) {
       currentAppCleanupStep = 'im-gateways';
       await imGatewayManager.stopAll().catch(err => {
