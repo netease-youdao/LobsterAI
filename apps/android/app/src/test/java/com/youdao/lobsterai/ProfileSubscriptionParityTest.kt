@@ -78,6 +78,18 @@ class ProfileSubscriptionParityTest {
         assertEquals("Professional", ProfileSubscription("active", "专业", " ").displayName(AppLanguage.ENGLISH))
     }
 
+    @Test fun profileActionPrefersEmployeeRateOverPlanStatus() {
+        val zh = AppLanguage.SIMPLIFIED_CHINESE
+        val standard = ProfileSubscription("active", "标准", "Standard", "1")
+        val staff = standard.copy(employeeSubscriptionRate = BigDecimal("0.70"))
+        assertEquals("员工7折", staff.planActionLabel(zh))
+        assertEquals("员工7折", staff.copy(status = "free").planActionLabel(zh))
+        assertEquals("员工8.5折", staff.copy(employeeSubscriptionRate = BigDecimal("0.85")).planActionLabel(zh))
+        assertEquals("查看套餐", standard.planActionLabel(zh))
+        assertEquals("升级", standard.copy(status = "free").planActionLabel(zh))
+        assertEquals("查看套餐", null.planActionLabel(zh))
+    }
+
     @Test fun employeeDiscountLabelMatchesIosCopy() {
         val employee = ProfileSubscription("active", "标准", "Standard", "1", BigDecimal("0.70"))
         assertEquals("员工7折", employee.employeeDiscountLabel(AppLanguage.SIMPLIFIED_CHINESE))
