@@ -1,5 +1,6 @@
 import { ActivityIndicator } from './ActivityIndicator';
-import { glassMenu } from './GlassSurface';
+import { copyMenuItem } from './MessageCopyMenu';
+import { playCopyFeedback } from './CopyFeedback';
 import { iconTint } from './IconTint';
 import { moreHorizontalIcon } from './MoreHorizontalIcon';
 import { ActiveProcessIndicator } from './ActiveProcessIndicator';
@@ -13,6 +14,22 @@ export struct CloudRunNotice {
   historical:boolean = false;
   @StorageProp('appLanguage') language:string = 'zh-Hans';
   @State now:number = Date.now();
+  private runIdController:TextController = new TextController();
+  @State private menuX:number = 0;
+  @State private menuY:number = 0;
+  private alignRunMenu(size:SizeOptions):void {
+    const layout = this.runIdController.getLayoutManager();
+    const count = layout.getLineCount();
+    if (count <= 1) {
+      this.menuX = 0;
+      this.menuY = 0;
+      return;
+    }
+    const last = layout.getLineMetrics(count - 1);
+    const ui = this.getUIContext();
+    this.menuX = ui.px2vp(last.left + last.width) - Number(size.width);
+    this.menuY = (Number(size.height) - ui.px2vp(last.height)) / 2;
+  }
   private timer:number = -1;
   private syncClock():void {
     clearInterval(this.timer);
@@ -34,6 +51,7 @@ export struct CloudRunNotice {
     let message = '已复制';
     try {
       await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN,value));
+      playCopyFeedback();
     } catch (_) {
       message = '复制失败';
     }
@@ -47,10 +65,12 @@ export struct CloudRunNotice {
   copyMenu() {
     Menu() {
       if (this.notice.runId) {
-        MenuItem({content:this.tr('复制运行 ID')}).onClick(() => this.copy(this.notice.runId))
+        copyMenuItem(this.tr('复制运行 ID'),() => this.copy(this.notice.runId),'copy-run-id')
       }
-      MenuItem({content:this.tr('复制诊断信息')}).onClick(() => this.copy(this.notice.diagnostics))
-    }.attributeModifier(glassMenu)
+      copyMenuItem(this.tr('复制诊断信息'),() => this.copy(this.notice.diagnostics),'copy-diagnostics')
+    }.width(240).constraintSize({maxWidth:'calc(100% - 24vp)'})
+      .backgroundColor($r('app.color.action_menu_fill')).backdropBlur(12).borderRadius(26)
+      .border({width:0.75,color:$r('app.color.action_menu_border'),radius:26})
   }
   @Builder
   failure() {
@@ -74,11 +94,13 @@ export struct CloudRunNotice {
           .bindContextMenu(this.copyMenu(),ResponseType.LongPress,{placement:Placement.BottomLeft})
         if (this.notice.runId) {
           Row() {
-            Text(this.tr('运行 ID：%s').replace('%s',this.notice.runId!))
+            Text(this.tr('运行 ID：%s').replace('%s',this.notice.runId!),{controller:this.runIdController})
               .fontSize(12).fontColor($r('app.color.secondary')).wordBreak(WordBreak.BREAK_ALL).flexShrink(1)
+              .onSizeChange((_,size) => this.alignRunMenu(size))
             Button({type:ButtonType.Normal,stateEffect:false}) {
               moreHorizontalIcon(16,$r('app.color.secondary'))
-            }.width(44).height(44).padding(0).backgroundColor(Color.Transparent).flexShrink(0)
+            }.width(28).height(44).padding(0).backgroundColor(Color.Transparent).flexShrink(0)
+              .offset({x:this.menuX,y:this.menuY}).responseRegion({x:-8,y:0,width:44,height:44})
               .accessibilityText(this.tr('更多信息'))
               .bindMenu(this.copyMenu(),{placement:Placement.BottomRight,showInSubWindow:false})
           }.width('100%')
