@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { analyzeCommandDanger,CommandDangerReason } from '../../../common/commandDanger';
-import type { ApprovalDecisionOptions, ApprovalReconcileOptions, RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
+import { type ApprovalDecisionOptions, type ApprovalReconcileOptions, RemoteApprovalBytes, type RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../../shared/remote/constants';
 import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus, type RemoteQuestionItem, RemoteQuestionStatus } from '../../../shared/remote/questions';
@@ -39,6 +39,8 @@ type Deps = {
   emit: <K extends keyof CoworkRuntimeEvents>(event: K, ...args: Parameters<CoworkRuntimeEvents[K]>) => void;
 };
 const REMOTE_INTERACTION_TTL_MS = 60 * 60_000;
+// Leave room for IDs, title, digest and final resolution after JSON escaping.
+const APPROVAL_METADATA_BYTES = 2 * 1024;
 const CANONICAL_QUESTION_ID = /^[a-z][a-z0-9_]*$/u;
 const receiptKey = (id: string) => `dshDecisionReceipt:${id}`;
 
@@ -282,20 +284,38 @@ function extractPatchTargets(patch: string, baseCwd: string): { targets: string[
 
 // A native shell request can be reviewed verbatim even when it has no compact
 // operation description. Never present a truncated or redacted script as actionable.
-function describeNativeScript(args: Record<string, unknown>, cwd: string, powerShell = false) {
+function describeNativeScript(args: Record<string, unknown>, cwd: string, request: PermissionRequest, config: RemoteInteractionConfiguration) {
+  const { requestId } = request;
   const command = args.command;
   const escalated = args.sandbox_permissions === 'danger-full-access'
     || args.sandbox_permissions === 'workspace-write';
-  if (typeof command !== 'string' || !command.trim() || command.length > 4096
+  const summaryLimit = config.extendedApprovals ? RemoteApprovalBytes.Summary : RemoteApprovalBytes.LegacySummary;
+  const recordLimit = config.extendedApprovals ? RemoteApprovalBytes.Record : RemoteApprovalBytes.LegacyRecord;
+  if (typeof command !== 'string'
     || Object.keys(args).some(key => !['command', 'description', 'timeoutMs', 'workdir', 'sandbox_permissions', 'justification'].includes(key))
     || (args.sandbox_permissions !== undefined && !escalated)) return;
+  const header = t(escalated ? 'remoteDecisionEscalatedScript' : 'remoteDecisionRunScript') + '\n' + cwd + '\n\n';
+  const summaryBytes = Buffer.byteLength(header) + Buffer.byteLength(command);
+  if (summaryBytes > summaryLimit) {
+    console.debug('[DshRemoteInteractions] Script exceeds approval summary limit', { requestId, summaryBytes, summaryLimit });
+    return;
+  }
+  if (!command.trim()) return;
+  const summary = header + command;
+  const encodedBytes = Buffer.byteLength(JSON.stringify(summary));
+  if (encodedBytes + APPROVAL_METADATA_BYTES > recordLimit) {
+    console.debug('[DshRemoteInteractions] Escaped script exceeds approval budget', { requestId, encodedBytes, recordLimit });
+    return;
+  }
   const display = [cwd, command].join('\n');
-  if (!isSafeRemoteDisplayText(powerShell ? display.replace(/\r\n/g, '\n') : display)) return;
+  if (!isSafeRemoteDisplayText(request.toolName === 'pwsh' ? display.replace(/\r\n/g, '\n') : display)) {
+    console.debug('[DshRemoteInteractions] Script failed remote display checks', { requestId, summaryBytes });
+    return;
+  }
   const danger = analyzeCommandDanger(command);
   const deletion = danger.reason === CommandDangerReason.FileDelete || danger.reason === CommandDangerReason.RecursiveDelete;
   const title = t(deletion ? 'remoteDecisionDeleteScriptTitle' : 'remoteDecisionScriptTitle');
-  const summary = [t(escalated ? 'remoteDecisionEscalatedScript' : 'remoteDecisionRunScript'), cwd, '', command].join('\n');
-  return Buffer.byteLength(summary) <= 4096 ? { title, summary, remoteSafe: true } : undefined;
+  return { title, summary, remoteSafe: true };
 }
 
 // Native filesystem mutation tools (`write`, `edit`, `apply_patch`) can request
@@ -462,7 +482,7 @@ export class DshRemoteInteractions {
     }
     if (sessionTrusted && native?.toolName === 'pwsh' && args && native.pwshArgumentsAttested
       && typeof native.effectiveWorkdir === 'string' && path.isAbsolute(native.effectiveWorkdir)) {
-      const script = describeNativeScript(args, native.effectiveWorkdir, true);
+      const script = describeNativeScript(args, native.effectiveWorkdir, item.request, this.configuration);
       if (script) return script;
     }
     // Only the pinned Bash tool can attest a default directory for this exact call.
@@ -480,7 +500,7 @@ export class DshRemoteInteractions {
     const explicitWorkdir = typeof args?.workdir === 'string' && path.isAbsolute(args.workdir);
     if (description.remoteSafe || !trusted || !native.bashArgumentsAttested || !session
       || (!explicitWorkdir && path.resolve(workdir) !== path.resolve(session.cwd))) return description;
-    return describeNativeScript(args, workdir) ?? description;
+    return describeNativeScript(args, workdir, item.request, this.configuration) ?? description;
   }
 
   register(item: LiveDecision, kind: 'approval' | 'user-questions', rootRequestId: string | undefined): boolean {

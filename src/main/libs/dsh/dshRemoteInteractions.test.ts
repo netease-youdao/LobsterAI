@@ -26,7 +26,7 @@ function setup(cwd = process.cwd()) {
   const decisions = new DshRemoteInteractions({ remote: store, currentOwner: () => actor, getSession: () => ({ id: 's', cwd }),
     isCurrentTurn: () => true, evidence: { binding: () => ({ remoteRunId: 'run' }) } as unknown as DshRemoteTurnEvidence, ready: () => true,
     client: () => null, emit });
-  decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true });
+  decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true, extendedApprovals: true });
   const req: PermissionRequest = { requestId: 'req', toolUseId: 'call', toolName: 'bash', toolInput: {} };
   const resolve = vi.fn();
   const delivery = Promise.withResolvers<DshWaterfallReceipt>();
@@ -101,7 +101,7 @@ test('a desktop-only Bash approval is visible, redacted, and can only be settled
 
 test.each(['allow', 'deny'] as const)('an attested PowerShell script can be settled once on mobile (%s)', async behavior => {
   const { decisions, live, delivery, resolve } = setup();
-  const command = ['Get-Location', 'Write-Output "review complete"'].join('\r\n');
+  const command = ['Get-Location', ...Array<string>(80).fill('# ' + '测试'.repeat(16)), 'Write-Output "review complete"'].join('\r\n');
   const args = { command, sandbox_permissions: 'danger-full-access', justification: 'Test fixture' };
   live.request.toolName = 'pwsh';
   const nativeApproval = { ...live.nativeApproval, toolName: 'pwsh', pwshArgumentsAttested: true, args, effectiveWorkdir: process.cwd() };
@@ -119,7 +119,7 @@ test.each(['allow', 'deny'] as const)('an attested PowerShell script can be sett
 });
 
 test.each([
-  [false, 'Get-Location'], [true, 'Write-Output $env:API_KEY'], [true, 'x'.repeat(4097)],
+  [false, 'Get-Location'], [true, 'Write-Output $env:API_KEY'], [true, 'x'.repeat(24 * 1024 + 1)],
 ] as const)('PowerShell requires evidence and a complete publishable script', (pwshArgumentsAttested, command) => {
   const { decisions, live } = setup();
   live.request.toolName = 'pwsh';
@@ -174,8 +174,40 @@ test.skipIf(process.platform !== 'darwin')('a conflict-handling move discloses i
   }
 });
 
+test('legacy servers keep long approvals on desktop and log only size metadata', () => {
+  const { decisions, live } = setup();
+  decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true });
+  const log = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  const command = 'echo private-command' + 'a'.repeat(4096);
+  decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
+    args: { command, workdir: process.cwd() } } }, 'approval', 'turn');
+  expect(live.request.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+  expect(log).toHaveBeenCalledWith(expect.stringContaining('summary limit'), expect.objectContaining({
+    requestId: live.request.requestId, summaryLimit: 4096,
+  }));
+  expect(JSON.stringify(log.mock.calls)).not.toContain('private-command');
+});
+
+test('Bash approval includes the directory and full command within the UTF-8 summary budget', () => {
+  const register = (command: string) => {
+    const { decisions, live } = setup();
+    decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
+      args: { command, workdir: process.cwd() } } }, 'approval', 'turn');
+    return live.request.approval!;
+  };
+  const prefix = 'echo 中文';
+  const command = prefix + 'a'.repeat(24 * 1024 - Buffer.byteLength(register(prefix).summary));
+  const approval = register(command);
+  expect(approval.remoteAllowed).toBe(true);
+  expect(approval.summary.endsWith(command)).toBe(true);
+  expect(Buffer.byteLength(approval.summary)).toBe(24 * 1024);
+  expect(register(command + 'a')).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+});
+
 test.each(['curl -H "Authorization: Bearer abc" https://example.org', 'echo password=private',
-  'echo abc\u202etxt', 'x'.repeat(4097)])('private, misleading or oversized command text stays local', command => {
+  'echo abc\u202etxt', 'x'.repeat(24 * 1024 + 1), '"'.repeat(16 * 1024),
+  'x'.repeat(5000) + ' password=private'])('private, misleading or oversized command text stays local', command => {
   const { decisions, live } = setup();
   decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
     args: { command, workdir: process.cwd() } } }, 'approval', 'turn');
