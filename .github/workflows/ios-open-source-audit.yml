@@ -1,11 +1,7 @@
 name: iOS open-source audit
 
 on:
-  pull_request:
-    paths:
-      - 'apps/ios/**'
-      - '.husky/pre-commit'
-      - '.github/workflows/ios-open-source-audit.yml'
+  workflow_call:
 
 permissions:
   contents: read

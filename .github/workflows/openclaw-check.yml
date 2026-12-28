@@ -6,9 +6,14 @@ on:
       - 'package.json'
       - 'scripts/ensure-openclaw-version.cjs'
       - 'scripts/**openclaw*'
-  pull_request:
-    paths:
-      - 'package.json'
+      - '.github/workflows/openclaw-check.yml'
+      - 'dsh-bundles/**'
+      - 'scripts/*dsh*'
+      - 'scripts/dsh-patches/**'
+  workflow_call:
+
+permissions:
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -114,7 +119,11 @@ jobs:
           if node -e "process.exit(require('./package.json').dsh ? 0 : 1)"; then
             SCRIPTS=(
               "scripts/build-dsh-runtime.cjs"
+              "scripts/dsh-runtime-host.cjs"
+              "scripts/sync-dsh-runtime-current.cjs"
+              "scripts/verify-dsh-runtime.cjs"
               "scripts/dsh-upgrade-check.cjs"
+              "scripts/e2e-dsh-foundation.cjs"
               "scripts/unpack-dsh-resources.cjs"
             )
           else
@@ -142,5 +151,6 @@ jobs:
           done
 
           if [ $MISSING -gt 0 ]; then
-            echo "⚠ $MISSING runtime scripts missing"
+            echo "::error::$MISSING runtime scripts missing"
+            exit 1
           fi
