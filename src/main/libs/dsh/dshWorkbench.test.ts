@@ -621,6 +621,29 @@ describe('DSH view lifecycle', () => {
     f.bench.dispose();
   });
 
+  test('only a live, authorized main frame may report the preview plugin catalog', () => {
+    const f = fixture();
+    const onCatalog = vi.fn();
+    const bench = new DshWorkbench('Test', onCatalog);
+    const payload = {
+      pluginSlots: [], views: [], tabs: [{ id: BETTER_SIDEBAR_PREFIX + 'git', title: 'Git' }], hasTabsInfo: true,
+    };
+    const send = () => f.wc.ipc.emit(SessionExtensionIpc.RuntimeCatalog, f.event, payload);
+    expect(bench.warm(f.owner as unknown as BrowserWindow, url, () => f.state.valid)).toBe(true);
+    expect(bench.hasLiveClient).toBe(true);
+    f.wc.ipc.emit(SessionExtensionIpc.RuntimeCatalog, { ...f.event, senderFrame: {} }, payload);
+    expect(onCatalog).not.toHaveBeenCalled();
+    send();
+    expect(onCatalog).toHaveBeenCalledWith({ ...payload, tabs: [] });
+    f.state.valid = false;
+    expect(bench.hasLiveClient).toBe(false);
+    send();
+    bench.dispose();
+    f.state.valid = true;
+    send();
+    expect(onCatalog).toHaveBeenCalledTimes(1);
+  });
+
   test('allows an authorized initial tabId on cold open and forwards verified runtime catalogs', async () => {
     const onCatalog = vi.fn();
     const owner = fakeWindow();

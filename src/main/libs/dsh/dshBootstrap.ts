@@ -36,6 +36,7 @@ import {
   DSH_PERMISSION_PRESET_KV_KEY,
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
+  DshHostIpc,
   DshHostPhase,
   DshOpsAction,
   type DshPermissionPreset,
@@ -636,6 +637,8 @@ export class DshBootstrap {
   readonly workbench: DshWorkbench;
   // Never replace a detached or embedded plugin window when previewing the shell.
   readonly previewWorkbench: DshWorkbench;
+  private catalogClient?: DshWorkbench;
+  private catalogTimeout?: ReturnType<typeof setTimeout>;
   readonly sessionExtensionRegistry: SessionExtensionRegistry;
   private lastImInstances: DshChannelInstanceConfig[] | null = null;
   private startPromise: Promise<DshCompatEngineStatus> | null = null;
@@ -679,7 +682,8 @@ export class DshBootstrap {
       undefined,
       editorLinks,
     );
-    this.previewWorkbench = new DshWorkbench('LobsterAI', undefined, presentation, editorLinks, bundled.runtimeDir);
+    this.previewWorkbench = new DshWorkbench('LobsterAI',
+      payload => this.sessionExtensionRegistry.updateRuntimeCatalog(payload), presentation, editorLinks, bundled.runtimeDir);
     this.runtimeDir = bundled.runtimeDir;
     this.hostBundleDir = bundled.hostBundleDir;
     this.channelsBundleDir = bundled.channelsBundleDir;
@@ -691,6 +695,7 @@ export class DshBootstrap {
 
     this.kvStorage = createSqliteKvStoragePort(options.db);
     this.sessionExtensionRegistry = new SessionExtensionRegistry({
+      onSlotsChanged: () => this.broadcastScheduledTaskEvent(DshHostIpc.PluginsChanged, {}),
       kvStorage: this.kvStorage,
       onChanged: (snapshot) => {
         this.broadcastSessionExtensionsChanged(snapshot);
@@ -1112,6 +1117,8 @@ export class DshBootstrap {
       if (hostStatus.phase !== DshHostPhase.Ready) {
         this.workbench.dispose();
         this.previewWorkbench.dispose();
+        this.closeCatalogClient();
+        this.sessionExtensionRegistry.resetPluginSlots();
         if (this.hostManager.isBaseProfile?.()) {
           this.sessionExtensionRegistry.syncPlugins({
             runtimeVersion: hostStatus.runtimeVersion,
@@ -1133,6 +1140,10 @@ export class DshBootstrap {
     });
 
     this.hostManager.on('pluginsChanged', () => {
+      if (!this.previewWorkbench.hasLiveClient && !this.workbench.hasLiveClient) {
+        this.closeCatalogClient();
+        this.sessionExtensionRegistry.resetPluginSlots();
+      }
       void this.refreshSessionExtensions();
     });
 
@@ -1320,6 +1331,28 @@ export class DshBootstrap {
     }
     await this.runtimeAdapter.setSessionPermissionPreset(validated, normalizedSessionId, checkAccess);
     return this.getPermissionPreset(normalizedSessionId);
+  }
+
+  // Reuse the active client. If it was released on idle or the workbench
+  // isn't rolled out, let a sandboxed, unmounted client load the same modules.
+  // It never receives a conversation, editor, CUA presentation or file grant.
+  ensurePluginCatalog(owner: BrowserWindow, url: string, current: () => boolean): boolean {
+    if (this.previewWorkbench.hasLiveClient || this.workbench.hasLiveClient || this.catalogClient?.hasLiveClient) return true;
+    this.closeCatalogClient();
+    const client = new DshWorkbench('LobsterAI', payload => {
+      if (this.catalogClient !== client || !current()) return;
+      this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+    }, undefined, undefined, this.runtimeDir);
+    this.catalogClient = client;
+    // Allow asynchronous registrations, but bound lifetime even if loading fails.
+    this.catalogTimeout = setTimeout(() => this.closeCatalogClient(), 20_000);
+    return client.warm(owner, url, current);
+  }
+
+  private closeCatalogClient(): void {
+    clearTimeout(this.catalogTimeout);
+    this.catalogClient?.dispose();
+    this.catalogClient = undefined;
   }
 
   async refreshSessionExtensions(): Promise<SessionExtensionCatalogSnapshot> {
@@ -2237,6 +2270,8 @@ export class DshBootstrap {
   closeEcosystemWindow(): void {
     this.workbench.dispose();
     this.previewWorkbench.dispose();
+    this.closeCatalogClient();
+    this.sessionExtensionRegistry.resetPluginSlots();
   }
 
   private async executeScheduledTask(

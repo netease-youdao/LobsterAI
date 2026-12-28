@@ -105,6 +105,7 @@ export interface SidebarPluginPanelItem {
   name: string;
   panelId: string;
   panelKind?: DshPluginPanelKind;
+  panelModule?: string;
   title: string;
   icon?: string;
   description?: string;
@@ -113,8 +114,10 @@ export interface SidebarPluginPanelItem {
 export function getDshPluginPanelKey(panel: {
   panelId: string;
   panelKind?: DshPluginPanelKind;
+  panelModule?: string;
 }): string {
-  return `${panel.panelKind ?? DshPluginPanelKind.Main}:${panel.panelId}`;
+  const key = `${panel.panelKind ?? DshPluginPanelKind.Main}:${panel.panelId}`;
+  return panel.panelModule ? `${key}|${panel.panelModule}` : key;
 }
 
 export interface PartitionedSidebarPluginPanels {
@@ -127,7 +130,7 @@ export function sortPluginsByDisplayOrder(
   displayOrder: readonly string[],
 ): DshPluginEntry[] {
   const normalizedOrder = sanitizeDshPluginOrder(displayOrder);
-  if (normalizedOrder.length === 0 || plugins.length <= 1) {
+  if (plugins.length <= 1) {
     return [...plugins];
   }
   const rankByName = new Map<string, number>();
@@ -146,6 +149,11 @@ export function sortPluginsByDisplayOrder(
       }
       if (a.rank !== undefined) return -1;
       if (b.rank !== undefined) return 1;
+      // Keep explicit pins first, then use the same order as sidebar.panellist.
+      const left = a.plugin.panels?.find(panel => panel.sidebar);
+      const right = b.plugin.panels?.find(panel => panel.sidebar);
+      if (left && right) return (left.order ?? 0) - (right.order ?? 0) || a.index - b.index;
+      if (left || right) return left ? -1 : 1;
       return a.index - b.index;
     })
     .map((item) => item.plugin);
@@ -191,7 +199,7 @@ function collectSidebarEligiblePlugins(
   const eligible: DshPluginEntry[] = [];
   const seenPanelKeys = new Set<string>();
   for (const plugin of orderedPlugins) {
-    if (plugin.managed || !plugin.enabled || plugin.isThemePlugin) continue;
+    if (plugin.managed || !canOpenEmbeddedPluginPanel(plugin)) continue;
     const panelId = plugin.panelId?.trim();
     if (!panelId) continue;
     const panelKey = getDshPluginPanelKey({ panelId, panelKind: plugin.panelKind });
@@ -208,19 +216,26 @@ export function getSidebarOrderablePlugins(
   return collectSidebarEligiblePlugins(orderedPlugins);
 }
 
+export function sidebarPanelCount(plugin: DshPluginEntry): number {
+  return plugin.panels?.filter(panel => panel.sidebar).length || 1;
+}
+
 export function resolveSidebarPluginPlacement(
   orderedPlugins: readonly DshPluginEntry[],
   maxSlots: number = MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
 ): Record<string, SidebarPluginPlacement> {
   const eligible = collectSidebarEligiblePlugins(orderedPlugins);
-  const directVisibleCount = resolveSidebarDirectVisibleCount(eligible.length, maxSlots);
+  const total = eligible.reduce((count, plugin) => count + sidebarPanelCount(plugin), 0);
+  const directVisibleCount = resolveSidebarDirectVisibleCount(total, maxSlots);
   const placement: Record<string, SidebarPluginPlacement> = {};
-  eligible.forEach((plugin, index) => {
+  let index = 0;
+  for (const plugin of eligible) {
     placement[plugin.name] =
       index < directVisibleCount
         ? SidebarPluginPlacement.Pinned
         : SidebarPluginPlacement.Overflow;
-  });
+    index += sidebarPanelCount(plugin);
+  }
   return placement;
 }
 
@@ -277,11 +292,17 @@ export function getSidebarPluginPanels(
   language: 'zh' | 'en',
   t: (key: string) => string,
 ): SidebarPluginPanelItem[] {
-  return collectSidebarEligiblePlugins(plugins).map((plugin) => ({
+  return collectSidebarEligiblePlugins(plugins).flatMap(plugin => {
+    const entries = plugin.panels?.filter(panel => panel.sidebar);
+    if (!entries?.length) return [plugin];
+    return entries.map(panel => ({ ...plugin, ...panel }));
+  }).map((plugin) => ({
     name: plugin.name,
     panelId: plugin.panelId!.trim(),
     ...(plugin.panelKind ? { panelKind: plugin.panelKind } : {}),
-    title: resolvePluginDisplayTitle(plugin, language, t),
+    ...(plugin.panelModule ? { panelModule: plugin.panelModule } : {}),
+    title: plugin.panels?.find(panel => panel.sidebar && panel.panelId === plugin.panelId)?.label
+      || resolvePluginDisplayTitle(plugin, language, t),
     ...(plugin.icon ? { icon: plugin.icon } : {}),
     ...(resolvePluginDisplayDescription(plugin, language)
       ? { description: resolvePluginDisplayDescription(plugin, language) }
@@ -297,19 +318,23 @@ export function currentEmbeddedPanel(url: string | undefined, initialUrl: string
   const params = new URLSearchParams(target.hash.slice(1));
   const id = params.get('panel');
   if (params.get('lobster-embed') !== '1' || params.has('full') || !id) return null;
-  return `${params.get('panelKind') ?? DshPluginPanelKind.Main}:${id}` === key ? params : null;
+  const owner = params.get('panelModule');
+  const targetKey = `${params.get('panelKind') ?? DshPluginPanelKind.Main}:${id}`;
+  return (owner ? `${targetKey}|${owner}` : targetKey) === key ? params : null;
 }
 
 export function buildDshEmbeddedPluginHash(options: {
   productComposer?: boolean;
   panelId: string;
   panelKind?: DshPluginPanelKind;
+  panelModule?: string;
   theme: 'light' | 'dark';
   language: 'zh' | 'en';
 }): string {
   const entries: Record<string, string> = {
     'lobster-embed': '1',
     panel: options.panelId,
+    ...(options.panelModule ? { panelModule: options.panelModule } : {}),
     ...(options.productComposer ? { composer: 'product' } : {}),
     ...(options.panelKind && options.panelKind !== DshPluginPanelKind.Main
       ? { panelKind: options.panelKind }
@@ -327,6 +352,7 @@ export function buildDshEmbeddedPluginUrl(
     productComposer?: boolean;
     panelId: string;
     panelKind?: DshPluginPanelKind;
+    panelModule?: string;
     theme: 'light' | 'dark';
     language: 'zh' | 'en';
     stripQuery?: boolean;
@@ -411,13 +437,26 @@ export function hasEmbeddablePluginPanel(
   return Boolean(plugin?.panelId?.trim() && !plugin.isThemePlugin);
 }
 
+export function hasSessionExtension(plugin?: Pick<DshPluginEntry, 'sessionCapabilities'> | null): boolean {
+  const caps = plugin?.sessionCapabilities;
+  return Boolean(caps?.conversationViews?.length || caps?.rightSidebarTabs?.length || caps?.hasHeaderActions || caps?.hasWorkbenchFeatures);
+}
+
+export function pluginOwnsPanel(plugin: DshPluginEntry, target: SidebarPluginPanelItem): boolean {
+  if (plugin.name !== target.name || plugin.managed || !canOpenEmbeddedPluginPanel(plugin)) return false;
+  const key = getDshPluginPanelKey(target);
+  return plugin.panels?.some(panel => getDshPluginPanelKey(panel) === key)
+    ?? getDshPluginPanelKey({ ...plugin, panelId: plugin.panelId! }) === key;
+}
+
 export function canOpenInFullDshView(
-  plugin: Pick<DshPluginEntry, 'enabled' | 'surface' | 'panelId' | 'isThemePlugin'> | null | undefined,
+  plugin: Pick<DshPluginEntry, 'enabled' | 'surface' | 'panelId' | 'isThemePlugin' | 'health' | 'sessionCapabilities' | 'catalogPending'> | null | undefined,
 ): boolean {
   return Boolean(
     plugin?.enabled
+    && !plugin.catalogPending && plugin.health !== DshPluginHealth.Starting
     && (plugin.surface === DshPluginSurface.WebOnly || plugin.surface === DshPluginSurface.Hybrid)
-    && !hasEmbeddablePluginPanel(plugin),
+    && !hasEmbeddablePluginPanel(plugin) && !hasSessionExtension(plugin) && plugin.health !== DshPluginHealth.Failed,
   );
 }
 
@@ -504,10 +543,11 @@ export function resolvePluginSourceLabelKey(
 }
 
 export function resolvePluginSurfaceLabelKey(
-  plugin: Pick<DshPluginEntry, 'surface' | 'panelId' | 'isThemePlugin'>,
+  plugin: Pick<DshPluginEntry, 'surface' | 'panelId' | 'isThemePlugin' | 'sessionCapabilities'>,
 ): string {
   if (plugin.isThemePlugin) return 'dshPluginsBadgeWebTheme';
   if (hasEmbeddablePluginPanel(plugin)) return 'dshPluginsSurfaceHybrid';
+  if (hasSessionExtension(plugin)) return 'dshPluginsSessionExtension';
   if (plugin.surface === DshPluginSurface.WebOnly) return 'dshPluginsBadgeWebOnly';
   return 'dshPluginsSurfaceNative';
 }

@@ -21,16 +21,18 @@ describe('workbench navigation boundary', () => {
     }
   });
 
-  test('accepts package-qualified Better Sidebar pane ids only in the sidebar', () => {
+  test('accepts package-qualified pane ids only in the sidebar', () => {
     const file = { id: BETTER_SIDEBAR_FILES, title: 'Files', kind: 'files' };
     const request = { viewId: '08f2f576-b40c-41d6-b927-7275a7a100f2', coworkSessionId: 'a', top: 48 };
-    const invalid = ['https:foo', 'javascript:alert', 'dsh-other:file', ...['', '..', '/file', 'a:b', '../dir', 'x'.repeat(160)]
+    const other = ['dsh-other:file', '@someone/tools:tab_2'].map(id => ({ id, kind: id, title: 'Other' }));
+    const invalid = ['https:foo', 'javascript:alert', 'dsh-:file', ...['', '..', '/file', 'a:b', '../dir', 'x'.repeat(160)]
       .map(name => BETTER_SIDEBAR_PREFIX + name)];
-    const tabs = [file, ...invalid.map(id => ({ ...file, id }))];
+    const tabs = [file, ...other, ...invalid.map(id => ({ ...file, id }))];
     const result = sanitizeRuntimeSessionCatalog({ views: tabs, tabs, hasTabsInfo: true });
     expect(result?.views).toEqual([]);
-    expect(result?.tabs).toEqual([file]);
-    expect(workbenchTabs(tabs)).toEqual([{ id: file.id, title: file.title }]);
+    expect(result?.tabs).toEqual([file, ...other]);
+    expect(workbenchTabs(tabs)).toEqual([file, ...other].map(({ id, title }) => ({ id, title })));
+    for (const { id } of other) expect(validWorkbenchRequest({ ...request, tabId: id })).toBe(true);
     expect(validWorkbenchRequest({ ...request, tabId: file.id })).toBe(true);
     expect(validWorkbenchRequest({ ...request, coworkSessionId: file.id })).toBe(false);
     for (const tabId of invalid) expect(validWorkbenchRequest({ ...request, tabId })).toBe(false);

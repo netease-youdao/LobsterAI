@@ -34,6 +34,7 @@ import {
   partitionSidebarPluginPanels,
   pinPluginToSidebarOrder,
   PluginCardStatusTone,
+  pluginOwnsPanel,
   RegistryPreset,
   resolveEffectiveRegistryUrl,
   resolveHostPhaseLabelKey,
@@ -227,6 +228,29 @@ describe('pluginViewModel', () => {
         title: '自媒体工作台',
       },
     ]);
+  });
+
+  test('uses runtime labels, order and exact identity including secondary panels', () => {
+    const panel = { panelKind: DshPluginPanelKind.Main, panelId: 'first', panelModule: 'ui', sidebar: true };
+    const next = { ...panel, panelId: 'next' };
+    const a = { name: 'a', specifier: '1', enabled: true, managed: false,
+      ...panel, panels: [{ ...panel, label: 'Learn', order: 10 }, { ...next, label: 'Board', order: 11 }] };
+    const b = { ...a, name: 'b', panelId: 'early', panels: [{ ...panel, panelId: 'early', order: 1 }] };
+    expect(sortPluginsByDisplayOrder([a, b], []).map(p => p.name)).toEqual(['b', 'a']);
+    const ordered = sortPluginsByDisplayOrder([b, a], ['a']);
+    const items = getSidebarPluginPanels(ordered, 'en', key => key);
+    expect(items.map(item => item.title)).toEqual(['Learn', 'Board', 'b']);
+    expect(resolveSidebarPluginPlacement(ordered).b).toBe(SidebarPluginPlacement.Overflow);
+    const second = items[1];
+    expect(pluginOwnsPanel(a, second)).toBe(true);
+    expect(pluginOwnsPanel(a, { ...second, panelModule: 'other' })).toBe(false);
+    expect(pluginOwnsPanel(a, { ...second, name: 'b' })).toBe(false);
+    const url = buildDshEmbeddedPluginUrl('http://127.0.0.1/', { ...second, language: 'zh', theme: 'light' });
+    expect(currentEmbeddedPanel(url, url, getDshPluginPanelKey(second))?.get('panelModule')).toBe('ui');
+    expect(currentEmbeddedPanel(url, url, getDshPluginPanelKey(panel))).toBeNull();
+    const web = { enabled: true, surface: DshPluginSurface.WebOnly };
+    expect(canOpenInFullDshView({ ...web, sessionCapabilities: { hasWorkbenchFeatures: true } })).toBe(false);
+    expect(canOpenInFullDshView({ ...web, catalogPending: true })).toBe(false);
   });
 
   test('partitions sidebar plugin panels within the 2-slot budget', () => {

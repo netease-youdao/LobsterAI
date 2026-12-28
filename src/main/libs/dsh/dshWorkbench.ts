@@ -410,14 +410,14 @@ export class DshWorkbench {
       if (!valid(event)) return;
       if (preview) {
         const catalog = sanitizeRuntimeSessionCatalog(payload);
-        if (!catalog?.hasTabsInfo) return;
+        if (!catalog?.hasTabsInfo || !preview()) return;
         // The preview can serve the read-only explorer. Other Better Sidebar
         // panes require separate authority (Git writes, prompts or subagents).
-        this.tabs = catalog.tabs
-          .filter(tab => !tab.id.startsWith(BETTER_SIDEBAR_PREFIX) || tab.id === BETTER_SIDEBAR_FILES)
-          .map(({ id, title }) => ({
-            id, title: id === BETTER_SIDEBAR_FILES ? t('workbenchBetterSidebar', { title }) : title,
-          }));
+        const tabs = catalog.tabs.filter(tab => !tab.id.startsWith(BETTER_SIDEBAR_PREFIX) || tab.id === BETTER_SIDEBAR_FILES);
+        this.onRuntimeCatalog?.({ ...payload, tabs });
+        this.tabs = tabs.map(({ id, title }) => ({
+          id, title: id === BETTER_SIDEBAR_FILES ? t('workbenchBetterSidebar', { title }) : title,
+        }));
         const mount = this.mount;
         if (mount && !this.tabs.some(tab => tab.id === BETTER_SIDEBAR_FILES)) mount.sidebarFiles = false;
         if (mount && this.commandSession(mount.id)) {
@@ -454,6 +454,10 @@ export class DshWorkbench {
       owner.webContents.off('did-start-loading', this.ownerGone);
       owner.webContents.off('render-process-gone', this.ownerGone);
     }
+  }
+
+  get hasLiveClient(): boolean {
+    return !!this.view && !this.view.webContents.isDestroyed() && (this.previewCurrent?.() ?? true);
   }
 
   warm(owner: BrowserWindow, url: string, current: () => boolean): boolean {
