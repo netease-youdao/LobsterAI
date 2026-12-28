@@ -27,6 +27,7 @@ function fixture(previewStore?: () => CoworkStore | null) {
   const listCommands = vi.fn(async () => [{ name: 'game-studio', description: 'internal' }]);
   const callOps = vi.fn();
   const host = {
+    ensurePluginCatalog: vi.fn<(_owner: BrowserWindow, _url: string, current: () => boolean) => boolean>(() => true),
     previewWorkbench: {
       diagnostics: { record: vi.fn() },
       open: vi.fn().mockResolvedValue({ ok: true }),
@@ -62,9 +63,10 @@ function fixture(previewStore?: () => CoworkStore | null) {
   };
   const preferences = vi.fn();
   const waitForAccount = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
-  const warmDefault = registerWorkbenchHandlers({
+  const { warmDefaultWorkbench: warmDefault, ensurePluginCatalog } = registerWorkbenchHandlers({
     rollout: {
       preferences,
+      canReadPluginCatalog: () => state.allowed,
       capture: () => ({ current: () => state.current, allows: () => true }),
     },
     submit: vi.fn(),
@@ -78,7 +80,7 @@ function fixture(previewStore?: () => CoworkStore | null) {
   const invoke = (channel: string, ...args: unknown[]) => handlers.get(channel)!(...args);
   const open = () => invoke(WorkbenchIpc.Open, event, target);
   return { state, event, owner, target, callOps, listCommands, workbench: host.workbench, preview: host.previewWorkbench,
-    invoke, open, preferences, warmDefault, waitForAccount };
+    invoke, open, preferences, warmDefault, waitForAccount, ensurePluginCatalog, discover: host.ensurePluginCatalog };
 }
 
 describe('workbench IPC', () => {
@@ -149,6 +151,25 @@ describe('workbench IPC', () => {
     expect(f.preview.openPreviewTab).not.toHaveBeenCalled();
     expect(await open(f.event, 'plugin')).toBe(true);
     expect(f.preview.openPreviewTab).toHaveBeenCalledExactlyOnceWith(f.target.viewId, 'plugin');
+  });
+
+  test('isolates catalog discovery from preview grants and rechecks the account and Host', () => {
+    const store = {} as CoworkStore;
+    const f = fixture(() => store);
+    expect(f.ensurePluginCatalog()).toBe(true);
+    expect(f.preview.warm).not.toHaveBeenCalled();
+    expect(f.preferences).not.toHaveBeenCalled();
+    const [, , current] = f.discover.mock.calls[0];
+    expect(current()).toBe(true);
+    f.state.url = 'http://127.0.0.1:3101/';
+    expect(current()).toBe(false);
+    f.state.current = false;
+    expect(f.ensurePluginCatalog()).toBe(false);
+    f.state.current = true;
+    f.state.allowed = false;
+    expect(f.ensurePluginCatalog()).toBe(false);
+    expect(f.discover).toHaveBeenCalledTimes(1);
+    expect(fixture().ensurePluginCatalog()).toBe(false);
   });
 
   test('only the main frame can release the idle preview of its own window', async () => {

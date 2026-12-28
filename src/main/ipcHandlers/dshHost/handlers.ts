@@ -63,10 +63,8 @@ export {
   type DshEnrichedPluginEntry,
   type DshPluginInspectResult,
   type DshPluginMutationOutcome,
-  type DshPluginPanelMetadata,
   type DshPluginSurfaceClassification,
   type DshPluginUpdateOutcome,
-  extractPanelMetadataFromClientSource,
   isAllowedDshEmbedWebviewUrl,
   normalizePluginChangeOutcome,
   normalizePluginUpdateOutcome,
@@ -123,6 +121,7 @@ export interface DshHostIpcDeps {
   getMainWindow?: () => BrowserWindow | null;
   getHostManager: () => DshHostManager | null;
   getSessionExtensionRegistry?: () => SessionExtensionRegistry | null;
+  ensurePluginCatalog?: () => boolean;
   getRecoveryTask?: (sessionId: string) => DshSessionRecovery | null;
   getRuntimeDir: () => string;
   getExecutablePath: () => string;
@@ -307,6 +306,15 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         safeMode,
         provisional: !result.hmrAvailable && !safeMode,
       });
+      if (result.hmrAvailable && !safeMode) {
+        const pending = registry.needsPluginCatalog && deps.ensurePluginCatalog?.();
+        result.plugins = registry.withPluginSlots(result.plugins);
+        if (pending) {
+          for (const plugin of result.plugins) {
+            if (!plugin.managed && plugin.enabled) plugin.catalogPending = true;
+          }
+        }
+      }
     }
     return result;
   };

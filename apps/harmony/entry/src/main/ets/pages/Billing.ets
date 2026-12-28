@@ -49,7 +49,6 @@ struct Billing {
   @State @Watch('updateBars') panel: string = '';
   @State orders: BillOrder[] = [];
   @State enterprise: boolean = false;
-  @State special: boolean = false;
   @State name: string = '';
   @State tax: string = '';
   @State email: string = '';
@@ -66,11 +65,11 @@ struct Billing {
   private dismissInvoiceKeyboard(event:GestureEvent):void {
     if (this.panel !== '填写开票信息' || !this.editingInvoiceField) return;
     const controls = ['invoice-header','invoice-email','invoice-header-choices','invoice-close','invoice-submit'];
-    if (this.enterprise) controls.push('invoice-tax','invoice-type-choices');
+    if (this.enterprise) controls.push('invoice-tax');
     if (tapOutsideEditors(this.getUIContext(),event,controls)) this.getUIContext().getFocusController().clearFocus();
   }
   private draft():InvoiceDraft {
-    return {enterprise:this.enterprise,special:this.special,name:this.name,tax:this.tax,email:this.email};
+    return {enterprise:this.enterprise,name:this.name,tax:this.tax,email:this.email};
   }
   private updateField(field:string):void {
     if (this.errors[field]) this.errors[field] = invoiceErrors(this.draft())[field] || '';
@@ -78,7 +77,7 @@ struct Billing {
   }
   private chooseHeader(enterprise:boolean):void {
     this.enterprise = enterprise;
-    if (!enterprise) { this.special = false; this.tax = ''; this.errors.tax = ''; }
+    if (!enterprise) { this.tax = ''; this.errors.tax = ''; }
     this.updateField('header');
   }
   private advance(field:string,next:string):void {
@@ -151,7 +150,7 @@ struct Billing {
     this.panel = eligible(orders[0]) ? '填写开票信息' : '发票详情';
     this.sheetOpen = true;
     if (this.panel === '发票详情') { this.loadDetail(orders[0]); }
-    this.enterprise = false; this.special = false; this.name = ''; this.tax = ''; this.email = ''; this.notice = '';
+    this.enterprise = false; this.name = ''; this.tax = ''; this.email = ''; this.notice = '';
   }
   private async loadDetail(order:BillOrder): Promise<void> {
     const version = ++this.detailVersion;
@@ -490,26 +489,21 @@ struct Billing {
     }.width('100%')
   }
   @Builder
-  invoiceChoice(label:string,options:string[],selected:number) {
+  invoiceHeaderChoice() {
     Column({space:6}) {
-      Text(this.tr(label)).fontSize(15.5).fontWeight(600)
+      Text(this.tr('抬头类型')).fontSize(15.5).fontWeight(600)
       Row({space:4}) {
-        ForEach(options,(option:string,index:number) => {
+        ForEach(['个人','企业'],(option:string,index:number) => {
           Button(this.tr(option),{type:ButtonType.Normal,stateEffect:false}).layoutWeight(1).constraintSize({minHeight:44})
             .borderRadius(8).fontSize(15.5).fontWeight(600).padding({left:4,right:4})
-            .backgroundColor(index === selected ? $r('app.color.pricing_selected') : Color.Transparent)
-            .fontColor(index === selected ? $r('app.color.ink') : $r('app.color.history_neutral'))
-            .accessibilitySelected(index === selected).onClick(() => {
-              if (label === '抬头类型') {
-                this.chooseHeader(index === 1);
-                this.getUIContext().getFocusController().clearFocus();
-              } else {
-                this.special = index === 1;
-                this.notice = '';
-              }
+            .backgroundColor(this.enterprise === (index === 1) ? $r('app.color.pricing_selected') : Color.Transparent)
+            .fontColor(this.enterprise === (index === 1) ? $r('app.color.ink') : $r('app.color.history_neutral'))
+            .accessibilitySelected(this.enterprise === (index === 1)).onClick(() => {
+              this.chooseHeader(index === 1);
+              this.getUIContext().getFocusController().clearFocus();
             })
         },(option:string) => option)
-      }.id(label === '抬头类型' ? 'invoice-header-choices' : 'invoice-type-choices').width('100%').padding(3).borderRadius(10).backgroundColor($r('app.color.profile_canvas'))
+      }.id('invoice-header-choices').width('100%').padding(3).borderRadius(10).backgroundColor($r('app.color.profile_canvas'))
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
   @Builder
@@ -558,20 +552,22 @@ struct Billing {
               this.invoiceLine('总可开金额',money(this.orders,true))
             }.width('100%').alignItems(HorizontalAlign.Start).padding({left:this.cardInset(),right:this.cardInset(),top:16,bottom:16}).borderRadius(16).backgroundColor($r('app.color.surface'))
             Column({space:16}) {
-              this.invoiceChoice('抬头类型',['个人','企业'],this.enterprise ? 1 : 0)
+              this.invoiceHeaderChoice()
+              Column({space:6}) {
+                Row() {
+                  Text(this.tr('发票类型')).fontSize(15.5).fontWeight(600).layoutWeight(1)
+                  Text(this.tr('普通发票')).fontSize(14).fontColor($r('app.color.history_neutral'))
+                }.width('100%').constraintSize({minHeight:44})
+                Divider().strokeWidth(0.5).color($r('app.color.profile_separator'))
+                Text(this.tr('当前仅支持在线申请普通发票，如需开具专用发票，请联系客服。'))
+                  .width('100%').fontSize(13).fontColor($r('app.color.history_neutral'))
+              }.width('100%')
               if (this.enterprise) {
-                this.invoiceChoice('发票类型',['普通发票','专用发票'],this.special ? 1 : 0)
+                this.invoiceField('header','发票抬头','请输入企业全称',this.name,'tax')
+                this.invoiceField('tax','纳税人识别号','15 至 20 位字母或数字',this.tax,'email')
               } else {
-                Column() {
-                  Row() {
-                    Text(this.tr('发票类型')).fontSize(15.5).fontWeight(600).layoutWeight(1)
-                    Text(this.tr('普通发票')).fontSize(14).fontColor($r('app.color.history_neutral'))
-                  }.width('100%').constraintSize({minHeight:44})
-                  Divider().strokeWidth(0.5).color($r('app.color.profile_separator'))
-                }
+                this.invoiceField('header','发票抬头','请输入姓名',this.name,'email')
               }
-              this.invoiceField('header','发票抬头',this.enterprise ? '请输入企业全称' : '请输入姓名',this.name,this.enterprise ? 'tax' : 'email')
-              if (this.enterprise) { this.invoiceField('tax','纳税人识别号','15 至 20 位字母或数字',this.tax,'email') }
               this.invoiceField('email','接收邮箱','请输入电子邮箱',this.email,'')
             }.width('100%').alignItems(HorizontalAlign.Start).padding({left:this.cardInset(),right:this.cardInset(),top:16,bottom:16}).borderRadius(16).backgroundColor($r('app.color.surface'))
               .enabled(!this.submitting && this.action === 'submit')

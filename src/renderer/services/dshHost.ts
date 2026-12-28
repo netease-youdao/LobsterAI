@@ -26,6 +26,8 @@ import {
   type DshPluginUpdateStep,
 } from '../../shared/dshEngine/hostConstants';
 import { RECOVERABLE_PLUGINS, RecoveryAction } from '../../shared/dshEngine/pluginRecovery';
+import type { DshPluginPanel } from '../../shared/dshEngine/pluginSlots';
+import type { DshPluginSessionCapabilities } from '../../shared/dshEngine/sessionExtensions';
 import type { Model } from '../store/slices/modelSlice';
 
 export const DSH_PERMISSION_PRESET_CHANGED_EVENT = 'dsh:permissionPresetChanged';
@@ -99,6 +101,7 @@ export interface DshEmbeddedPluginTarget {
   name: string;
   panelId: string;
   panelKind?: DshPluginPanelKind;
+  panelModule?: string;
   title: string;
   icon?: string;
 }
@@ -389,7 +392,11 @@ export interface DshPluginEntry {
   isThemePlugin?: boolean;
   panelId?: string;
   panelKind?: DshPluginPanelKind;
+  panelModule?: string;
   panelLabel?: DshPluginLocalizedText;
+  panels?: DshPluginPanel[];
+  catalogPending?: boolean;
+  sessionCapabilities?: DshPluginSessionCapabilities;
   errorCode?: string;
   errorMessage?: string;
   rowCount?: number;

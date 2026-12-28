@@ -165,7 +165,7 @@ export function money(rows:BillOrder[],absolute:boolean = false):string {
   return formatMoney(total,scale);
 }
 
-export interface InvoiceDraft { enterprise:boolean; special:boolean; name:string; tax:string; email:string }
+export interface InvoiceDraft { enterprise:boolean; name:string; tax:string; email:string }
 export function invoiceErrors(draft:InvoiceDraft):Record<string,string> {
   const errors:Record<string,string> = {};
   if (!draft.name.trim()) errors.header = draft.enterprise ? '请输入企业全称' : '请输入姓名';
@@ -183,7 +183,7 @@ export function invoiceValidation(draft: InvoiceDraft): string {
 }
 
 export interface InvoiceApplication {
-  orderNos:string[]; invoiceType:string; headerType:string; headerName:string; email:string; taxNumber?:string
+  orderNos:string[]; invoiceType:'ordinary'; headerType:string; headerName:string; email:string; taxNumber?:string
 }
 export function invoiceApplication(draft:InvoiceDraft,orders:BillOrder[]):InvoiceApplication {
   const error = invoiceValidation(draft);
@@ -191,7 +191,7 @@ export function invoiceApplication(draft:InvoiceDraft,orders:BillOrder[]):Invoic
   const numbers = orders.map(order => order.orderNo);
   if (!numbers.length || numbers.length > 50 || new Set(numbers).size !== numbers.length ||
       orders.some(order => !order.orderNo || !eligible(order))) { throw new Error('请重新选择可开票订单。'); }
-  const data:InvoiceApplication = {orderNos:numbers,invoiceType:draft.enterprise && draft.special ? 'special' : 'ordinary',
+  const data:InvoiceApplication = {orderNos:numbers,invoiceType:'ordinary',
     headerType:draft.enterprise ? 'enterprise' : 'personal',headerName:draft.name.trim(),email:draft.email.trim()};
   if (draft.enterprise) { data.taxNumber = draft.tax.trim().toUpperCase(); }
   return data;

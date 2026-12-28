@@ -42,7 +42,10 @@ function fixture(preview = false) {
       isExpanded: () => !!state.active, active: () => ({ kind: state.active, id: state.active }),
       isShowingIn: (sessionId: string, id: string) => state.session === sessionId && state.active === id,
     },
-    slots: { entriesOfSlot: () => pages.filter(p => p.id !== 'shadowed').map(p => ({ options: { key: p.id } })) },
+    slots: {
+      entriesOfSlot: (name: string) => name === 'sidebar.right.pane.tab'
+        ? pages.filter(p => p.id !== 'shadowed').map(p => ({ options: { key: p.id } })) : [],
+    },
     sidebarRightTabs: { entries: () => pages, guide: () => guides },
     sessions: { list: { getSnapshot: () => catalog } },
     workspaces: { list: { getSnapshot: () => workspaces } },
@@ -218,20 +221,28 @@ describe('DSH workbench client', () => {
     f.state.session = 'b';
     await vi.runAllTimersAsync();
     expect(f.post).toHaveBeenLastCalledWith(expect.objectContaining({ matched: false, tabMatched: false }), origin);
+    f.post.mockClear();
     f.send({ ...request, tabId: shelf.id });
     f.guides.splice(0);
     await vi.runAllTimersAsync();
-    expect(f.post).toHaveBeenLastCalledWith(expect.objectContaining({ matched: true, tabMatched: false }), origin);
+    expect(f.post).toHaveBeenCalledWith(expect.objectContaining({
+      type: WorkbenchIpc.Reply, matched: true, tabMatched: false,
+    }), origin);
+    expect(f.post).toHaveBeenCalledWith(expect.objectContaining({
+      type: SessionExtensionIpc.RuntimeCatalog, tabs: [],
+    }), origin);
     expect(f.openTab).not.toHaveBeenCalled();
   });
 
-  test('publishes deduplicated runtime slot catalogs when slots.entries is available', () => {
+  test('publishes winning runtime registrations, including dynamic panels and their removal', () => {
     const post = vi.fn();
     let dispose: (() => void) | undefined;
     const slotListeners = new Map<string, () => void>();
+    const panel = { module: 'provider', options: { key: ['dynamic', 'page'].join(':') } };
+    const main = [panel];
     const views = [
       { options: { id: 'chat', label: 'Chat', order: 0 } },
-      { options: { id: 'context', label: () => '上下文', order: 50 } },
+      { module: 'insights', options: { id: 'context', label: () => '上下文', order: 50 } },
     ];
     const headerActions = [
       { options: { id: 'agent-preset' } },
@@ -241,8 +252,11 @@ describe('DSH workbench client', () => {
       uiWorkspace: { openSession: vi.fn() },
       sidebarRight: { mounted: { getSnapshot: () => '' }, openTab: vi.fn(), isExpanded: () => false, active: () => null },
       slots: {
-        entries: (name: string) => (name === 'conversation.view' ? views : []),
+        entries: () => [{ module: 'shadowed', options: { key: panel.options.key } }],
         entriesOfSlot: (name: string) => {
+          if (name === 'main') return main;
+          if (name === 'sidebar.panellist') return [{ options: { id: panel.options.key, label: () => 'Page', order: 7 } }];
+          if (name === 'conversation.view') return views;
           if (name === 'sidebar.right.pane.tab') return [{ options: { key: shelf.id } }];
           if (name === 'conversation.session.header.actions') return headerActions;
           return [];
@@ -277,7 +291,22 @@ describe('DSH workbench client', () => {
       tabs: [{ id: shelf.id, kind: shelf.kind, title: shelf.title }],
       headerActionCount: 1,
       hasTabsInfo: true,
+      pluginSlots: [
+        { module: 'provider', kind: 'main', id: panel.options.key, label: 'Page', sidebar: true, order: 7 },
+        { module: 'insights', kind: 'conversation-view', id: 'context', label: '上下文', order: 50 },
+      ],
     }, origin);
+    post.mockClear();
+    slotListeners.get('main')!();
+    vi.advanceTimersByTime(60);
+    expect(post).not.toHaveBeenCalled();
+    main.pop();
+    slotListeners.get('main')!();
+    slotListeners.get('sidebar.panellist')!();
+    vi.advanceTimersByTime(60);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0][0].pluginSlots.map((slot: { module: string }) => slot.module)).toEqual(['insights']);
     dispose?.();
+    expect(slotListeners.size).toBe(0);
   });
 });

@@ -171,7 +171,7 @@ async function exportsForSession({ desktop, profile, capture }, preview) {
 async function verifyConversation(context, preview) {
   const { desktop, step, capture, model } = context;
   const { page, input } = desktop;
-  await step('A1 · 两条八轮长会话', () => seed(context));
+  await step('A1 · 两条八轮长会话', () => seed(context, { mountFirstTurn: preview }));
   assert.equal(model.calls.length, 16);
   const open = async name => {
     await session(page, name).first().click();

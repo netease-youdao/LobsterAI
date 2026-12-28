@@ -77,6 +77,12 @@ export class WorkbenchRollout {
 
   constructor(private readonly store: PreferenceStore) {}
 
+  // Reading slot metadata doesn't enable a preview or grant session access.
+  canReadPluginCatalog(): boolean {
+    const env = this.store.environment();
+    return !env.disabled && Boolean(env.account) && env.runtime === WORKBENCH_RUNTIME;
+  }
+
   preferences(update?: unknown): WorkbenchPreferences | null {
     const cohort = workbenchCohort(this.store.environment());
     if (!cohort) {

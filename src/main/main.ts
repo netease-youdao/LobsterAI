@@ -11367,7 +11367,7 @@ if (!gotTheLock) {
     },
   });
 
-  const warmDefaultWorkbench = registerWorkbenchHandlers({
+  const { warmDefaultWorkbench, ensurePluginCatalog } = registerWorkbenchHandlers({
     commandStages: getAttachmentStageService,
     defaultCwd: () => resolveAgentDefaultWorkingDirectory() || os.homedir(),
     submit: (input, turn) => submitContinue(input, undefined, turn),
@@ -11391,6 +11391,7 @@ if (!gotTheLock) {
   });
 
   registerDshHostHandlers({
+    ensurePluginCatalog,
     getMainWindow: () => mainWindow,
     getHostManager: () => getDshBootstrap().hostManager,
     getSessionExtensionRegistry: () => getDshBootstrap().sessionExtensionRegistry,

@@ -23,6 +23,18 @@ function fixture() {
 }
 
 describe('workbench rollout', () => {
+  test('the catalog is available outside the desktop cohort without granting preview access', () => {
+    const { rollout, env } = fixture();
+    env.packaged = true;
+    expect(rollout.canReadPluginCatalog()).toBe(true);
+    expect(rollout.capture()).toBeNull();
+    env.disabled = true;
+    expect(rollout.canReadPluginCatalog()).toBe(false);
+    env.disabled = false;
+    env.account = '';
+    expect(rollout.canReadPluginCatalog()).toBe(false);
+  });
+
   test('enables the desktop client without a saved preference but keeps release and runtime checks', () => {
     const { rollout, env } = fixture();
     expect(rollout.capture()).toBeNull();

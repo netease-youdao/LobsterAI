@@ -84,7 +84,8 @@ async function activeGuest(page, label) {
         booted: !!window.__DSH_BOOT__,
         ready: data.lobsterEmbedReady === 'true',
         missing: data.lobsterEmbedReady === 'missing',
-        matched: data.lobsterEmbedTarget === (params.get('panelKind') || 'main') + ':' + params.get('panel'),
+        matched: data.lobsterEmbedTarget === (params.get('panelKind') || 'main') + ':' + params.get('panel')
+          + (params.has('panelModule') ? '|' + params.get('panelModule') : ''),
         framed: !!document.querySelector('iframe'),
       };
     })()`), undefined, { timeout: 1500 }).catch(() => null);
@@ -200,14 +201,14 @@ async function verifyPlugins(ctx) {
       await ref.close();
     }
   });
-  await step('A2 · 歸藏设计快速切页和草稿合并', async () => {
+  if (profile.versions['dsh-guizang-design']) await step('A2 · 歸藏设计快速切页和草稿合并', async () => {
     await templateDraft(desktop);
     assert.equal(model.calls.length, 1);
     const client = await until(() => native(), 'return to native session');
     await client.getByText('工作台测试完成', { exact: true }).first().waitFor();
     client.setDefaultTimeout(12_000);
   });
-  await step('A2 · 丢失插件 dom-ready 后仍能打开面板并合并草稿', async () => {
+  if (profile.versions['dsh-guizang-design']) await step('A2 · 丢失插件 dom-ready 后仍能打开面板并合并草稿', async () => {
     await page.evaluate(() => {
       window.workbenchMissedReady = false;
       document.addEventListener('dom-ready', event => {
@@ -427,4 +428,4 @@ async function verifyRestart({ desktop, profile, model, step, capture }) {
   });
 }
 
-module.exports = { verifyPlugins, verifyRestart, openFromHistory, readyCanvas, title };
+module.exports = { activeGuest, verifyPlugins, verifyRestart, openFromHistory, readyCanvas, title };

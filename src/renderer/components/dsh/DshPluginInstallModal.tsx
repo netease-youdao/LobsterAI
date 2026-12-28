@@ -88,6 +88,7 @@ interface InstallAttemptsState {
 }
 
 interface DshPluginInstallModalProps {
+  plugins: readonly DshPluginEntry[];
   isOpen: boolean;
   onClose: () => void;
   onInstalled: (result: DshPluginMutationResult) => void;
@@ -125,6 +126,7 @@ function useImeCompositionGuard(active: boolean) {
 }
 
 export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
+  plugins,
   isOpen,
   onClose,
   onInstalled,
@@ -710,8 +712,8 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
     if (phase !== InstallModalPhase.Done || !installResult?.ok) return undefined;
     const targetName = installResult.bundle || inspection?.name;
     if (!targetName) return undefined;
-    return installResult.plugins?.find((item) => item.name === targetName);
-  }, [phase, installResult, inspection?.name]);
+    return plugins.find(item => item.name === targetName) ?? installResult.plugins?.find(item => item.name === targetName);
+  }, [phase, installResult, inspection?.name, plugins]);
 
   const minReleaseAgeNotice = useMemo(
     () =>
@@ -1598,6 +1600,7 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
                   dispatchOpenEmbeddedPlugin({
                     name: installedPluginEntry.name,
                     panelId: installedPluginEntry.panelId!,
+                    panelModule: installedPluginEntry.panelModule,
                     ...(installedPluginEntry.panelKind ? { panelKind: installedPluginEntry.panelKind } : {}),
                     title: resolvePluginDisplayTitle(installedPluginEntry, language, t),
                     ...(installedPluginEntry.icon ? { icon: installedPluginEntry.icon } : {}),

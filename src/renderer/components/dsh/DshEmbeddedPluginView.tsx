@@ -86,6 +86,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
     productComposer,
     panelId: plugin.panelId,
     panelKind: plugin.panelKind,
+    panelModule: plugin.panelModule,
     expanded,
     theme: effectiveTheme,
     language,
@@ -94,6 +95,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
     productComposer,
     panelId: plugin.panelId,
     panelKind: plugin.panelKind,
+    panelModule: plugin.panelModule,
     expanded,
     theme: effectiveTheme,
     language,
@@ -124,8 +126,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
 
   const syncEmbedHash = useCallback((node: DshPluginWebviewElement | null) => {
     if (!node?.executeJavaScript) return;
-    const { panelId, panelKind, theme, language: lang } = latestTargetRef.current;
-    const hash = buildDshEmbeddedPluginHash({ panelId, panelKind, theme, language: lang, productComposer: latestTargetRef.current.productComposer });
+    const hash = buildDshEmbeddedPluginHash(latestTargetRef.current);
     const nextHash = `#${hash}${latestTargetRef.current.expanded ? '&full=1' : ''}`;
     void node
       .executeJavaScript(

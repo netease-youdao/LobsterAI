@@ -1,12 +1,10 @@
-// Three-layer session extension registry for the DSH host:
-// 1. Static prescan metadata attached to enriched plugin entries (zero webview boot)
-// 2. Host plugin health/enablement filtering (and safe-mode suppression)
-// 3. Runtime slot catalog calibration reported by verified DSH main frames,
-//    persisted as display-only metadata in SQLite `kv` keyed by fingerprint.
+// Join the Host inventory to the active DSH client's slot registrations.
+// Session labels can be cached for display. Global navigation is live only.
 
 import { createHash } from 'node:crypto';
 
 import { DshPluginHealth } from '../../../shared/dshEngine/hostConstants';
+import { PluginSlotKind, type RuntimePluginSlot, sanitizePluginSlots } from '../../../shared/dshEngine/pluginSlots';
 import {
   BuiltinSessionViewId,
   DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY,
@@ -19,6 +17,7 @@ import {
   type SessionExtensionLocale,
   UNATTRIBUTED_HEADER_ACTIONS_ID,
 } from '../../../shared/dshEngine/sessionExtensions';
+import { projectPluginSlots } from './pluginSlots';
 import { sanitizeRuntimeSessionCatalog } from './workbenchPolicy';
 
 const DEFAULT_LOCALE_BUCKET = 'default';
@@ -41,6 +40,7 @@ export interface SessionExtensionKvPort {
 export interface RegistryPluginInput {
   name: string;
   managed: boolean;
+  modules?: readonly string[];
   enabled: boolean;
   version?: string;
   title?: LocalizedLabelMap;
@@ -172,6 +172,10 @@ function snapshotSignature(snapshot: SessionExtensionCatalogSnapshot): string {
 }
 
 export class SessionExtensionRegistry {
+  private slots?: RuntimePluginSlot[];
+  private earlyCatalog?: RuntimeSessionCatalogPayload;
+  private slotLocale?: SessionExtensionLocale;
+  private readonly onSlotsChanged?: () => void;
   private readonly kv?: SessionExtensionKvPort;
   private readonly onChanged?: (snapshot: SessionExtensionCatalogSnapshot) => void;
   private runtimeVersion = '';
@@ -189,9 +193,11 @@ export class SessionExtensionRegistry {
 
   constructor(options: {
     kvStorage?: SessionExtensionKvPort;
+    onSlotsChanged?: () => void;
     onChanged?: (snapshot: SessionExtensionCatalogSnapshot) => void;
   } = {}) {
     this.kv = options.kvStorage;
+    this.onSlotsChanged = options.onSlotsChanged;
     this.onChanged = options.onChanged;
     this.snapshot = {
       version: 0,
@@ -202,6 +208,23 @@ export class SessionExtensionRegistry {
       runtimeCalibrated: false,
     };
     this.lastSignature = snapshotSignature(this.snapshot);
+  }
+
+  get needsPluginCatalog(): boolean {
+    return !this.safeMode && !this.provisional && !this.slots
+      && this.plugins.some(plugin => plugin.modules && isActivePlugin(plugin));
+  }
+
+  withPluginSlots<T extends RegistryPluginInput>(plugins: readonly T[]) {
+    return projectPluginSlots(plugins, this.safeMode ? [] : this.slots ?? [], this.slotLocale);
+  }
+
+  resetPluginSlots(): void {
+    this.earlyCatalog = undefined;
+    if (!this.slots) return;
+    this.slots = undefined;
+    this.slotLocale = undefined;
+    this.onSlotsChanged?.();
   }
 
   getSnapshot(): SessionExtensionCatalogSnapshot {
@@ -234,12 +257,14 @@ export class SessionExtensionRegistry {
     const nextFingerprint = computeSessionExtensionFingerprint(nextVersion, options.plugins, options.safeMode);
     const nextInstalledFingerprint = computeInstalledPluginFingerprint(nextVersion, options.plugins, options.safeMode);
     const fingerprintChanged = nextFingerprint !== this.pluginsFingerprint;
+    const becameLive = !nextProvisional && (!this.hasAuthoritativeSync || this.safeMode);
     const allowInstalledFallback = nextProvisional || hasUnsettledPluginLiveness(options.plugins);
 
     this.runtimeVersion = nextVersion;
     this.pluginsFingerprint = nextFingerprint;
     this.installedFingerprint = nextInstalledFingerprint;
     this.safeMode = options.safeMode;
+    if (this.safeMode) this.resetPluginSlots();
     this.provisional = nextProvisional;
     if (!nextProvisional) {
       this.hasAuthoritativeSync = true;
@@ -254,15 +279,43 @@ export class SessionExtensionRegistry {
       }
     }
 
+    if (!nextProvisional && this.earlyCatalog) {
+      this.applyRuntimeCatalog(this.earlyCatalog);
+      this.earlyCatalog = undefined;
+    }
     this.rebuildAndNotify();
+    // A slow Host can come up after the sidebar's startup retries have ended.
+    if (becameLive && this.needsPluginCatalog) this.onSlotsChanged?.();
     return this.snapshot;
   }
 
   updateRuntimeCatalog(rawPayload: unknown): SessionExtensionCatalogSnapshot | null {
-    if (this.safeMode || !this.pluginsFingerprint) return null;
+    if (this.safeMode) return null;
     const sanitized = sanitizeRuntimeSessionCatalog(rawPayload);
     if (!sanitized) return null;
 
+    // The workbench may finish loading before pluginManager/listBundles.
+    // Store the report independently and join it when inventory arrives.
+    // An embedded panel reports only conversation views. It cannot remove
+    // registrations or overwrite the complete active workbench inventory.
+    if (this.slots && !sanitized.hasTabsInfo) return this.snapshot;
+    const slots = sanitized.hasTabsInfo
+      ? sanitizePluginSlots((rawPayload as { pluginSlots?: unknown }).pluginSlots)?.filter(slot =>
+          slot.kind !== PluginSlotKind.RightSidebarTab || sanitized.tabs.some(tab => tab.id === slot.id))
+      : undefined;
+    if (slots && (this.slotLocale !== sanitized.locale || JSON.stringify(slots) !== JSON.stringify(this.slots))) {
+      this.slots = slots;
+      this.slotLocale = sanitized.locale;
+      this.onSlotsChanged?.();
+    }
+    if (slots && (!this.pluginsFingerprint || this.provisional)) this.earlyCatalog = sanitized;
+    if (!this.pluginsFingerprint) return null;
+    this.applyRuntimeCatalog(sanitized);
+    this.rebuildAndNotify();
+    return this.snapshot;
+  }
+
+  private applyRuntimeCatalog(sanitized: RuntimeSessionCatalogPayload): void {
     const bucket: RuntimeLocaleBucket = sanitized.locale ?? DEFAULT_LOCALE_BUCKET;
     const previous = this.runtimeByLocale[bucket];
     // Preserve previously verified right-sidebar tabs when the update arrives from
@@ -278,8 +331,6 @@ export class SessionExtensionRegistry {
     this.runtimeByLocale = { ...this.runtimeByLocale, [bucket]: merged };
     this.latestBucket = bucket;
     this.persistRuntimeCache();
-    this.rebuildAndNotify();
-    return this.snapshot;
   }
 
   private hydrateRuntimeCache(allowInstalledFallback: boolean): void {
@@ -317,7 +368,7 @@ export class SessionExtensionRegistry {
         this.persistRuntimeCache();
       }
     } catch {
-      // Ignore malformed cache entries; static scan continues cleanly.
+      // Ignore malformed cache entries; wait for a live catalog.
     }
   }
 
@@ -360,21 +411,21 @@ export class SessionExtensionRegistry {
       };
     }
 
-    const activePlugins = this.plugins.filter(
+    const activePlugins = this.withPluginSlots(this.plugins).filter(
       (plugin) => !plugin.managed && plugin.enabled && plugin.health !== DshPluginHealth.Failed,
     );
 
-    const staticViewById = new Map<string, {
+    const viewById = new Map<string, {
       plugin: RegistryPluginInput;
       label?: LocalizedLabelMap;
       order?: number;
     }>();
-    const staticTabById = new Map<string, {
+    const tabById = new Map<string, {
       plugin: RegistryPluginInput;
       kind?: string;
       label?: LocalizedLabelMap;
     }>();
-    const staticHeaderPlugins: RegistryPluginInput[] = [];
+    const headerPlugins: RegistryPluginInput[] = [];
     let hasWorkbenchFeatures = false;
 
     for (const plugin of activePlugins) {
@@ -382,18 +433,18 @@ export class SessionExtensionRegistry {
       if (!cap) continue;
       for (const view of cap.conversationViews ?? []) {
         if (BUILTIN_VIEW_IDS.has(view.id) || view.id.startsWith(BUILTIN_PACKAGE_PREFIX)) continue;
-        if (!staticViewById.has(view.id)) {
-          staticViewById.set(view.id, { plugin, label: view.label, order: view.order });
+        if (!viewById.has(view.id)) {
+          viewById.set(view.id, { plugin, label: view.label, order: view.order });
         }
       }
       for (const tab of cap.rightSidebarTabs ?? []) {
         if (tab.id.startsWith(BUILTIN_PACKAGE_PREFIX)) continue;
-        if (!staticTabById.has(tab.id)) {
-          staticTabById.set(tab.id, { plugin, kind: tab.kind, label: tab.label });
+        if (!tabById.has(tab.id)) {
+          tabById.set(tab.id, { plugin, kind: tab.kind, label: tab.label });
         }
       }
       if (cap.hasHeaderActions) {
-        staticHeaderPlugins.push(plugin);
+        headerPlugins.push(plugin);
       }
       if (cap.hasWorkbenchFeatures) {
         hasWorkbenchFeatures = true;
@@ -417,7 +468,7 @@ export class SessionExtensionRegistry {
       }
       for (const view of primaryRuntime.views) {
         if (BUILTIN_VIEW_IDS.has(view.id)) continue;
-        const attribution = staticViewById.get(view.id);
+        const attribution = viewById.get(view.id);
         const localized = localizedViews.get(view.id) ?? attribution?.label;
         items.push({
           id: view.id,
@@ -435,7 +486,7 @@ export class SessionExtensionRegistry {
         });
       }
     } else {
-      for (const [id, meta] of staticViewById.entries()) {
+      for (const [id, meta] of viewById.entries()) {
         items.push({
           id,
           kind: SessionExtensionKind.ConversationView,
@@ -464,7 +515,7 @@ export class SessionExtensionRegistry {
       }
       const primaryTabs = primaryRuntime?.hasTabsInfo ? primaryRuntime.tabs : tabsBucket.tabs;
       primaryTabs.forEach((tab, index) => {
-        const attribution = staticTabById.get(tab.id);
+        const attribution = tabById.get(tab.id);
         const localized = localizedTabs.get(tab.id) ?? attribution?.label;
         items.push({
           id: tab.id,
@@ -483,7 +534,7 @@ export class SessionExtensionRegistry {
       });
     } else {
       let index = 0;
-      for (const [id, meta] of staticTabById.entries()) {
+      for (const [id, meta] of tabById.entries()) {
         items.push({
           id,
           kind: SessionExtensionKind.RightSidebarTab,
@@ -503,8 +554,8 @@ export class SessionExtensionRegistry {
     // 3. Session header actions / utilities (cannot embed arbitrary third-party React into renderer)
     if (primaryRuntime) {
       if (primaryRuntime.headerActionCount > 0) {
-        if (staticHeaderPlugins.length > 0) {
-          staticHeaderPlugins.forEach((plugin, index) => {
+        if (headerPlugins.length > 0) {
+          headerPlugins.forEach((plugin, index) => {
             items.push({
               id: `header-actions/${plugin.name}`,
               kind: SessionExtensionKind.HeaderActionGroup,
@@ -529,7 +580,7 @@ export class SessionExtensionRegistry {
         }
       }
     } else {
-      staticHeaderPlugins.forEach((plugin, index) => {
+      headerPlugins.forEach((plugin, index) => {
         items.push({
           id: `header-actions/${plugin.name}`,
           kind: SessionExtensionKind.HeaderActionGroup,

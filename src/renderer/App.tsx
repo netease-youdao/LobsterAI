@@ -60,7 +60,7 @@ import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
 import { DailyCheckInCelebrationHost } from './components/DailyCheckInCelebration';
 import { DshEmbeddedPluginView } from './components/dsh/DshEmbeddedPluginView';
 import EngineSoftNoticeBar from './components/dsh/EngineSoftNoticeBar';
-import { getDshPluginPanelKey } from './components/dsh/pluginViewModel';
+import { getDshPluginPanelKey, pluginOwnsPanel } from './components/dsh/pluginViewModel';
 import { appendPluginDraft } from './components/dsh/workbenchInteractions';
 import { useWorkbenchAccess } from './components/dsh/workbenchPreference';
 import { WorkbenchPreview } from './components/dsh/WorkbenchPreview';
@@ -866,15 +866,7 @@ const App: React.FC = () => {
       if (!detail?.plugins) return;
       setActivePluginPanel((current) => {
         if (!current) return current;
-        const stillEnabled = detail.plugins!.some(
-          (entry) =>
-            !entry.managed
-            && entry.enabled
-            && !entry.isThemePlugin
-            && Boolean(entry.panelId)
-            && getDshPluginPanelKey({ panelId: entry.panelId!, panelKind: entry.panelKind })
-              === getDshPluginPanelKey(current),
-        );
+        const stillEnabled = detail.plugins!.some(entry => pluginOwnsPanel(entry, current));
         if (!stillEnabled) {
           setMainView((view) => (view === MainView.PluginPanel ? MainView.Cowork : view));
           return null;
