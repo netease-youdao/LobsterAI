@@ -29,6 +29,7 @@ import os.log
     @State private var copiedSupportReference: String?
     @State private var selectedPlanID = ""
     @State private var hasAcceptedAgreement = false
+    @State private var previewRefundSelection: Bool?
     @State private var showingTrialUnavailable = false
     @State private var showingTrialConsent = false
     @State private var showTrialConsentHint = false
@@ -87,9 +88,11 @@ import os.log
         }
         // Both routes read the same review. Opening the consent dialog must not reload it.
         .task(id: model.refundSession) { [session = model.refundSession] in
-            await model.updateRefund(session: session)
+            if previewOnly { await model.updateRefund(session: session) }
+            else { await model.beginRefundCheckout(session: session) }
         }
         .onChange(of: model.refundSession) { _ in
+            previewRefundSelection = nil
             hasAcceptedAgreement = false
             showingTrialConsent = false
             showingTrialUnavailable = false
@@ -125,7 +128,7 @@ import os.log
                         .buttonStyle(SubscriptionCheckoutButtonStyle())
                         .accessibilityIdentifier("trial.preview.check")
                         agreementRow(trialPage: true).padding(.top, 2)
-                        AppleRefundReviewView(model: model, trialPage: true, previewOnly: true)
+                        AppleRefundReviewView(model: model, trialPage: true, previewSelection: $previewRefundSelection)
                             .id(model.refundSession)
                             .padding(.leading, 12)
                     }
@@ -1031,7 +1034,8 @@ import os.log
     }
 
     private func checkoutActionLabel(_ action: String) -> String {
-        model.pendingRefundConsentRevision == nil ? action : L10n.text("iap.refund.agree_action", action)
+        if previewOnly && previewRefundSelection == false { return action }
+        return model.pendingRefundConsentRevision == nil ? action : L10n.text("iap.refund.agree_action", action)
     }
     private var employeeTerms: String? {
         guard let plan = selectedOffer, plan.isEmployee, plan.purchasable, appleManagementNotice == nil,
@@ -1335,7 +1339,7 @@ import os.log
                             }
                         agreementRow(trialPage: true, inDialog: true)
                         AppleRefundReviewView(model: model, trialPage: true,
-                                              previewOnly: previewOnly)
+                                              previewSelection: previewOnly ? $previewRefundSelection : nil)
                             .id(model.refundSession)
                         if showTrialConsentHint, let hint = missingTrialConsent {
                             Text(hint).lobsterFont(.caption).foregroundColor(ink)

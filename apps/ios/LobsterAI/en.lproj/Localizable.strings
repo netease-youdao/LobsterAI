@@ -3057,7 +3057,7 @@
 "iap.refund.selected" = "Selected";
 "iap.refund.unselected" = "Not selected";
 "iap.refund.agree_action" = "Agree to share refund info and %@";
-"iap.refund.privacy" = "When you request a subscription refund, LobsterAI may tell Apple whether the order was delivered, whether a preview or trial was provided, and our recommendation based on credit use. We never send your chats, file contents, or task details. Apple decides whether to issue a refund.\n\nSharing is optional. Turning it off won’t affect purchases or existing benefits. To change it, go to Profile → Privacy & Permissions → Share refund review information with Apple. Credit adjustments require separate approval.";
+"iap.refund.privacy" = "When you request a subscription refund, LobsterAI may tell Apple whether the order was delivered, whether a preview or trial was provided, and our recommendation based on credit use. We never send your chats, file contents, or task details. Apple decides whether to issue a refund.\n\nSharing is optional. Unchecking this option won’t affect purchases or existing benefits. It may be preselected next time you visit the subscription page. To keep it off, go to Profile → Privacy & Permissions → Share refund review information with Apple. Credit adjustments require separate approval.";
 "iap.refund.load_error" = "Couldn’t load refund review consent. Try again.";
 "iap.refund.save_error" = "Couldn’t confirm the change. Refresh to check.";
 "iap.refund.checkout" = "You approved an adjustment of up to %@ of each eligible future paid period. Select Learn more to pause it.";
