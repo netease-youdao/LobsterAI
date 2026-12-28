@@ -146,10 +146,22 @@ describe('codown release configuration and artifacts', () => {
     expect(fs.existsSync(config.workingCopy)).toBe(false);
   });
 
-  test('requires release signing credentials while allowing Linux without them', () => {
-    expect(() => assertReleaseCredentials(releasePlan({ target: ReleaseTarget.WinWeb }, identity.version), {})).toThrow('YD_SIGN');
-    expect(() => assertReleaseCredentials(releasePlan({ target: ReleaseTarget.MacArm64 }, identity.version), {})).toThrow('APPLE_ID');
-    expect(() => assertReleaseCredentials(releasePlan({ target: ReleaseTarget.LinuxX64 }, identity.version), {})).not.toThrow();
+  test.each([
+    [ReleaseTarget.MacArm64, 'darwin', 'dist:mac:arm64', 'APPLE_ID'],
+    [ReleaseTarget.MacX64, 'darwin', 'dist:mac:x64', 'APPLE_ID'],
+    [ReleaseTarget.MacUniversal, 'darwin', 'dist:mac:universal', 'APPLE_ID'],
+    [ReleaseTarget.WinChannel, 'win32', 'dist:win:channel', 'YD_SIGN'],
+    [ReleaseTarget.WinWeb, 'win32', 'dist:win:web', 'YD_SIGN'],
+  ])('keeps the native build and signing checks for %s', (target, platform, script, credential) => {
+    const plan = releasePlan({ target }, identity.version);
+    expect(plan.platform).toBe(platform);
+    expect(plan.args.slice(0, 2)).toEqual(['run', script]);
+    expect(require('../package.json').scripts[script]).toBeTruthy();
+    expect(() => assertReleaseCredentials(plan, {})).toThrow(credential);
+  });
+
+  test('rejects new Linux builds before looking up credentials or invoking npm', () => {
+    expect(() => releasePlan({ target: ReleaseTarget.LinuxX64 }, identity.version)).toThrow('Unsupported installer build target');
   });
 });
 

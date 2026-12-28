@@ -12,6 +12,7 @@ import { withWorkbenchReady } from '../vite.build-options';
 
 const { Tier, changedTier, classify, shards } = createRequire(import.meta.url)('../scripts/dsh-workbench/ci-plan.cjs');
 const workflow = parse(readFileSync('.github/workflows/dsh-workbench.yml', 'utf8'));
+const release = parse(readFileSync('.github/workflows/build-platforms.yml', 'utf8'));
 const { changes, suites, desktop } = workflow.jobs;
 const Result = { Passed: 'success', Skipped: 'skipped', Failed: 'failure', Cancelled: 'cancelled' } as const;
 const revision = '0.4.0-rc.1-' + 'a'.repeat(64);
@@ -122,10 +123,10 @@ describe('DSH desktop CI', () => {
   });
 
   test('keeps the release rehearsal on release PRs, tags, nightly and manual runs', () => {
-    const release = parse(readFileSync('.github/workflows/build-platforms.yml', 'utf8'));
     expect(release.on.push.tags).toContain('v*');
     expect(release.jobs['dsh-regression'].uses).toBe('./.github/workflows/dsh-workbench.yml');
-    expect(release.jobs['create-release'].needs).toContain('dsh-regression');
+    expect(release.jobs['create-release'].needs).toEqual(['build-macos', 'build-windows', 'dsh-regression']);
+    expect(release.jobs['create-release'].if).toContain("needs.dsh-regression.result == 'success'");
     expect(workflow.on.workflow_call).toBeNull();
     expect(workflow.on.workflow_dispatch.inputs.plan.default).toBe(Tier.Full);
     expect(workflow.on.workflow_dispatch.inputs.plan.options).toContain(Tier.Mac);
@@ -133,6 +134,27 @@ describe('DSH desktop CI', () => {
     expect(changes.env.EXTENDED).toContain('refs/tags/v');
     expect(changes.env.EXTENDED).toContain("github.base_ref == 'main'");
     expect(changes.env.EXTENDED).toContain("inputs.plan != 'macos'");
+  });
+
+  test('only builds and attaches macOS and Windows installers to the release draft', () => {
+    const scripts = JSON.parse(readFileSync('package.json', 'utf8')).scripts;
+    expect(Object.keys(release.on.workflow_dispatch.inputs).sort()).toEqual(['build_macos', 'build_windows']);
+    expect(Object.keys(release.jobs).filter(job => job.startsWith('build-')).sort()).toEqual(['build-macos', 'build-windows']);
+    const files = [];
+    for (const [platform, script, ext] of [['macos', 'dist:mac', 'dmg'], ['windows', 'dist:win', 'exe']]) {
+      const job = release.jobs['build-' + platform];
+      expect(job.if).toContain('inputs.build_' + platform);
+      expect(job.steps).toContainEqual(expect.objectContaining({ run: 'npm run ' + script }));
+      expect(scripts[script]).toBeTruthy();
+      const upload = job.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
+      expect(upload.with).toMatchObject({ name: platform + '-build', path: 'release/*.' + ext, 'if-no-files-found': 'error' });
+      files.push('artifacts/' + upload.with.name + '/*.' + ext);
+    }
+    const publish = release.jobs['create-release'].steps.find(
+      (step: { uses?: string }) => step.uses?.startsWith('softprops/action-gh-release@'),
+    );
+    expect(publish.with.files.trim().split('\n')).toEqual(files);
+    expect(publish.with).toMatchObject({ draft: true, fail_on_unmatched_files: true });
   });
 
   test('only queues the required runners and keeps selected jobs parallel', () => {
