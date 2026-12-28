@@ -170,7 +170,7 @@ export function apply(ctx) {
           effectiveWorkdir = cwd;
         }
       } catch { /* Relative file paths will rely on session cwd or remain local-only. */ }
-    } else if (exec.name === DELIVER_FILE_TOOL) {
+    } else if (exec.name === DELIVER_FILE_TOOL || exec.name === 'pdf_edit') {
       effectiveWorkdir = resolveSessionWorkspaceDir(ctx, state, sessionId, bound, exec.agent);
     }
     const bashArgumentsAttested = exec.name === 'bash'

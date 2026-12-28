@@ -7,6 +7,7 @@ import type Database from 'better-sqlite3';
 import { isWorkspaceEnvFileName } from '../../../shared/artifactPreview/textFormats';
 import {
   DSH_DELIVER_FILE_TOOL,
+  DSH_PDF_TOOL,
   DshPermissionPreset,
 } from '../../../shared/dshEngine/hostConstants';
 import { officeEditorForPath } from '../../../shared/office/editors';
@@ -45,6 +46,7 @@ export const WITNESSED_MUTATION_TOOLS = new Set<string>([
   'mcp__lobster-word__word_edit',
   'mcp__lobster-excel__excel_edit',
   'mcp__lobster-ppt__ppt_edit',
+  DSH_PDF_TOOL.Edit,
 ]);
 
 export interface DeliverFileArgs {

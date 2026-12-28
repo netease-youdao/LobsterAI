@@ -923,6 +923,18 @@ export class DshHostManager extends EventEmitter {
     });
   }
 
+  /**
+   * Call an owner-authenticated HTTP RPC route registered by a DSH plugin.
+   */
+  async callPluginRpc<TResult = Record<string, unknown>>(
+    routePath: string,
+    action: string,
+    payload?: unknown,
+    signal?: AbortSignal,
+  ): Promise<TResult> {
+    return this.getClient().callPluginRpc<TResult>(routePath, action, payload, signal);
+  }
+
   getNodeToolchain(): DshNodeToolchain | null {
     return this.options.nodeToolchain ?? null;
   }

@@ -32,6 +32,7 @@ import {
 } from '../../../shared/cowork/constants';
 import {
   DSH_HOST_PID_FILENAME,
+  DSH_PDF_DARKLINE_SEARCH_DIRS_ENV,
   DSH_PERMISSION_PRESET_KV_KEY,
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
@@ -546,6 +547,14 @@ function resolveDshChildEnvAdditions(
     }
   } catch (error) {
     console.warn('[DshBootstrap] Failed to resolve bundled Python runtime env:', error);
+  }
+
+  const darklineSearchDirs = [
+    process.resourcesPath ? path.join(process.resourcesPath, 'darkline') : '',
+    path.join(app.getAppPath(), 'vendor', 'darkline', 'current'),
+  ].filter(Boolean);
+  if (darklineSearchDirs.length > 0) {
+    extraEnv[DSH_PDF_DARKLINE_SEARCH_DIRS_ENV] = darklineSearchDirs.join(path.delimiter);
   }
 
   return {
