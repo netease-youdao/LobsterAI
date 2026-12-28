@@ -3,6 +3,8 @@
 // `CoworkStore` + `IMStore` + `DshRuntimeAdapter` pipeline, then sending the
 // assistant reply back via `DshChannelsBridge`.
 
+import { randomUUID } from 'node:crypto';
+
 import { classifyErrorKey } from '../../common/coworkErrorClassify';
 import {
   buildCoworkImageAttachmentPreviews,
@@ -53,6 +55,8 @@ import {
 import { ImReplyMessageType, isDeepSeekInhouse, stripInhouseThinking, stripThinkingBlocks } from './imReplyGuard';
 import { beginImReply, withImReplyFooter } from './imReplyProgress';
 import { buildImOriginScheduleDelivery, imScheduleInstruction } from './imScheduledDelivery';
+import { ImTurnEventRouter, type ImTurnEvents } from './imTurnEvents';
+import { type ImTurnOutcome, ImTurnResult, type ImTurnRuntime, monitorImTurn } from './imTurnMonitor';
 import { saveInboundFile } from './inboundFile';
 import { canDeliverImFiles, hasImFileReference, imDeliveryInstruction, ImFileDeliveryError, recoverImFileReply, recoverImImageReply } from './outboundFile';
 import { popoScheduleGroupRoute } from './popoScheduledDelivery';
@@ -142,8 +146,8 @@ export type DshImInboundCommandDeps = Pick<
 export interface DshImInboundHandlerDeps extends DshImInboundCommandDeps {
   coworkStore: DshImInboundCoworkStorePort;
   imStore: DshImInboundIMStorePort;
-  runtime: Pick<CoworkRuntime, 'startSession' | 'continueSession' | 'on' | 'off'>
-    & Partial<Pick<CoworkRuntime, 'stopSession' | 'stopDesktopSession' | 'respondToPermission' | 'isSessionActive' | 'compactContext' | 'getContextUsage' | 'resetSessionContext'>>;
+  runtime: ImTurnRuntime & Pick<CoworkRuntime, 'startSession' | 'continueSession'>
+    & Partial<Pick<CoworkRuntime, 'stopSession' | 'stopDesktopSession' | 'respondToPermission' | 'compactContext' | 'getContextUsage' | 'resetSessionContext'>>;
   sendReply: (params: {
     platform: string;
     instanceId?: string;
@@ -168,7 +172,6 @@ export interface DshImInboundHandlerDeps extends DshImInboundCommandDeps {
     sessionId: string,
     attachment: Pick<CoworkImageAttachmentPayload, 'mimeType' | 'base64Data' | 'localPath' | 'name'>,
   ) => string | null;
-  turnTimeoutMs?: number;
   approvalTimeoutMs?: number;
   /** Delay (ms) to coalesce rapid multi-image / image+text bursts before starting a turn. */
   mediaCoalesceMs?: number;
@@ -176,13 +179,11 @@ export interface DshImInboundHandlerDeps extends DshImInboundCommandDeps {
   maxCoalesceWaitMs?: number;
 }
 
-const DEFAULT_TURN_TIMEOUT_MS = 10 * 60_000;
 const DEFAULT_MEDIA_COALESCE_MS = 1_200;
 const DEFAULT_MAX_COALESCE_WAIT_MS = 4_000;
 const MAX_SEEN_MESSAGE_IDS = 512;
 
 type QueuedImEvent = DshImInboundEvent & { desktopOwner: RemoteOwner | null };
-type ImTurnOutcome = { kind: 'complete' } | { kind: 'stopped' } | { kind: 'error'; error: string };
 
 function sameDesktopAccount(left: RemoteOwner | null, right: RemoteOwner | null): boolean {
   return left === null ? right === null : sameOwner(left, right);
@@ -192,6 +193,7 @@ interface ActiveImRun {
   sessionId: string | null;
   interrupted: boolean;
   finishedWithoutStop?: boolean;
+  detach?: () => void;
   discardOnStop?: boolean;
   isNewSessionBarrier?: boolean;
   dispatchedToRuntime: boolean;
@@ -350,7 +352,8 @@ export function formatImTurnErrorReply(rawError: string, provider?: string): str
 
 export class DshImInboundHandler {
   private readonly deps: DshImInboundHandlerDeps;
-  private readonly turnTimeoutMs: number;
+  private readonly turnEvents: ImTurnEventRouter;
+  private disposed = false;
   private readonly mediaCoalesceMs: number;
   private readonly maxCoalesceWaitMs: number;
   private readonly conversations = new Map<string, ConversationQueueState>();
@@ -362,7 +365,7 @@ export class DshImInboundHandler {
 
   constructor(deps: DshImInboundHandlerDeps) {
     this.deps = deps;
-    this.turnTimeoutMs = deps.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
+    this.turnEvents = new ImTurnEventRouter(deps.runtime);
     this.mediaCoalesceMs = deps.mediaCoalesceMs ?? DEFAULT_MEDIA_COALESCE_MS;
     this.maxCoalesceWaitMs = deps.maxCoalesceWaitMs ?? DEFAULT_MAX_COALESCE_WAIT_MS;
     this.approvalRelay = typeof deps.runtime.respondToPermission === 'function'
@@ -425,7 +428,19 @@ export class DshImInboundHandler {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.approvalRelay?.dispose();
+    for (const state of this.conversations.values()) {
+      if (state.debounceTimer) clearTimeout(state.debounceTimer);
+      state.pendingEvents.length = 0;
+      if (state.activeRun) {
+        state.activeRun.interrupted = true;
+        state.activeRun.discardOnStop = true;
+        state.activeRun.detach?.();
+      }
+      for (const resolve of state.waiters.splice(0)) resolve();
+    }
+    this.conversations.clear();
   }
 
   getFeishuHistory(sessionId: string): ActiveFeishuHistory | undefined {
@@ -481,6 +496,7 @@ export class DshImInboundHandler {
   }
 
   enqueue(inbound: DshImInboundEvent): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     const desktopOwner = this.deps.coworkStore.remoteCreationOwner?.() ?? null;
     const event: QueuedImEvent = { ...inbound, desktopOwner };
     const platform = event.platform.trim().toLowerCase();
@@ -634,6 +650,7 @@ export class DshImInboundHandler {
     event: QueuedImEvent,
     options: { interruptActiveRun: boolean },
   ): Promise<void> {
+    if (this.disposed) return Promise.resolve();
     let state = this.conversations.get(queueKey);
     if (!state) {
       state = {
@@ -789,6 +806,7 @@ export class DshImInboundHandler {
     canAccess?: () => boolean,
     replyFooter?: string,
   ): Promise<boolean> {
+    if (this.disposed) return false;
     try {
       if (canAccess?.() === false || !canUseAutomationSource(this.deps.coworkStore, imAutomationSourceId(platform, instanceId))) {
         console.warn(`[DshImInbound] Reply suppressed by access check platform=${platform} instance=${instanceId}`);
@@ -850,7 +868,7 @@ export class DshImInboundHandler {
     const sourceId = imAutomationSourceId(platform, instanceId);
     const store = this.deps.coworkStore;
     const currentOwner = latestEvent.desktopOwner;
-    const isCurrentAccount = () => sameDesktopAccount(currentOwner, store.remoteCreationOwner?.() ?? null);
+    const isCurrentAccount = () => !this.disposed && sameDesktopAccount(currentOwner, store.remoteCreationOwner?.() ?? null);
     if (!isCurrentAccount()) return;
     if (!canUseAutomationSource(store, sourceId)) return;
     const chatId = latestEvent.chatId.trim();
@@ -1131,10 +1149,7 @@ export class DshImInboundHandler {
     const historyStartedAt = Date.now();
     const turnStartedAt = performance.now();
     const feedback = this.deps.replyFeedback;
-    const progress = IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && feedback && latestReplyContext
-      ? beginImReply(this.deps.runtime, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, async request =>
-        canResumeClaim?.() === false ? {} : feedback(request), { finalOnly })
-      : undefined;
+    let progress: ReturnType<typeof beginImReply> | undefined;
     let outcome: ImTurnOutcome;
     const instructions = [imDeliveryInstruction(platform), imScheduleInstruction(latestEvent)];
     if (platform === RetainedImPlatform.Feishu && latestEvent.messageId) {
@@ -1153,9 +1168,16 @@ export class DshImInboundHandler {
       };
       instructions.push(FEISHU_HISTORY_INSTRUCTION);
     }
+    const scope = this.turnEvents.open(sessionId);
     try {
+      if (IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && feedback && latestReplyContext) {
+        progress = beginImReply(scope.events, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, async request =>
+          !isCurrentAccount() || canResumeClaim?.() === false ? {} : feedback(request), { finalOnly });
+      }
       outcome = await this.runTurnAndAwaitOutcome(run, sessionId, modelPrompt, {
+        events: scope.events,
         turnOptions: { ...turnOptions, ...media }, isExistingSession, platform,
+        canAccess: () => isCurrentAccount() && canUseAutomationSource(store, sourceId),
         imDeliveryInstruction: instructions.filter(Boolean).join('\n') || undefined,
         imSessionTitle,
         agentId,
@@ -1168,6 +1190,7 @@ export class DshImInboundHandler {
       await progress?.finish('');
       throw error;
     } finally {
+      scope.close();
       progress?.stopUpdates();
       run.feishuHistory = undefined;
       this.approvalRelay?.unregisterActiveRoute(sessionId);
@@ -1178,7 +1201,7 @@ export class DshImInboundHandler {
 
     const effectiveReplyContext = run.latestReplyContext ?? latestReplyContext;
 
-    if (run.interrupted || outcome.kind === 'stopped') {
+    if (run.interrupted || outcome.kind === ImTurnResult.Stopped) {
       await progress?.finish('');
       console.log(
         `[DshImInbound] Suppressed reply for interrupted turn platform=${platform} session=${sessionId}`,
@@ -1186,7 +1209,7 @@ export class DshImInboundHandler {
       return;
     }
 
-    if (outcome.kind === 'error') {
+    if (outcome.kind === ImTurnResult.Error) {
       console.warn(
         `[DshImInbound] Turn failed platform=${platform} session=${sessionId}: ${outcome.error}`,
       );
@@ -1258,6 +1281,8 @@ export class DshImInboundHandler {
     sessionId: string,
     prompt: string,
     options: {
+      events: ImTurnEvents;
+      canAccess: () => boolean;
       turnOptions: ReturnType<typeof prepareAutomationTurn> & Pick<CoworkStartOptions, 'mediaSelection' | 'bindMediaTurn'>;
       platform: RetainedImPlatformType;
       imSessionTitle?: string;
@@ -1271,54 +1296,30 @@ export class DshImInboundHandler {
     },
   ): Promise<ImTurnOutcome> {
     return new Promise((resolve) => {
-      let settled = false;
-      const finish = (outcome: ImTurnOutcome | Promise<ImTurnOutcome>) => {
-        if (settled) return;
-        settled = true;
-        if (!(outcome instanceof Promise)) run.finishedWithoutStop = outcome.kind !== 'stopped';
-        clearTimeout(timer);
-        this.deps.runtime.off('complete', onComplete);
-        this.deps.runtime.off('error', onError);
-        this.deps.runtime.off('sessionStopped', onStopped);
+      const requestId = randomUUID();
+      let dispatchFinished = false;
+      const finish = (outcome: ImTurnOutcome) => {
+        if (!run.detach) return;
+        run.detach = undefined;
+        run.finishedWithoutStop = outcome.kind !== ImTurnResult.Stopped;
+        stopMonitoring();
         resolve(outcome);
       };
-
-      const onComplete = (completedId: string) => {
-        if (completedId === sessionId) finish({ kind: 'complete' });
-      };
-      const onError = (erroredId: string, errMsg: string) => {
-        if (erroredId === sessionId) finish({ kind: 'error', error: errMsg || 'Unknown error' });
-      };
-      const onStopped = (stoppedId: string) => {
-        if (stoppedId === sessionId) finish({ kind: 'stopped' });
-      };
-
-      const timer = setTimeout(() => {
-        // Detach listeners before stopping. A synchronous sessionStopped must not hide the timeout,
-        // and the next queued turn must wait for the desktop cancellation attempt.
-        finish(Promise.resolve().then(async (): Promise<ImTurnOutcome> => {
-          try {
-            options.turnOptions.checkAccount?.();
-            if (this.deps.runtime.stopDesktopSession) {
-              const stopped = await this.deps.runtime.stopDesktopSession(sessionId, options.turnOptions.checkAccount);
-              if (!stopped) console.warn(`[DshImInbound] Stop unconfirmed for timed-out session ${sessionId}`);
-            } else {
-              this.deps.runtime.stopSession?.(sessionId);
-            }
-          } catch (error) {
-            console.warn(`[DshImInbound] Failed to stop timed-out session ${sessionId}`, error);
-          }
-          return { kind: 'error', error: 'Response timed out' };
-        }));
-      }, this.turnTimeoutMs);
-      timer.unref?.();
-
-      this.deps.runtime.on('complete', onComplete);
-      this.deps.runtime.on('error', onError);
-      this.deps.runtime.on('sessionStopped', onStopped);
+      run.detach = () => finish({ kind: ImTurnResult.Stopped });
+      const stopMonitoring = monitorImTurn(this.deps.runtime, sessionId, requestId, {
+        events: options.events,
+        platform: options.platform,
+        checkAccess: () => {
+          if (!options.canAccess()) throw new Error('IM account changed');
+          options.turnOptions.checkAccount?.();
+        },
+        canCheckIdle: () => dispatchFinished && !options.turnOptions.localTurnEvidence,
+        finish,
+      });
 
       const mediaOptions = {
         ...options.turnOptions,
+        requestId,
         imPlatform: options.platform,
         ...(options.imDeliveryInstruction ? { imDeliveryInstruction: options.imDeliveryInstruction } : {}),
         ...(options.imSessionTitle ? { imSessionTitle: options.imSessionTitle } : {}),
@@ -1326,17 +1327,20 @@ export class DshImInboundHandler {
         ...(options.localMediaAttachments?.length ? { localMediaAttachments: options.localMediaAttachments } : {}),
         ...(options.userMessageContent !== undefined ? { userMessageContent: options.userMessageContent } : {}),
       };
-      const startPromise = options.isExistingSession
-        ? this.deps.runtime.continueSession(sessionId, prompt, mediaOptions)
-        : this.deps.runtime.startSession(sessionId, prompt, {
+      const dispatch = async () => {
+        if (options.isExistingSession) {
+          await this.deps.runtime.continueSession(sessionId, prompt, mediaOptions);
+        } else {
+          await this.deps.runtime.startSession(sessionId, prompt, {
             agentId: options.agentId,
             workspaceRoot: options.cwd,
             ...mediaOptions,
           });
-
-      void startPromise.catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        finish({ kind: 'error', error: msg });
+        }
+        dispatchFinished = true;
+      };
+      void dispatch().catch((err: unknown) => {
+        finish({ kind: ImTurnResult.Error, error: err instanceof Error ? err.message : String(err) });
       });
     });
   }

@@ -12,7 +12,8 @@ import { ImPeerKind, PlatformRegistry } from '../../shared/platform';
 import { ProviderName } from '../../shared/providers/constants';
 import type { CoworkMessage, CoworkSession, CreateCoworkSessionOptions } from '../coworkStore';
 import { getLanguage, setLanguage, t } from '../i18n';
-import type { CoworkLocalMediaAttachment, PermissionResult } from '../libs/agentEngine/types';
+import type { CoworkLocalMediaAttachment, CoworkRuntime, PermissionResult } from '../libs/agentEngine/types';
+import { DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import {
   DshImAttachmentKind,
   DshImInboundHandler,
@@ -27,10 +28,10 @@ import type { IMSessionMapping, Platform } from './types';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => process.cwd(), getPath: () => '/private/tmp' } }));
 
-const deliveryOptions = { imPlatform: expect.any(String), imDeliveryInstruction: expect.stringContaining('MEDIA:./') };
+const deliveryOptions = { requestId: expect.any(String), imPlatform: expect.any(String), imDeliveryInstruction: expect.stringContaining('MEDIA:./') };
 
 class FakeRuntime extends EventEmitter {
-  startSession = vi.fn(async () => {});
+  startSession = vi.fn<CoworkRuntime['startSession']>(async () => {});
   continueSession = vi.fn(async () => {});
   stopSession = vi.fn((sessionId: string) => {
     this.emit('sessionStopped', sessionId);
@@ -42,7 +43,6 @@ class FakeRuntime extends EventEmitter {
 
 function createFixture(options?: {
   prepareMediaTurn?: DshImInboundHandlerDeps['prepareMediaTurn'];
-  turnTimeoutMs?: number;
   replyFeedback?: DshImInboundHandlerDeps['replyFeedback'];
   getWeixinOwnerUserId?: () => string | undefined;
   approvalTimeoutMs?: number;
@@ -183,7 +183,6 @@ function createFixture(options?: {
     imStore,
     runtime: runtime as never,
     prepareMediaTurn: options?.prepareMediaTurn,
-    turnTimeoutMs: options?.turnTimeoutMs,
     sendReply,
     replyFeedback: options?.replyFeedback,
     getDefaultCwd: () => '/tmp/workspace',
@@ -366,21 +365,250 @@ describe('DshImInboundHandler', () => {
     handler.dispose();
   });
 
-  test('stops the runtime before releasing a timed-out IM turn', async () => {
-    const { handler, runtime, sendReply } = createFixture({ turnTimeoutMs: 20 });
-    const stop = Promise.withResolvers<boolean>();
-    const stopDesktopSession = vi.fn(() => {
-      runtime.emit('sessionStopped', 'cowork-session-1');
-      return stop.promise;
-    });
-    Object.assign(runtime, { stopDesktopSession });
-    const done = handler.enqueue({ platform: RetainedImPlatform.Popo, chatId: 'peer', text: 'draw' });
-    await vi.waitFor(() => expect(stopDesktopSession).toHaveBeenCalledTimes(1));
-    expect(sendReply).not.toHaveBeenCalled();
-    stop.resolve(true);
-    await done;
-    expect(sendReply).toHaveBeenCalledTimes(1);
+  test.each(Object.values(RetainedImPlatform))('%s delivers a two-hour silent task exactly once', async platform => {
+    vi.useFakeTimers();
+    const { handler, runtime, sendReply, pushMessage } = createFixture();
+    const querySessionRecovery = vi.fn(async (_id: string, runId: string) => ({
+      runId, status: DshRemoteTurnStatus.Running, hasActiveRun: true,
+    }));
+    const stopDesktopSession = vi.fn();
+    Object.assign(runtime, { querySessionRecovery, stopDesktopSession });
+    try {
+      const done = handler.enqueue({ platform, chatId: 'peer', text: 'long task' });
+      await vi.advanceTimersByTimeAsync(10 * 60_000 - 1);
+      expect(querySessionRecovery).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(querySessionRecovery).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(110 * 60_000);
+      expect(querySessionRecovery).toHaveBeenCalledTimes(23);
+      expect(stopDesktopSession).not.toHaveBeenCalled();
+      expect(runtime.stopSession).not.toHaveBeenCalled();
+      expect(sendReply).not.toHaveBeenCalled();
+      const [id, requestId] = querySessionRecovery.mock.calls[0];
+      expect(runtime.startSession).toHaveBeenCalledWith(id, 'long task', expect.objectContaining({ requestId }));
+      pushMessage(id, { id: 'reply', type: 'assistant', content: 'finished' });
+      runtime.emit('complete', id);
+      await done;
+      expect(sendReply).toHaveBeenCalledOnce();
+      expect(sendReply).toHaveBeenCalledWith(expect.objectContaining({ text: 'finished' }));
+      expect(runtime.listenerCount('runTermination')).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      handler.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  test('releases the group queue on a matching recovered terminal event and ignores stale events', async () => {
+    const { handler, runtime, sendReply, pushMessage } = createFixture();
+    const event = { platform: RetainedImPlatform.Popo, chatId: '8054099', chatType: ImPeerKind.Group, text: 'first' };
+    const first = handler.enqueue({ ...event, senderId: 'alice' });
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
+    const [id, , options] = runtime.startSession.mock.calls[0];
+    const requestId = options?.requestId;
+    expect(requestId).toBeTruthy();
+    const second = handler.enqueue({ ...event, senderId: 'bob', text: 'second' });
+    runtime.emit('runTermination', id, 'other', DshRemoteTurnStatus.Succeeded);
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    pushMessage(id, { id: 'answer', type: 'assistant', content: 'recovered' });
+    runtime.emit('runTermination', id, requestId, DshRemoteTurnStatus.Succeeded);
+    await vi.waitFor(() => expect(runtime.continueSession).toHaveBeenCalledOnce());
+    runtime.emit('runTermination', id, requestId, DshRemoteTurnStatus.Failed);
+    pushMessage(id, { id: 'next', type: 'assistant', content: 'second reply' });
+    runtime.emit('complete', id);
+    await Promise.all([first, second]);
+    expect(sendReply).toHaveBeenCalledTimes(2);
+    expect(sendReply).toHaveBeenNthCalledWith(1, expect.objectContaining({ text: 'recovered' }));
+    expect(sendReply).toHaveBeenNthCalledWith(2, expect.objectContaining({ text: 'second reply' }));
     handler.dispose();
+  });
+
+  test('shares stream listeners across 32 chats and releases every timer and listener on disposal', async () => {
+    vi.useFakeTimers();
+    const feedback = vi.fn().mockResolvedValue({ messageId: 'card' });
+    const { handler, runtime, sendReply } = createFixture({ replyFeedback: feedback });
+    const querySessionRecovery = vi.fn().mockResolvedValue(null);
+    Object.assign(runtime, { querySessionRecovery });
+    try {
+      const platform = RetainedImPlatform.Feishu;
+      const turns = Array.from({ length: 32 }, (_, index) => handler.enqueue({
+        platform, chatId: `peer-${index}`, text: 'work', replyContext: {},
+      }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runtime.startSession).toHaveBeenCalledTimes(32);
+      expect(runtime.listenerCount('messageUpdate')).toBe(1);
+      expect(runtime.listenerCount('runTermination')).toBe(1);
+      expect(vi.getTimerCount()).toBe(32);
+      const [id] = runtime.startSession.mock.calls[0];
+      await vi.advanceTimersByTimeAsync(540_000);
+      for (let i = 0; i < 1_000; i++) runtime.emit('messageUpdate', id, 'reply', String(i));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(querySessionRecovery).toHaveBeenCalledTimes(31);
+      expect(vi.getTimerCount()).toBe(32);
+      handler.dispose();
+      await Promise.all(turns);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(runtime.eventNames()).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(querySessionRecovery).toHaveBeenCalledTimes(31);
+      expect(sendReply).not.toHaveBeenCalled();
+      await handler.enqueue({ platform, chatId: 'late', text: 'after shutdown' });
+      expect(runtime.startSession).toHaveBeenCalledTimes(32);
+    } finally {
+      handler.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  describe('IM turn recovery', () => {
+    function start() {
+      vi.useFakeTimers();
+      const fixture = createFixture();
+      const querySessionRecovery = vi.fn<NonNullable<CoworkRuntime['querySessionRecovery']>>().mockResolvedValue(null);
+      const querySessionIdle = vi.fn<NonNullable<CoworkRuntime['querySessionIdle']>>().mockResolvedValue(null);
+      const reconcileTerminalActiveTurn = vi.fn<NonNullable<CoworkRuntime['reconcileTerminalActiveTurn']>>();
+      const isSessionActive = vi.fn(() => false);
+      Object.assign(fixture.runtime, { querySessionRecovery, querySessionIdle, reconcileTerminalActiveTurn, isSessionActive });
+      const event = { platform: RetainedImPlatform.Feishu, chatId: 'chat', text: 'long task' };
+      const done = fixture.handler.enqueue(event);
+      const [id, , options] = fixture.runtime.startSession.mock.calls[0];
+      const snapshot = { sessionKey: 'native', gatewayBootId: 'host', runId: options?.requestId,
+        status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
+      return { ...fixture, done, id, event, snapshot, querySessionRecovery, querySessionIdle, reconcileTerminalActiveTurn, isSessionActive };
+    }
+
+    test('resets the idle check on progress, then backs off on missing or stale evidence', async () => {
+      const { handler, runtime, id, snapshot, querySessionRecovery, sendReply, done } = start();
+      try {
+        querySessionRecovery.mockRejectedValueOnce(new Error('offline'))
+          .mockResolvedValueOnce({ ...snapshot, runId: 'old' })
+          .mockResolvedValueOnce({ ...snapshot, hasActiveRun: undefined })
+          .mockResolvedValueOnce({ ...snapshot, status: DshRemoteTurnStatus.Unknown })
+          .mockResolvedValueOnce({ ...snapshot, status: DshRemoteTurnStatus.Failed });
+        await vi.advanceTimersByTimeAsync(540_000);
+        runtime.emit('messageUpdate', id, 'reply', 'work');
+        await vi.advanceTimersByTimeAsync(540_000);
+        runtime.emit('message', 'other', {});
+        for (const delay of [60_000, 30_000, 60_000, 120_000, 240_000]) {
+          const count = querySessionRecovery.mock.calls.length;
+          await vi.advanceTimersByTimeAsync(delay - 1);
+          expect(querySessionRecovery).toHaveBeenCalledTimes(count);
+          expect(sendReply).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(querySessionRecovery).toHaveBeenCalledTimes(count + 1);
+        }
+        await done;
+        expect(sendReply).toHaveBeenCalledOnce();
+        expect(runtime.stopSession).not.toHaveBeenCalled();
+      } finally {
+        handler.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    test('waits for live transcript replay and delivers the completed result once', async () => {
+      const { handler, done, id, snapshot, runtime, isSessionActive, pushMessage, querySessionRecovery,
+        reconcileTerminalActiveTurn, sendReply } = start();
+      try {
+        isSessionActive.mockReturnValue(true);
+        querySessionRecovery.mockResolvedValue(snapshot);
+        reconcileTerminalActiveTurn.mockResolvedValueOnce(false).mockImplementationOnce(async () => {
+          pushMessage(id, { id: 'final', type: 'assistant', content: 'replayed' });
+          runtime.emit('complete', id);
+          return true;
+        });
+        runtime.emit('runTermination', id, snapshot.runId, DshRemoteTurnStatus.Succeeded);
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect(reconcileTerminalActiveTurn).toHaveBeenCalledWith(id, snapshot.runId, snapshot.status, expect.any(Function));
+        expect(sendReply).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(30_000);
+        await done;
+        expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'replayed' }));
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        handler.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    test('rechecks a detached stream before delivering its replayed messages', async () => {
+      const { handler, done, id, snapshot, isSessionActive, pushMessage, querySessionRecovery, sendReply } = start();
+      try {
+        isSessionActive.mockReturnValue(true);
+        querySessionRecovery.mockImplementationOnce(async () => {
+          isSessionActive.mockReturnValue(false);
+          return snapshot;
+        }).mockImplementationOnce(async () => {
+          pushMessage(id, { id: 'final', type: 'assistant', content: 'restored' });
+          return snapshot;
+        });
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect(sendReply).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(30_000);
+        await done;
+        expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ text: 'restored' }));
+      } finally {
+        handler.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    test.each(['complete', 'sessionStopped'])('ignores a pending probe after %s', async terminal => {
+      const { handler, runtime, id, snapshot, querySessionRecovery, pushMessage, sendReply, done } = start();
+      const pending = Promise.withResolvers<typeof snapshot>();
+      try {
+        querySessionRecovery.mockReturnValueOnce(pending.promise);
+        await vi.advanceTimersByTimeAsync(600_000);
+        runtime.emit('messageUpdate', id, 'answer', 'working');
+        await vi.advanceTimersByTimeAsync(1_200_000);
+        expect(querySessionRecovery).toHaveBeenCalledOnce();
+        pushMessage(id, { id: 'answer', type: 'assistant', content: 'done' });
+        runtime.emit(terminal, id);
+        await done;
+        pending.resolve(snapshot);
+        await vi.advanceTimersByTimeAsync(600_000);
+        expect(sendReply).toHaveBeenCalledTimes(terminal === 'complete' ? 1 : 0);
+        expect(querySessionRecovery).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        handler.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    test('requires a host idle proof before releasing an unbound silent session', async () => {
+      const { handler, done, querySessionIdle, sendReply, runtime } = start();
+      try {
+        querySessionIdle.mockResolvedValueOnce(null).mockResolvedValueOnce({ idle: false }).mockResolvedValueOnce({ idle: true });
+        await vi.advanceTimersByTimeAsync(689_999);
+        expect(sendReply).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        await done;
+        expect(sendReply).toHaveBeenCalledOnce();
+        expect(runtime.stopSession).not.toHaveBeenCalled();
+      } finally {
+        handler.dispose();
+        vi.useRealTimers();
+      }
+    });
+
+    test('drops a late result after the desktop account changes', async () => {
+      const { handler, done, coworkStore, snapshot, querySessionRecovery, sendReply, runtime } = start();
+      try {
+        querySessionRecovery.mockImplementationOnce(async () => {
+          Object.assign(coworkStore, { remoteCreationOwner: () => ({ userId: 'bob', scopeKey: 'personal' }) });
+          return snapshot;
+        });
+        await vi.advanceTimersByTimeAsync(600_000);
+        await done;
+        expect(sendReply).not.toHaveBeenCalled();
+        expect(runtime.stopSession).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        handler.dispose();
+        vi.useRealTimers();
+      }
+    });
   });
 
   test('serializes an anonymous conversation across desktop account switches', async () => {
@@ -665,7 +893,7 @@ describe('DshImInboundHandler', () => {
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    const options = { imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
+    const options = { requestId: expect.any(String), imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
     expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
     expect(handler.resolveActiveImScheduleDelivery(session.id)).toBeUndefined();
     expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
