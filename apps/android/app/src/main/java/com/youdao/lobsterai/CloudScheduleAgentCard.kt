@@ -174,7 +174,7 @@ private fun ScheduleReviewActions(
     var now by remember(key, interactive) { mutableStateOf(Instant.now()) }
     LaunchedEffect(key, interactive) {
         while (interactive && card.valid(now)) {
-            val expiry = requireNotNull(card.expiresAt)
+            val expiry = requireNotNull(card.reviewDeadline)
             delay(if (expiry > now.plusSeconds(10)) 10_000L else (expiry.toEpochMilli() - now.toEpochMilli()).coerceAtLeast(1))
             now = Instant.now()
         }
@@ -182,7 +182,8 @@ private fun ScheduleReviewActions(
     val current = ws.run?.field("id") == reference.run
     val succeeded = ws.run?.field("status") == "succeeded"
     if (!current || (!succeeded && !ws.active) || !card.valid(now) && pending == null) {
-        Text(scheduleText("本次确认已失效，请在对话中重新提出请求。",
+        Text(if (current && card.operation == ScheduleAgentOperation.CREATE) scheduleCreationExpired
+            else scheduleText("本次确认已失效，请在对话中重新提出请求。",
             "This request is no longer active. Ask again to review the latest settings."), style = LobsterTypography.Caption)
         return
     }

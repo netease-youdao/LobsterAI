@@ -59,7 +59,8 @@ struct ScheduleAgentResult: Decodable {
     }
 
     func valid(at date: Date) -> Bool {
-        action == .review && expiresAt.flatMap(ScheduleClock.parse).map { $0 > date } == true
+        guard action == .review, let expiry = expiresAt.flatMap(ScheduleClock.parse), expiry > date else { return false }
+        return operation != .create || nextFireAt.flatMap(ScheduleClock.parse).map { $0 > date } == true
     }
 
     var heading: String {
@@ -101,6 +102,22 @@ struct ScheduleCardReference: Identifiable {
     func matches(_ item: CloudTaskSnapshot.Item) -> Bool {
         item.runId == run && item.toolCallId == call && item.revision == revision &&
             item.name == card.operation.tool && item.schedule?.result?.action == .review
+    }
+
+    // A new chat turn would invalidate this card. Only a tap can authorize creation.
+    static func creationReview(for text: String, in snapshot: CloudTaskSnapshot) -> Self? {
+        let reply = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let run = snapshot.run, run.status == "succeeded",
+              run.taskId == nil || run.taskId == snapshot.task.id,
+              snapshot.task.latestRunId == nil || snapshot.task.latestRunId == run.id,
+              reply.range(of: #"^(确认(创建)?|确定|可以|好的?|就这样|按这个来|同意|yes|ok(ay)?|confirm(ed)?)[。.!！]*$"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+        let cards = snapshot.tools.items.compactMap { item -> Self? in
+            guard item.runId == run.id, item.schedule?.result?.action == .review else { return nil }
+            return Self(task: snapshot.task.id, item: item)
+        }
+        guard cards.count == 1, let card = cards.first, card.card.operation == .create else { return nil }
+        return card
     }
 
     static func grouped(in snapshot: CloudTaskSnapshot) -> [String: [Self]] {

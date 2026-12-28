@@ -261,8 +261,12 @@ private final class ScheduleServer {
                         "prompt": isConversation ? "Summarize news with sources" : "整理三条 AI 新闻",
                         "rule": rule, "nextFireAt": review ? "2030-01-04T01:00:00Z" :
                             (isConversation ? "2030-01-04T00:00:00Z" : "2030-01-04T00:30:00Z"), "model": model]
-            if review { schedule?["expiresAt"] = "2099-01-01T00:00:00Z" }
-            else { applySchedule() }
+            if review {
+                schedule?["expiresAt"] = "2099-01-01T00:00:00Z"
+                if let prompt = ProcessInfo.processInfo.environment["SCHEDULE_TEST_REVIEW_PROMPT"] {
+                    schedule?["prompt"] = prompt
+                }
+            } else { applySchedule() }
             return try ok(["requestId": body.requestId, "inputMessageId": "q2", "task": currentTask, "run": currentRun],
                           status: 201)
         case ("POST", "tasks/thread/runs/turn/tools/call/schedule-confirm") where isConversation:

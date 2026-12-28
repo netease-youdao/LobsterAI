@@ -2759,6 +2759,7 @@
 "cloud.schedule.agent.afterResume" = "启用后预计首次执行 %@";
 "cloud.schedule.agent.zoneChange" = "任务时区与当前设备不同，请核对执行时间。";
 "cloud.schedule.agent.review" = "确认定时任务";
+"cloud.schedule.agent.tapToCreate" = "请在卡片上点「创建并启用」完成确认。";
 "cloud.schedule.agent.accepted" = "已受理本次运行";
 "cloud.schedule.agent.cancelled" = "操作已取消";
 "cloud.schedule.agent.more" = "查看全部 %ld 个任务";

@@ -2425,7 +2425,7 @@ class MainActivity : AdaptiveOrientationActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun Composer(requestAgentPicker: androidx.compose.runtime.MutableState<Boolean>? = null,
-        onEditingChanged: ((Boolean) -> Unit)? = null) {
+        onEditingChanged: ((Boolean) -> Unit)? = null, onScheduleConfirmation: (() -> Boolean)? = null) {
         val focusManager = LocalFocusManager.current
         val keyboardController = LocalSoftwareKeyboardController.current
         val cloudDetail = screen == Screen.CLOUD_DETAIL
@@ -2762,7 +2762,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         },
                         onSend = {
                             focusManager.clearFocus(); keyboardController?.hide()
-                            submitHomeTask(initialPermission) { initialPermission = null }
+                            if (onScheduleConfirmation?.invoke() != true) submitHomeTask(initialPermission) { initialPermission = null }
                         },
                         attachmentPreview = if (tagged || composerFiles.isEmpty()) null else {{
                             Row(Modifier.horizontalScroll(rememberScrollState())
@@ -4984,6 +4984,29 @@ class MainActivity : AdaptiveOrientationActivity() {
                 workspace === ws && ws.taskId == id && chosen.all { selected -> current.any { it.eligible && it == selected } }
             }, onDismiss = { shareRequest = null })
         }
+        fun scheduleCardVisible() = !drawerOpen && !menu && !files && !cloudSubmitting &&
+            !pageBusy && readForeground && screen == Screen.CLOUD_DETAIL && ws.caps.offersSchedules &&
+            !readingEarlier && !showAttachmentMenu && !showHomeModelPicker && confirmVersion == null && shareRequest == null
+        val cardIndex = remember(timeline) { timeline.indexOfLast { it.scheduleCard != null } }
+        val latestCard = timeline.getOrNull(cardIndex)?.scheduleCard
+        val cardKey = remember(ws, latestCard) { latestCard?.let { ws.scheduleDecisions.keyFor(ws.api, it) } }
+        fun guideScheduleConfirmation(): Boolean {
+            val ref = latestCard ?: return false
+            if (workspace !== ws || ws.taskId != id || !scheduleCardVisible() || lifecycle.currentState != Lifecycle.State.RESUMED ||
+                !ws.canContinue || !ws.supportsScheduleAgent || !ws.skillSelectionEditable || cloudFileChecks != 0 ||
+                !ref.matchesCreationConfirmation(ws.snapshot, cloudReply, cloudReplyFiles.isNotEmpty(),
+                    ws.followSkills.isNotEmpty() || ws.followModel != null)) return false
+            if (cardKey == null || cardKey != ws.scheduleDecisions.keyFor(ws.api, ref) ||
+                ws.scheduleDecisions[cardKey] != null || runCatching { ws.api.checkScope() }.isFailure) return false
+            // A new turn would immediately invalidate the proposal. Only the button may submit a decision.
+            cloudReply = ""
+            if (ref.card.valid(java.time.Instant.now())) {
+                pinned = false
+                list.requestScrollToItem(cardIndex)
+                toast(scheduleText("请在定时任务卡片上点击「创建并启用」。", "Tap “Create and enable” on the scheduled task card."))
+            } else toast(scheduleCreationExpired)
+            return true
+        }
         NavigationGlassScaffold(constrainReadingWidth = true, containerColor = conversationPageSurface(), floatingControls = true, topBar = {
             Column {
                 val showsMenu = cloudOrigin == Screen.HOME
@@ -5021,7 +5044,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                     ScheduleRunNavigation(ws, scheduledRun, list, timeline, readForeground && !drawerOpen && !pageBusy,
                         onLocated = { pinned = false; hasScrolled = true }, onLatest = ::goToLatest)
                 }
-                if (ws.active || ws.canContinue) Composer()
+                if (ws.active || ws.canContinue) Composer(onScheduleConfirmation = ::guideScheduleConfirmation)
             }
             if (!ws.active && !ws.canContinue && ws.snapshot == null && error == null) {
                 val summary = ws.tasks.firstOrNull { it.field("id") == id }
@@ -5096,9 +5119,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                         val row = entry.item
                         when (entry.section) {
                         SCHEDULE_CARD_SECTION -> entry.scheduleCard?.let { card ->
-                            CloudScheduleAgentCard(ws, card, visible = !drawerOpen && !menu && !files && !cloudSubmitting &&
-                                !pageBusy && readForeground && screen == Screen.CLOUD_DETAIL && ws.caps.offersSchedules &&
-                                !readingEarlier && !showAttachmentMenu && !showHomeModelPicker && confirmVersion == null && shareRequest == null) { scheduleId ->
+                            CloudScheduleAgentCard(ws, card, visible = scheduleCardVisible()) { scheduleId ->
                                 if (workspace === ws && ws.taskId == id && screen == Screen.CLOUD_DETAIL) {
                                     ws.openScheduleList(detail = scheduleId)
                                     screen = Screen.SCHEDULES

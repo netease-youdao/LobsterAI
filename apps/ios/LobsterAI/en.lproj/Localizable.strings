@@ -2759,6 +2759,7 @@
 "cloud.schedule.agent.afterResume" = "First run after enabling: %@";
 "cloud.schedule.agent.zoneChange" = "This task uses a different time zone. Check the run time before confirming.";
 "cloud.schedule.agent.review" = "Review scheduled task";
+"cloud.schedule.agent.tapToCreate" = "Tap “Create and enable” on the card to confirm.";
 "cloud.schedule.agent.accepted" = "Run request accepted";
 "cloud.schedule.agent.cancelled" = "Cancelled";
 "cloud.schedule.agent.more" = "View all %ld tasks";

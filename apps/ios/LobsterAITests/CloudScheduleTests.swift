@@ -41,6 +41,37 @@ final class CloudScheduleTests: XCTestCase {
         XCTAssertFalse(ref.matches(later))
     }
 
+    func testChatAssentKeepsOnlyTheCurrentCreationCard() throws {
+        let data = """
+        {"snapshotId":"s","snapshotSeq":"2","task":{"id":"task","title":"Report","version":"1","canContinue":true},
+         "run":{"taskId":"task","id":"run","status":"succeeded","version":"1"},
+         "messages":{"snapshotId":"s","snapshotSeq":"2","items":[]},"tools":{"snapshotId":"s","snapshotSeq":"2","items":[]},
+         "questions":{"snapshotId":"s","snapshotSeq":"2","items":[]},"artifacts":{"snapshotId":"s","snapshotSeq":"2","items":[]}}
+        """
+        var snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data(data.utf8))
+        let tool = try agentTool()
+        snapshot.tools.items = [tool]
+        for text in ["确认。", "确认", " 确认创建！ ", "OK", "Yes."] {
+            let card = try XCTUnwrap(ScheduleCardReference.creationReview(for: text, in: snapshot))
+            XCTAssertTrue(card.matches(tool))
+            XCTAssertTrue(card.card.valid(at: now))
+            XCTAssertFalse(card.card.valid(at: now.addingTimeInterval(601)))
+        }
+        for text in ["不确认", "确认，改成明天", "yes, but later", "确认？", ""] {
+            XCTAssertNil(ScheduleCardReference.creationReview(for: text, in: snapshot))
+        }
+        var old = tool
+        old.runId = "previous"
+        for items in [[old], [tool, tool], [try agentTool("cancelled")],
+                      [try agentTool("created", extra: ",\"scheduleId\":\"plan\"")]] {
+            snapshot.tools.items = items
+            XCTAssertNil(ScheduleCardReference.creationReview(for: "确认", in: snapshot))
+        }
+        snapshot.tools.items = [tool]
+        snapshot.run?.taskId = "another"
+        XCTAssertNil(ScheduleCardReference.creationReview(for: "确认", in: snapshot))
+    }
+
     func testOnlyMatchingToolReceiptsCanIndicateSuccessfulCreation() throws {
         XCTAssertNil(ScheduleCardReference(task: "task", item: try agentTool("created")))
         XCTAssertNil(ScheduleCardReference(task: "task", item: try agentTool(name: "schedule_run")))
