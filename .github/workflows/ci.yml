@@ -5,6 +5,9 @@ on:
     branches: [main, develop]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -16,16 +19,17 @@ jobs:
   # ========== Stage 1: 变更检测 ==========
   changed-files:
     runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
     outputs:
-      renderer: ${{ steps.changes.outputs.renderer }}
-      main: ${{ steps.changes.outputs.main }}
-      skills: ${{ steps.changes.outputs.skills }}
-      scripts: ${{ steps.changes.outputs.scripts }}
-      tests: ${{ steps.changes.outputs.tests }}
-      docs: ${{ steps.changes.outputs.docs }}
+      plan: ${{ steps.plan.outputs.plan }}
+    env:
+      # The PR files API returns at most 3,000 files. Never filter an incomplete diff.
+      RUN_ALL: ${{ github.event_name == 'push' || !github.event.pull_request.changed_files || github.event.pull_request.changed_files >= 3000 }}
     steps:
-      - uses: actions/checkout@v4
+      # PR filters use the API, and pushes already run all checks.
       - uses: dorny/paths-filter@v3
+        if: env.RUN_ALL != 'true'
         id: changes
         with:
           filters: |
@@ -34,6 +38,13 @@ jobs:
               - 'src/**'
               - 'vite.config.ts'
               - 'vite.thumbnail.config.ts'
+              - 'vite.build-options.ts'
+              - 'remote-workers.config.ts'
+              - '*.html'
+              - 'public/**'
+              - 'tsconfig.node.json'
+              - 'scripts/generate-keyfrom-build-info.cjs'
+              - 'scripts/*-third-party-notices.cjs'
               - 'tsconfig.json'
               - 'tailwind.config.js'
               - 'postcss.config.js'
@@ -49,11 +60,30 @@ jobs:
               - 'src/common/**'
               - 'src/shared/**'
               - 'electron-tsconfig.json'
-              - 'src/main/preload.ts'
+              - 'dsh-bundles/**'
+              - 'scripts/*dsh*'
+              - 'scripts/dsh-patches/**'
               - 'scripts/*openclaw*'
               - 'scripts/patches/**'
             skills:
               - 'SKILLs/**'
+            runtime:
+              - 'package.json'
+              - '.github/workflows/openclaw-check.yml'
+              - 'dsh-bundles/**'
+              - 'scripts/*dsh*'
+              - 'scripts/dsh-patches/**'
+              - '.github/workflows/ci.yml'
+            ios:
+              - 'apps/ios/**'
+              - '.husky/pre-commit'
+              - '.github/workflows/ios-open-source-audit.yml'
+              - '.github/workflows/ci.yml'
+            harmony:
+              - 'apps/harmony/**'
+              - '.husky/pre-commit'
+              - '.github/workflows/harmony-open-source-audit.yml'
+              - '.github/workflows/ci.yml'
             scripts:
               - 'scripts/**'
               - 'electron-builder.json'
@@ -65,9 +95,31 @@ jobs:
               - 'package-lock.json'
               - '.npmrc'
               - '.github/workflows/ci.yml'
-            docs:
-              - 'docs/**'
-              - '**/*.md'
+      - name: Plan required checks
+        id: plan
+        env:
+          CHANGES: ${{ toJSON(steps.changes.outputs) }}
+        run: |
+          node <<'NODE'
+          const { appendFileSync } = require('node:fs');
+          const all = process.env.RUN_ALL === 'true';
+          const changes = all ? {} : JSON.parse(process.env.CHANGES);
+          const changed = key => {
+            if (all) return true;
+            if (!['true', 'false'].includes(changes[key])) throw new Error('Missing filter: ' + key);
+            return changes[key] === 'true';
+          };
+          const renderer = changed('renderer');
+          const main = changed('main') || renderer;
+          const skills = changed('skills');
+          const test = changed('tests') || changed('scripts') || main || skills;
+          const pr = process.env.GITHUB_EVENT_NAME === 'pull_request';
+          const plan = {
+            'build-renderer': renderer, 'build-main': main, 'build-skills': skills, test,
+            runtime: pr && changed('runtime'), ios: pr && changed('ios'), harmony: pr && changed('harmony'),
+          };
+          appendFileSync(process.env.GITHUB_OUTPUT, 'plan=' + JSON.stringify(plan) + '\n');
+          NODE
 
   # ========== Stage 2: 代码质量 (快速) ==========
   lint:
@@ -119,7 +171,7 @@ jobs:
   # Build and verify the renderer and Electron bundles once, alongside lint/tests.
   build-renderer:
     needs: changed-files
-    if: ${{ needs.changed-files.outputs.renderer == 'true' || github.event_name == 'push' }}
+    if: ${{ fromJSON(needs.changed-files.outputs.plan)['build-renderer'] }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -131,17 +183,28 @@ jobs:
           path: ${{ runner.temp }}/lobsterai-npm-cache/_cacache
           key: npm-downloads-v2-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json', '.npmrc') }}
       - run: npm ci --cache "$RUNNER_TEMP/lobsterai-npm-cache" --prefer-offline --no-audit --fund=false
-      - run: npm run build
+      - name: Build renderer, Electron and previews
+        env:
+          LOBSTERAI_CI_VERIFY: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+        run: npm run prebuild && npm run build:bundle
       - name: Verify Build Structure
         run: |
-          for file in dist/index.html dist-electron/main.js dist-electron/preload.js; do
-            if [ ! -f "$file" ]; then
-              echo "Missing build output: $file"
-              exit 1
-            fi
-          done
-          echo "Renderer and Electron build outputs verified"
+          node <<'NODE'
+          const { statSync } = require('node:fs');
+          const desktop = require('./package.json').scripts['wait:electron:dev']
+            .split(/\s+/).filter(file => file.startsWith('dist-electron/'));
+          const pages = ['index', 'word-panel', 'desktop-companion', 'companion-composer',
+            'companion-screenshot', 'library-thumbnail', 'remote-document-preview'];
+          const outputs = new Set([...pages.map(name => 'dist/' + name + '.html'), ...desktop,
+            'dist-electron/main.js', 'dist-electron/preload.js', 'dist-electron/dshEmbedCatalogPreload.js']);
+          for (const file of outputs) {
+            const stat = statSync(file);
+            if (!stat.isFile() || !stat.size) throw new Error('Invalid build output: ' + file);
+          }
+          console.log('Verified', outputs.size, 'renderer and Electron outputs');
+          NODE
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
         with:
           name: renderer-dist
           path: dist/
@@ -150,7 +213,7 @@ jobs:
   # ========== Stage 4: Main 进程构建 ==========
   build-main:
     needs: changed-files
-    if: ${{ needs.changed-files.outputs.main == 'true' || needs.changed-files.outputs.renderer == 'true' || github.event_name == 'push' }}
+    if: ${{ fromJSON(needs.changed-files.outputs.plan)['build-main'] }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -163,7 +226,12 @@ jobs:
           key: npm-downloads-v2-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json', '.npmrc') }}
       - run: npm ci --cache "$RUNNER_TEMP/lobsterai-npm-cache" --prefer-offline --no-audit --fund=false
       - run: npm run compile:electron
+        id: compile
+      - name: Type-check renderer and shared code
+        if: ${{ !cancelled() && steps.compile.outcome != 'skipped' && fromJSON(needs.changed-files.outputs.plan)['build-renderer'] }}
+        run: npx tsc
       - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
         with:
           name: main-dist
           path: dist-electron/
@@ -172,7 +240,7 @@ jobs:
   # ========== Stage 5: Skill 构建 ==========
   build-skills:
     needs: changed-files
-    if: ${{ needs.changed-files.outputs.skills == 'true' || github.event_name == 'push' }}
+    if: ${{ fromJSON(needs.changed-files.outputs.plan)['build-skills'] }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -190,14 +258,15 @@ jobs:
   test:
     needs: changed-files
     # Vitest uses this job's checkout; it does not consume build-main artifacts.
-    if: >-
-      ${{ github.event_name == 'push'
-              || needs.changed-files.outputs.main == 'true'
-              || needs.changed-files.outputs.renderer == 'true'
-              || needs.changed-files.outputs.skills == 'true'
-              || needs.changed-files.outputs.scripts == 'true'
-              || needs.changed-files.outputs.tests == 'true' }}
+    if: ${{ fromJSON(needs.changed-files.outputs.plan)['test'] }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    outputs:
+      shard_1: ${{ steps.vitest.outputs.shard_1 }}
+      shard_2: ${{ steps.vitest.outputs.shard_2 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -208,24 +277,53 @@ jobs:
           path: ${{ runner.temp }}/lobsterai-npm-cache/_cacache
           key: npm-downloads-v2-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('package-lock.json', '.npmrc') }}
       - run: npm ci --cache "$RUNNER_TEMP/lobsterai-npm-cache" --prefer-offline --no-audit --fund=false
-      - run: npm test
+      - name: Run Vitest shard
+        id: vitest
+        run: |
+          npm test -- --shard=${{ matrix.shard }}/${{ strategy.job-total }}
+          echo "shard_${{ matrix.shard }}=passed" >> "$GITHUB_OUTPUT"
+
+  # Keep path-dependent checks inside the PR gate, including their failures.
+  runtime:
+    needs: changed-files
+    if: ${{ fromJSON(needs.changed-files.outputs.plan).runtime }}
+    uses: ./.github/workflows/openclaw-check.yml
+
+  ios:
+    needs: changed-files
+    if: ${{ fromJSON(needs.changed-files.outputs.plan).ios }}
+    uses: ./.github/workflows/ios-open-source-audit.yml
+
+  harmony:
+    needs: changed-files
+    if: ${{ fromJSON(needs.changed-files.outputs.plan).harmony }}
+    uses: ./.github/workflows/harmony-open-source-audit.yml
 
   # Preserve the verify check while reporting failures from every parallel check.
   verify:
-    needs: [changed-files, lint, build-renderer, build-main, build-skills, test]
-    if: ${{ !cancelled() }}
+    needs: [changed-files, lint, build-renderer, build-main, build-skills, test, runtime, ios, harmony]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Verify check results
         env:
           CHECK_RESULTS: ${{ toJSON(needs) }}
         run: |
           node <<'NODE'
-          const JobResult = { Success: 'success', Skipped: 'skipped' };
-          const requiredJobs = new Set(['changed-files', 'lint']);
-          const failures = Object.entries(JSON.parse(process.env.CHECK_RESULTS))
-            .filter(([name, job]) => job.result !== JobResult.Success
-              && (requiredJobs.has(name) || job.result !== JobResult.Skipped));
+          const results = JSON.parse(process.env.CHECK_RESULTS);
+          const plan = JSON.parse(results['changed-files'].outputs.plan);
+          const required = { ...plan, 'changed-files': true, lint: true };
+          const failures = Object.entries(results).filter(([name, job]) =>
+            job.result !== 'success' && !(job.result === 'skipped' && required[name] === false));
+          for (const [name, expected] of Object.entries(required)) {
+            if (expected && !results[name]) throw new Error('Missing required job: ' + name);
+          }
+          if (plan.test && results.test.result === 'success') {
+            for (const shard of ['shard_1', 'shard_2']) {
+              if (results.test.outputs[shard] !== 'passed') throw new Error('Missing Vitest result: ' + shard);
+            }
+          }
           if (failures.length > 0) {
             console.error('CI checks did not pass:', failures.map(([name, job]) => `${name}: ${job.result}`).join(', '));
             process.exit(1);

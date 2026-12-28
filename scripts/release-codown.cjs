@@ -17,13 +17,14 @@ const TARGET_BUILDS = {
   [ReleaseTarget.MacUniversal]: { platform: 'darwin', script: 'dist:mac:universal' },
   [ReleaseTarget.WinChannel]: { platform: 'win32', script: 'dist:win:channel' },
   [ReleaseTarget.WinWeb]: { platform: 'win32', script: 'dist:win:web' },
-  [ReleaseTarget.LinuxX64]: { platform: 'linux', script: 'dist:linux' },
 };
 
 function releasePlan(values, version) {
   const identity = { target: values.target, version, keyfrom: (values.keyfrom || 'official').trim().toLowerCase(), silent: values.silent === true };
   const artifacts = artifactPlan(identity);
   const build = TARGET_BUILDS[identity.target];
+  // Historical Linux manifests remain readable, but there is no Linux installer build.
+  if (!build) throw new Error(`Unsupported installer build target: ${identity.target}`);
   const args = ['run', build.script];
   if (isWindows(identity.target)) {
     args.push('--', '--keyfrom', identity.keyfrom);
@@ -42,7 +43,7 @@ function run(command, args, options = {}) {
 function assertReleaseCredentials(plan, env) {
   const required = isWindows(plan.identity.target)
     ? ['YD_SIGN_SERVICE_URL', 'YD_SIGN_APP_KEY', 'YD_SIGN_APP_SECRET', 'YD_SIGN_USERNAME']
-    : plan.platform === 'darwin' ? ['APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID'] : [];
+    : ['APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID'];
   const missing = required.filter(name => !env[name]?.trim());
   if (missing.length) throw new Error(`Release signing credentials are missing: ${missing.join(', ')}. Configure env or .env before publishing.`);
 }
@@ -54,7 +55,7 @@ function verifySignatures(outputDir, identity) {
     run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
       '$ErrorActionPreference = "Stop"; foreach ($file in (ConvertFrom-Json $env:LOBSTERAI_SIGNATURE_FILES)) { if ((Get-AuthenticodeSignature -LiteralPath $file).Status -ne "Valid") { throw "Invalid Authenticode signature: $file" } }'],
     { env: { ...withoutSvnCredentials(process.env), LOBSTERAI_SIGNATURE_FILES: JSON.stringify(files) } });
-  } else if (identity.target !== ReleaseTarget.LinuxX64) {
+  } else {
     const apps = fs.readdirSync(outputDir).map(name => path.join(outputDir, name, 'LobsterAI.app')).filter(file => fs.existsSync(file));
     if (apps.length !== 1) throw new Error('Expected one packaged macOS app for signature verification.');
     run('codesign', ['--verify', '--deep', '--strict', apps[0]]);
@@ -120,7 +121,7 @@ async function main() {
     console.log('[Codown] Dry run only; no build, SVN mutation or browser operation.');
     return;
   }
-  if (process.platform !== plan.platform || (plan.identity.target === ReleaseTarget.LinuxX64 && process.arch !== 'x64')) {
+  if (process.platform !== plan.platform) {
     throw new Error(`Build ${plan.identity.target} on its native ${plan.platform} host. You can publish an existing snapshot from another host.`);
   }
   assertReleaseCredentials(plan, env);

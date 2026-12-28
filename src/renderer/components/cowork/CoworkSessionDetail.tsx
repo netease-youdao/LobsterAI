@@ -73,6 +73,7 @@ import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
 import { requestOfficeAutoFocus } from '../../services/office/officeFormats';
+import { subscribePdfQuickPrompt } from '../../services/pdf/pdfNavigationBus';
 import { useRemoteSessionRead } from '../../services/remoteSessionReads';
 import { getSubagentWaitPhase, SubagentWaitPhase } from '../../services/subagentWaitState';
 import {
@@ -4403,6 +4404,25 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const handleAnnotationSendRequest = useCallback(() => {
     promptInputRef.current?.submit();
   }, []);
+
+  useEffect(() => {
+    if (!currentSession?.id || remoteManaged) return undefined;
+    return subscribePdfQuickPrompt(payload => {
+      if (payload.snippet) {
+        addSelectedTextSnippetToDraft(payload.snippet);
+      }
+      if (payload.prompt.trim()) {
+        promptInputRef.current?.setValue(payload.prompt, 'template');
+      }
+      requestAnimationFrame(() => {
+        if (payload.autoSubmit) {
+          promptInputRef.current?.submit();
+        } else {
+          promptInputRef.current?.focus();
+        }
+      });
+    });
+  }, [addSelectedTextSnippetToDraft, currentSession?.id, remoteManaged]);
 
   const handleActivateArtifactTab = useCallback((tabId: string) => {
     if (!sessionId) return;

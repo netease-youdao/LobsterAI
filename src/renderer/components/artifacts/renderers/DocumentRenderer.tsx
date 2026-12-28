@@ -1,212 +1,17 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 import type { Artifact } from '@/types/artifact';
 import { openLocalPathWithToast } from '@/utils/localFileActions';
 
 import type { ArtifactSelectedTextContext } from '../artifactSelectedText';
-import { getExtension, normalizeLocalFilePath, useFileContent } from './documentFileContent';
-import { type OfficePreviewZoomControlsConfig, useRegisterOfficePreviewZoomControls } from './office/common/OfficePreviewActionsContext';
-import { useOfficePreviewZoom } from './office/common/OfficeZoomControls';
+import { getExtension, normalizeLocalFilePath } from './documentFileContent';
+import { useRegisterOfficePreviewZoomControls } from './office/common/OfficePreviewActionsContext';
 import { officeDocumentView } from './office/officeEditors';
 import { SheetRenderer } from './office/sheet/SheetRenderer';
+import { PdfReader } from './pdf/PdfReader';
 
 const t = (key: string) => i18nService.t(key);
-
-// --- Pdf Sub-Renderer (pdfjs-dist, lazy page rendering) ---
-
-const PDF_PAGE_GAP = 16;
-
-function getPdfJsAssetUrl(assetPath: string): string {
-  if (import.meta.env.DEV) {
-    return new URL(`/pdfjs/${assetPath}`, window.location.origin).href;
-  }
-
-  return new URL(`../pdfjs/${assetPath}`, import.meta.url).href;
-}
-
-const PdfCanvasSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
-  const { data, loading, error: loadError } = useFileContent(artifact);
-  const [pageCount, setPageCount] = useState(0);
-  const [error, setError] = useState<string | null>(null);
-  const [pdfDoc, setPdfDoc] = useState<any>(null);
-  const [renderWidth, setRenderWidth] = useState(0);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const { zoomFactor, zoomIn, zoomOut, resetZoom, handleWheelZoom } = useOfficePreviewZoom();
-  const zoomControls = useMemo<OfficePreviewZoomControlsConfig | null>(() => {
-    if (!pdfDoc || pageCount <= 0) return null;
-    return {
-      zoomFactor,
-      onZoomOut: zoomOut,
-      onZoomIn: zoomIn,
-      onResetZoom: resetZoom,
-    };
-  }, [pageCount, pdfDoc, resetZoom, zoomFactor, zoomIn, zoomOut]);
-
-  useRegisterOfficePreviewZoomControls(zoomControls);
-
-  // Measure container width once it's laid out (debounced)
-  useEffect(() => {
-    const container = containerRef.current;
-    if (!container) return;
-
-    let timer: ReturnType<typeof setTimeout> | null = null;
-
-    const measure = () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        const w = container.clientWidth - 48;
-        if (w > 0 && Math.abs(w - renderWidth) > 5) setRenderWidth(w);
-      }, 200);
-    };
-
-    // Initial measure without debounce
-    const w = container.clientWidth - 48;
-    if (w > 0) setRenderWidth(w);
-
-    const ro = new ResizeObserver(measure);
-    ro.observe(container);
-    return () => { ro.disconnect(); if (timer) clearTimeout(timer); };
-  }, [renderWidth, pdfDoc]);
-
-  // Load PDF document
-  useEffect(() => {
-    if (loadError) { setError(loadError); return; }
-    if (!data) return;
-
-    let cancelled = false;
-
-    const loadPdf = async () => {
-      try {
-        const pdfjsLib = await import('pdfjs-dist');
-        pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.mjs', import.meta.url).href;
-
-        const pdf = await pdfjsLib.getDocument({
-          data: new Uint8Array(data),
-          cMapUrl: getPdfJsAssetUrl('cmaps/'),
-          cMapPacked: true,
-          standardFontDataUrl: getPdfJsAssetUrl('standard_fonts/'),
-          disableFontFace: false,
-          useSystemFonts: true,
-        }).promise;
-        if (cancelled) return;
-
-        setPdfDoc(pdf);
-        setPageCount(pdf.numPages);
-      } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
-      }
-    };
-
-    loadPdf();
-    return () => { cancelled = true; };
-  }, [data, loadError]);
-
-  if (error) {
-    return (
-      <div className="flex items-center justify-center h-full text-red-500 text-sm p-4">
-        {t('artifactDocumentError')}: {error}
-      </div>
-    );
-  }
-
-  if (loading || !pdfDoc) {
-    return (
-      <div className="flex items-center justify-center h-full text-muted text-sm">
-        {t('artifactDocumentLoading')}
-      </div>
-    );
-  }
-
-  const pages = Array.from({ length: pageCount }, (_, i) => i + 1);
-  const zoomedRenderWidth = Math.max(120, Math.floor(renderWidth * zoomFactor));
-
-  return (
-    <div className="relative h-full flex flex-col overflow-hidden bg-[#f5f5f5]">
-      <div className="shrink-0 border-b border-[#e0e0e0] px-3 py-1.5 text-xs text-[#999]">
-        <span>{pageCount} {t('artifactPdfPageCount')}</span>
-      </div>
-      <div ref={containerRef} className="flex-1 overflow-auto p-6" onWheel={handleWheelZoom}>
-        {renderWidth > 0 && pages.map(pageNum => (
-          <div key={pageNum} style={{ marginBottom: PDF_PAGE_GAP }}>
-            <PdfPageCanvas pdfDoc={pdfDoc} pageNumber={pageNum} width={zoomedRenderWidth} />
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-};
-
-const PdfPageCanvas: React.FC<{
-  pdfDoc: unknown;
-  pageNumber: number;
-  width: number;
-}> = ({ pdfDoc, pageNumber, width }) => {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const renderTaskRef = useRef<{ cancel: () => void } | null>(null);
-  const [height, setHeight] = useState(0);
-
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !pdfDoc || width <= 0) return;
-
-    // Cancel any in-progress render on this canvas
-    if (renderTaskRef.current) {
-      renderTaskRef.current.cancel();
-      renderTaskRef.current = null;
-    }
-
-    let cancelled = false;
-
-    const renderPage = async () => {
-      try {
-        const page = await (pdfDoc as any).getPage(pageNumber);
-        if (cancelled) return;
-
-        const viewport = page.getViewport({ scale: 1 });
-        const scale = width / viewport.width;
-        const scaledViewport = page.getViewport({ scale });
-
-        const dpr = window.devicePixelRatio || 1;
-        canvas.width = Math.floor(scaledViewport.width * dpr);
-        canvas.height = Math.floor(scaledViewport.height * dpr);
-        canvas.style.width = `${Math.floor(scaledViewport.width)}px`;
-        canvas.style.height = `${Math.floor(scaledViewport.height)}px`;
-        setHeight(Math.floor(scaledViewport.height));
-
-        const ctx = canvas.getContext('2d');
-        if (!ctx || cancelled) return;
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-        const renderTask = page.render({ canvasContext: ctx, viewport: scaledViewport });
-        renderTaskRef.current = renderTask;
-
-        await renderTask.promise;
-        renderTaskRef.current = null;
-      } catch (e) {
-        // Ignore cancellation errors
-        if (e instanceof Error && e.message.includes('Rendering cancelled')) return;
-      }
-    };
-
-    renderPage();
-    return () => {
-      cancelled = true;
-      if (renderTaskRef.current) {
-        renderTaskRef.current.cancel();
-        renderTaskRef.current = null;
-      }
-    };
-  }, [pdfDoc, pageNumber, width]);
-
-  return (
-    <canvas
-      ref={canvasRef}
-      className="mx-auto block bg-white shadow-md rounded-sm"
-      style={{ minHeight: height || 200 }}
-    />
-  );
-};
 
 const NativePdfSubRenderer: React.FC<{ artifact: Artifact; onFallback: () => void }> = ({ artifact, onFallback }) => {
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -278,22 +83,51 @@ const NativePdfSubRenderer: React.FC<{ artifact: Artifact; onFallback: () => voi
   );
 };
 
-const PdfSubRenderer: React.FC<{ artifact: Artifact }> = ({ artifact }) => {
-  const [useCanvasFallback, setUseCanvasFallback] = useState(false);
+const PdfSubRenderer: React.FC<{
+  artifact: Artifact;
+  selectedTextContext?: ArtifactSelectedTextContext;
+}> = ({ artifact, selectedTextContext }) => {
+  const [useNativePreview, setUseNativePreview] = useState(false);
 
   useEffect(() => {
-    setUseCanvasFallback(false);
+    setUseNativePreview(false);
   }, [artifact.contentVersion, artifact.filePath]);
 
-  const handleFallback = useCallback(() => {
-    setUseCanvasFallback(true);
+  const handleFallbackToInteractive = useCallback(() => {
+    setUseNativePreview(false);
   }, []);
 
-  if (!artifact.filePath || artifact.content || useCanvasFallback) {
-    return <PdfCanvasSubRenderer artifact={artifact} />;
+  const handleSwitchNative = useCallback(() => {
+    setUseNativePreview(true);
+  }, []);
+
+  if (useNativePreview && artifact.filePath && !artifact.content) {
+    return (
+      <div className="relative flex h-full flex-col overflow-hidden">
+        <div className="flex shrink-0 items-center justify-between border-b border-border bg-surface px-3 py-1 text-xs text-muted">
+          <span>{t('pdfNativePreviewLabel')}</span>
+          <button
+            type="button"
+            onClick={handleFallbackToInteractive}
+            className="rounded-md border border-border bg-background px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-surface-raised"
+          >
+            {t('pdfSwitchInteractiveReader')}
+          </button>
+        </div>
+        <div className="min-h-0 flex-1">
+          <NativePdfSubRenderer artifact={artifact} onFallback={handleFallbackToInteractive} />
+        </div>
+      </div>
+    );
   }
 
-  return <NativePdfSubRenderer artifact={artifact} onFallback={handleFallback} />;
+  return (
+    <PdfReader
+      artifact={artifact}
+      selectedTextContext={selectedTextContext}
+      onSwitchNativePreview={handleSwitchNative}
+    />
+  );
 };
 
 // --- Fallback Sub-Renderer ---
@@ -345,7 +179,7 @@ const DocumentRenderer: React.FC<DocumentRendererProps> = ({ artifact, selectedT
     case '.tsv':
       return <SheetRenderer artifact={artifact} />;
     case '.pdf':
-      return <PdfSubRenderer artifact={artifact} />;
+      return <PdfSubRenderer artifact={artifact} selectedTextContext={selectedTextContext} />;
     default:
       return <FileInfoFallback artifact={artifact} />;
   }

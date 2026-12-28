@@ -46,6 +46,10 @@ Beyond `src/main/`, `src/renderer/`, and `scripts/`:
   bridges, persona/memory scoping, progressive tool disclosure, approval
   guards, multi-agent delegation, ops RPC, and upstream telemetry disabling)
   and `lobsterai-channels/` (`@lobsterai/dsh-channels`: IM channel drivers).
+- `dsh-plugins/`: standalone, self-contained DSH feature plugins (such as
+  `dsh-darkline-pdf/`) decoupled from `src/` and usable in vanilla DSH.
+  Not bundled into app installers or preinstalled at startup; installed on
+  demand via GitHub URL or `dsh plugin add`; see `dsh-plugins/README.md`.
 - `SKILLs/`: bundled skills.
 - `specs/`: design docs per feature, refactor, and bugfix, written in Chinese
   (format in `specs/README.md`). Check `specs/features/<topic>/` before
@@ -81,9 +85,10 @@ npx eslint --ext ts,tsx --report-unused-disable-directives --max-warnings 0 --no
 
 ## Testing And Verification
 
-- Tests are Vitest: `src/**/*.test.ts` and `tests/**/*.test.ts`, in a Node
-  environment. `.test.tsx` files are not collected and there is no DOM, so
-  test renderer logic as plain functions, not rendered components.
+- Tests are Vitest: `src/**/*.test.ts`, `tests/**/*.test.ts`, and
+  `dsh-plugins/**/*.test.ts`, in a Node environment. `.test.tsx` files are not
+  collected and there is no DOM, so test renderer logic as plain functions,
+  not rendered components.
 - Put new tests beside the source they cover and import from `vitest`:
   `import { describe, expect, test } from 'vitest';`.
 - Do not import Electron-only modules such as `electron-log` in tests. Inline

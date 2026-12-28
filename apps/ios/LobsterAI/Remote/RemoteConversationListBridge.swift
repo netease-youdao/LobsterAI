@@ -885,18 +885,19 @@ enum ConversationScopedContextMenuHitPolicy {
 
 struct ConversationScopedContextMenuAction {
     let title: String
-    let systemImage: String?
+    let image: UIImage?
     let attributes: UIMenuElement.Attributes
     let handler: () -> Void
 
     init(
         title: String,
         systemImage: String? = nil,
+        image: UIImage? = nil,
         attributes: UIMenuElement.Attributes = [],
         handler: @escaping () -> Void
     ) {
         self.title = title
-        self.systemImage = systemImage
+        self.image = image ?? systemImage.flatMap { UIImage(systemName: $0) }
         self.attributes = attributes
         self.handler = handler
     }
@@ -907,6 +908,7 @@ struct ConversationScopedContextMenuAction {
 /// to the entire `UICollectionViewCell`, hijacking long-press text selection on AI responses.
 struct ConversationScopedContextMenuOverlay: UIViewRepresentable {
     let actions: [ConversationScopedContextMenuAction]
+    var fixedOrder = false
     var cornerRadius: CGFloat = 0
     var passthroughTrailingWidth: CGFloat = 0
     var isTapEnabled = true
@@ -925,6 +927,7 @@ struct ConversationScopedContextMenuOverlay: UIViewRepresentable {
 
     final class SurfaceView: UIView, UIContextMenuInteractionDelegate {
         private var actions: [ConversationScopedContextMenuAction] = []
+        private var fixedOrder = false
         private var cornerRadius: CGFloat = 0
         private var passthroughTrailingWidth: CGFloat = 0
         private var onTap: (() -> Void)?
@@ -953,6 +956,7 @@ struct ConversationScopedContextMenuOverlay: UIViewRepresentable {
 
         func configure(with model: ConversationScopedContextMenuOverlay) {
             actions = model.actions
+            fixedOrder = model.fixedOrder
             cornerRadius = model.cornerRadius
             passthroughTrailingWidth = model.passthroughTrailingWidth
             onTap = model.onTap
@@ -1009,11 +1013,11 @@ struct ConversationScopedContextMenuOverlay: UIViewRepresentable {
             guard !actions.isEmpty else { return nil }
             setPressed(false)
             let snapshotActions = actions
-            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
+            let configuration = UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
                 let children = snapshotActions.map { item in
                     UIAction(
                         title: item.title,
-                        image: item.systemImage.flatMap { UIImage(systemName: $0) },
+                        image: item.image,
                         attributes: item.attributes
                     ) { _ in
                         item.handler()
@@ -1021,6 +1025,8 @@ struct ConversationScopedContextMenuOverlay: UIViewRepresentable {
                 }
                 return UIMenu(title: "", children: children)
             }
+            if #available(iOS 16.0, *), fixedOrder { configuration.preferredMenuElementOrder = .fixed }
+            return configuration
         }
 
         func contextMenuInteraction(

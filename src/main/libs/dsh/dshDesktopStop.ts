@@ -13,6 +13,7 @@ import { type DshRemoteTurnEvidence, DshRemoteTurnStatus } from './dshRemoteTurn
 import type { DshTypertClient } from './dshTypertClient';
 
 const prefix = 'desktopStop:';
+const coldStopReminderMs = 10 * 60_000;
 const terminal = [DshRemoteTurnStatus.Cancelled, DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Failed, DshRemoteTurnStatus.Interrupted] as const;
 type End = typeof terminal[number];
 type Intent = { stopId?: string; startedAt?: number; requestId: string; runId: string; nativeId: string; owner: RemoteOwner | null; route: string };
@@ -45,6 +46,7 @@ function inspectionBackoff(signal: AbortSignal, wake?: AbortSignal) {
 }
 
 type Progress = {
+  coldReceipt?: { key: string; loggedAt: number };
   requestId: string; runId: string; since: number; failures: number; missedHeartbeats: number; stage: DesktopStopStage; foreground?: number;
   client?: DshTypertClient; cancelledTurn?: number; lastSeq?: number; lastChange: number; wake?: AbortSignal;
 };
@@ -53,6 +55,20 @@ type Status = SteerEvidence & { stopId?: string; cancelRequested?: boolean; fore
   mayRepairInterruptedTurn?: boolean;
   pendingItem?: string; activity?: CoworkSessionRecoverySnapshot['activity'];
   unknownReason?: string; foreignSourceKinds?: string[]; recoveredCompletedCua?: boolean };
+
+function repeatedColdReceipt(progress: Progress, stopId: string, receipt: Status): boolean {
+  if (receipt.status !== DshRemoteTurnStatus.Unknown || receipt.unknownReason !== DshRemoteTurnUnknownReason.ColdRunning) {
+    progress.coldReceipt = undefined;
+    return false;
+  }
+  const key = JSON.stringify([stopId, receipt.turn, receipt.seq, receipt.hasActiveRun, receipt.canCancel,
+    receipt.mayRepairInterruptedTurn, receipt.foreignSourceKinds, receipt.activity]);
+  const now = Date.now();
+  const previous = progress.coldReceipt;
+  if (previous?.key === key && now - previous.loggedAt < coldStopReminderMs) return true;
+  progress.coldReceipt = { key, loggedAt: now };
+  return false;
+}
 
 export class DshDesktopStop {
   private readonly pending = new Map<string, { intent: Intent; work: Promise<boolean> }>();
@@ -313,6 +329,7 @@ export class DshDesktopStop {
     if (!client || !store) { progress.failures++; progress.missedHeartbeats++; return false; }
     if (progress.client !== client) {
       progress.client = client;
+      progress.coldReceipt = undefined;
       progress.missedHeartbeats = 0;
       progress.cancelledTurn = undefined;
       progress.foreground = undefined;
@@ -349,17 +366,20 @@ export class DshDesktopStop {
         ...(priorDesktopStop() ? { recoverCompletedCua: true } : {}),
       } : {}) };
     let observation: Status = {};
+    let attemptedRepair = false;
     let inspections = 0;
     let waitMs = 0;
     const report = (timeout: boolean, detail?: string) => console.warn('[DshDesktopStop] Stop unconfirmed', {
       sessionId: id, runId: intent.runId, stopId: params.stopId, elapsedMs: Date.now() - progress.since,
       stage: progress.stage, failures: progress.failures, missedHeartbeats: progress.missedHeartbeats, timeout, status: observation.status, turn: observation.turn, canCancel: observation.canCancel,
-      reason: observation.unknownReason ?? (observation.foreignSourceKinds?.length ? DshRemoteTurnUnknownReason.ForeignInput : detail),
+      reason: detail ?? observation.unknownReason ?? (observation.foreignSourceKinds?.length ? DshRemoteTurnUnknownReason.ForeignInput : undefined),
+      mayRepair: observation.mayRepairInterruptedTurn, repairAttempted: attemptedRepair,
       sources: observation.foreignSourceKinds, activity: observation.activity, confirmingInput,
     });
     // A lost HTTP reply doesn't undo a Host-side cancellation. Inspect first
     // and only retry the conditional operation for this exact binding.
     let sent = false;
+    let repeatedCold = false;
     const probe = async (cancel: boolean): Promise<Status> => {
       const delivery = AbortSignal.any([signal, AbortSignal.timeout(DesktopStopTiming.Delivery)]);
       const started = Date.now();
@@ -382,7 +402,8 @@ export class DshDesktopStop {
         progress.foreground = result.foreground;
         progress.stage = result.foreground ? DesktopStopStage.Draining
           : progress.cancelledTurn !== undefined ? DesktopStopStage.Cancelling : DesktopStopStage.Received;
-        if (cancel || terminal.includes(result.status as End)) console.info('[DshDesktopStop] Receipt', {
+        repeatedCold = repeatedColdReceipt(progress, params.stopId, result);
+        if (!repeatedCold && (cancel || terminal.includes(result.status as End))) console.info('[DshDesktopStop] Receipt', {
           sessionId: id, runId: intent.runId, stopId: params.stopId, turn: result.turn, stage: progress.stage,
           elapsedMs: Date.now() - started, totalMs: Date.now() - progress.since, waitMs, inspections,
           status: result.status, foreground: result.foreground,
@@ -390,6 +411,7 @@ export class DshDesktopStop {
         return result;
       } catch (error) {
         check();
+        progress.coldReceipt = undefined;
         progress.failures++;
         report(delivery.aborted);
         if (cancel) return probe(false);
@@ -416,8 +438,7 @@ export class DshDesktopStop {
       }
       const backoff = inspectionBackoff(signal, progress.wake);
       let attemptedFinalization = false;
-      let attemptedRepair = false;
-      if ((observation.status === DshRemoteTurnStatus.Unknown && observation.mayRepairInterruptedTurn !== true)
+      if ((observation.status === DshRemoteTurnStatus.Unknown && observation.mayRepairInterruptedTurn !== true && !repeatedCold)
         || (observation.status === DshRemoteTurnStatus.Running && observation.canCancel === false)) report(false);
       for (;;) {
         check();
@@ -426,13 +447,16 @@ export class DshDesktopStop {
           const repaired = await client.callOps<boolean>(DshOpsAction.RepairInterruptedRemoteTurn, {
             sessionId: intent.nativeId, requestId: intent.requestId,
             ...(params.localSteerIds?.length ? { localSteerIds: params.localSteerIds } : {}),
-          }, signal, check);
+          }, signal, check).catch((error: unknown) => {
+            if (!signal.aborted && !repeatedCold) report(false, 'Repair RPC failed');
+            throw error;
+          });
           check();
           if (repaired === true) {
             observation = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn, params, signal, check);
             continue;
           }
-          report(false);
+          if (!repeatedCold) report(false);
         }
         const discard = observation.canFinalizeChildren === true && observation.status === DshRemoteTurnStatus.Running;
         if (discard || observation.status === DshRemoteTurnStatus.Unknown && isIdleChildCandidate(observation)) {
@@ -497,7 +521,10 @@ export class DshDesktopStop {
           } else if (this.deps.beforeOfflineSettle) {
             await this.deps.beforeOfflineSettle(id, intent.requestId, check);
           }
-          if (confirmingInput || confirmingChildren) {
+          // A previous worker may have committed an interruption and lost the RPC reply.
+          const interruptedStop = observation.status === DshRemoteTurnStatus.Interrupted
+            && (attemptedRepair || store.get('pendingRunStop:' + id) !== null);
+          if (confirmingInput || confirmingChildren || interruptedStop) {
             // Replay may have yielded to a successor. Read once more before committing.
             check();
             const fresh = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn,
@@ -505,17 +532,23 @@ export class DshDesktopStop {
             if (fresh.status !== observation.status || fresh.turn !== turn || fresh.hasActiveRun !== false
               || observation.idleChildrenConfirmed && !fresh.idleChildrenConfirmed
               || observation.childDiscardConfirmed && !fresh.childDiscardConfirmed) {
-              report(false, 'Desktop turn changed after withdrawal');
+              report(false, 'Desktop turn changed during settlement');
               return false;
             }
           }
+          let clearedPendingRunStop = false;
           this.deps.runSessionTransaction(() => {
             check();
-            const clearPendingRunStop = confirmingInput || confirmingChildren
-              || (attemptedRepair && canConfirmDesktopRecovery(store, id, intent.runId, intent.route));
+            clearedPendingRunStop = confirmingInput || confirmingChildren
+              || ((attemptedRepair || interruptedStop) && store.get('pendingRunStop:' + id) !== null
+                && canConfirmDesktopRecovery(store, id, intent.runId, intent.route));
             this.deps.settle(id, intent.requestId, observation.status as End);
             store.remove(prefix + id);
-            if (clearPendingRunStop) store.remove('pendingRunStop:' + id);
+            if (clearedPendingRunStop) store.remove('pendingRunStop:' + id);
+          });
+          if (interruptedStop) console.log('[DshDesktopStop] Interrupted stop settled', {
+            sessionId: id, runId: intent.runId, stopId: params.stopId, turn,
+            attemptedRepair, clearedPendingRunStop, elapsedMs: Date.now() - progress.since,
           });
           return true;
         }

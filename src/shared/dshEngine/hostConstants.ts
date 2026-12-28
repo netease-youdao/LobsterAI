@@ -53,6 +53,18 @@ export const HTML_RENDER_LIMITS = {
 } as const;
 export const DSH_DELEGATE_AGENT_TOOL = 'delegate_agent';
 export const DSH_DELIVER_FILE_TOOL = 'lobster_deliver_file' as const;
+export const DSH_PDF_PLUGIN_NAME = 'dsh-darkline-pdf' as const;
+export const DSH_PDF_RPC_ROUTE = '/api/dsh-pdf/rpc' as const;
+export const DSH_PDF_DARKLINE_SEARCH_DIRS_ENV = 'DARKLINE_SEARCH_DIRS' as const;
+export const DSH_PDF_TOOL = {
+  Inspect: 'pdf_inspect',
+  Read: 'pdf_read',
+  Search: 'pdf_search',
+  Export: 'pdf_export',
+  Edit: 'pdf_edit',
+  Show: 'pdf_show',
+} as const;
+export type DSH_PDF_TOOL = typeof DSH_PDF_TOOL[keyof typeof DSH_PDF_TOOL];
 export const DSH_ARTIFACTS_DIR_ENV = 'DSH_ARTIFACTS_DIR' as const;
 export const DSH_DELEGATE_MAX_DEPTH = 4;
 export const DSH_BRIDGE_SUBAGENT_BINDING_PATH = '/dsh-bridge/subagent-binding';

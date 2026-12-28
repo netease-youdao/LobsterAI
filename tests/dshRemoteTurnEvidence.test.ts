@@ -209,6 +209,62 @@ const childNotice = (id: string) => ({
   id: 'result-' + id, source: { kind: 'subagent-settled', senderSessionId: id, form: 'notice', stopReason: 'completed' },
 });
 
+test('cold repair recognizes a next-step steer carried into the same child’s settlement turn', async () => {
+  const relay = { id: 'reply', source: { kind: 'agent-message', senderSessionId: 'child', form: 'relay' } };
+  const notice = childNotice('child');
+  const steer = input('desktop-steer-adjust');
+  const [admit, claim, consumed] = stepInput(10, steer);
+  const previous = [...originalTurn, row(4, 'subagent/catalog', { childId: 'child' }), end(5, 1),
+    inbox(6, [relay]), start(7, 2), inbox(8, [], 1), row(9, 'user/message', relay)];
+  const wake = [end(11, 2), inbox(12, [notice]), start(13, 3), inbox(14, [], 1), row(15, 'user/message', notice)];
+  const tail = row(18, 'step/start', { turn: 3, step: 2 });
+  const params = { sessionId: 'native', requestId: 'root', localSteerIds: [steer.id] };
+  const journal = (rows: typeof previous) => rows.map((event, seq) => ({ ...event, seq }));
+  const events = journal([...previous, admit, ...wake, claim, consumed, tail]);
+  const append = vi.fn(async (rows: typeof events) => { events.push(...rows); });
+  const open = vi.fn(async () => ({ id: params.sessionId, access: 'write', inheritedEventCount: 0,
+    read: async () => ({ events }), append, flush: vi.fn(), close: vi.fn() }));
+  const ctx = { get: (key: string) => key === 'sessionPersistence' ? { open } : undefined };
+  const closeTurn = () => [row(events.length, 'turn/end', { turn: 3, reason: { kind: 'interrupted' } })];
+  expect(await remoteTurnOperation(ctx, params, true, true)).toMatchObject({
+    status: 'unknown', turn: 3, unknownReason: DshRemoteTurnUnknownReason.ColdRunning, mayRepairInterruptedTurn: true, canCancel: false,
+  });
+  expect(inspectRemoteTurn(events, 0, params.requestId, -1, undefined, params.localSteerIds))
+    .toMatchObject({ canCancel: false, cancellableChildren: [], records: [] });
+  expect(await repairInterruptedRemoteTurn(ctx, { ...params, localSteerIds: [] }, closeTurn)).toBe(false);
+  expect(await repairInterruptedRemoteTurn(ctx, params, closeTurn)).toBe(true);
+  expect(await repairInterruptedRemoteTurn(ctx, params, closeTurn)).toBe(false);
+  expect(append).toHaveBeenCalledOnce();
+  expect(await remoteTurnOperation(ctx, params, false, true)).toMatchObject({ status: 'interrupted', hasActiveRun: false });
+  expect(await remoteTurnOperation(ctx, { ...params, afterSeq: -1 }, false))
+    .toMatchObject({ status: 'interrupted', records: [expect.objectContaining({ type: 'user/message', data: steer })] });
+
+  for (const middle of [
+    [admit, ...wake.slice(0, -1), claim, consumed],
+    [admit, ...wake.slice(0, -1), row(15, 'user/message', childNotice('unrelated')), claim, consumed],
+    [admit, ...wake, claim, consumed, consumed],
+    [admit, ...wake, claim],
+    [admit, ...wake, claim, row(17, 'user/message', { ...steer, id: 'other' })],
+    [admit, ...wake, claim, row(17, 'user/message', { ...input('other'), id: steer.id })],
+    [admit, ...wake, consumed],
+    [admit, end(11, 2), start(12, 3), end(13, 3), inbox(14, [notice]), start(15, 4), inbox(16, [], 1),
+      row(17, 'user/message', notice), claim, consumed],
+    [admit, row(11, 'turn/end', { turn: 2, reason: { kind: 'error' } }), ...wake.slice(1), claim, consumed],
+    [admit, ...wake, claim, consumed, row(18, 'user/message', input('foreign'))],
+    [admit, ...wake, claim, consumed, row(18, 'job/registered', { jobId: 'active' })],
+    [admit, ...wake, claim, consumed, row(18, 'subagent/catalog', { childId: 'active' })],
+    [admit, ...wake, claim, consumed, inbox(18, [input('successor')])],
+    [admit, ...wake, claim, consumed, ...stepInput(18, { ...steer, id: 'duplicate' })],
+    [admit, end(11, 2), start(12, 3), claim, consumed],
+    [inbox(10, [steer]), end(11, 2), inbox(12, [notice]), start(13, 3), inbox(14, [], 2),
+      row(15, 'user/message', notice), consumed],
+  ]) {
+    const evidence = inspectRemoteTurn(journal([...previous, ...middle, tail]), 0, params.requestId, -1, undefined, params.localSteerIds);
+    expect(evidence._mayRepair).toBeUndefined();
+    expect(evidence.canCancel).toBe(false);
+  }
+});
+
 test('a consumed native next-step steer preserves the outcome and replay of its own delegated turn', () => {
   const events = [...originalTurn, row(4, 'subagent/catalog', { childId: 'A' }),
     ...stepInput(5, input('adjust')), row(8, 'subagent/catalog', { childId: 'B' }),

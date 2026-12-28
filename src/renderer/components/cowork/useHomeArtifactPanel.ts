@@ -20,6 +20,7 @@ import {
 } from '../../services/artifactWorkspace';
 import { i18nService } from '../../services/i18n';
 import { requestOfficeAutoFocus } from '../../services/office/officeFormats';
+import { subscribePdfQuickPrompt } from '../../services/pdf/pdfNavigationBus';
 import {
   loadWorkspaceFileArtifact,
   resolveWorkspaceFileOpenTarget,
@@ -1071,6 +1072,25 @@ export function useHomeArtifactPanel({
   const handleAnnotationSendRequest = useCallback(() => {
     promptInputRef.current?.submit();
   }, [promptInputRef]);
+
+  useEffect(() => {
+    if (!isActive) return undefined;
+    return subscribePdfQuickPrompt(payload => {
+      if (payload.snippet) {
+        handleAddSelectedTextSnippet(payload.snippet);
+      }
+      if (payload.prompt.trim()) {
+        promptInputRef.current?.setValue(payload.prompt, 'template');
+      }
+      requestAnimationFrame(() => {
+        if (payload.autoSubmit) {
+          promptInputRef.current?.submit();
+        } else {
+          promptInputRef.current?.focus();
+        }
+      });
+    });
+  }, [handleAddSelectedTextSnippet, isActive, promptInputRef]);
 
   const handleClosePanel = useCallback(() => {
     dispatch(closePanel({ sessionId: HOME_SESSION_ID }));
