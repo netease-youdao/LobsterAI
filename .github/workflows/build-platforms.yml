@@ -26,6 +26,13 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  dsh-regression:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/dsh-workbench.yml
+
   # ========== macOS 构建 ==========
   build-macos:
     if: ${{ github.event_name == 'push' || inputs.build_macos }}
@@ -138,19 +145,20 @@ jobs:
 
   # ========== 创建 Release ==========
   create-release:
-    needs: [build-macos, build-windows, build-linux]
+    needs: [build-macos, build-windows, build-linux, dsh-regression]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.dsh-regression.result == 'success'
     steps:
       - uses: actions/checkout@v4
       
       - name: Download All Artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: '*-build'
           path: artifacts
       
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: |
             artifacts/macos-build/*.dmg

@@ -4,7 +4,6 @@ on:
   pull_request:
   push:
     branches: [main, 'release/**']
-    tags: ['v*']
     paths:
       - 'package*.json'
       - 'scripts/dsh-patches/**'
@@ -15,7 +14,15 @@ on:
       - '.github/workflows/dsh-workbench.yml'
   schedule:
     - cron: '37 19 * * *' # 03:37 UTC+8, on the default branch
+  # Tag builds call this workflow before creating a release draft.
+  workflow_call:
   workflow_dispatch:
+    inputs:
+      plan:
+        description: 'Desktop checks with macOS, or the full release rehearsal'
+        type: choice
+        options: [full, macos]
+        default: full
 
 permissions:
   contents: read
@@ -27,80 +34,36 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: read
     env:
       EXTENDED: >-
-        ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+        ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.plan != 'macos') ||
             startsWith(github.ref, 'refs/tags/v') ||
             (github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) }}
+      SINGLE: ${{ vars.DSH_WORKBENCH_MAC_JOBS == '1' }}
     outputs:
-      # Never filter incomplete PR lists or skip a release rehearsal.
-      required: ${{ steps.filter.outputs.workbench || 'true' }}
+      tier: ${{ steps.plan.outputs.tier }}
+      shards: ${{ steps.plan.outputs.shards }}
       extended: ${{ env.EXTENDED }}
     steps:
-      - uses: dorny/paths-filter@v3
-        id: filter
-        if: env.EXTENDED != 'true' && github.event_name == 'pull_request' && github.event.pull_request.changed_files > 0 && github.event.pull_request.changed_files < 3000
+      - uses: actions/checkout@v4
         with:
-          filters: |
-            workbench:
-              - '.github/workflows/dsh-workbench.yml'
-              - 'package*.json'
-              - 'dsh-bundles/**'
-              - 'scripts/*dsh*'
-              - 'scripts/dsh-patches/**'
-              - 'scripts/dsh-workbench/**'
-              - 'scripts/setup-mingit.js'
-              - 'src/main/libs/dsh*.ts'
-              - 'src/main/libs/agentEngine/dsh*/**'
-              - 'src/main/libs/agentEngine/*[Ww]indows*.ts'
-              - 'src/main/migration/legacyOpenClawMigrator*.ts'
-              - 'tests/windowsInstallerContract.test.ts'
-              - '.npmrc'
-              - 'src/main/libs/dsh/**'
-              - 'src/main/libs/agentEngine/dsh*.ts'
-              - 'src/main/ipcHandlers/dshHost/**'
-              - 'src/main/dshWorkbenchPreload*.ts'
-              - 'src/main/im/imApprovalRelay*.ts'
-              - 'src/main/remote/workbenchRemoteContinuation.test.ts'
-              - 'src/shared/dshEngine/**'
-              - 'src/shared/cowork/userAttachmentLines.ts'
-              - 'src/renderer/utils/userMessageFileAttachments*.ts'
-              - 'src/renderer/components/cowork/fileAttachmentPresentation.ts'
-              - 'src/renderer/components/cowork/UserMessageFileAttachments.tsx'
-              - 'src/renderer/components/dsh/**'
-              - 'src/renderer/components/Sidebar.tsx'
-              - 'src/renderer/components/agentSidebar/**'
-              - 'src/renderer/components/cowork/CoworkSessionDetail.tsx'
-              - 'src/renderer/components/cowork/AssistantMessageItem.tsx'
-              - 'src/renderer/components/cowork/AssistantTurnBlock*.ts*'
-              - 'src/renderer/components/cowork/conversationExportCapture*.ts'
-              - 'src/renderer/components/Toast.tsx'
-              - 'src/renderer/components/Toast.test.ts'
-              - 'src/renderer/index.css'
-              - 'src/renderer/components/cowork/*ConversationSearch.ts*'
-              - 'src/renderer/components/cowork/conversationSearch*.ts'
-              - 'src/renderer/components/cowork/CoworkPromptInput.tsx'
-              - 'src/renderer/components/cowork/*PageFileDrop*'
-              - 'src/renderer/components/cowork/pageFileDrop*.ts'
-              - 'src/renderer/services/attachmentIntake*.ts'
-              - 'src/renderer/components/cowork/usePromptDraftSelection.ts'
-              - 'tests/dsh*.test.ts'
+          # Compare the PR merge commit with its base, including both sides of renames.
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.x'
+      - name: Plan DSH coverage
+        id: plan
+        run: node scripts/dsh-workbench/ci-plan.cjs
 
   suites:
     needs: changes
-    if: needs.changes.outputs.required == 'true'
-    # Add native Windows and Linux jobs to either Mac plan. No cross-OS dependencies.
+    if: needs.changes.outputs.tier != 'none'
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(vars.DSH_WORKBENCH_MAC_JOBS == '1' && '["all"]' || '["1","2"]') }}
-        include:
-          - shard: windows
-            os: windows-2025
-          - shard: linux
-            os: ubuntu-24.04
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
     outputs:
       shard_1: ${{ steps.exercise.outputs.shard_1 }}
       shard_2: ${{ steps.exercise.outputs.shard_2 }}
@@ -108,7 +71,9 @@ jobs:
       windows_smoke: ${{ steps.windows.outputs.shard_smoke }}
       windows_all: ${{ steps.windows.outputs.shard_all }}
       linux: ${{ steps.linux.outputs.signature }}
-    runs-on: ${{ matrix.os || 'macos-15' }}
+    runs-on: >-
+      ${{ matrix.shard == 'linux' && 'ubuntu-24.04' ||
+          matrix.shard == 'windows' && 'windows-2025' || 'macos-15' }}
     timeout-minutes: ${{ matrix.shard == 'windows' && needs.changes.outputs.extended == 'true' && 90 || 55 }}
     defaults:
       run:
@@ -201,7 +166,10 @@ jobs:
           require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'signature=' + signature + '\n');
           NODE
       - name: Check account boundaries, approvals, usage and conversation export
-        if: runner.os == 'macOS' && matrix.shard != '2'
+        # Keep the targeted checks even when a PR does not need a Mac.
+        if: >-
+          (runner.os == 'macOS' && matrix.shard != '2') ||
+          (runner.os == 'Linux' && (needs.changes.outputs.tier == 'linux' || needs.changes.outputs.tier == 'windows'))
         run: >-
           npm test -- --maxWorkers=2 dshWorkbench workbenchRemoteContinuation
           imApprovalRelay dshImInboundHandler remoteSessionCreation remoteQuestionService
@@ -316,7 +284,7 @@ jobs:
     permissions:
       actions: read
     steps:
-      - name: Require the complete plan on all platforms
+      - name: Require every planned platform on the same runtime and patches
         env:
           CHECK_RESULTS: ${{ toJSON(needs) }}
           SINGLE: ${{ vars.DSH_WORKBENCH_MAC_JOBS == '1' }}
@@ -325,28 +293,34 @@ jobs:
           const assert = require('node:assert/strict');
           const { changes, suites, 'windows-install': install } = JSON.parse(process.env.CHECK_RESULTS);
           assert.equal(changes.result, 'success', 'Workbench path detection failed');
-          const { required, extended } = changes.outputs;
-          assert(['true', 'false'].includes(extended), 'Missing workbench scope');
-          assert.equal(install.result, extended === 'true' ? 'success' : 'skipped', 'Wrong Windows installation result');
-          if (required === 'false') {
-            assert(extended === 'false' && suites.result === 'skipped', 'Unexpected workbench skip');
+          const { tier, extended } = changes.outputs;
+          assert(['none', 'linux', 'windows', 'macos', 'full'].includes(tier), 'Missing DSH plan');
+          const full = tier === 'full';
+          assert.equal(extended, String(full), 'Wrong release plan');
+          assert.equal(install.result, full ? 'success' : 'skipped', 'Wrong Windows installation result');
+          if (tier === 'none') {
+            assert.equal(suites.result, 'skipped', 'Unexpected workbench execution');
             console.log('No workbench paths changed');
             process.exit(0);
           }
-          assert.equal(required, 'true');
           assert.equal(suites.result, 'success', 'Workbench matrix did not pass');
           const { shard_all, shard_1, shard_2, windows_smoke, windows_all, linux } = suites.outputs;
-          const single = process.env.SINGLE === 'true';
-          const mac = single ? shard_all : shard_1;
-          assert.match(mac, /^mac-(arm64|x64)-.+-[a-f0-9]{64}$/);
-          if (!single) assert.equal(shard_2, mac, 'Missing or incompatible second Mac shard');
-          const revision = mac.replace(/^mac-(arm64|x64)-/, '');
-          assert.equal(extended === 'true' ? windows_all : windows_smoke, 'win-x64-' + revision,
-            'Missing Windows result or different DSH version/patches');
-          assert.equal(linux, 'linux-x64-' + revision, 'Missing Linux result or different DSH version/patches');
+          assert.match(linux, /^linux-x64-.+-[a-f0-9]{64}$/, 'Missing Linux runtime result');
+          const revision = linux.slice('linux-x64-'.length);
+          if (tier !== 'linux') {
+            assert.equal(full ? windows_all : windows_smoke, 'win-x64-' + revision,
+              'Missing Windows result or different DSH version/patches');
+          }
+          if (tier === 'macos' || full) {
+            const single = process.env.SINGLE === 'true';
+            const mac = single ? shard_all : shard_1;
+            assert.match(mac, /^mac-(arm64|x64)-/);
+            assert.equal(mac.replace(/^mac-(arm64|x64)-/, ''), revision, 'Different Mac runtime or patches');
+            if (!single) assert.equal(shard_2, mac, 'Missing or incompatible second Mac shard');
+          }
           NODE
       - name: Report platform queue and execution times
-        if: ${{ !cancelled() && needs.changes.outputs.required == 'true' }}
+        if: ${{ !cancelled() && needs.changes.outputs.tier != 'none' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

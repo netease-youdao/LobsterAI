@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -9,6 +10,7 @@ import { parse } from 'yaml';
 
 import { withWorkbenchReady } from '../vite.build-options';
 
+const { Tier, classify, shards } = createRequire(import.meta.url)('../scripts/dsh-workbench/ci-plan.cjs');
 const workflow = parse(readFileSync('.github/workflows/dsh-workbench.yml', 'utf8'));
 const { changes, suites, desktop } = workflow.jobs;
 const Result = { Passed: 'success', Skipped: 'skipped', Failed: 'failure', Cancelled: 'cancelled' } as const;
@@ -21,16 +23,16 @@ const pair = { shard_1: mac, shard_2: mac, windows_smoke: win, linux };
 function gate(outputs: Record<string, unknown>, options: {
   single?: boolean;
   extended?: boolean;
-  required?: boolean;
+  tier?: string;
   detection?: string;
   matrix?: string;
   installer?: string;
 } = {}) {
-  const { single = false, extended = false, required = true } = options;
+  const { single = false, extended = false, tier = extended ? Tier.Full : Tier.Mac } = options;
   const needs = {
     changes: {
       result: options.detection ?? Result.Passed,
-      outputs: { required: String(required), extended: String(extended) },
+      outputs: { tier, extended: String(extended) },
     },
     suites: { result: options.matrix ?? Result.Passed, outputs },
     'windows-install': { result: options.installer ?? (extended ? Result.Passed : Result.Skipped) },
@@ -70,16 +72,71 @@ describe('DSH desktop CI', () => {
     }
   });
 
-  test('queues both native targets alongside either Mac plan', () => {
+  test.each([
+    ['src/renderer/App.tsx', Tier.None],
+    ['README.md', Tier.None],
+    ['dsh-bundles/lobsterai-host/index.js', Tier.Linux],
+    ['src/main/libs/dsh/dshProviderSync.ts', Tier.Linux],
+    ['src/main/libs/agentEngine/dshExternalEventTranslator.ts', Tier.Linux],
+    ['src/renderer/components/dsh/Workbench.tsx', Tier.Windows],
+    ['src/main/ipcHandlers/dshHost/workbenchHandlers.ts', Tier.Windows],
+    ['src/main/libs/dsh/dshDesktopChildRecovery.ts', Tier.Windows],
+    ['src/renderer/components/cowork/PageFileDrop.tsx', Tier.Windows],
+    ['src/main/dshWorkbenchPreload.ts', Tier.Windows],
+    ['scripts/dsh-workbench/desktop.cjs', Tier.Windows],
+    ['scripts/setup-mingit.js', Tier.Windows],
+    ['tests/dshWindowsElectron.test.ts', Tier.Windows],
+    ['src/main/libs/macGitKeychain.ts', Tier.Mac],
+    ['scripts/dsh-workbench/ci-display.m', Tier.Mac],
+    ['scripts/dsh-patches/0.4/patch.cjs', Tier.Mac],
+    ['src/main/libs/agentEngine/dshRuntimeAdapter.ts', Tier.Mac],
+    ['build/entitlements.mac.plist', Tier.Mac],
+  ])('classifies %s', (file, expected) => {
+    expect(classify([file])).toBe(expected);
+    expect(classify([file, 'scripts/dsh-workbench/ci-display.m'])).toBe(Tier.Mac);
+  });
+
+  test('distinguishes build script edits from runtime and Electron upgrades', () => {
+    const pkg = { scripts: { build: 'tsc' }, dsh: { version: '0.4' }, devDependencies: { electron: '43' } };
+    const tier = (after: object) => classify(['package.json'], (_: string, before: boolean) => before ? pkg : after);
+    expect(tier({ ...pkg, scripts: { build: 'vite build' } })).toBe(Tier.Linux);
+    expect(tier({ ...pkg, dsh: { version: '0.5' } })).toBe(Tier.Mac);
+    expect(tier({ ...pkg, devDependencies: { electron: '44' } })).toBe(Tier.Mac);
+    expect(classify(['package-lock.json'], (_: string, before: boolean) => ({
+      packages: { 'node_modules/electron': { version: before ? '43' : '44' } },
+    }))).toBe(Tier.Mac);
+  });
+
+  test('keeps the release rehearsal on release PRs, tags, nightly and manual runs', () => {
+    const release = parse(readFileSync('.github/workflows/build-platforms.yml', 'utf8'));
+    expect(release.on.push.tags).toContain('v*');
+    expect(release.jobs['dsh-regression'].uses).toBe('./.github/workflows/dsh-workbench.yml');
+    expect(release.jobs['create-release'].needs).toContain('dsh-regression');
+    expect(workflow.on.workflow_call).toBeNull();
+    expect(workflow.on.workflow_dispatch.inputs.plan.default).toBe(Tier.Full);
+    expect(workflow.on.workflow_dispatch.inputs.plan.options).toContain(Tier.Mac);
+    expect(workflow.on.schedule.length).toBeGreaterThan(0);
+    expect(changes.env.EXTENDED).toContain('refs/tags/v');
+    expect(changes.env.EXTENDED).toContain("github.base_ref == 'main'");
+    expect(changes.env.EXTENDED).toContain("inputs.plan != 'macos'");
+  });
+
+  test('only queues the required runners and keeps selected jobs parallel', () => {
     expect(workflow.on.pull_request).toBeNull();
     expect(suites.needs).toBe('changes');
     expect(suites.strategy['fail-fast']).toBe(false);
     expect(suites.strategy['max-parallel']).toBeUndefined();
-    expect(suites.strategy.matrix.include).toEqual([
-      { shard: 'windows', os: 'windows-2025' },
-      { shard: 'linux', os: 'ubuntu-24.04' },
-    ]);
-    expect(suites['runs-on']).toContain("matrix.os || 'macos-15'");
+    expect(suites.strategy.matrix.shard).toContain('needs.changes.outputs.shards');
+    expect(shards(Tier.None)).toEqual([]);
+    expect(shards(Tier.Linux)).toEqual(['linux']);
+    expect(shards(Tier.Windows)).toEqual(['linux', 'windows']);
+    for (const tier of [Tier.Mac, Tier.Full]) {
+      expect(shards(tier, false)).toEqual(['linux', 'windows', '1', '2']);
+      expect(shards(tier, true)).toEqual(['linux', 'windows', 'all']);
+    }
+    for (const runner of ['ubuntu-24.04', 'windows-2025', 'macos-15']) {
+      expect(suites['runs-on']).toContain(runner);
+    }
     expect(workflow.jobs['windows-install'].needs).toBe('changes');
     expect(desktop.needs).toEqual(['changes', 'suites', 'windows-install']);
     expect(desktop.if).toContain('always()');
@@ -91,6 +148,18 @@ describe('DSH desktop CI', () => {
     expect(steps).toContainEqual({ run: 'npm run setup:mingit -- --required', if: "runner.os == 'Windows'" });
     expect(changes.env.EXTENDED).toContain('schedule');
     expect(changes.env.EXTENDED).toContain('release/');
+  });
+
+  test('checks Linux even without a Mac and never ignores missing Windows smoke results', () => {
+    expect(gate({ linux }, { tier: Tier.Linux })).toBe(0);
+    expect(gate({ linux: win }, { tier: Tier.Linux })).toBe(1);
+    expect(gate({}, { tier: Tier.Linux })).toBe(1);
+    expect(gate({ linux, windows_smoke: win }, { tier: Tier.Windows })).toBe(0);
+    expect(gate({ linux }, { tier: Tier.Windows })).toBe(1);
+    expect(gate({ linux, windows_smoke: win + 'other' }, { tier: Tier.Windows })).toBe(1);
+    expect(gate({ linux, windows_smoke: win }, { tier: Tier.Mac })).toBe(1);
+    expect(gate({ linux }, { tier: Tier.Linux, extended: true })).toBe(1);
+    expect(gate({ linux }, { tier: '' })).toBe(1);
   });
 
   test('requires a matching Windows and Linux result with one or two Macs', () => {
@@ -115,7 +184,7 @@ describe('DSH desktop CI', () => {
   });
 
   test('only a confirmed unrelated PR may skip the matrix', () => {
-    const docs = { required: false, matrix: Result.Skipped };
+    const docs = { tier: Tier.None, matrix: Result.Skipped };
     expect(gate({}, docs)).toBe(0);
     expect(gate({}, { ...docs, detection: Result.Failed })).toBe(1);
     expect(gate({}, { ...docs, extended: true })).toBe(1);
