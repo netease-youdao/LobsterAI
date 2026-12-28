@@ -25,6 +25,9 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal val scheduleDarkOutline = Color.White.copy(alpha = .42f)
+internal val scheduleDarkDivider = Color.White.copy(alpha = .22f)
+
 private val newSchedule get() = scheduleText("新建定时任务", "New scheduled task")
 private val viewRunning get() = scheduleText("查看进行中的任务", "View ongoing run")
 private val refreshLabel get() = scheduleText("刷新", "Refresh")
@@ -35,7 +38,15 @@ internal fun CloudScheduleScreen(
     openDrawer: () -> Unit, onHome: () -> Unit, rediscover: suspend () -> Unit,
     compose: (String) -> Unit, open: (ScheduleOccurrence) -> Unit,
 ) = key(cloud, cloud.scheduleNavigation) {
-    SchedulePage(cloud, foreground, drawerOpen, online, openDrawer, onHome, rediscover, compose, open)
+    val colors = MaterialTheme.colorScheme
+    val scheduleColors = if (isLobsterInDarkTheme()) colors.copy(
+        primary = Color(0xFFA5B4FC),
+        outline = scheduleDarkOutline,
+        outlineVariant = scheduleDarkDivider,
+    ) else colors
+    MaterialTheme(colorScheme = scheduleColors) {
+        SchedulePage(cloud, foreground, drawerOpen, online, openDrawer, onHome, rediscover, compose, open)
+    }
 }
 
 @Composable
@@ -394,6 +405,10 @@ private fun ScheduleMenu(plan: CloudSchedule, actions: ScheduleActions, detail: 
             LobsterIcon(LobsterIconName.MoreHorizontal, 19.dp, contentDescription = scheduleText("更多操作", "More actions"))
         }
         LobsterActionMenu(menu && active, { menu = false }) {
+            Text(plan.title, Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp).semantics { heading() },
+                style = LobsterTypography.CardTitle, color = drawerPalette().primary,
+                textAlign = TextAlign.Start, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             if (plan.status == ScheduleStatus.FINISHED) {
                 if (!detail) LobsterActionMenuItem(scheduleCopyLabel, LobsterIconName.Copy, actions.canCreate) {
                     menu = false
@@ -415,6 +430,7 @@ private fun ScheduleMenu(plan: CloudSchedule, actions: ScheduleActions, detail: 
                     }
                 }
             }
+            if (!detail || plan.status != ScheduleStatus.FINISHED) HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             LobsterActionMenuItem(ScheduleOperation.DELETE.label, LobsterIconName.Trash, destructive = true) {
                 menu = false
                 actions.delete(plan)

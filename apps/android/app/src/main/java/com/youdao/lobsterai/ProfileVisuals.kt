@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -67,7 +68,7 @@ internal fun profileCanvas() = if (isLobsterInDarkTheme()) LobsterColors.DarkSur
 internal fun Modifier.profileCard(radius: Int = 18): Modifier {
     val shape = RoundedCornerShape(radius.dp)
     val color = if (isLobsterInDarkTheme()) LobsterColors.DarkElevatedSurface else LobsterColors.ElevatedSurface
-    val borderColor = if (isLobsterInDarkTheme()) LobsterColors.DarkSubtleBorder else LobsterColors.SubtleBorder
+    val borderColor = MaterialTheme.colorScheme.outlineVariant
     return clip(shape).background(color).border(0.5.dp, borderColor, shape)
 }
 

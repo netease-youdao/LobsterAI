@@ -65,7 +65,8 @@ internal fun ScheduleBubbleLabel() {
 
 @Composable
 internal fun CloudScheduleAgentCard(
-    ws: CloudWorkspace, reference: ScheduleCardReference, visible: Boolean, showSchedule: (String) -> Unit,
+    ws: CloudWorkspace, reference: ScheduleCardReference, visible: Boolean, showCreationHint: Boolean = false,
+    showSchedule: (String) -> Unit,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
@@ -80,7 +81,8 @@ internal fun CloudScheduleAgentCard(
     }
     val card = reference.card
     Surface(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).testTag("schedule.agent.card"),
-        shape = RoundedCornerShape(18.dp), border = BorderStroke(.5.dp, modalBorderColor())) {
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(.5.dp, if (isLobsterInDarkTheme()) scheduleDarkDivider else modalBorderColor())) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val icon = when (card.action) {
@@ -99,7 +101,7 @@ internal fun CloudScheduleAgentCard(
                 if (card.action != ScheduleAgentAction.CANCELLED) {
                     ScheduleAgentDefinition(card, plan)
                     if (card.action == ScheduleAgentAction.REVIEW) {
-                        ScheduleReviewActions(ws, key, reference, interactive)
+                        ScheduleReviewActions(ws, key, reference, interactive, showCreationHint)
                     } else if (plan.scheduleId != null && card.operation != ScheduleAgentOperation.DELETE) {
                         Row(Modifier.fillMaxWidth().testTag("schedule.agent.detail")
                             .clickable(enabled = interactive, role = Role.Button) { open(plan.scheduleId) }
@@ -164,6 +166,7 @@ private fun ScheduleAgentList(plans: List<ScheduleAgentPlan>, enabled: Boolean, 
 @Composable
 private fun ScheduleReviewActions(
     ws: CloudWorkspace, key: ScheduleDecisions.Key, reference: ScheduleCardReference, interactive: Boolean,
+    showCreationHint: Boolean,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
@@ -203,8 +206,13 @@ private fun ScheduleReviewActions(
         scheduleText("结果尚未确认，请重试同一操作或查看定时任务列表。", "Result unconfirmed. Retry the same action or check Scheduled tasks.")
     else error
     if (message != null) Text(message, style = LobsterTypography.SecondaryBody, color = MaterialTheme.colorScheme.error)
+    if (showCreationHint && ready && message == null) {
+        Text(scheduleText("请点击下方「创建并启用」完成确认。", "Tap “Create and enable” below to confirm."),
+            style = LobsterTypography.SecondaryBody, color = MaterialTheme.colorScheme.onSurface)
+    }
     val actions: @Composable (Modifier) -> Unit = { modifier ->
-        PromptAction(cancel, false, ready && pending?.approve != true, modifier.testTag("schedule.agent.cancel")) { decide(false) }
+        PromptAction(cancel, false, ready && pending?.approve != true, modifier.testTag("schedule.agent.cancel"),
+            borderColor = if (isLobsterInDarkTheme()) scheduleDarkOutline else modalBorderColor()) { decide(false) }
         PromptAction(operation.label, true, ready && pending?.approve != false, modifier.testTag("schedule.agent.confirm")) {
             if (deleting || operation == ScheduleAgentOperation.RUN) confirmSensitive = true else decide(true)
         }

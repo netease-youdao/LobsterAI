@@ -4990,6 +4990,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         val cardIndex = remember(timeline) { timeline.indexOfLast { it.scheduleCard != null } }
         val latestCard = timeline.getOrNull(cardIndex)?.scheduleCard
         val cardKey = remember(ws, latestCard) { latestCard?.let { ws.scheduleDecisions.keyFor(ws.api, it) } }
+        var showCreationHint by remember(ws, latestCard) { mutableStateOf(false) }
         fun guideScheduleConfirmation(): Boolean {
             val ref = latestCard ?: return false
             if (workspace !== ws || ws.taskId != id || !scheduleCardVisible() || lifecycle.currentState != Lifecycle.State.RESUMED ||
@@ -5003,7 +5004,7 @@ class MainActivity : AdaptiveOrientationActivity() {
             if (ref.card.valid(java.time.Instant.now())) {
                 pinned = false
                 list.requestScrollToItem(cardIndex)
-                toast(scheduleText("请在定时任务卡片上点击「创建并启用」。", "Tap “Create and enable” on the scheduled task card."))
+                showCreationHint = true
             } else toast(scheduleCreationExpired)
             return true
         }
@@ -5044,7 +5045,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                     ScheduleRunNavigation(ws, scheduledRun, list, timeline, readForeground && !drawerOpen && !pageBusy,
                         onLocated = { pinned = false; hasScrolled = true }, onLatest = ::goToLatest)
                 }
-                if (ws.active || ws.canContinue) Composer(onScheduleConfirmation = ::guideScheduleConfirmation)
+                // A local function reference compares equal even when the review arrives after the composer.
+                if (ws.active || ws.canContinue) Composer(onScheduleConfirmation = { guideScheduleConfirmation() })
             }
             if (!ws.active && !ws.canContinue && ws.snapshot == null && error == null) {
                 val summary = ws.tasks.firstOrNull { it.field("id") == id }
@@ -5119,7 +5121,8 @@ class MainActivity : AdaptiveOrientationActivity() {
                         val row = entry.item
                         when (entry.section) {
                         SCHEDULE_CARD_SECTION -> entry.scheduleCard?.let { card ->
-                            CloudScheduleAgentCard(ws, card, visible = scheduleCardVisible()) { scheduleId ->
+                            CloudScheduleAgentCard(ws, card, visible = scheduleCardVisible(),
+                                showCreationHint = showCreationHint && card == latestCard) { scheduleId ->
                                 if (workspace === ws && ws.taskId == id && screen == Screen.CLOUD_DETAIL) {
                                     ws.openScheduleList(detail = scheduleId)
                                     screen = Screen.SCHEDULES

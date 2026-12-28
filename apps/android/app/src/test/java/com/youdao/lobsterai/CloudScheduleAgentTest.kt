@@ -42,7 +42,7 @@ class CloudScheduleAgentTest {
     @Test fun onlyBareAssentOnTheCurrentCreationReviewStaysOnTheCard() {
         val ref = requireNotNull(ScheduleCardReference.from("thread", tool()))
         val view = snapshot(tool())
-        for (text in listOf("确认", " 确认创建。", "确定", "可以", "好", "好的", "就这样", "按这个来", "同意！",
+        for (text in listOf("确认", "确认。", " 确认创建。", "确定", "可以", "好", "好的", "就这样", "按这个来", "同意！",
             "YES!", "ok", "Okay.", "Confirm", "Confirmed")) {
             assertTrue(text, ref.matchesCreationConfirmation(view, text, false, false))
         }
