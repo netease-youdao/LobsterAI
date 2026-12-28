@@ -72,7 +72,7 @@ export function pluginToolDisclosure(ctx, state, reconcile) {
       const item = available(agent).find(row => row.group.id === group);
       if (!item) throw new Error('Plugin group unavailable in this session');
       setChoice(agent, item, PluginMode.Auto, true);
-      const names = item.group.tools.filter(name => ctx.tools.registered(name, agent));
+      const names = item.group.tools.filter(name => ctx.tools.getRegistration(name, agent));
       return { ok: names.length > 0, group, names };
     },
   }));

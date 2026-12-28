@@ -6,6 +6,7 @@ import {
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshApprovalPermissionAction,
 } from '../../shared/dshEngine/hostConstants';
+import { ImPeerKind } from '../../shared/platform';
 import { setLanguage } from '../i18n';
 import type { PermissionRequest, PermissionResult } from '../libs/agentEngine/types';
 import {
@@ -191,6 +192,96 @@ describe('ImApprovalRelay', () => {
     await relay.tryHandleInboundReply('queue', { text: '1' });
     expect(runtime.respondToPermission).toHaveBeenCalledWith(requestId, { behavior: 'allow' });
     relay.dispose();
+  });
+
+  test.each([
+    ['alice', undefined],
+    ['alice', '  '],
+    [undefined, 'alice'],
+    [undefined, undefined],
+  ])('requires both group identities before accepting an approval (%s, %s)', async (requesterSenderId, senderId) => {
+    const runtime = new FakeRelayRuntime();
+    const sendReply = vi.fn(async () => {});
+    const relay = new ImApprovalRelay({ runtime, sendReply });
+    try {
+      relay.registerActiveRoute({
+        sessionId: 'session-1', queueKey: 'queue', platform: 'feishu', instanceId: 'bot',
+        chatId: 'room', chatType: ImPeerKind.Group, requesterSenderId,
+      });
+      runtime.emit('permissionRequest', 'session-1', {
+        requestId: DSH_APPROVAL_REQUEST_ID_PREFIX + 'group', toolName: 'read', toolInput: {},
+      });
+      const onReplyContextUpdated = vi.fn();
+      const result = await relay.tryHandleInboundReply('queue', {
+        text: '1', senderId, replyContext: { thread: 'other' }, onReplyContextUpdated,
+      });
+      expect(result.ignoredUnauthorizedSender).toBe(true);
+      expect(onReplyContextUpdated).not.toHaveBeenCalled();
+      expect(runtime.respondToPermission).not.toHaveBeenCalled();
+      expect(relay.hasPendingApproval('queue')).toBe(true);
+    } finally {
+      relay.dispose();
+    }
+  });
+
+  test('a slow acknowledgement cannot apply an expired permission or consume a replacement', async () => {
+    vi.useFakeTimers();
+    const runtime = new FakeRelayRuntime();
+    const ack = Promise.withResolvers<void>();
+    const sendReply = vi.fn(async () => {});
+    const relay = new ImApprovalRelay({ runtime, sendReply, timeoutMs: 1000 });
+    try {
+      relay.registerActiveRoute({
+        sessionId: 'session-1', queueKey: 'queue', platform: 'feishu', instanceId: 'bot',
+        chatId: 'room', chatType: ImPeerKind.Group, requesterSenderId: 'alice',
+      });
+      const request = { requestId: DSH_APPROVAL_REQUEST_ID_PREFIX + 'old', toolName: 'read', toolInput: {} };
+      runtime.emit('permissionRequest', 'session-1', request);
+      sendReply.mockImplementationOnce(() => ack.promise);
+      const first = relay.tryHandleInboundReply('queue', { text: '1', senderId: 'alice' });
+      const replay = await relay.tryHandleInboundReply('queue', { text: '1', senderId: 'alice' });
+      expect(replay).toEqual({ handled: true });
+      await vi.advanceTimersByTimeAsync(1001);
+      const replacement = { ...request, requestId: DSH_APPROVAL_REQUEST_ID_PREFIX + 'new' };
+      runtime.emit('permissionRequest', 'session-1', replacement);
+      ack.resolve();
+      expect((await first).decision).toBeUndefined();
+      expect(runtime.respondToPermission).toHaveBeenCalledExactlyOnceWith(
+        request.requestId, expect.objectContaining({ behavior: 'deny' }),
+      );
+      expect(relay.hasPendingApproval('queue')).toBe(true);
+      await relay.tryHandleInboundReply('queue', { text: '1', senderId: 'alice' });
+      expect(runtime.respondToPermission).toHaveBeenLastCalledWith(replacement.requestId, { behavior: 'allow' });
+    } finally {
+      ack.resolve();
+      relay.dispose();
+    }
+  });
+
+  test('a desktop decision during IM acknowledgement wins without another dispatch', async () => {
+    const runtime = new FakeRelayRuntime();
+    const sendReply = vi.fn(async () => {});
+    const relay = new ImApprovalRelay({ runtime, sendReply });
+    const requestId = DSH_APPROVAL_REQUEST_ID_PREFIX + 'desktop';
+    try {
+      relay.registerActiveRoute({
+        sessionId: 'session-1', queueKey: 'queue', platform: 'feishu', instanceId: 'bot',
+        chatId: 'room', chatType: ImPeerKind.Group, requesterSenderId: 'alice',
+      });
+      const request = { requestId, toolName: 'read', toolInput: {} };
+      runtime.emit('permissionRequest', 'session-1', request);
+      runtime.emit('permissionRequest', 'session-1', request);
+      expect(sendReply).toHaveBeenCalledOnce();
+      sendReply.mockImplementationOnce(async () => {
+        runtime.emit('permissionResolved', 'session-1', requestId);
+      });
+      const result = await relay.tryHandleInboundReply('queue', { text: '1', senderId: 'alice' });
+      expect(result.decision).toBeUndefined();
+      expect(relay.hasPendingApproval('queue')).toBe(false);
+      expect(runtime.respondToPermission).not.toHaveBeenCalled();
+    } finally {
+      relay.dispose();
+    }
   });
 
   test('denies the pending approval when access changes while acknowledging an IM reply', async () => {

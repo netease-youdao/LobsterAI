@@ -7,12 +7,13 @@ import {
   PuzzlePieceIcon,
   ViewColumnsIcon,
 } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import { type DshEmbeddedPluginTarget } from '@/services/dshHost';
 import { i18nService } from '@/services/i18n';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
+import { validPluginDraft, WorkbenchIpc } from '../../../shared/dshEngine/workbench';
 import { MANAGEMENT_PAGE_TITLE_TEXT } from '../common/managementTypography';
 import { isDismissEscapeEvent } from '../common/modalEscape';
 import ComposeIcon from '../icons/ComposeIcon';
@@ -21,6 +22,7 @@ import { MAC_TRAFFIC_LIGHT_INSET_CLASS } from '../window/windowZoom';
 import {
   buildDshEmbeddedPluginHash,
   buildDshEmbeddedPluginUrl,
+  currentEmbeddedPanel,
   getDshPluginPanelKey,
 } from './pluginViewModel';
 import { useDshEmbedUrl } from './useDshEmbedUrl';
@@ -42,6 +44,7 @@ export interface DshEmbeddedPluginViewProps {
   isSidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
   onNewChat?: () => void;
+  onDraft?: (text: string) => void;
   onManagePlugins?: () => void;
   updateBadge?: React.ReactNode;
 }
@@ -56,6 +59,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   isSidebarCollapsed,
   onToggleSidebar,
   onNewChat,
+  onDraft,
   onManagePlugins,
   updateBadge,
 }) => {
@@ -73,11 +77,13 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   const [missingKey, setMissingKey] = useState<string | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const expanded = expandedKey === panelKey;
+  const productComposer = !!onDraft;
 
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const webviewRef = useRef<DshPluginWebviewElement | null>(null);
   const [webviewNode, setWebviewNode] = useState<DshPluginWebviewElement | null>(null);
   const latestTargetRef = useRef({
+    productComposer,
     panelId: plugin.panelId,
     panelKind: plugin.panelKind,
     expanded,
@@ -85,6 +91,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
     language,
   });
   latestTargetRef.current = {
+    productComposer,
     panelId: plugin.panelId,
     panelKind: plugin.panelKind,
     expanded,
@@ -118,7 +125,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   const syncEmbedHash = useCallback((node: DshPluginWebviewElement | null) => {
     if (!node?.executeJavaScript) return;
     const { panelId, panelKind, theme, language: lang } = latestTargetRef.current;
-    const hash = buildDshEmbeddedPluginHash({ panelId, panelKind, theme, language: lang });
+    const hash = buildDshEmbeddedPluginHash({ panelId, panelKind, theme, language: lang, productComposer: latestTargetRef.current.productComposer });
     const nextHash = `#${hash}${latestTargetRef.current.expanded ? '&full=1' : ''}`;
     void node
       .executeJavaScript(
@@ -129,7 +136,33 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
       });
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setConfirmedKey(null);
+    setMissingKey(null);
+  }, [expanded, panelKey, webviewNode]);
+
+  useLayoutEffect(() => {
+    if (!webviewNode || expanded || !initialWebviewUrl) return;
+    const receive = (event: Event) => {
+      const { channel, args } = event as Event & { channel?: string; args?: unknown[] };
+      if (!args || webviewRef.current !== webviewNode
+        || (channel !== WorkbenchIpc.EmbeddedReady && channel !== WorkbenchIpc.EmbeddedDraft)) return;
+      const params = currentEmbeddedPanel(webviewNode.getURL?.(), initialWebviewUrl, panelKey);
+      if (!params) return;
+      if (channel === WorkbenchIpc.EmbeddedReady && args[0] === panelKey) {
+        setLoadError(null);
+        setIsWebviewReady(true);
+        setConfirmedKey(panelKey);
+        setMissingKey(null);
+      }
+      if (channel === WorkbenchIpc.EmbeddedDraft && onDraft && isWebviewReady && args[0] === plugin.panelId
+        && params.get('composer') === 'product' && validPluginDraft(args[1])) onDraft(args[1]);
+    };
+    webviewNode.addEventListener('ipc-message', receive);
+    return () => webviewNode.removeEventListener('ipc-message', receive);
+  }, [expanded, initialWebviewUrl, isWebviewReady, onDraft, panelKey, plugin.panelId, setLoadError, webviewNode]);
+
+  useLayoutEffect(() => {
     if (!webviewNode) return undefined;
 
     const handleDomReady = () => {
@@ -148,43 +181,60 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
       setIsWebviewReady(true);
     };
 
+    // A cached guest can finish parsing while the view ref is being attached.
+    // The final navigation event also lets a missed dom-ready recover.
     webviewNode.addEventListener('dom-ready', handleDomReady);
+    webviewNode.addEventListener('did-finish-load', handleDomReady);
     webviewNode.addEventListener('did-fail-load', handleFailLoad);
     return () => {
       webviewNode.removeEventListener('dom-ready', handleDomReady);
+      webviewNode.removeEventListener('did-finish-load', handleDomReady);
       webviewNode.removeEventListener('did-fail-load', handleFailLoad);
     };
   }, [setLoadError, syncEmbedHash, webviewNode]);
+
+  useEffect(() => {
+    if (!webviewNode || isWebviewReady || loadError) return;
+    const timer = window.setTimeout(() => setLoadError(i18nService.t('dshPluginsEmbeddedLoadFailed')), 15_000);
+    return () => window.clearTimeout(timer);
+  }, [isWebviewReady, loadError, setLoadError, webviewNode]);
 
   // Switch plugin panel / theme / language instantaneously without reloading the webview.
   useEffect(() => {
     if (!isWebviewReady || !webviewNode) return;
     syncEmbedHash(webviewNode);
-    setMissingKey(null);
-    setConfirmedKey(null);
-    if (expanded) return;
+    if (expanded || confirmedKey === panelKey) return;
     let disposed = false;
+    let expired = false;
     let timer: number;
-    const deadline = Date.now() + 10_000;
+    // A hanging guest script must not hide the existing retry action.
+    const timeout = window.setTimeout(() => {
+      // Keep accepting an in-flight confirmation for this exact guest.
+      expired = true;
+      window.clearTimeout(timer);
+      setMissingKey(panelKey);
+    }, 10_000);
     const checkTarget = async () => {
       const state = await webviewNode.executeJavaScript?.(
         '({ready:document.documentElement.dataset.lobsterEmbedReady,target:document.documentElement.dataset.lobsterEmbedTarget})',
       ).catch(() => undefined) as { ready?: string; target?: string } | undefined;
       if (disposed) return;
       if (state?.ready === 'true' && state.target === panelKey) {
+        window.clearTimeout(timeout);
         setConfirmedKey(panelKey);
         setMissingKey(null);
         return;
       }
-      if (state?.ready === 'missing' || Date.now() >= deadline) setMissingKey(panelKey);
-      if (Date.now() < deadline) timer = window.setTimeout(checkTarget, 500);
+      if (state?.ready === 'missing') setMissingKey(panelKey);
+      if (!expired) timer = window.setTimeout(checkTarget, 500);
     };
     timer = window.setTimeout(checkTarget, 80);
     return () => {
       disposed = true;
+      window.clearTimeout(timeout);
       window.clearTimeout(timer);
     };
-  }, [effectiveTheme, expanded, isWebviewReady, language, panelKey, syncEmbedHash, webviewNode]);
+  }, [confirmedKey, effectiveTheme, expanded, isWebviewReady, language, panelKey, productComposer, syncEmbedHash, webviewNode]);
 
   useEffect(() => {
     setExpandedKey(null);
@@ -224,6 +274,8 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
     setLoadError(null);
     if (webviewRef.current && initialWebviewUrl && isWebviewReady) {
       setIsWebviewReady(false);
+      setConfirmedKey(null);
+      setMissingKey(null);
       webviewRef.current.reload?.();
       return;
     }

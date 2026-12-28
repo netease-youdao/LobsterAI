@@ -1,11 +1,15 @@
 import { createSelector } from '@reduxjs/toolkit';
 
 import { SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../../shared/cowork/constants';
+import type { CoworkMessageRailIndexItem } from '../../../shared/cowork/rail';
+import type { CoworkSelectedTextSnippet } from '../../../shared/cowork/selectedText';
 import { isInlineDockedPermission } from '../../components/cowork/interactions/approvalDockModel';
 import { type CoworkMessage, CoworkSessionStatusValue } from '../../types/cowork';
 import type { RootState } from '../index';
 
 const EMPTY_COWORK_MESSAGES: CoworkMessage[] = [];
+const EMPTY_DRAFT_SNIPPETS: CoworkSelectedTextSnippet[] = [];
+const EMPTY_RAIL_INDEX: CoworkMessageRailIndexItem[] = [];
 
 // --- Primitive (identity) selectors ---
 // These return stable references for primitive values or existing object refs,
@@ -23,6 +27,14 @@ export const selectIsCoworkActive = (state: RootState) => state.cowork.isCoworkA
 export const selectRemoteManaged = (state: RootState) => state.cowork.remoteManaged;
 export const selectCoworkConfig = (state: RootState) => state.cowork.config;
 export const selectDraftPrompts = (state: RootState) => state.cowork.draftPrompts;
+export const selectCurrentDraftSnippets = (state: RootState) => {
+  const id = state.cowork.currentSession?.id;
+  return id ? state.cowork.draftSelectedTextSnippets[id] ?? EMPTY_DRAFT_SNIPPETS : EMPTY_DRAFT_SNIPPETS;
+};
+export const selectCurrentMessageRailIndex = (state: RootState) => {
+  const id = state.cowork.currentSession?.id;
+  return id ? state.cowork.messageRailIndexBySessionId[id] ?? EMPTY_RAIL_INDEX : EMPTY_RAIL_INDEX;
+};
 export const selectPendingPermissions = (state: RootState) => state.cowork.pendingPermissions;
 export const selectUnreadSessionIds = (state: RootState) => state.cowork.unreadSessionIds;
 export const selectCompletedUnreadSessionIds = (

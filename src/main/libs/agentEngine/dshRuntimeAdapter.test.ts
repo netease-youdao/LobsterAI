@@ -287,6 +287,30 @@ describe('dshRuntimeAdapter helpers', () => {
 });
 
 describe('DshRuntimeAdapter', () => {
+  test('resolves current bindings without loading history or falling back after unbinding', () => {
+    const id = 'bound';
+    const { store } = createInMemoryStore({ id, cwd: '/tmp/work', claudeSessionId: formatStoredDshSessionId('old') });
+    const read = vi.spyOn(store, 'getSession');
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: async () => {}, isReady: () => true, getClient: () => { throw new Error('unexpected host access'); },
+      bindSessionContext: async () => ({}),
+      deleteSessionFiles: async () => ({}),
+    } });
+    expect(adapter.resolveExistingDshSessionId(id)).toBe('old');
+    expect(read).toHaveBeenCalledWith(id, 0);
+    read.mockClear();
+    const binding = vi.fn<(sessionId: string) => string | null>()
+      .mockReturnValueOnce(formatStoredDshSessionId('current'))
+      .mockReturnValueOnce(null)
+      .mockReturnValueOnce('legacy');
+    store.getClaudeSessionId = binding;
+    expect(adapter.resolveExistingDshSessionId(id)).toBe('current');
+    expect(adapter.resolveExistingDshSessionId(id)).toBeNull();
+    expect(adapter.resolveExistingDshSessionId(id)).toBeNull();
+    expect(binding.mock.calls).toEqual([[id], [id], [id]]);
+    expect(read).not.toHaveBeenCalled();
+  });
+
   test('skips pruned history on follow while persisting and emitting a fresh tool result', async () => {
     const { store, messages } = createInMemoryStore({
       id: 'prune', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native',
@@ -4773,7 +4797,7 @@ describe('DshRuntimeAdapter', () => {
     });
     const piAdapter = new DshRuntimeAdapter({ store: piStore.store, hostManager });
     await piAdapter.startSession('cw-pi', 'hello pi');
-    expect(createSession).toHaveBeenNthCalledWith(1, { cwd: '/tmp/work', agentPreset: 'pi' });
+    expect(createSession).toHaveBeenNthCalledWith(1, { cwd: '/tmp/work', agentPreset: 'pi' }, expect.any(AbortSignal));
 
     const defaultStore = createInMemoryStore({
       id: 'cw-default',
@@ -4783,7 +4807,7 @@ describe('DshRuntimeAdapter', () => {
     });
     const defaultAdapter = new DshRuntimeAdapter({ store: defaultStore.store, hostManager });
     await defaultAdapter.startSession('cw-default', 'hello lobster');
-    expect(createSession).toHaveBeenNthCalledWith(2, { cwd: '/tmp/work' });
+    expect(createSession).toHaveBeenNthCalledWith(2, { cwd: '/tmp/work' }, expect.any(AbortSignal));
   });
 
   test('persists structured context-overflow error detail distinguishing compaction failure vs still-too-large input', async () => {

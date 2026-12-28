@@ -17,6 +17,7 @@ import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
 import { cpRecursiveSync } from '../fsCompat';
 import { t } from '../i18n';
 import { getElectronNodeRuntimePath } from '../libs/coworkUtil';
+import { officialCuaEnabled } from '../libs/dsh/cuaExperiment';
 import { withReadOnlyGitKeychain } from '../libs/macGitKeychain';
 import { resolveNodeRuntimeForSpawn } from '../libs/nodeRuntime';
 import { appendPythonRuntimeToEnv } from '../libs/pythonRuntime';
@@ -2738,7 +2739,8 @@ export class SkillManager {
       const prompt = content.trim();
       const defaultEnabled = defaults[id]?.enabled ?? true;
       const canDisable = !alwaysEnabled;
-      const enabled = alwaysEnabled ? true : (state[id]?.enabled ?? defaultEnabled);
+      const enabled = !(id === ComputerUseSkillId.BuiltIn && officialCuaEnabled(app.isPackaged))
+        && (alwaysEnabled || (state[id]?.enabled ?? defaultEnabled));
       const loadIssue = resolveSkillLoadIssue(frontmatter, invalidFrontmatter);
       return {
         id,

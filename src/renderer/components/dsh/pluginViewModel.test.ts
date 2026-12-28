@@ -16,6 +16,7 @@ import {
   buildDshEmbeddedPluginUrl,
   canOpenEmbeddedPluginPanel,
   canOpenInFullDshView,
+  currentEmbeddedPanel,
   formatPluginVersion,
   formatRegistryDisplayName,
   getDshPluginPanelKey,
@@ -316,6 +317,18 @@ describe('pluginViewModel', () => {
       'panel-1': SidebarPluginPlacement.Pinned,
       'panel-2': SidebarPluginPlacement.Pinned,
     });
+  });
+
+  test('matches ready and draft reports only to the selected embedded panel at this Host', () => {
+    const base = 'http://127.0.0.1:4321/';
+    const url = base + '#lobster-embed=1&panel=gallery&composer=product';
+    const get = (actual?: string, key = 'main:gallery') => currentEmbeddedPanel(actual, base + '?token=example', key);
+    expect(get(url)?.get('composer')).toBe('product');
+    expect(get(url + '&panelKind=plugins-tab', 'plugins-tab:gallery')).toBeTruthy();
+    for (const other of [undefined, 'invalid', base, url + '&full=1', url + '&panelKind=plugins-tab',
+      url.replace('4321', '4322'), url.replace('gallery', 'stats'), url.replace('embed=1', 'embed=0')]) {
+      expect(get(other)).toBeNull();
+    }
   });
 
   test('builds chromeless embed hashes and URLs preserving auth token query', () => {

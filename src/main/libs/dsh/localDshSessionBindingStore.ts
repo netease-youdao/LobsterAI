@@ -10,8 +10,9 @@ import type Database from 'better-sqlite3';
 
 import {
   CoworkSessionSource,
+  CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
-import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
 import { isDshHistoryStillReferenced, isSafeDshSessionDirName } from './localDshSessionDeletions';
 
 export const LocalDshExcludedReason = {
@@ -36,6 +37,7 @@ export interface UpsertLocalDshSessionBindingInput {
   dshSessionId: string;
   syncedSeq?: number;
   origin?: CoworkSessionSource;
+  pendingAgentIds?: readonly string[];
 }
 
 interface BindingRow {
@@ -101,6 +103,7 @@ export function ensureLocalDshSessionBindingsTable(db: Database.Database): void 
       dsh_session_id TEXT NOT NULL UNIQUE,
       synced_seq INTEGER NOT NULL DEFAULT -1,
       title_seq INTEGER NOT NULL DEFAULT -1,
+      pending_agent_ids TEXT,
       origin TEXT NOT NULL DEFAULT 'desktop',
       updated_at INTEGER NOT NULL,
       FOREIGN KEY (cowork_session_id) REFERENCES cowork_sessions(id) ON DELETE CASCADE
@@ -111,6 +114,9 @@ export function ensureLocalDshSessionBindingsTable(db: Database.Database): void 
   const columns = db.pragma('table_info(local_dsh_session_bindings)') as Array<{ name: string }>;
   if (!columns.some(column => column.name === 'title_seq')) {
     db.exec('ALTER TABLE local_dsh_session_bindings ADD COLUMN title_seq INTEGER NOT NULL DEFAULT -1');
+  }
+  if (!columns.some(column => column.name === 'pending_agent_ids')) {
+    db.exec('ALTER TABLE local_dsh_session_bindings ADD COLUMN pending_agent_ids TEXT');
   }
   ensureLocalDshExcludedSessionsTable(db);
 }
@@ -183,14 +189,16 @@ export class LocalDshSessionBindingStore {
 
     this.db
       .prepare(
-        `INSERT INTO local_dsh_session_bindings (cowork_session_id, dsh_session_id, synced_seq, origin, updated_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO local_dsh_session_bindings (cowork_session_id, dsh_session_id, synced_seq, origin, updated_at, pending_agent_ids)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(cowork_session_id) DO UPDATE SET
            dsh_session_id = excluded.dsh_session_id,
            synced_seq = MAX(local_dsh_session_bindings.synced_seq, excluded.synced_seq),
            updated_at = excluded.updated_at`,
       )
-      .run(coworkSessionId, dshSessionId, initialSeq, origin, now);
+      .run(coworkSessionId, dshSessionId, initialSeq, origin, now,
+        origin === CoworkSessionSource.DshExternal && input.pendingAgentIds?.length
+          ? JSON.stringify(input.pendingAgentIds) : null);
 
     return this.getByCoworkSessionId(coworkSessionId) ?? {
       coworkSessionId,
@@ -199,6 +207,36 @@ export class LocalDshSessionBindingStore {
       origin,
       updatedAt: now,
     };
+  }
+
+  pendingAgentIds(coworkSessionId: string): string[] | null {
+    const row = this.db.prepare(
+      'SELECT pending_agent_ids FROM local_dsh_session_bindings WHERE cowork_session_id=? AND origin=?',
+    ).get(coworkSessionId, CoworkSessionSource.DshExternal) as { pending_agent_ids: string | null } | undefined;
+    if (row?.pending_agent_ids == null) return null;
+    try {
+      const ids = JSON.parse(row.pending_agent_ids);
+      return Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  confirmAgent(coworkSessionId: string, dshSessionId: string, agentId: string): boolean {
+    return this.db.transaction(() => {
+      const binding = this.getByCoworkSessionId(coworkSessionId);
+      if (binding?.dshSessionId !== dshSessionId || !this.pendingAgentIds(coworkSessionId)?.includes(agentId)) return false;
+      const result = this.db.prepare(
+        `UPDATE cowork_sessions SET agent_id=?, permission_preset=?
+          WHERE id=? AND source=? AND status<>? AND claude_session_id=?`,
+      ).run(agentId, DshPermissionPreset.ReadOnly, coworkSessionId, CoworkSessionSource.DshExternal,
+        CoworkSessionStatusValue.Running, DSH_SESSION_ID_PREFIX + dshSessionId);
+      if (result.changes !== 1) return false;
+      this.db.prepare(
+        'UPDATE local_dsh_session_bindings SET pending_agent_ids=NULL WHERE cowork_session_id=? AND dsh_session_id=?',
+      ).run(coworkSessionId, dshSessionId);
+      return true;
+    })();
   }
 
   advanceSyncedSeq(dshSessionId: string, seq: number): boolean {

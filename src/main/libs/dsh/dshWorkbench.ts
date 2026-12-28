@@ -1,57 +1,125 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
-import { BaseWindow, type BrowserWindow, type IpcMainEvent, WebContentsView } from 'electron';
+import { BaseWindow, type BrowserWindow, type IpcMainEvent, session, shell, type WebContents, WebContentsView } from 'electron';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
-import { SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
+import { BETTER_SIDEBAR_FILES, BETTER_SIDEBAR_PREFIX, SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
 import {
+  CUA_TEXTURE_ARGUMENT,
+  PREVIEW_ARGUMENT,
+  PreviewAction,
+  type PreviewCatalog,
+  previewInteraction,
+  type PreviewTurnCommand,
+  PreviewTurnCommandKind,
+  type PreviewTurnFooterState,
   WorkbenchIpc,
   type WorkbenchNavigation,
+  WorkbenchPlacement,
   type WorkbenchRequest,
   type WorkbenchResult,
   type WorkbenchTab,
 } from '../../../shared/dshEngine/workbench';
-import { workbenchOriginMatches, workbenchTabs } from './workbenchPolicy';
+import { t } from '../../i18n';
+import type { CuaPresentation } from './cuaPresentation';
+import { DshLayout } from './desktopLayout';
+import { validPreviewDrop } from './previewDrop';
+import { type PluginScope, PreviewPluginAccess } from './previewPluginAccess';
+import { previewRequestAllowed } from './previewPolicy';
+import { matchesQuestion } from './previewQuestions';
+import { bundledPreviewAsset } from './previewReact';
+import { isSidebarRoute, sidebarResponse } from './previewSidebar';
+import { type PreviewActions, PreviewTransport } from './previewTransport';
+import { WorkbenchDiagnostics, WorkbenchOutcome } from './workbenchDiagnostics';
+import { WorkbenchEditorLinks } from './workbenchEditorLinks';
+import { sanitizeRuntimeSessionCatalog, workbenchExternalUrl, workbenchOriginMatches, workbenchTabs } from './workbenchPolicy';
+
+// These views own their crash recovery. The app-wide reload handler runs
+// before the webContents event and could otherwise reload a revoked session.
+const previewContents = new WeakSet<WebContents>();
+
+// Electron can keep a partition alive after its WebContents is destroyed.
+// These long-lived handlers must never capture the view or its account.
+const denyPreviewPermission = () => false;
+const denyPreviewRequest = (_wc: WebContents, _permission: string, reply: (allowed: boolean) => void) => reply(false);
+const preventPreviewDownload = (event: Electron.Event) => event.preventDefault();
+
+export function isWorkbenchPreviewContents(contents: WebContents): boolean {
+  return previewContents.has(contents);
+}
 
 interface Mount {
   owner: BrowserWindow;
   id: string;
   sessionId: string;
   top: number;
+  left: number;
+  bottom: number;
+  right: number;
+  coverRevision: number;
+  sidebarFiles?: boolean;
+  productNavigation?: string;
   confirmed: boolean;
+  canOpen?: (id: string) => boolean;
+  actions?: PreviewActions;
+  plugins?: PreviewPluginAccess;
   current: () => boolean;
 }
 
 interface Navigation {
   request: WorkbenchNavigation;
   sent: boolean;
-  finish: (result: WorkbenchResult) => void;
+  awaitingLayout: boolean;
+  reveal?: () => void;
+  finish: (result: WorkbenchResult, reason?: WorkbenchOutcome) => void;
 }
 
 // One page per DSH Host. Moving its native view preserves the plugin's own
 // session, unsent drafts and editor state. Never give this page the app preload.
 export class DshWorkbench {
+  readonly diagnostics = new WorkbenchDiagnostics();
   private view: WebContentsView | null = null;
   private standalone: BaseWindow | null = null;
   private mount: Mount | null = null;
+  private boundOwner: BrowserWindow | null = null;
   private pending: Navigation | null = null;
+  private pendingTab?: { id: string; finish: (opened: boolean) => void };
   private ready = false;
+  private canQueuePreview = false;
   private tabs: WorkbenchTab[] = [];
   private origin = '';
+  private previewCurrent?: () => boolean;
+  private transport?: PreviewTransport;
+  private retainPreview = false;
 
   constructor(
     private readonly title: string,
     private readonly onRuntimeCatalog?: (payload: unknown) => void,
+    private readonly presentation?: CuaPresentation,
+    private readonly editorLinks = new WorkbenchEditorLinks(),
+    private readonly runtimeDir?: string,
   ) {}
 
-  private ensureView(url: string): WebContentsView {
+  private ensureView(url: string, preview?: () => boolean): WebContentsView {
     const origin = new URL(url).origin;
     if (!workbenchOriginMatches(url, origin)) throw new Error('Invalid DSH origin');
-    if (this.view && this.origin === origin && !this.view.webContents.isDestroyed()) return this.view;
+    if (this.view && this.origin === origin && !this.view.webContents.isDestroyed()
+      && !!this.previewCurrent === !!preview && (!this.previewCurrent || this.previewCurrent())) return this.view;
     this.dispose();
+    this.previewCurrent = preview;
+    if (preview) this.diagnostics.startView();
     const view = new WebContentsView({ webPreferences: {
-      partition: DSH_ECOSYSTEM_PARTITION,
+      ...(preview ? {
+        // A preview gets a fresh, non-persistent partition. Electron retains the
+        // partition after the view closes, so its HTTP cache cannot be reused.
+        session: session.fromPartition(`lobster-preview-${randomUUID()}`, { cache: false }),
+        additionalArguments: this.presentation ? [PREVIEW_ARGUMENT, CUA_TEXTURE_ARGUMENT] : [PREVIEW_ARGUMENT],
+        backgroundThrottling: false,
+        // A hidden navigation must not commit the host composer's IME preedit.
+        // Explicit native input receives focus after selection.
+        focusOnNavigation: false,
+      } : { partition: DSH_ECOSYSTEM_PARTITION }),
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
@@ -62,71 +130,389 @@ export class DshWorkbench {
     this.view = view;
     this.origin = origin;
     const wc = view.webContents;
-    const valid = (event: IpcMainEvent) => this.view === view && event.sender === wc
+    const pluginLinks = new Map<string, string>();
+    if (!preview) {
+      const web = wc.session.webRequest;
+      web.onBeforeRequest({ urls: ['http://127.0.0.1/_dsh/*/launch'] }, (request, done) => {
+        const mount = this.mount;
+        const body = request.uploadData?.[0]?.bytes;
+        if (!body || request.uploadData?.length !== 1 || request.method !== 'POST'
+          || request.webContentsId !== wc.id || request.frame !== wc.mainFrame || !mount?.confirmed || !mount.plugins) {
+          done({});
+          return;
+        }
+        void mount.plugins.historyLaunch(request.url, body).then(redirectURL => {
+          if (this.mount !== mount || !mount.confirmed || !mount.current()) return done({ cancel: true });
+          done(redirectURL ? { redirectURL } : {});
+        }).catch(() => done({ cancel: true }));
+      });
+      wc.once('destroyed', () => {
+        if (!this.view || this.view === view) web.onBeforeRequest(null);
+      });
+    }
+    if (preview) {
+      previewContents.add(wc);
+      // A plugin can open an editor directly inside a card. Never evict its
+      // document, an in-progress selection, or a manually scrolled transcript.
+      const retain = () => {
+        if (this.view === view) this.retainPreview = true;
+        wc.off('before-mouse-event', onMouse);
+        wc.off('before-input-event', retain);
+      };
+      const onMouse = (_: unknown, mouse: Electron.MouseInputEvent) => {
+        if (mouse.type === 'mouseDown' || mouse.type === 'mouseWheel') retain();
+      };
+      wc.on('before-mouse-event', onMouse);
+      wc.once('before-input-event', retain);
+      wc.session.setPermissionRequestHandler(denyPreviewRequest);
+      wc.session.setPermissionCheckHandler(denyPreviewPermission);
+      wc.session.on('will-download', preventPreviewDownload);
+      // Native settings can temporarily unmount the view. Keep the same
+      // account's read subscriptions alive while it is hidden.
+      const partition = wc.session;
+      const detach = this.presentation?.bind(id => {
+        const mount = this.mount;
+        if (this.view !== view || wc.isDestroyed() || !preview() || !mount?.confirmed || !mount.current()
+          || mount.sessionId !== id || !mount.actions?.canOpen(id) || !workbenchOriginMatches(wc.getURL(), origin)) return;
+        return wc.mainFrame;
+      });
+      const transport = new PreviewTransport(
+        () => this.view === view ? this.mount?.actions : undefined,
+        () => this.mount?.confirmed ? this.mount.sessionId : undefined,
+        this.presentation,
+      );
+      this.transport = transport;
+      partition.protocol.handle('http', request => {
+        if (this.view !== view || !preview()) return Response.error();
+        const url = new URL(request.url);
+        if (url.origin !== origin || (url.pathname.startsWith('/_dsh/') && request.method !== 'GET' && request.method !== 'HEAD')) {
+          return this.mount?.plugins?.handle(request, (outgoing = request) => partition.fetch(outgoing, {
+            bypassCustomProtocolHandlers: true, redirect: 'error',
+          })) ?? Response.error();
+        }
+        if (isSidebarRoute(url)) {
+          return sidebarResponse(request, outgoing => partition.fetch(outgoing, {
+            bypassCustomProtocolHandlers: true, redirect: 'error',
+          }), () => this.view === view && preview() ? this.mount?.actions : undefined,
+          () => this.mount?.confirmed ? this.mount.sessionId : undefined,
+          () => !!this.mount?.sidebarFiles && this.tabs.some(tab => tab.id === BETTER_SIDEBAR_FILES));
+        }
+        const forward = (outgoing = request) => partition.fetch(outgoing, { bypassCustomProtocolHandlers: true });
+        const asset = bundledPreviewAsset(this.runtimeDir, url, request.method);
+        if (asset) return asset.catch(() => this.view === view && preview() ? forward() : Response.error());
+        return transport.handle(request, forward);
+      });
+      partition.webRequest.onBeforeRequest((request, callback) => {
+        const allowed = this.view === view && preview() && (previewRequestAllowed(origin, request)
+          || this.mount?.plugins?.accepts(request));
+        callback({ cancel: !allowed });
+      });
+      // Electron omits the browser Origin on a protocol-handler re-fetch.
+      // The handler verifies the initiating origin/referrer and capability
+      // before reissuing a control request in this isolated partition.
+      partition.webRequest.onBeforeSendHeaders((request, callback) => {
+        const headers = request.requestHeaders;
+        // DSH Web gzips its large startup batches on demand. On loopback the
+        // compression costs more time than it saves transferring those bytes.
+        if (request.method === 'GET' && request.url.startsWith(origin + '/plugins/??')) {
+          const encoding = Object.keys(headers).find(key => key.toLowerCase() === 'accept-encoding');
+          headers[encoding ?? 'Accept-Encoding'] = 'identity';
+        }
+        if (workbenchOriginMatches(request.url, origin)
+          && (this.mount?.plugins?.accepts(request)
+            || (request.method === 'POST' && isSidebarRoute(new URL(request.url))))) {
+          headers.Origin = origin;
+        }
+        callback({ requestHeaders: headers });
+      });
+      wc.once('destroyed', () => {
+        detach?.();
+        partition.webRequest.onBeforeRequest(null);
+        partition.webRequest.onBeforeSendHeaders(null);
+        partition.protocol.unhandle('http');
+      });
+    }
+    const valid = (event: Pick<IpcMainEvent, 'sender' | 'senderFrame'>) => this.view === view && event.sender === wc
       && event.senderFrame === wc.mainFrame && workbenchOriginMatches(wc.getURL(), origin);
-    const lost = () => {
-      if (this.view === view) this.dispose();
+    const lost = (reason: WorkbenchOutcome) => {
+      if (this.view !== view) return;
+      if (preview) {
+        if (this.pending) this.pending.finish({ ok: false }, reason);
+        else this.diagnostics.record(reason);
+      }
+      this.dispose();
     };
-    wc.setWindowOpenHandler(() => ({ action: 'deny' }));
+    const canOpenExternal = () => this.view === view
+      && workbenchOriginMatches(wc.getURL(), origin)
+      && (preview
+        ? preview() && !!this.mount?.confirmed && this.mount.current()
+        : (!!this.mount?.confirmed && this.mount.current())
+          || (!!this.standalone && !this.standalone.isDestroyed()));
+    const openExternal = (next: unknown) => {
+      if (!canOpenExternal()) return;
+      const external = workbenchExternalUrl(next, origin);
+      if (!external) return;
+      void shell.openExternal(external).catch(error => {
+        console.warn('[DshWorkbench] Failed to open external URL:', error);
+      });
+    };
+    wc.setWindowOpenHandler(details => {
+      openExternal(details?.url);
+      return { action: 'deny' };
+    });
     wc.on('will-navigate', (event, next) => {
-      if (!workbenchOriginMatches(next, origin)) event.preventDefault();
+      if (workbenchOriginMatches(next, origin)) return;
+      event.preventDefault();
+      if ((event as { isMainFrame?: boolean }).isMainFrame !== false) openExternal(next);
     });
     wc.on('will-redirect', (event, next, _inPlace, main) => {
       if (main && !workbenchOriginMatches(next, origin)) event.preventDefault();
     });
+    // A cold page may still be loading plugins. Its sandboxed preload can
+    // already hold the latest requested navigation until the client connects.
+    if (preview) wc.on('dom-ready', () => {
+      if (this.view !== view || !preview()
+        || !workbenchOriginMatches(wc.getURL(), origin)) return;
+      this.canQueuePreview = true;
+      this.sendPending();
+    });
     wc.on('did-start-navigation', (_event, _next, inPlace, main) => {
       if (!main || inPlace || this.view !== view) return;
+      if (preview && this.mount?.confirmed) return lost(WorkbenchOutcome.Navigation);
       this.ready = false;
+      this.canQueuePreview = false;
       this.tabs = [];
       if (this.mount) this.mount.confirmed = false;
       if (this.pending?.sent) this.pending.finish({ ok: false });
     });
-    wc.once('destroyed', lost);
-    wc.once('render-process-gone', lost);
+    wc.once('destroyed', () => lost(WorkbenchOutcome.Destroyed));
+    wc.once('render-process-gone', () => lost(WorkbenchOutcome.RendererGone));
+    if (preview) wc.ipc.handle(WorkbenchIpc.CanOpenPreviewSession, (event, id: unknown) => {
+      try {
+        return valid(event) && typeof id === 'string' && !!this.mount?.current() && !!this.mount.canOpen?.(id);
+      } catch {
+        return false;
+      }
+    });
+    const visibleComposer = (event: IpcMainEvent, navigation: unknown) => {
+      const mount = this.mount;
+      return valid(event) && mount?.productNavigation && navigation === mount.productNavigation
+        && this.commandSession(mount.id) && view.getVisible() && !mount.owner.webContents.isDestroyed()
+        ? mount : null;
+    };
+    if (preview) wc.ipc.on(WorkbenchIpc.PreviewAttachment, (event, navigation: unknown, hint: unknown) => {
+      const mount = visibleComposer(event, navigation);
+      if (!mount || typeof hint !== 'string' || hint.length > 4096 || hint.includes('\0') || !path.isAbsolute(hint)) return;
+      mount.owner.webContents.send(WorkbenchIpc.PreviewInteraction, mount.id, { attachmentHint: hint });
+    });
+    if (preview) wc.ipc.on(WorkbenchIpc.PreviewDrop, (event, navigation: unknown, files: unknown) => {
+      const mount = visibleComposer(event, navigation);
+      if (!mount || !validPreviewDrop(files, path.isAbsolute)) return;
+      mount.owner.webContents.send(WorkbenchIpc.PreviewInteraction, mount.id, { droppedFiles: files });
+    });
+    if (preview) wc.ipc.on(WorkbenchIpc.PreviewDocument, async (event, id, file) => {
+      const mount = this.mount;
+      if (!mount?.actions?.documentPath || !id || id !== mount.sessionId || typeof file !== 'string') return;
+      const active = () => valid(event) && this.mount === mount && mount.confirmed && !this.pending
+        && mount.current() && mount.canOpen?.(id) && !mount.owner.webContents.isDestroyed();
+      if (!active()) return;
+      const documentPath = await mount.actions.documentPath(id, file).catch((): null => null);
+      if (active()) mount.owner.webContents.send(WorkbenchIpc.PreviewInteraction, mount.id, { documentPath });
+    });
+    if (preview) wc.ipc.on(WorkbenchIpc.PreviewInteraction, (event, id, input) => {
+      const mount = this.mount;
+      if (!valid(event) || !mount?.confirmed || !id || id !== mount.sessionId || !mount.current() || !mount.canOpen?.(id)) return;
+      const value = previewInteraction(input);
+      if (value && 'question' in value && value.question) {
+        const card = value.question;
+        if (!mount.actions?.questions?.(id).some(item => matchesQuestion(item, card))) return;
+      }
+      if (value && (('pluginPanelOpen' in value && value.pluginPanelOpen) || 'draft' in value
+        || ('question' in value && value.question))) this.retainPreview = true;
+      if (value && 'pluginPanelOpen' in value && !value.pluginPanelOpen) mount.sidebarFiles = false;
+      if (value) mount.owner.webContents.send(WorkbenchIpc.PreviewInteraction, mount.id, value);
+    });
+    if (preview) wc.ipc.on(WorkbenchIpc.PreviewAction, (event, action) => {
+      const mount = this.mount;
+      if (!valid(event) || !mount?.confirmed || !mount.current() || !Object.values(PreviewAction).includes(action)) return;
+      mount.owner.webContents.send(WorkbenchIpc.PreviewAction, mount.id, action);
+    });
+    if (preview) wc.ipc.on(WorkbenchIpc.PreviewTurnCommand, (event, command: unknown) => {
+      const mount = this.mount;
+      if (!valid(event) || !mount || !this.commandSession(mount.id) || !command || typeof command !== 'object') return;
+      const item = command as Partial<PreviewTurnCommand>;
+      if (item.kind === PreviewTurnCommandKind.ToggleSpeech
+        && typeof item.messageId === 'string' && item.messageId.length > 0 && item.messageId.length <= 256
+        && typeof item.text === 'string' && item.text.length > 0) {
+        mount.owner.webContents.send(WorkbenchIpc.PreviewTurnCommand, mount.id, {
+          kind: PreviewTurnCommandKind.ToggleSpeech,
+          messageId: item.messageId,
+          text: item.text.slice(0, 20_000),
+        } satisfies PreviewTurnCommand);
+      } else if (item.kind === PreviewTurnCommandKind.RefreshTurnUsage
+        && typeof item.userMessageId === 'string' && item.userMessageId.length > 0 && item.userMessageId.length <= 256) {
+        mount.owner.webContents.send(WorkbenchIpc.PreviewTurnCommand, mount.id, {
+          kind: PreviewTurnCommandKind.RefreshTurnUsage,
+          userMessageId: item.userMessageId,
+        } satisfies PreviewTurnCommand);
+      }
+    });
     wc.ipc.on(WorkbenchIpc.Ready, event => {
       if (!valid(event)) return;
       this.ready = true;
+      if (preview) this.diagnostics.ready();
+      if (preview && !this.mount && !this.pending) {
+        wc.setBackgroundThrottling?.(true);
+      }
       this.sendPending();
     });
     wc.ipc.on(WorkbenchIpc.Reply, (event, reply) => {
-      const nav = this.pending;
-      if (!nav?.sent || !valid(event) || reply?.id !== nav.request.id) return;
-      if (!this.mount?.current() || reply.matched !== true) {
-        nav.finish({ ok: false });
+      if (!valid(event)) return;
+      if (preview && this.pendingTab && reply?.id === this.pendingTab.id) {
+        this.pendingTab.finish(reply.matched === true && reply.tabMatched === true);
         return;
       }
-      this.tabs = workbenchTabs(reply.tabs);
-      const tabMissing = !!nav.request.tabId && (reply.tabMatched !== true
-        || !this.tabs.some(tab => tab.id === nav.request.tabId));
-      this.mount.confirmed = true;
-      view.setVisible(true);
-      wc.focus();
-      nav.finish({ ok: true, tabMissing, tabs: this.tabs });
+      const nav = this.pending;
+      if (!this.ready || !nav?.sent || nav.reveal || reply?.id !== nav.request.id) {
+        if (preview) this.diagnostics.staleReply();
+        return;
+      }
+      // React layout and the DSH selection can finish in either order. Keep
+      // the child hidden and recheck the live binding at the later of the two.
+      const reveal = () => {
+        const targetId = nav.request.sessionId;
+        if (!this.mount?.current() || reply.matched !== true
+          || (preview && targetId && !this.mount.canOpen?.(targetId))) {
+          nav.finish({ ok: false }, reply.matched === true ? WorkbenchOutcome.AccessChanged : WorkbenchOutcome.Rejected);
+          return;
+        }
+        // The preview's session selection and live page catalog are reported by
+        // different plugins. Selection can finish before or after discovery.
+        if (!preview) this.tabs = workbenchTabs(reply.tabs);
+        const tabMissing = !!nav.request.tabId && (reply.tabMatched !== true
+          || !this.tabs.some(tab => tab.id === nav.request.tabId));
+        this.mount.confirmed = true;
+        const mounted = this.mount;
+        mounted.productNavigation = nav.request.preview?.nativeInput === false ? nav.request.id : undefined;
+        if (mounted.actions?.pluginScope && mounted.sessionId && !mounted.plugins) {
+          mounted.plugins = new PreviewPluginAccess(origin, mounted.actions.pluginScope(mounted.sessionId,
+            () => this.view === view && this.mount === mounted && mounted.confirmed), pluginLinks, this.editorLinks);
+        }
+        if (nav.request.preview) this.syncSidebars(mounted);
+        view.setVisible(true);
+        if (!nav.request.preview || nav.request.preview.nativeInput) wc.focus();
+        nav.finish({ ok: true, tabMissing, tabs: this.tabs });
+      };
+      if (nav.awaitingLayout) nav.reveal = reveal;
+      else reveal();
     });
     wc.ipc.on(SessionExtensionIpc.RuntimeCatalog, (event, payload) => {
       if (!valid(event)) return;
+      if (preview) {
+        const catalog = sanitizeRuntimeSessionCatalog(payload);
+        if (!catalog?.hasTabsInfo) return;
+        // The preview can serve the read-only explorer. Other Better Sidebar
+        // panes require separate authority (Git writes, prompts or subagents).
+        this.tabs = catalog.tabs
+          .filter(tab => !tab.id.startsWith(BETTER_SIDEBAR_PREFIX) || tab.id === BETTER_SIDEBAR_FILES)
+          .map(({ id, title }) => ({
+            id, title: id === BETTER_SIDEBAR_FILES ? t('workbenchBetterSidebar', { title }) : title,
+          }));
+        const mount = this.mount;
+        if (mount && !this.tabs.some(tab => tab.id === BETTER_SIDEBAR_FILES)) mount.sidebarFiles = false;
+        if (mount && this.commandSession(mount.id)) {
+          mount.owner.webContents.send(WorkbenchIpc.PreviewInteraction, mount.id, { tabs: this.tabs });
+        }
+        return;
+      }
       this.onRuntimeCatalog?.(payload);
     });
-    void wc.loadURL(url).catch(lost);
+    // DSH Pocket otherwise treats the pane beside our sidebar as a phone
+    // under 1024px, overlaying its drawer toggle on the conversation title.
+    const entry = new URL(url);
+    if (preview) entry.searchParams.set(DshLayout.Query, DshLayout.Desktop);
+    view.setVisible(false);
+    void wc.loadURL(preview ? entry.href : url).catch(() => lost(WorkbenchOutcome.LoadFailed));
     return view;
+  }
+
+  private bindOwner(owner: BrowserWindow): void {
+    if (this.boundOwner === owner) return;
+    this.unbindOwner();
+    this.boundOwner = owner;
+    owner.once('closed', this.ownerGone);
+    owner.webContents.once('did-start-loading', this.ownerGone);
+    owner.webContents.once('render-process-gone', this.ownerGone);
+  }
+
+  private unbindOwner(): void {
+    const owner = this.boundOwner;
+    if (!owner) return;
+    this.boundOwner = null;
+    owner.off('closed', this.ownerGone);
+    if (!owner.isDestroyed() && !owner.webContents.isDestroyed()) {
+      owner.webContents.off('did-start-loading', this.ownerGone);
+      owner.webContents.off('render-process-gone', this.ownerGone);
+    }
+  }
+
+  warm(owner: BrowserWindow, url: string, current: () => boolean): boolean {
+    if (!current() || owner.isDestroyed()) return false;
+    this.ensureView(url, current);
+    this.bindOwner(owner);
+    return true;
+  }
+
+  // Home is reported separately from hide(), which is also used for dialogs,
+  // drag overlays and task switches. A late timer cannot close a remounted view.
+  releaseIdle(owner: BrowserWindow): boolean {
+    if (!this.view || !this.ready || !this.previewCurrent?.() || this.boundOwner !== owner
+      || this.mount || this.pending || this.pendingTab || this.retainPreview || this.presentation) return false;
+    this.dispose();
+    return true;
+  }
+
+  takeOpeningSequence(sessionId: string) {
+    return this.transport?.takeOpeningSequence(sessionId);
+  }
+
+  followSubmission(owner: BrowserWindow, viewId: string): void {
+    const mount = this.mount;
+    if (!mount?.productNavigation || mount.owner !== owner || !this.commandSession(viewId)) return;
+    const wc = this.view?.webContents;
+    if (wc && !wc.isDestroyed()) wc.send(WorkbenchIpc.PreviewSubmitted, mount.productNavigation);
+  }
+
+  sendTurnMeta(viewId: string, state: PreviewTurnFooterState): void {
+    if (!this.previewCurrent || !this.view || this.view.webContents.isDestroyed()) return;
+    if (this.mountedSession(viewId) === null) return;
+    this.view.webContents.send(WorkbenchIpc.PreviewTurnMeta, state);
+  }
+
+  commitPreview(owner: BrowserWindow, viewId: string): void {
+    const nav = this.pending;
+    if (!nav?.awaitingLayout || this.mount?.owner !== owner || this.mount.id !== viewId) return;
+    nav.awaitingLayout = false;
+    nav.reveal?.();
   }
 
   private sendPending(): void {
     const nav = this.pending;
-    if (!this.ready || !nav || nav.sent) return;
+    if ((!this.ready && !this.canQueuePreview) || !nav || nav.sent) return;
     if (!this.mount?.current() || !this.view) {
-      nav.finish({ ok: false });
+      nav.finish({ ok: false }, WorkbenchOutcome.AccessChanged);
       return;
     }
     nav.sent = true;
     this.view.webContents.send(WorkbenchIpc.Navigate, nav.request);
   }
 
-  private cancel(): void {
-    if (this.pending?.sent && this.view && !this.view.webContents.isDestroyed()) {
+  private cancel(reason: WorkbenchOutcome = WorkbenchOutcome.Dismissed): void {
+    this.pendingTab?.finish(false);
+    if (this.pending?.sent && this.view && !this.view.webContents.isDestroyed() && !this.view.webContents.isCrashed?.()) {
       this.view.webContents.send(WorkbenchIpc.Navigate, null);
     }
-    this.pending?.finish({ ok: false });
+    this.pending?.finish({ ok: false }, reason);
   }
 
   open(
@@ -135,44 +521,72 @@ export class DshWorkbench {
     target: WorkbenchRequest,
     sessionId: string,
     current: () => boolean,
-    options?: { allowInitialTab?: boolean },
+    options?: {
+      allowInitialTab?: boolean; preview?: PreviewCatalog; left?: number; bottom?: number; right?: number;
+      staged?: boolean;
+      canOpen?: (id: string) => boolean; actions?: PreviewActions; history?: PluginScope;
+    },
   ): Promise<WorkbenchResult> {
+    const started = performance.now();
     const { viewId, top, tabId } = target;
     const reject = () => {
+      if (options?.preview) this.diagnostics.record(WorkbenchOutcome.AccessChanged, started);
       this.hide(viewId);
       return Promise.resolve({ ok: false });
     };
     if (!current()) return reject();
-    const view = this.ensureView(url);
+    const view = this.ensureView(url, options?.preview ? current : undefined);
+    if (options?.preview) view.webContents.setBackgroundThrottling?.(false);
     const attached = this.mount?.id === viewId;
     if (attached && (this.mount?.sessionId !== sessionId || this.mount.owner !== owner)) return reject();
     const tabAllowed = !tabId
       || (attached && this.mount?.confirmed && this.tabs.some(tab => tab.id === tabId))
       || (!attached && options?.allowInitialTab === true);
     if (!tabAllowed) return reject();
-    this.cancel();
+    if (options?.preview && (options.preview.nativeInput || tabId)) this.retainPreview = true;
+    this.cancel(WorkbenchOutcome.Superseded);
     if (attached) {
       this.mount.confirmed = false;
+      this.mount.sidebarFiles = false;
     } else {
-      this.unmount(true);
-      this.closeWindow();
-      this.mount = { owner, id: viewId, top, sessionId, current, confirmed: false };
-      owner.contentView.addChildView(view);
-      owner.once('closed', this.ownerGone);
-      owner.webContents.once('did-start-loading', this.ownerGone);
-      owner.webContents.once('render-process-gone', this.ownerGone);
-      owner.on('resize', this.layout);
+      const keepChildView = Boolean(
+        options?.preview && this.mount && this.mount.owner === owner && this.view === view && !owner.isDestroyed(),
+      );
+      if (keepChildView) {
+        const prevId = this.mount!.id;
+        this.mount = { owner, id: viewId, top, left: options?.left ?? 0, bottom: options?.bottom ?? 0,
+          right: options?.right ?? 0, sessionId, current, confirmed: false, coverRevision: 0,
+          canOpen: options?.canOpen, actions: options?.actions };
+        if (!owner.webContents.isDestroyed()) owner.webContents.send(WorkbenchIpc.Closed, prevId);
+      } else {
+        this.unmount(true);
+        this.closeWindow();
+        this.mount = { owner, id: viewId, top, left: options?.left ?? 0, bottom: options?.bottom ?? 0,
+          right: options?.right ?? 0, sessionId, current, confirmed: false, coverRevision: 0,
+          canOpen: options?.canOpen, actions: options?.actions };
+        owner.contentView.addChildView(view);
+        this.bindOwner(owner);
+        owner.on('resize', this.layout);
+      }
+    }
+    if (options?.history && this.mount) {
+      this.mount.plugins = new PreviewPluginAccess(this.origin, options.history, undefined, this.editorLinks);
     }
     view.setVisible(false);
+    // Start the read as soon as the binding is known. On cold open the
+    // native client can ask for the list before posting its Ready signal.
+    if (options?.preview && sessionId) this.transport?.prepareList(sessionId);
     this.resize(viewId, top);
     return new Promise(resolve => {
-      const timer = setTimeout(() => this.cancel(), 15_000);
+      const timer = setTimeout(() => this.cancel(WorkbenchOutcome.Timeout), 15_000);
       this.pending = {
-        request: { id: randomUUID(), sessionId, tabId },
+        request: { id: randomUUID(), sessionId, tabId, ...(options?.preview ? { preview: options.preview } : {}) },
         sent: false,
-        finish: result => {
+        awaitingLayout: options?.staged === true,
+        finish: (result, reason = WorkbenchOutcome.Rejected) => {
           clearTimeout(timer);
           this.pending = null;
+          if (options?.preview) this.diagnostics.record(result.ok ? WorkbenchOutcome.Mounted : reason, started);
           resolve(result);
         },
       };
@@ -180,19 +594,64 @@ export class DshWorkbench {
     });
   }
 
-  private readonly ownerGone = () => this.unmount(true);
+  private readonly ownerGone = () => this.previewCurrent ? this.dispose() : this.unmount(true);
 
   private readonly layout = () => {
     const mount = this.mount;
     if (!mount || !this.view || mount.owner.isDestroyed()) return;
     const { width, height } = mount.owner.getContentBounds();
-    const y = Math.min(height, Math.max(40, Math.ceil(mount.top * mount.owner.webContents.getZoomFactor())));
-    this.view.setBounds({ x: 0, y, width, height: height - y });
+    const zoom = mount.owner.webContents.getZoomFactor();
+    const x = this.previewCurrent ? Math.min(width, Math.max(0, Math.round(mount.left * zoom))) : 0;
+    const y = Math.min(height, Math.max(this.previewCurrent ? 0 : 40, Math.ceil(mount.top * zoom)));
+    if (this.previewCurrent && this.view.webContents.getZoomFactor() !== zoom) this.view.webContents.setZoomFactor(zoom);
+    const bottom = this.previewCurrent ? Math.ceil(mount.bottom * zoom) : 0;
+    const right = this.previewCurrent ? Math.ceil(mount.right * zoom) : 0;
+    this.view.setBounds({ x, y, width: Math.max(0, width - x - right), height: Math.max(0, height - y - bottom) });
   };
 
-  resize(id: string, top: number): void {
+  // A WebContentsView always paints above the host's DOM. While a composer
+  // popup is open, keep the same plugin page alive behind an in-memory still.
+  async cover(id: string, covered: boolean): Promise<string | null> {
+    const mount = this.mount;
+    const view = this.view;
+    if (!this.previewCurrent || !mount || !view || this.mountedSession(id) === null) return null;
+    const revision = ++mount.coverRevision;
+    if (!covered) {
+      view.setVisible(true);
+      return null;
+    }
+    const frame = await view.webContents.capturePage().catch((): null => null);
+    if (this.mount !== mount || this.view !== view || mount.coverRevision !== revision
+      || this.mountedSession(id) === null) return null;
+    view.setVisible(false);
+    return frame && !frame.isEmpty() ? frame.toDataURL() : null;
+  }
+
+  private syncSidebars(mount: Mount): void {
+    this.view?.webContents.send(WorkbenchIpc.PreviewSidebar, mount.left === 0, mount.right > 1);
+  }
+
+  resize(id: string, top: number, left?: number, bottom?: number, right?: number): void {
     if (this.mount && this.mount.id === id && Number.isFinite(top)) {
+      const { left: previousLeft, right: previousRight } = this.mount;
       this.mount.top = top;
+      if (this.previewCurrent && right !== undefined && Number.isFinite(right) && right >= 0) {
+        // The trusted Artifact panel is replacing a standard plugin panel.
+        // Mixed layouts are opened explicitly while the panel is already up.
+        if (previousRight <= 1 && right > 1) this.mount.sidebarFiles = false;
+        this.mount.right = right;
+      }
+      if (this.previewCurrent && bottom !== undefined && Number.isFinite(bottom) && bottom >= 0) {
+        this.mount.bottom = bottom;
+      }
+      if (this.previewCurrent && left !== undefined && Number.isFinite(left) && left >= 0) {
+        this.mount.left = left;
+      }
+      // Only notify when a panel crosses the visible boundary. The renderer
+      // can report fractional gaps at non-default zoom and during transitions.
+      if (this.previewCurrent && this.mount.confirmed && (
+        (previousLeft === 0) !== (this.mount.left === 0) || (previousRight > 1) !== (this.mount.right > 1)
+      )) this.syncSidebars(this.mount);
       this.layout();
     }
   }
@@ -206,18 +665,53 @@ export class DshWorkbench {
     if (!this.mount) return;
     const { owner, id } = this.mount;
     this.mount = null;
-    owner.off('closed', this.ownerGone);
     owner.off('resize', this.layout);
+    if (!this.previewCurrent) this.unbindOwner();
     if (!owner.isDestroyed()) {
       if (this.view) owner.contentView.removeChildView(this.view);
       const wc = owner.webContents;
-      if (!wc.isDestroyed()) {
-        wc.off('did-start-loading', this.ownerGone);
-        wc.off('render-process-gone', this.ownerGone);
-        if (notify) wc.send(WorkbenchIpc.Closed, id);
+      if (!wc.isDestroyed() && notify) wc.send(WorkbenchIpc.Closed, id);
+    }
+    if (this.view && !this.view.webContents.isDestroyed()) {
+      this.view.setVisible(false);
+      if (this.previewCurrent && this.ready && !this.pending) {
+        this.view.webContents.setBackgroundThrottling?.(true);
       }
     }
-    if (this.view && !this.view.webContents.isDestroyed()) this.view.setVisible(false);
+  }
+
+  commandSession(viewId: string): string | null {
+    const id = this.mountedSession(viewId);
+    return id && this.previewCurrent && this.mount?.canOpen?.(id) ? id : null;
+  }
+
+  // Open an advertised page in place. This must not remount the WebContents,
+  // navigate to a different session, or suspend the running session's events.
+  async openPreviewTab(viewId: string, tabId: string, placement?: WorkbenchPlacement): Promise<boolean> {
+    const sessionId = this.commandSession(viewId);
+    const wc = this.view?.webContents;
+    const available = () => this.tabs.some(tab => tab.id === tabId);
+    if (!sessionId || !wc || wc.isDestroyed() || this.pendingTab || !available()) return false;
+    this.retainPreview = true;
+    const mount = this.mount!;
+    mount.sidebarFiles = tabId === BETTER_SIDEBAR_FILES && placement !== WorkbenchPlacement.Hide;
+    const id = randomUUID();
+    return new Promise(resolve => {
+      const timer = setTimeout(() => this.pendingTab?.finish(false), 3_000);
+      this.pendingTab = {
+        id,
+        finish: opened => {
+          clearTimeout(timer);
+          this.pendingTab = undefined;
+          const valid = opened && this.commandSession(viewId) === sessionId && available();
+          if (!valid) mount.sidebarFiles = false;
+          resolve(valid);
+        },
+      };
+      wc.send(WorkbenchIpc.OpenPreviewTab, {
+        id, sessionId, tabId, ...(placement && { placement }),
+      } satisfies WorkbenchNavigation);
+    });
   }
 
   mountedSession(id: string): string | null {
@@ -226,7 +720,7 @@ export class DshWorkbench {
   }
 
   detach(id: string): boolean {
-    if (!this.view || !this.mountedSession(id)) return false;
+    if (this.previewCurrent || !this.view || !this.mountedSession(id)) return false;
     this.unmount(false);
     this.showWindow(this.view);
     return true;
@@ -272,10 +766,15 @@ export class DshWorkbench {
 
   dispose(): void {
     this.unmount(true);
+    this.unbindOwner();
     this.closeWindow();
     const wc = this.view?.webContents;
     this.view = null;
+    this.previewCurrent = undefined;
+    this.retainPreview = false;
+    this.transport = undefined;
     this.ready = false;
+    this.canQueuePreview = false;
     this.tabs = [];
     if (wc && !wc.isDestroyed()) wc.close();
   }

@@ -127,6 +127,7 @@ import {
   SidebarPluginPlacement,
   sortPluginsByDisplayOrder,
 } from './pluginViewModel';
+import { WorkbenchOfficeSettings } from './WorkbenchPreview';
 
 const NOTICE_AUTO_DISMISS_MS = 3500;
 const HIGHLIGHT_DURATION_MS = 3500;
@@ -874,6 +875,7 @@ export const DshPluginEcosystemView: React.FC = () => {
 
   return (
     <div className="space-y-4">
+      <WorkbenchOfficeSettings />
       {/* Top Toolbar (aligned with Skills & MCP ManagementSearchHeader) */}
       <div className="relative z-20">
         <ManagementSearchHeader description={t('dshPluginsPageSubtitle')}>

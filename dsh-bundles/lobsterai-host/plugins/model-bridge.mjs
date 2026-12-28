@@ -57,7 +57,7 @@ import {
 } from './model-bridge-helpers.mjs';
 import {
   deriveExternalTurnTraceId,
-  extractExternalUserMessageText,
+  externalTurnInput,
 } from './ops-rpc-helpers.mjs';
 import { reviewPlanStream, shouldReviewPlan } from './plan-review-stream.mjs';
 import { getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
@@ -850,12 +850,12 @@ export function apply(ctx) {
     if (!session || !event || event.type !== 'user/message') return;
     if (session.header?.origin === 'subagent') return;
     if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') return;
-    const data = event.data && typeof event.data === 'object' ? event.data : null;
-    if (!data || data.source?.kind !== 'user') return;
+    const input = externalTurnInput(event.data);
+    if (!input) return;
     const sid = typeof session.id === 'string' ? session.id.trim() : '';
     if (!sid || !Number.isInteger(event.seq) || event.seq < 0) return;
 
-    const rpcId = typeof data.source?.rpcId === 'string' ? data.source.rpcId.trim() : '';
+    const { rpcId } = input;
     const existing = state.sessionContexts.get(sid);
     if (existing && typeof existing.requestId === 'string' && existing.requestId.length > 0 && rpcId && existing.requestId === rpcId) {
       if (existing.externalTurnActive) {
@@ -871,13 +871,12 @@ export function apply(ctx) {
 
     const externalTurnTraceId = deriveExternalTurnTraceId(sid, event.seq);
     if (!externalTurnTraceId) return;
-    const externalTurnUserText = extractExternalUserMessageText(data.content ?? data.message?.content);
     state.sessionContexts.set(sid, {
       ...(existing ?? {}),
       dshSessionId: sid,
       externalTurnActive: true,
       externalTurnTraceId,
-      externalTurnUserText,
+      externalTurnUserText: input.text,
     });
   });
 

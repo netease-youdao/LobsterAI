@@ -25,6 +25,7 @@ vi.mock('electron', () => ({
 
 import { DshBootstrap } from '../src/main/libs/dsh/dshBootstrap';
 import { DshHostManager, resolveBundledDshPaths } from '../src/main/libs/dsh/dshHostManager';
+import { DshSocketErrorCode } from '../src/main/libs/dsh/dshTypertClient';
 import { runLegacyOpenClawMigration } from '../src/main/migration/legacyOpenClawMigrator';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../src/shared/dshEngine/hostConstants';
 import { MigrationV2Status } from '../src/shared/migration/constants';
@@ -305,7 +306,18 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
 
       // Create a live session, select the synced provider/model, and execute a real turn.
       const client = bootstrap.hostManager.getClient();
-      const created = await client.createSession({ cwd: projectDir });
+      // Lose a real Host response after the blank session has already been
+      // created. The retry must claim that session before the first prompt.
+      const call = client.call.bind(client);
+      let reserved: string | undefined;
+      const intercepted = vi.spyOn(client, 'call').mockImplementationOnce(async (...args) => {
+        const result = await call<{ sessionId: string }>(...args);
+        reserved = result.sessionId;
+        throw Object.assign(new Error('read reset'), { code: DshSocketErrorCode.ConnectionReset });
+      });
+      const created = await client.createSession({ cwd: projectDir }).finally(() => intercepted.mockRestore());
+      expect(reserved).toMatch(/^session-[0-9a-f-]{36}$/);
+      expect(created.sessionId).toBe(reserved);
       const selection = { provider: 'mock-openai', model: 'mock-gpt' };
       const operation = { sessionId: created.sessionId, operationId: randomUUID(), targetHash: 'a'.repeat(64) };
       await expect(client.callOps(DshOpsAction.ApplyModelOperation, { ...operation, selection })).resolves.toMatchObject({ matched: true });

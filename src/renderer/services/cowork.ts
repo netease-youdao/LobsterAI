@@ -2595,6 +2595,7 @@ class CoworkService {
     sessionId: string,
     options: {
       preserveLoadedRange?: boolean;
+      preferLocalHistory?: boolean;
       isCurrent?: () => boolean;
       /** The stored history itself changed, so the in-memory window is never the newer one. */
       historyReplaced?: boolean;
@@ -2608,7 +2609,9 @@ class CoworkService {
       const requestId = ++this.latestLoadSessionRequestId;
       const previouslyLoadedSession = store.getState().cowork.currentSession;
 
-      const result = await accountBoundRequest(async () => cowork.getSession(sessionId));
+      const result = await accountBoundRequest(async () => options.preferLocalHistory
+        ? cowork.getSession(sessionId, { preferLocalHistory: true })
+        : cowork.getSession(sessionId));
       if (options.isCurrent?.() === false) return null;
       if (result.success && result.session) {
         this.logDiagnostic(
@@ -2777,7 +2780,7 @@ class CoworkService {
         this.refreshContextUsageForSessionEntry(sessionId);
         void this.hydrateSessionModes(sessionId);
         void this.loadSessionMessageRailIndex(sessionId);
-        void cowork.markSessionViewed?.(sessionId).catch((error: unknown) => {
+        void cowork.markSessionViewed?.(sessionId, result.syncHistoryOnView).catch((error: unknown) => {
           console.warn('[CoworkService] failed to mark session viewed:', error);
         });
 

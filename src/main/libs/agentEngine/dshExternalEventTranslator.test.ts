@@ -1,3 +1,7 @@
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, test } from 'vitest';
 
 import { AgentId } from '../../../shared/agent/constants';
@@ -8,6 +12,7 @@ import {
   deriveExternalTurnTraceId,
   DshDurableEventType,
   DshExternalMessagePartKind,
+  externalAgentCandidates,
   isEligibleExternalDshSummary,
   resolveAgentIdForExternalCwd,
   translateDshDurableEvent,
@@ -227,6 +232,22 @@ describe('dshExternalEventTranslator', () => {
     ).toBe('DSH Session');
   });
 
+  test('a canonical external cwd and a desktop alias require an explicit choice between equal owners', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-agent-owner-'));
+    try {
+      const link = join(root, 'shared');
+      symlinkSync(root, link, 'junction');
+      const agents = [
+        { id: AgentId.Main, workingDirectory: link },
+        { id: 'research', workingDirectory: root },
+        { id: 'disabled', workingDirectory: root, enabled: false },
+      ];
+      expect(externalAgentCandidates(realpathSync(root), agents)).toEqual([AgentId.Main, 'research']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('resolveAgentIdForExternalCwd matches deepest enabled agent directory or falls back to main', () => {
     const agents = [
       { id: AgentId.Main, workingDirectory: '/work', enabled: true },
@@ -266,6 +287,19 @@ describe('dshExternalEventTranslator', () => {
 
     expect(resolveAgentIdForExternalCwd('/work/main', agents, 'darwin')).toBe(AgentId.Main);
     expect(resolveAgentIdForExternalCwd('/work/main/child', agents, 'darwin')).toBe(AgentId.Main);
+  });
+
+  test('ambiguity between specialists cannot depend on roster ordering', () => {
+    const agents = [
+      { id: 'first', workingDirectory: '/work/project' },
+      { id: 'second', workingDirectory: '/work/project' },
+      { id: 'third', workingDirectory: '/work/project/sub' },
+    ];
+    for (const roster of [agents, [...agents].reverse()]) {
+      expect(resolveAgentIdForExternalCwd('/work/project', roster)).toBe(AgentId.Main);
+      expect(resolveAgentIdForExternalCwd('/work/project/test', roster)).toBe(AgentId.Main);
+      expect(resolveAgentIdForExternalCwd('/work/project/sub', roster)).toBe('third');
+    }
   });
 
   test('isEligibleExternalDshSummary filters out subagents and invalid entries', () => {

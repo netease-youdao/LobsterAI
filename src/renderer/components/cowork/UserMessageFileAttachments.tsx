@@ -2,33 +2,10 @@ import { FolderOpenIcon } from '@heroicons/react/24/outline';
 import { FolderIcon } from '@heroicons/react/24/solid';
 import React, { useCallback } from 'react';
 
-import { ShellOpenFailureReason } from '../../../shared/shell/constants';
 import { i18nService } from '../../services/i18n';
 import type { UserMessageFileAttachment } from '../../utils/userMessageFileAttachments';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
-import { getFileTypeInfo } from '../icons/fileTypes/index';
-
-const FILE_TYPE_I18N_KEYS: Record<string, string> = {
-  HTML: 'artifactFileKindWebPage',
-  Markdown: 'artifactTypeMarkdown',
-  Word: 'fileAttachmentTypeWord',
-  Excel: 'fileAttachmentTypeSpreadsheet',
-  PPT: 'fileAttachmentTypePresentation',
-  PDF: 'fileAttachmentTypePdf',
-  Archive: 'fileAttachmentTypeArchive',
-  Code: 'fileAttachmentTypeCode',
-  Text: 'fileAttachmentTypeText',
-  SRT: 'fileAttachmentTypeSubtitle',
-  VTT: 'fileAttachmentTypeSubtitle',
-  Audio: 'fileAttachmentTypeAudio',
-  Video: 'fileAttachmentTypeVideo',
-  Image: 'fileAttachmentTypeImage',
-  File: 'fileAttachmentTypeFile',
-};
-
-const showToast = (message: string): void => {
-  window.dispatchEvent(new CustomEvent('app:showToast', { detail: message }));
-};
+import { DSH_MANAGED_ATTACHMENT_PATH_PREFIX, fileAttachmentPresentation, revealFileAttachment } from './fileAttachmentPresentation';
 
 interface UserMessageFileAttachmentsProps {
   attachments: UserMessageFileAttachment[];
@@ -41,8 +18,6 @@ interface UserMessageFileAttachmentsProps {
  * clickable cards. Clicking reveals the original file in the system file
  * manager; missing files surface a toast instead of failing silently.
  */
-const DSH_MANAGED_ATTACHMENT_PATH_PREFIX = 'dsh:';
-
 const UserMessageFileAttachments: React.FC<UserMessageFileAttachmentsProps> = ({
   attachments,
   className = '',
@@ -51,19 +26,7 @@ const UserMessageFileAttachments: React.FC<UserMessageFileAttachmentsProps> = ({
   const handleReveal = useCallback(async (attachment: UserMessageFileAttachment) => {
     if (attachment.path.startsWith(DSH_MANAGED_ATTACHMENT_PATH_PREFIX)) return;
     onReveal?.(attachment);
-    try {
-      const result = await window.electron.shell.showItemInFolder(attachment.path);
-      if (!result?.success) {
-        showToast(i18nService.t(
-          result?.reason === ShellOpenFailureReason.NotFound
-            ? 'coworkFileAttachmentMissing'
-            : 'coworkFileAttachmentRevealFailed',
-        ));
-      }
-    } catch (error) {
-      console.warn('[UserMessageFileAttachments] failed to reveal attachment path:', error);
-      showToast(i18nService.t('coworkFileAttachmentRevealFailed'));
-    }
+    await revealFileAttachment(attachment);
   }, [onReveal]);
 
   if (attachments.length === 0) return null;
@@ -72,10 +35,7 @@ const UserMessageFileAttachments: React.FC<UserMessageFileAttachmentsProps> = ({
     <div className={`flex flex-wrap gap-2 ${className}`}>
       {attachments.map(attachment => {
         const isDshManaged = attachment.path.startsWith(DSH_MANAGED_ATTACHMENT_PATH_PREFIX);
-        const fileTypeLabel = getFileTypeInfo(attachment.name).label;
-        const typeLabel = attachment.isDirectory
-          ? i18nService.t('folderAttachmentType')
-          : i18nService.t(FILE_TYPE_I18N_KEYS[fileTypeLabel] ?? 'fileAttachmentTypeFile');
+        const { label: typeLabel } = fileAttachmentPresentation(attachment);
         if (isDshManaged) {
           return (
             <div

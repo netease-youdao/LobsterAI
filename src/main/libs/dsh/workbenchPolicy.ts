@@ -1,5 +1,6 @@
 import {
   BuiltinSessionViewId,
+  isValidSidebarTabId,
   type RuntimeSessionCatalogPayload,
   type RuntimeSessionViewEntry,
   type RuntimeSidebarTabEntry,
@@ -11,6 +12,16 @@ const ID_PATTERN = SESSION_EXTENSION_ID_PATTERN;
 const MAX_RUNTIME_CATALOG_ITEMS = 24;
 const MAX_HEADER_ACTION_COUNT = 64;
 const BUILTIN_PACKAGE_PREFIX = '@deepseek-ai/';
+const WorkbenchProtocol = {
+  Http: 'http:',
+  Https: 'https:',
+  Mailto: 'mailto:',
+} as const;
+const EXTERNAL_PROTOCOLS = new Set<string>([
+  WorkbenchProtocol.Http,
+  WorkbenchProtocol.Https,
+  WorkbenchProtocol.Mailto,
+]);
 
 function cleanLabel(value: unknown): string {
   if (typeof value !== 'string') return '';
@@ -22,7 +33,7 @@ export function validWorkbenchRequest(input: unknown): input is WorkbenchRequest
   return !!request && typeof request.viewId === 'string' && /^[\da-f-]{36}$/i.test(request.viewId)
     && typeof request.coworkSessionId === 'string' && ID_PATTERN.test(request.coworkSessionId)
     && typeof request.top === 'number' && Number.isFinite(request.top) && request.top >= 0
-    && (request.tabId === undefined || (typeof request.tabId === 'string' && ID_PATTERN.test(request.tabId)));
+    && (request.tabId === undefined || isValidSidebarTabId(request.tabId));
 }
 
 // Labels from third-party plugins are untrusted text. Only route by the advertised id.
@@ -30,7 +41,7 @@ export function workbenchTabs(value: unknown): WorkbenchTab[] {
   if (!Array.isArray(value)) return [];
   const tabs = new Map<string, WorkbenchTab>();
   for (const item of value.slice(0, MAX_RUNTIME_CATALOG_ITEMS)) {
-    if (typeof item?.id !== 'string' || !ID_PATTERN.test(item.id) || typeof item.title !== 'string') continue;
+    if (!isValidSidebarTabId(item?.id) || typeof item.title !== 'string') continue;
     const title = cleanLabel(item.title);
     if (title && !tabs.has(item.id)) tabs.set(item.id, { id: item.id, title });
   }
@@ -61,11 +72,11 @@ export function sanitizeRuntimeSessionCatalog(value: unknown): RuntimeSessionCat
     for (const raw of record.tabs.slice(0, MAX_RUNTIME_CATALOG_ITEMS)) {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const item = raw as Record<string, unknown>;
-      if (typeof item.id !== 'string' || !ID_PATTERN.test(item.id)) continue;
+      if (!isValidSidebarTabId(item.id)) continue;
       if (item.id.startsWith(BUILTIN_PACKAGE_PREFIX) || tabsMap.has(item.id)) continue;
       const title = cleanLabel(item.title);
       if (!title) continue;
-      const kind = typeof item.kind === 'string' && ID_PATTERN.test(item.kind) ? item.kind : item.id;
+      const kind = isValidSidebarTabId(item.kind) ? item.kind : item.id;
       tabsMap.set(item.id, { id: item.id, kind, title });
     }
   }
@@ -99,10 +110,25 @@ export function workbenchCommands(value: unknown): string[] {
 export function workbenchOriginMatches(url: string, origin: string): boolean {
   try {
     const target = new URL(url);
-    return target.protocol === 'http:' && target.origin === origin
+    return target.protocol === WorkbenchProtocol.Http && target.origin === origin
       && (target.hostname === '127.0.0.1' || target.hostname === 'localhost' || target.hostname === '[::1]')
       && !target.username && !target.password;
   } catch {
     return false;
+  }
+}
+
+export function workbenchExternalUrl(url: unknown, origin: string): string | null {
+  if (typeof url !== 'string' || !url.trim()) return null;
+  try {
+    const target = new URL(url);
+    if (!EXTERNAL_PROTOCOLS.has(target.protocol)) return null;
+    if (target.protocol === WorkbenchProtocol.Mailto) {
+      return target.pathname || target.search ? target.href : null;
+    }
+    if (target.username || target.password || (origin && target.origin === origin)) return null;
+    return target.href;
+  } catch {
+    return null;
   }
 }

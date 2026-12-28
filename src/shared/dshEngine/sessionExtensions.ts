@@ -52,6 +52,17 @@ export function isValidSessionExtensionId(value: unknown): value is string {
   return typeof value === 'string' && SESSION_EXTENSION_ID_PATTERN.test(value);
 }
 
+// Better Sidebar uses a package-qualified id for each native right pane.
+// Colons remain invalid in conversation ids, view keys and arbitrary URLs.
+export const BETTER_SIDEBAR_PREFIX = 'dsh-better-sidebar:';
+export const BETTER_SIDEBAR_FILES = BETTER_SIDEBAR_PREFIX + 'files';
+
+export function isValidSidebarTabId(value: unknown): value is string {
+  return typeof value === 'string' && (SESSION_EXTENSION_ID_PATTERN.test(value)
+    || (value.length <= 160 && value.startsWith(BETTER_SIDEBAR_PREFIX)
+      && /^[a-z0-9][a-z0-9_-]*$/i.test(value.slice(BETTER_SIDEBAR_PREFIX.length))));
+}
+
 export type SessionExtensionLocale = 'zh' | 'en';
 
 export interface LocalizedLabelMap {

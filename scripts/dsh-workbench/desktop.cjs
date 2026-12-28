@@ -1,0 +1,233 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const sqlite = require('better-sqlite3');
+const { _electron } = require('playwright-core');
+const { modelId } = require('./model.cjs');
+
+const root = path.resolve(__dirname, '../..');
+const plugins = ['@zseven-w/dsh-openpencil', '@zseven-w/dsh-game-studio', 'dsh-context', 'dsh-guizang-design'];
+
+async function until(action, description, timeout = 30_000) {
+  const end = performance.now() + timeout;
+  while (performance.now() < end) {
+    const result = await action();
+    if (result) return result;
+    await delay(100);
+  }
+  throw new Error('Timed out waiting for ' + description);
+}
+
+function createProfile(model, pluginSource, requested = plugins) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-workbench-'));
+  const cwd = path.join(dir, 'project');
+  fs.mkdirSync(cwd);
+  const dbPath = path.join(dir, 'lobsterai.sqlite');
+  const db = sqlite(dbPath);
+  const option = { id: modelId, name: 'Workbench Local', contextWindow: 128000, supportsImage: false, supportsThinking: false };
+  try {
+    db.exec('CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)');
+    db.exec('CREATE TABLE cowork_config (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)');
+    db.prepare('INSERT INTO cowork_config VALUES(?,?,?)').run('workingDirectory', cwd, Date.now());
+    const write = db.prepare('INSERT INTO kv VALUES(?,?,?)');
+    const { DesktopCompanionStoreKey } = require('../../dist-electron/shared/desktopCompanion/constants.js');
+    const settings = {
+      // Never monitor system-wide selections from a disposable test profile.
+      // The task composer and recent task cards remain available.
+      [DesktopCompanionStoreKey.Preferences]: { selectionToolbar: false },
+      privacy_agreed: true, auth_access_policy: 'legacy_optional', auto_launch_initialized: true, auto_launch_enabled: false,
+      app_window_state: { x: 60, y: 30, width: 1280, height: 800, isMaximized: false },
+      app_config: {
+        language: 'zh', language_initialized: true, usageAnalyticsEnabled: false, useSystemProxy: false, theme: 'light',
+        model: { defaultModel: modelId, defaultModelProvider: 'openai',
+          availableModels: [{ ...option, provider: 'openai', providerId: 'openai' }] },
+        providers: {
+          openai: { enabled: true, apiKey: 'workbench-test-only', baseUrl: model.url + '/v1', apiFormat: 'openai', models: [option] },
+        },
+      },
+    };
+    for (const [key, value] of Object.entries(settings)) write.run(key, JSON.stringify(value), Date.now());
+  } finally {
+    db.close();
+  }
+  const profile = path.join(dir, 'dsh-profile', 'profiles', 'lobsterai');
+  const versions = {};
+  const versionExemptions = {};
+  if (pluginSource) {
+    assert(path.isAbsolute(pluginSource));
+    const modules = path.join(pluginSource, 'node_modules');
+    for (const name of requested) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(modules, name, 'package.json'), 'utf8'));
+      assert.equal(manifest.name, name);
+      versions[name] = manifest.version;
+    }
+    fs.mkdirSync(profile, { recursive: true });
+    // Only copy installed code into the new profile, never account files, credentials or the live patch.
+    fs.cpSync(modules, path.join(profile, 'node_modules'), {
+      recursive: true, verbatimSymlinks: true,
+      filter: item => item !== path.join(modules, '@lobsterai'),
+    });
+    const samples = process.env.WORKBENCH_SAMPLES;
+    if (samples && requested === plugins) {
+      for (const name of ['deep-view', 'dsh-zh-slash']) {
+        const source = path.join(samples, name, 'package');
+        const manifest = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));
+        assert.equal(manifest.name, name);
+        versions[name] = manifest.version;
+        fs.cpSync(source, path.join(profile, 'node_modules', name), { recursive: true });
+      }
+    }
+    fs.writeFileSync(path.join(profile, 'package.json'), JSON.stringify({
+      name: 'lobsterai-dsh-profile', type: 'module', private: true, dependencies: versions,
+      dsh: { profile: { bundles: Object.keys(versions) } },
+    }));
+    // Test the legacy fixture in a disposable profile only. Production and all
+    // other versions keep the Host's normal compatibility checks.
+    if (requested === plugins && process.env.WORKBENCH_TEST_GUIZANG_RC1 === '1') {
+      assert.equal(versions['dsh-guizang-design'], '0.1.4');
+      assert.equal(require('../../package.json').dsh.version, '0.4.0-rc.1');
+      versionExemptions['dsh-guizang-design@0.1.4'] = ['0.4.0-rc.1'];
+      fs.writeFileSync(path.join(profile, 'compatibility.json'), JSON.stringify(versionExemptions),
+        { flag: 'wx', mode: 0o600 });
+    }
+  }
+  return { dir, cwd, profile, versions, versionExemptions, dbPath };
+}
+
+// Exercise a change in main-process availability without a product toggle.
+// This affects only the Electron child running the disposable test profile.
+async function setEmergencyDisabled({ app, page, native }, disabled) {
+  const { DshHostIpc } = require('../../dist-electron/shared/dshEngine/hostConstants.js');
+  await app.evaluate(({ app, BrowserWindow }, { url, channel, disabled }) => {
+    if (app.getPath('userData') !== process.env.LOBSTERAI_DEV_USER_DATA_DIR) throw new Error('Unexpected test profile');
+    const owner = BrowserWindow.getAllWindows().find(win => win.webContents.getURL() === url);
+    process.env.LOBSTERAI_WORKBENCH_DISABLE = disabled ? '1' : '0';
+    owner.webContents.send(channel);
+  }, { url: page.url(), channel: DshHostIpc.ConnectionChanged, disabled });
+  if (disabled) await until(() => !native(), 'preview released on emergency stop');
+}
+
+// The Host requests a free loopback port at launch. For example, 51750 is
+// a different origin from Vite on 5175, even though their URLs share a prefix.
+function findWorkbenchPage(pages, mainOrigin) {
+  return pages.find(page => {
+    const url = URL.parse(page.url());
+    return url?.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port !== ''
+      && !url.username && !url.password && url.origin !== mainOrigin;
+  });
+}
+
+async function launch(profile, model, options = {}) {
+  const port = Number(process.env.WORKBENCH_VITE_PORT || 5175);
+  const origin = 'http://127.0.0.1:' + port;
+  const started = performance.now();
+  const env = {
+    ...process.env, NODE_ENV: 'development', ELECTRON_START_URL: origin,
+    LOBSTERAI_DEV_USER_DATA_DIR: profile.dir, LOBSTER_SERVER_BASE_URL: model.url,
+    LOBSTERAI_DSH_CUA: options.cua ? '1' : '0',
+    LOBSTERAI_WORKBENCH_DISABLE: options.disabled ? '1' : '0',
+  };
+  delete env.WORKBENCH_HISTORY;
+  const app = await _electron.launch({
+    executablePath: require('electron'), args: [root, '--lang=zh-CN'], env, timeout: 60_000,
+  });
+  const errors = [];
+  const pages = () => app.context().pages();
+  const native = () => findWorkbenchPage(pages(), origin);
+  const child = app.process();
+  const shutdown = async () => {
+    if (child.exitCode === null && child.signalCode === null && pages().length) {
+      await app.evaluate(({ app }) => { setTimeout(() => app.quit(), 50); }).catch(() => {});
+      const closed = await until(async () => {
+        const dialog = pages().find(p => p.url().startsWith('data:'));
+        const exit = dialog?.getByRole('button', { name: /^(退出|确认退出|仍然退出|直接退出|退出应用|继续退出|Quit)$/ });
+        if (exit && await exit.count()) await exit.first().click({ timeout: 1500 }).catch(() => {});
+        return child.exitCode !== null || child.signalCode !== null;
+      }, 'Electron shutdown', 12_000).catch(() => false);
+      if (!closed) await app.close();
+    }
+  };
+  try {
+    app.context().on('page', p => {
+      p.on('pageerror', error => errors.push(error.message.substring(0, 180)));
+      p.on('crash', () => errors.push('Renderer exited'));
+    });
+    const actual = await app.evaluate(({ app }) => app.getPath('userData'));
+    assert.equal(fs.realpathSync(actual), fs.realpathSync(profile.dir));
+    const catalogs = options.catalogs ? await require('./catalogs.cjs').serveCatalogs(app, model) : null;
+    const page = await until(() => pages().find(p => p.url().startsWith(origin + '/')), 'main window');
+    page.setDefaultTimeout(10_000);
+    const input = () => page.locator('[contenteditable=true]:visible,textarea:visible').last();
+    await input().waitFor({ timeout: 50_000 });
+    const timeToInput = Math.round(performance.now() - started);
+    // Rewriting the same directory can wait for Host startup, masking a
+    // handoff while the user is already typing into restored history.
+    if (!options.reuseWorkingDirectory) {
+      const config = await page.evaluate(workingDirectory => window.electron.cowork.setConfig({ workingDirectory }), profile.cwd);
+      assert.notEqual(config?.success, false);
+    }
+    const send = async text => {
+      await input().fill(text);
+      await input().press('Enter');
+    };
+    const rows = (query, ...args) => {
+      const db = sqlite(profile.dbPath, { readonly: true });
+      try {
+        return db.prepare(query).all(...args);
+      } finally {
+        db.close();
+      }
+    };
+    return { app, page, input, native, pages, errors, send, rows, timeToInput, shutdown, catalogs };
+  } catch (error) {
+    await shutdown();
+    throw error;
+  }
+}
+
+async function referenceClient({ app, page }, title) {
+  const url = await page.evaluate(async () => (await window.electron.dshHost.getStatus()).authenticatedWebUrl);
+  const target = new URL(url);
+  assert.equal(target.hostname, '127.0.0.1');
+  const id = await app.evaluate(async ({ BrowserWindow }, location) => {
+    const win = new BrowserWindow({
+      show: false, width: 1280, height: 800, webPreferences: {
+        partition: 'workbench-reference', sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
+      },
+    });
+    win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    win.webContents.session.setPermissionRequestHandler((_wc, _name, callback) => callback(false));
+    await win.loadURL(location);
+    return win.id;
+  }, url);
+  const close = () => app.evaluate(({ BrowserWindow }, id) => BrowserWindow.fromId(id)?.destroy(), id);
+  try {
+    // An unrelated window may finish loading first during a cold start.
+    // Only accept the BrowserWindow created above, even on a shared Host.
+    const client = await until(async () => {
+      for (const candidate of app.windows()) {
+        if (!candidate.url().startsWith(target.origin + '/')) continue;
+        const win = await app.browserWindow(candidate);
+        const matches = await win.evaluate((window, id) => window?.id === id, id).finally(() => win.dispose());
+        if (matches) return candidate;
+      }
+    }, 'DSH reference window', 15_000);
+    client.setDefaultTimeout(12_000);
+    // On a fresh profile the preview notice makes the session tree inert.
+    const item = client.getByRole('treeitem', { name: title }).first();
+    const notice = client.getByRole('dialog', { name: '预览版说明' })
+      .getByRole('button', { name: '继续', exact: true });
+    await notice.or(item).first().waitFor();
+    if (await notice.isVisible()) await notice.click();
+    await item.click();
+    await client.getByRole('tab', { name: '对话' }).waitFor();
+    return { client, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+module.exports = { until, createProfile, launch, referenceClient, setEmergencyDisabled, findWorkbenchPage };

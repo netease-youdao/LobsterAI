@@ -12,6 +12,7 @@ import {
   DSH_WORKSPACE_STORAGE_FILENAME,
   isSessionControllerUnavailableError,
   isWorkspaceRegistryStorageFailure,
+  preserveLegacyWorkspaceStorage,
   WorkspaceIndexQuarantineReason,
 } from './dshWorkspaceIndexRecovery';
 
@@ -69,6 +70,48 @@ describe('isSessionControllerUnavailableError', () => {
       'DshRemoteError: typert gateway: session/create: active Service "sessionController" is unavailable',
     )).toBe(true);
     expect(isSessionControllerUnavailableError(new Error('HTTP 502 Bad Gateway'))).toBe(false);
+  });
+});
+
+describe('preserveLegacyWorkspaceStorage', () => {
+  test('copies pre-v3 indexes byte for byte once, including nonstandard key order', async () => {
+    const { dshHomeDir, profileDir } = createTempLayout();
+    const dir = path.join(dshHomeDir, DSH_STORAGES_DIR_NAME);
+    const workspace = JSON.stringify({ global: {}, unit: { name: 'workspace', version: 2 } }, null, 2) + '\n';
+    const schedule = JSON.stringify({ unit: { name: 'schedule', version: 1 } });
+    fs.writeFileSync(path.join(dir, 'workspace.json'), workspace);
+    fs.writeFileSync(path.join(dir, 'schedule.json'), schedule);
+    preserveLegacyWorkspaceStorage(dshHomeDir, profileDir);
+    const backup = await findProfileBackupDirectory(profileDir);
+    expect(backup).toBeTruthy();
+    fs.writeFileSync(path.join(dir, 'workspace.json'), workspace + '\n');
+    preserveLegacyWorkspaceStorage(dshHomeDir, profileDir);
+    expect(fs.readFileSync(path.join(backup!, 'pre-v3-workspace.json.bak'), 'utf8')).toBe(workspace);
+    expect(fs.readFileSync(path.join(backup!, 'pre-v3-schedule.json.bak'), 'utf8')).toBe(schedule);
+    expect(fs.readFileSync(path.join(dir, 'workspace.json'), 'utf8')).toBe(workspace + '\n');
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(path.join(backup!, 'pre-v3-workspace.json.bak')).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  test('skips fresh installs, v3, and malformed indexes without interfering with quarantine', async () => {
+    const { dshHomeDir, profileDir } = createTempLayout();
+    preserveLegacyWorkspaceStorage(dshHomeDir, profileDir);
+    const dir = path.join(dshHomeDir, DSH_STORAGES_DIR_NAME);
+    fs.writeFileSync(path.join(dir, 'workspace.json'), JSON.stringify({ unit: { name: 'workspace', version: 3 } }, null, 2));
+    fs.writeFileSync(path.join(dir, 'schedule.json'), '{');
+    preserveLegacyWorkspaceStorage(dshHomeDir, profileDir);
+    expect(await findProfileBackupDirectory(profileDir)).toBeUndefined();
+    expect(fs.readFileSync(path.join(dir, 'schedule.json'), 'utf8')).toBe('{');
+  });
+
+  test('does not follow a redirected storage file', () => {
+    const { root, dshHomeDir, profileDir } = createTempLayout();
+    const external = path.join(root, 'outside.json');
+    fs.writeFileSync(external, '{"unit":{"name":"workspace","version":2}}');
+    fs.symlinkSync(external, path.join(dshHomeDir, DSH_STORAGES_DIR_NAME, DSH_WORKSPACE_STORAGE_FILENAME));
+    expect(() => preserveLegacyWorkspaceStorage(dshHomeDir, profileDir)).toThrow('Unexpected DSH config file');
+    expect(fs.readFileSync(external, 'utf8')).toBe('{"unit":{"name":"workspace","version":2}}');
   });
 });
 

@@ -350,7 +350,7 @@ const AssistantMessageItemImpl: React.FC<{
   planConfirmationMessageId?: string | null;
   onConfirmPlan?: (messageId: string) => void;
   onAdjustPlan?: (messageId: string) => void;
-  forceSearchExpanded?: boolean;
+  forceMarkdownExpanded?: boolean;
   isStreaming?: boolean;
 }> = ({
   message,
@@ -367,7 +367,7 @@ const AssistantMessageItemImpl: React.FC<{
   planConfirmationMessageId,
   onConfirmPlan,
   onAdjustPlan,
-  forceSearchExpanded = false,
+  forceMarkdownExpanded = false,
   isStreaming = false,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -433,7 +433,7 @@ const AssistantMessageItemImpl: React.FC<{
               messageId={message.id}
               className="prose dark:prose-invert max-w-none"
               resolveLocalFilePath={resolveLocalFilePath}
-              forceExpanded={forceSearchExpanded}
+              forceExpanded={forceMarkdownExpanded}
               isStreaming={isStreaming}
               onImageClick={handleImageClick}
             />
@@ -449,7 +449,7 @@ const AssistantMessageItemImpl: React.FC<{
               showConfirmationActions={showPlanConfirmationActions}
               onConfirmExecution={showPlanConfirmationActions ? () => onConfirmPlan?.(message.id) : undefined}
               onAdjustPlan={showPlanConfirmationActions ? () => onAdjustPlan?.(message.id) : undefined}
-              forceExpanded={forceSearchExpanded}
+              forceExpanded={forceMarkdownExpanded}
               isStreaming={isStreaming}
             />
           </div>

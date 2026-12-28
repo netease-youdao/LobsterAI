@@ -22,6 +22,7 @@ import { createInterface } from 'readline';
 import type { SubagentCollaborationMode } from '../../../shared/agent/constants';
 import {
   DEFAULT_DSH_PERMISSION_PRESET,
+  DSH_BRIDGE_CUA_PATH,
   DSH_BRIDGE_DELIVERY_WITNESS_PATH,
   DSH_BRIDGE_SUBAGENT_BINDING_PATH,
   DSH_BRIDGE_WEB_SEARCH_PATH,
@@ -65,6 +66,8 @@ import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
 import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { cuaTrialPatch } from './cuaExperiment';
+import type { CuaPresentation } from './cuaPresentation';
 import { createConfigRetry, isConfigConnectionReset } from './dshConfigRetry';
 import { BundleDirectory, managedBundlePaths, prepareManagedBundles } from './dshManagedBundles';
 import {
@@ -89,6 +92,7 @@ import { DshTypertClient } from './dshTypertClient';
 import {
   backupAndQuarantineWorkspaceIndex,
   isWorkspaceRegistryStorageFailure,
+  preserveLegacyWorkspaceStorage,
 } from './dshWorkspaceIndexRecovery';
 import { PluginRecovery } from './pluginRecovery';
 
@@ -453,6 +457,7 @@ export interface DshChildEnvAdditions {
 }
 
 export interface DshHostManagerOptions {
+  presentation?: CuaPresentation;
   /** Electron userData directory (e.g. `app.getPath('userData')`). */
   userDataDir: string;
   /** Bundled DSH runtime directory containing `lib/bin.js` and `node_modules/`. */
@@ -1403,6 +1408,7 @@ export class DshHostManager extends EventEmitter {
   private prepareBundleCopies(refresh: boolean): void {
     this.activeChannelsBundleDir = prepareManagedBundles(
       this.dshHomeDir, this.options.hostBundleDir, this.options.channelsBundleDir, refresh,
+      this.options.presentation ? cuaTrialPatch : undefined,
     );
     this.channelsUnavailable = !!this.options.channelsBundleDir && !this.activeChannelsBundleDir;
   }
@@ -1436,6 +1442,7 @@ export class DshHostManager extends EventEmitter {
       assertProfileDirectory(path.dirname(this.profileDir));
       fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
       fs.mkdirSync(this.workspacesDir, { recursive: true });
+      preserveLegacyWorkspaceStorage(this.dshHomeDir, this.profileDir);
       const recovery = new DshProfileRecovery(this.profileDir, this.runtimeVersion);
       preparingProfile = !fallback;
       const manualBase = !fallback && await this.pluginRecovery.beforeBoot(options.restorePlugins);
@@ -1952,6 +1959,7 @@ export class DshHostManager extends EventEmitter {
       });
 
       child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+        this.options.presentation?.close(child.pid);
         if (typeof child.pid === 'number' && typeof clearDshHostPidRecord === 'function') {
           clearDshHostPidRecord(this.hostPidFilePath, child.pid);
         }
@@ -2138,6 +2146,12 @@ export class DshHostManager extends EventEmitter {
 
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     try {
+      if (pathname === DSH_BRIDGE_CUA_PATH && this.options.presentation) {
+        const result = await this.options.presentation.control(this.child?.pid, body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(result));
+        return;
+      }
       if (typeof body.remoteRequestId === 'string' && (pathname === '/dsh-bridge/tool-execute'
         || pathname === '/dsh-bridge/approval-evaluate'
         || pathname === DSH_BRIDGE_DELIVERY_WITNESS_PATH)) {

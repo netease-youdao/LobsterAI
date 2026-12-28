@@ -1,0 +1,98 @@
+diff --git a/node_modules/@docx-editor.dev/core/dist/chunk-VD2MWTR6.js b/node_modules/@docx-editor.dev/core/dist/chunk-VD2MWTR6.js
+index 51f8e9d34f8e..aa2a5314cced 100644
+--- a/node_modules/@docx-editor.dev/core/dist/chunk-VD2MWTR6.js
++++ b/node_modules/@docx-editor.dev/core/dist/chunk-VD2MWTR6.js
+@@ -20 +20,3 @@
+-export{gi as $,rF as $a,fu as A,sv as Aa,OF as Ab,pu as B,pE as Ba,MF as Bb,ZC as C,mE as Ca,Mr as Cb,Fu as D,gE as Da,AF as Db,xR as E,Uv as Ea,Li as Eb,si as F,yi as Fa,yp as Fb,li as G,bi as Ga,xn as Gb,Au as H,RE as Ha,HF as Hb,wR as I,tf as Ia,_F as Ib,Lu as J,eo as Ja,Rn as K,or as Ka,ui as L,yl as La,Bu as M,gx as Ma,$u as N,hx as Na,NR as O,rf as Oa,DR as P,bl as Pa,pi as Q,of as Qa,_R as R,vl as Ra,Et as S,af as Sa,Do as T,sf as Ta,BR as U,lf as Ua,qu as V,Ll as Va,$R as W,NS as Wa,el as X,Yf as Xa,_o as Y,Fi as Ya,U0 as Z,Ai as Za,ju as _,Wo as _a,Oo as a,jR as aa,ed as ab,Qa as b,G0 as ba,td as bb,DT as c,X0 as ca,cF as cb,Ic as d,zR as da,Lk as db,yC as e,Jr as ea,fF as eb,bC as f,zu as fa,mF as fb,je as g,XR as ga,gF as gb,iu as h,YR as ha,hF as hb,CC as i,JR as ia,yF as ib,EC as j,rl as ja,bF as jb,OC as k,ev as ka,Dk as kb,Zb as l,nl as la,Hk as lb,MC as m,tv as ma,wF as mb,FC as n,nv as na,SF as nb,AC as o,nE as oa,_k as ob,LC as p,rE as pa,IF as pb,NC as q,oE as qa,kF as qb,DC as r,iE as ra,TF as rb,HC as s,sE as sa,Bk as sb,Vb as t,lE as ta,$k as tb,_C as u,dE as ua,PF as ub,BC as v,cE as va,qk as vb,cu as w,Uu as wa,CF as wb,t0 as x,uE as xa,Kk as xb,n0 as y,iv as ya,RF as yb,Gs as z,fE as za,EF as zb};
+\ No newline at end of file
++import { shareWordFontFaces } from './lobster-word-font-faces.cjs';
++Sk = shareWordFontFaces(Sk, nF);
++export{gi as $,rF as $a,fu as A,sv as Aa,OF as Ab,pu as B,pE as Ba,MF as Bb,ZC as C,mE as Ca,Mr as Cb,Fu as D,gE as Da,AF as Db,xR as E,Uv as Ea,Li as Eb,si as F,yi as Fa,yp as Fb,li as G,bi as Ga,xn as Gb,Au as H,RE as Ha,HF as Hb,wR as I,tf as Ia,_F as Ib,Lu as J,eo as Ja,Rn as K,or as Ka,ui as L,yl as La,Bu as M,gx as Ma,$u as N,hx as Na,NR as O,rf as Oa,DR as P,bl as Pa,pi as Q,of as Qa,_R as R,vl as Ra,Et as S,af as Sa,Do as T,sf as Ta,BR as U,lf as Ua,qu as V,Ll as Va,$R as W,NS as Wa,el as X,Yf as Xa,_o as Y,Fi as Ya,U0 as Z,Ai as Za,ju as _,Wo as _a,Oo as a,jR as aa,ed as ab,Qa as b,G0 as ba,td as bb,DT as c,X0 as ca,cF as cb,Ic as d,zR as da,Lk as db,yC as e,Jr as ea,fF as eb,bC as f,zu as fa,mF as fb,je as g,XR as ga,gF as gb,iu as h,YR as ha,hF as hb,CC as i,JR as ia,yF as ib,EC as j,rl as ja,bF as jb,OC as k,ev as ka,Dk as kb,Zb as l,nl as la,Hk as lb,MC as m,tv as ma,wF as mb,FC as n,nv as na,SF as nb,AC as o,nE as oa,_k as ob,LC as p,rE as pa,IF as pb,NC as q,oE as qa,kF as qb,DC as r,iE as ra,TF as rb,HC as s,sE as sa,Bk as sb,Vb as t,lE as ta,$k as tb,_C as u,dE as ua,PF as ub,BC as v,cE as va,qk as vb,cu as w,Uu as wa,CF as wb,t0 as x,uE as xa,Kk as xb,n0 as y,iv as ya,RF as yb,Gs as z,fE as za,EF as zb};
+\ No newline at end of file
+diff --git a/node_modules/@docx-editor.dev/core/dist/chunk-6TBRG6SA.cjs b/node_modules/@docx-editor.dev/core/dist/chunk-6TBRG6SA.cjs
+index 80e9b2610fe7..87ed582369c6 100644
+--- a/node_modules/@docx-editor.dev/core/dist/chunk-6TBRG6SA.cjs
++++ b/node_modules/@docx-editor.dev/core/dist/chunk-6TBRG6SA.cjs
+@@ -20 +20,3 @@
+-exports.$=gi;exports.$a=rF;exports.A=fu;exports.Aa=sv;exports.Ab=OF;exports.B=pu;exports.Ba=pE;exports.Bb=MF;exports.C=ZC;exports.Ca=mE;exports.Cb=Mr;exports.D=Fu;exports.Da=gE;exports.Db=AF;exports.E=xR;exports.Ea=Uv;exports.Eb=Li;exports.F=si;exports.Fa=yi;exports.Fb=yp;exports.G=li;exports.Ga=bi;exports.Gb=xn;exports.H=Au;exports.Ha=RE;exports.Hb=HF;exports.I=wR;exports.Ia=tf;exports.Ib=_F;exports.J=Lu;exports.Ja=eo;exports.K=Rn;exports.Ka=or;exports.L=ui;exports.La=yl;exports.M=Bu;exports.Ma=gx;exports.N=$u;exports.Na=hx;exports.O=NR;exports.Oa=rf;exports.P=DR;exports.Pa=bl;exports.Q=pi;exports.Qa=of;exports.R=_R;exports.Ra=vl;exports.S=Et;exports.Sa=af;exports.T=Do;exports.Ta=sf;exports.U=BR;exports.Ua=lf;exports.V=qu;exports.Va=Ll;exports.W=$R;exports.Wa=NS;exports.X=el;exports.Xa=Yf;exports.Y=_o;exports.Ya=Fi;exports.Z=U0;exports.Za=Ai;exports._=ju;exports._a=Wo;exports.a=Oo;exports.aa=jR;exports.ab=ed;exports.b=Qa;exports.ba=G0;exports.bb=td;exports.c=DT;exports.ca=X0;exports.cb=cF;exports.d=Ic;exports.da=zR;exports.db=Lk;exports.e=yC;exports.ea=Jr;exports.eb=fF;exports.f=bC;exports.fa=zu;exports.fb=mF;exports.g=je;exports.ga=XR;exports.gb=gF;exports.h=iu;exports.ha=YR;exports.hb=hF;exports.i=CC;exports.ia=JR;exports.ib=yF;exports.j=EC;exports.ja=rl;exports.jb=bF;exports.k=OC;exports.ka=ev;exports.kb=Dk;exports.l=Zb;exports.la=nl;exports.lb=Hk;exports.m=MC;exports.ma=tv;exports.mb=wF;exports.n=FC;exports.na=nv;exports.nb=SF;exports.o=AC;exports.oa=nE;exports.ob=_k;exports.p=LC;exports.pa=rE;exports.pb=IF;exports.q=NC;exports.qa=oE;exports.qb=kF;exports.r=DC;exports.ra=iE;exports.rb=TF;exports.s=HC;exports.sa=sE;exports.sb=Bk;exports.t=Vb;exports.ta=lE;exports.tb=$k;exports.u=_C;exports.ua=dE;exports.ub=PF;exports.v=BC;exports.va=cE;exports.vb=qk;exports.w=cu;exports.wa=Uu;exports.wb=CF;exports.x=t0;exports.xa=uE;exports.xb=Kk;exports.y=n0;exports.ya=iv;exports.yb=RF;exports.z=Gs;exports.za=fE;exports.zb=EF;
+\ No newline at end of file
++const { shareWordFontFaces } = require('./lobster-word-font-faces.cjs');
++Sk = shareWordFontFaces(Sk, nF);
++exports.$=gi;exports.$a=rF;exports.A=fu;exports.Aa=sv;exports.Ab=OF;exports.B=pu;exports.Ba=pE;exports.Bb=MF;exports.C=ZC;exports.Ca=mE;exports.Cb=Mr;exports.D=Fu;exports.Da=gE;exports.Db=AF;exports.E=xR;exports.Ea=Uv;exports.Eb=Li;exports.F=si;exports.Fa=yi;exports.Fb=yp;exports.G=li;exports.Ga=bi;exports.Gb=xn;exports.H=Au;exports.Ha=RE;exports.Hb=HF;exports.I=wR;exports.Ia=tf;exports.Ib=_F;exports.J=Lu;exports.Ja=eo;exports.K=Rn;exports.Ka=or;exports.L=ui;exports.La=yl;exports.M=Bu;exports.Ma=gx;exports.N=$u;exports.Na=hx;exports.O=NR;exports.Oa=rf;exports.P=DR;exports.Pa=bl;exports.Q=pi;exports.Qa=of;exports.R=_R;exports.Ra=vl;exports.S=Et;exports.Sa=af;exports.T=Do;exports.Ta=sf;exports.U=BR;exports.Ua=lf;exports.V=qu;exports.Va=Ll;exports.W=$R;exports.Wa=NS;exports.X=el;exports.Xa=Yf;exports.Y=_o;exports.Ya=Fi;exports.Z=U0;exports.Za=Ai;exports._=ju;exports._a=Wo;exports.a=Oo;exports.aa=jR;exports.ab=ed;exports.b=Qa;exports.ba=G0;exports.bb=td;exports.c=DT;exports.ca=X0;exports.cb=cF;exports.d=Ic;exports.da=zR;exports.db=Lk;exports.e=yC;exports.ea=Jr;exports.eb=fF;exports.f=bC;exports.fa=zu;exports.fb=mF;exports.g=je;exports.ga=XR;exports.gb=gF;exports.h=iu;exports.ha=YR;exports.hb=hF;exports.i=CC;exports.ia=JR;exports.ib=yF;exports.j=EC;exports.ja=rl;exports.jb=bF;exports.k=OC;exports.ka=ev;exports.kb=Dk;exports.l=Zb;exports.la=nl;exports.lb=Hk;exports.m=MC;exports.ma=tv;exports.mb=wF;exports.n=FC;exports.na=nv;exports.nb=SF;exports.o=AC;exports.oa=nE;exports.ob=_k;exports.p=LC;exports.pa=rE;exports.pb=IF;exports.q=NC;exports.qa=oE;exports.qb=kF;exports.r=DC;exports.ra=iE;exports.rb=TF;exports.s=HC;exports.sa=sE;exports.sb=Bk;exports.t=Vb;exports.ta=lE;exports.tb=$k;exports.u=_C;exports.ua=dE;exports.ub=PF;exports.v=BC;exports.va=cE;exports.vb=qk;exports.w=cu;exports.wa=Uu;exports.wb=CF;exports.x=t0;exports.xa=uE;exports.xb=Kk;exports.y=n0;exports.ya=iv;exports.yb=RF;exports.z=Gs;exports.za=fE;exports.zb=EF;
+\ No newline at end of file
+diff --git a/node_modules/@docx-editor.dev/core/dist/lobster-word-font-faces.cjs b/node_modules/@docx-editor.dev/core/dist/lobster-word-font-faces.cjs
+new file mode 100644
+index 000000000000..f8357df53a05
+--- /dev/null
++++ b/node_modules/@docx-editor.dev/core/dist/lobster-word-font-faces.cjs
+@@ -0,0 +1,70 @@
++'use strict';
++
++// Core 2.22.0 installs every document's faces separately in document.fonts.
++// Share the browser's decoded font only while another open editor uses it.
++// Leave the core's shaping data, aliases and document ownership untouched.
++const registrations = new WeakMap();
++
++function sharedHost(sources, host) {
++  const { fontSet, createFontFace } = host;
++  if (!fontSet || !createFontFace || !sources.length) return host;
++  let active = registrations.get(fontSet);
++  if (!active) {
++    active = new Map();
++    registrations.set(fontSet, active);
++  }
++  // Use the admitted bytes as the lookup, not the short CSS family hash.
++  // Only immutable system/bundled sources from the LobsterAI resolver qualify.
++  // The core keeps fontSet.delete for disposal. Do not retain a second
++  // copy of the layout's large CJK buffers through this host's closures.
++  const sourcesByBytes = new WeakMap();
++  for (const source of sources) {
++    const bytes = source.bytes;
++    if (sourcesByBytes.has(bytes)) sourcesByBytes.set(bytes, null);
++    else sourcesByBytes.set(bytes, source);
++  }
++  const keys = new WeakMap();
++  return {
++    createFontFace(family, bytes, descriptors) {
++      const source = sourcesByBytes.get(bytes);
++      if (!source || source.faceIndex !== 0 || !/^(installed|bundled):./.test(source.id)
++        || !/^LobsterAI Word [a-z0-9]+$/.test(source.request.family)
++        || !/^sha256:[0-9a-f]{64}$/.test(source.hash)) {
++        return createFontFace(family, bytes, descriptors);
++      }
++      const key = JSON.stringify([family, source.id, source.hash, bytes.byteLength, descriptors]);
++      const face = active.get(key)?.face ?? createFontFace(family, bytes, descriptors);
++      keys.set(face, key);
++      return face;
++    },
++    fontSet: {
++      add(face) {
++        const key = keys.get(face);
++        if (!key) return fontSet.add(face);
++        const entry = active.get(key);
++        if (entry?.face === face) {
++          entry.users++;
++          return fontSet;
++        }
++        // Core calls add only after load succeeds. Two concurrent loads may
++        // finish out of order. The second distinct face stays independently
++        // owned and cannot replace or release the first editor's face.
++        const result = fontSet.add(face);
++        if (!entry) active.set(key, { face, users: 1 });
++        return result;
++      },
++      delete(face) {
++        const key = keys.get(face);
++        const entry = key && active.get(key);
++        if (entry?.face === face) {
++          if (--entry.users > 0) return true;
++          active.delete(key);
++        }
++        return fontSet.delete(face);
++      },
++    },
++  };
++}
++
++exports.shareWordFontFaces = (install, browserHost) => (sources, host, aliases) =>
++  install(sources, host === undefined ? sharedHost(sources, browserHost()) : host, aliases);

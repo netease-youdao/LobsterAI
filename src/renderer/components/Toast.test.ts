@@ -76,6 +76,7 @@ describe('Toast', () => {
 
     expect(html).toContain('top-12');
     expect(html).toContain('non-draggable');
+    expect(html).toContain('data-app-toast="true"');
     expect(html).toContain('撤销');
     expect(html).toContain('aria-label="关闭"');
     expect(html).toContain('text-success');
@@ -141,6 +142,7 @@ describe('Toast', () => {
 
     expect(html).toContain('第一条提示');
     expect(html).toContain('第二条报错');
+    expect(html.match(/data-app-toast="true"/g)).toHaveLength(2);
     expect(html).toContain('top-12');
     expect(html).toContain('flex-col');
   });

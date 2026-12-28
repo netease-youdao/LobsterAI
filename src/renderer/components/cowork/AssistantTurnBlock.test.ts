@@ -28,6 +28,8 @@ const renderTurn = (
     enableMessageSpeech?: boolean;
     showCopyButtons?: boolean;
     compactMeta?: boolean;
+    forceMarkdownExpanded?: boolean;
+    searchTargetMessageId?: string;
   } = {},
 ): string => {
   const store = configureStore({
@@ -49,10 +51,30 @@ const renderTurn = (
       enableMessageSpeech: options.enableMessageSpeech,
       showCopyButtons: options.showCopyButtons,
       compactMeta: options.compactMeta,
+      forceMarkdownExpanded: options.forceMarkdownExpanded,
+      searchTargetMessageId: options.searchTargetMessageId,
       onForkMessage: () => {},
     }),
   }));
 };
+
+test('export and an active search mount the complete Markdown reply without changing normal reading', () => {
+  const content = Array.from({ length: 42 }, (_, i) => `Section ${i} ${'words '.repeat(345)}`).join('\n\n')
+    + '\n\nEnd of long reply';
+  const messages: CoworkMessage[] = [
+    { id: 'question', type: 'user', content: 'Long report', timestamp: 1000 },
+    { id: 'long-reply', type: 'assistant', content, timestamp: 2000 },
+  ];
+  const normal = renderTurn(messages, false);
+  expect(normal).toContain('data-markdown-deferred-tail');
+  expect(normal).not.toContain('End of long reply');
+  for (const options of [{ forceMarkdownExpanded: true }, { searchTargetMessageId: 'long-reply' }]) {
+    const html = renderTurn(messages, false, false, options);
+    expect(html).toContain('End of long reply');
+    expect(html).not.toContain('data-markdown-deferred-tail');
+  }
+  expect(renderTurn(messages, false)).toContain('data-markdown-deferred-tail');
+});
 
 test('times manual context compaction from its start after a long idle period', () => {
   const startedAt = Date.UTC(2026, 11, 3, 13, 42);
