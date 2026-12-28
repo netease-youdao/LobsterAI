@@ -55,4 +55,13 @@ export interface ApprovalDecisionOutcome {
 
 export interface ApprovalReconcileOptions { canProveNeverDispatched?: boolean }
 export interface DualApprovalConfiguration { enabled: boolean; projectionSupported: boolean }
-export interface RemoteInteractionConfiguration extends DualApprovalConfiguration { questionsEnabled: boolean }
+export const RemoteApprovalBytes = {
+  LegacySummary: 4 * 1024,
+  LegacyRecord: 8 * 1024,
+  Summary: 24 * 1024,
+  Record: 32 * 1024,
+} as const;
+export interface RemoteInteractionConfiguration extends DualApprovalConfiguration {
+  questionsEnabled: boolean;
+  extendedApprovals?: boolean;
+}
