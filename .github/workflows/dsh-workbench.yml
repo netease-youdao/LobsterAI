@@ -113,7 +113,6 @@ jobs:
         run: |
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-      - run: npm ci --prefer-offline --no-audit --fund=false
       - name: Select host runtime cache
         id: runtime
         run: |
@@ -127,8 +126,24 @@ jobs:
         with:
           path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
           key: dsh-v1-${{ steps.runtime.outputs.target }}-${{ steps.node.outputs.node-version }}-${{ hashFiles('package.json', '.npmrc', 'scripts/*dsh*.cjs', 'scripts/dsh-patches/**') }}
-      # Revalidate the cached runtime, apply any required rebuild and recreate current.
-      - run: npm run dsh:runtime:host
+      - name: Install application dependencies and prepare the host runtime
+        id: dependencies
+        env:
+          TIER: ${{ needs.changes.outputs.tier }}
+        run: |
+          install_app_dependencies() { npm ci --prefer-offline --no-audit --fund=false; }
+          # The host builder uses only Node built-ins and its own vendor/dsh-runtime tree.
+          # Always revalidate the restored runtime and wait for both installs before Vite.
+          if [[ "$RUNNER_OS" == Windows && ( "$TIER" == regression || "$TIER" == full ) ]]; then
+            install_app_dependencies &
+            install_pid=$!
+            status=0
+            npm run dsh:runtime:host || status=$?
+            wait "$install_pid" || status=$?
+            exit "$status"
+          fi
+          install_app_dependencies
+          npm run dsh:runtime:host
       - name: Ensure Electron shared libraries are available
         if: runner.os == 'Linux'
         run: |

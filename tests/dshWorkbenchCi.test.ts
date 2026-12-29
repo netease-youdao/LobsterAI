@@ -226,7 +226,6 @@ describe('DSH desktop CI', () => {
     expect(desktop.needs).toEqual(['changes', 'suites', 'windows-install']);
     expect(desktop.if).toContain('always()');
     const steps = suites.steps as { run?: string; if?: string }[];
-    expect(steps).toContainEqual({ run: 'npm run dsh:runtime:host' });
     for (const cmd of ['dsh:runtime:verify', 'dsh:upgrade-check']) {
       expect(steps).toContainEqual({ run: 'npm run ' + cmd, if: "runner.os == 'Linux'" });
     }
@@ -235,6 +234,29 @@ describe('DSH desktop CI', () => {
     expect(steps).toContainEqual({ run: 'npm run setup:mingit -- --required', if: "runner.os == 'Windows'" });
     expect(changes.env.EXTENDED).toContain('schedule');
     expect(changes.env.EXTENDED).toContain('release/');
+  });
+
+  test('propagates either Windows installation failure before starting the workbench', () => {
+    const setup = suites.steps.find((step: { id?: string }) => step.id === 'dependencies');
+    expect(setup.env.TIER).toContain('needs.changes.outputs.tier');
+    expect(setup.run).toContain('npm ci --prefer-offline --no-audit --fund=false');
+    expect(setup.run).toContain('npm run dsh:runtime:host');
+    // The workflow contract suite executes on Linux. Use its actual Bash step with npm stubbed.
+    if (process.platform === 'win32') return;
+    const script = 'npm() { echo "$1"; if [[ "$1" == "$FAIL" ]]; then return 17; fi; }\n' + setup.run;
+    const run = (os: string, tier: string, fail = '') => spawnSync('bash', ['-eo', 'pipefail', '-c', script], {
+      env: { ...process.env, RUNNER_OS: os, TIER: tier, FAIL: fail }, encoding: 'utf8',
+    });
+    for (const tier of [Tier.Regression, Tier.Full]) {
+      for (const failure of ['', 'ci', 'run']) {
+        const result = run('Windows', tier, failure);
+        expect(result.stdout.trim().split('\n').sort()).toEqual(['ci', 'run']);
+        expect(result.status).toBe(failure ? 17 : 0);
+      }
+    }
+    for (const [os, tier] of [['Windows', Tier.Windows], ['Linux', Tier.Regression]]) {
+      expect(run(os, tier, 'ci').stdout.trim()).toBe('ci');
+    }
   });
 
   test('splits all four smoke groups exactly once and requires both Windows results', () => {

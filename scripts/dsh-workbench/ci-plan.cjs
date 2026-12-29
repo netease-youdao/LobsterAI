@@ -9,14 +9,14 @@ const Tier = Object.freeze({ None: 'none', Linux: 'linux', Windows: 'windows', R
 const WorkflowEvent = Object.freeze({ PullRequest: 'pull_request', Push: 'push', Manual: 'workflow_dispatch' });
 const WindowsSmoke = Object.freeze({ Sessions: 'windows_sessions', Recovery: 'windows_recovery' });
 
-// Balanced against Windows runs 52469060685 and 52480112826. The UI shard
+// Balanced against runs 52469060685, 52480112826 and 52484960930. The UI shard
 // also runs foundation E2E, so it gets less desktop time. Keep comparison
 // pairs together: each baseline belongs to one Electron environment.
 const windowsRegression = Object.freeze({
-  windows_ui: ['sessions', 'conversation-original', 'conversation', 'business', 'appearance', 'panels-original', 'panels'],
+  windows_ui: ['sessions', 'conversation-original', 'conversation', 'appearance', 'panels-original', 'panels'],
   windows_history: ['history-pages', 'daily', 'stability', 'recovery', 'performance-empty'],
   windows_office: ['word', 'office-original', 'office', 'office-recovery', 'documents', 'delivery', 'media', 'rollback'],
-  windows_services: ['plugins', 'lifecycle', 'plan', 'byok', 'accounts', 'companion', 'boundaries'],
+  windows_services: ['plugins', 'lifecycle', 'business', 'plan', 'byok', 'accounts', 'companion', 'boundaries'],
 });
 
 const runtime = [

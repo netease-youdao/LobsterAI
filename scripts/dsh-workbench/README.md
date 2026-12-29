@@ -53,16 +53,16 @@
 
 [Build Platforms](../../.github/workflows/build-platforms.yml) 在 `v*` 标签的 Windows 构建和完整回归都成功后，创建只带 Windows 安装包的 GitHub 发布草稿，不自动发布。所有自动流程都无需 Mac。涉及 macOS 原生功能或权限的改动应在开发时用真机验证。双端发布时，提前从同一提交在本机打包，或手动运行 Build Platforms，勾选 `build_macos` 并取消 `build_windows`，从 `macos-build` 下载 DMG。核对提交、架构、签名和公证结果后，再将所需 DMG 附到草稿中。
 
-完整回归按 [#3620 合并前](https://github.com/netease-youdao/LobsterAI/actions/runs/52469060685)和[合并后](https://github.com/netease-youdao/LobsterAI/actions/runs/52480112826)的逐组实测时间分配。下表按原始报告加总桌面用例耗时，未计入排队、安装和准备工作。承担基础 E2E 的机器少分配一些用例。每台机器依次启动 Electron，避免多个窗口争抢焦点。
+完整回归按 [#3620 合并前](https://github.com/netease-youdao/LobsterAI/actions/runs/52469060685)和[合并后](https://github.com/netease-youdao/LobsterAI/actions/runs/52480112826)的逐组实测时间分配。下表按原始报告加总桌面用例耗时，未计入排队、安装和准备工作。[首轮并行](https://github.com/netease-youdao/LobsterAI/actions/runs/52484960930)中，承担基础 E2E 的界面分片比服务分片晚完成 220 秒，因此将业务组调到服务分片。每台机器依次启动 Electron，避免多个窗口争抢焦点。
 
 | `WORKBENCH_CI_SHARD` | 组数 | 合并前 / 后（秒） | 任务 |
 | --- | ---: | ---: | --- |
-| `windows_ui` | 7 | 194 / 222 | 会话、业务、外观和对话、面板的两组原版对照。基础 E2E 与独立预览页构建并行 |
+| `windows_ui` | 6 | 164 / 186 | 会话、外观和对话、面板的两组原版对照。基础 E2E 与独立预览页构建并行 |
 | `windows_history` | 5 | 242 / 272 | 长历史、稳定性、恢复和性能冒烟。另做运行时、升级、ACL 和 Windows 原生检查 |
 | `windows_office` | 8 | 244 / 286 | Office、文档交付、媒体、停用与恢复 |
-| `windows_services` | 7 | 225 / 270 | 插件、账号、套餐、权限和桌面伴侣 |
+| `windows_services` | 8 | 256 / 306 | 插件、业务、账号、套餐、权限和桌面伴侣 |
 
-普通 PR 仍使用 `windows_sessions` 和 `windows_recovery` 两个冒烟分片。各分片等待桌面模块和 Vite 构建就绪后再开始，分别上传报告和截图。`desktop` 要求每个计划分片通过且 DSH 版本、补丁哈希与 Linux 一致。Actions 摘要列出排队时间与执行时间。
+完整回归的 Windows 机器同时安装应用依赖和准备 `vendor/dsh-runtime`，两者都成功后才继续。运行时构建脚本及补丁不能依赖根目录的 `node_modules`。普通 PR 仍使用 `windows_sessions` 和 `windows_recovery` 两个冒烟分片。各分片等待桌面模块和 Vite 构建就绪后再开始，分别上传报告和截图。`desktop` 要求每个计划分片通过且 DSH 版本、补丁哈希与 Linux 一致。Actions 摘要列出排队时间与执行时间。
 
 增减用例组时，同步更新 [组清单](full.cjs)和[分片分配](ci-plan.cjs)中的 `windowsRegression`。按各分片 `summary.json` 的 `groups[].ms` 复核耗时。对话和面板各自的原版与工作台必须留在同一分片，先跑原版。漏分或重复分配都会导致回归失败。
 
