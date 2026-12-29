@@ -370,6 +370,19 @@ async function probe(host, runtimeDir) {
   const koffi = require(path.join(runtimeDir, 'node_modules', 'koffi'));
   const ui = koffi.load('user32.dll');
   const kernel = koffi.load('kernel32.dll');
+  const exitCode = kernel.func('__stdcall','GetExitCodeProcess','int',['void *','_Out_ uint32 *']);
+  const getExit = (handle)=>{const out=[0]; assert(exitCode(handle,out)); return out[0];};
+  const named = 'int __stdcall DshEnumThreadWndProc(void *hwnd, intptr lparam)';
+  for(let i=0;i<2;i++){
+    try { koffi.proto(named); log('PICKER_BINDING named ok'); }
+    catch(e) { log('PICKER_BINDING '+e.message); }
+  }
+  const test = koffi.proto('__stdcall', 'int', ['void *','intptr']);
+  for(let i=0;i<2;i++) {
+    const callback = koffi.register(()=>1,koffi.pointer(test));
+    koffi.unregister(callback);
+    log('PICKER_BINDING cached ok');
+  }
   const find = ui.func('__stdcall','FindWindowExW','void *',['void *','void *','str16','str16']);
   const visible = ui.func('__stdcall','IsWindowVisible','int',['void *']);
   const identify = ui.func('__stdcall','GetWindowThreadProcessId','uint32',['void *','_Out_ uint32 *']);
@@ -401,7 +414,7 @@ async function probe(host, runtimeDir) {
       pid = [...windows().keys()].find(id=>!before.has(id));
     }
     assert(pid,'No dialog in test VM');
-    const handle = open(0x00100000,0,pid);
+    const handle = open(0x00101000,0,pid);
     assert(handle,'OpenProcess failed');
     try {
       const isDead=()=>{const state=wait(handle,0);assert([0,258].includes(state));return state===0};
@@ -424,7 +437,7 @@ async function probe(host, runtimeDir) {
       if(mode==='stop' && !isDead()) {
         try { removeTree(home); locked=false; } catch(error) {locked=error.code;}
       }
-      log('PICKER_PROBE '+JSON.stringify({mode,owner,pid,atStop,liveAtStop,visibleAtStop,invisibleAt,dead:isDead(),checkedAt:elapsed(),locked}));
+      log('PICKER_PROBE '+JSON.stringify({mode,owner,pid,atStop,liveAtStop,visibleAtStop,invisibleAt,dead:isDead(),exitCode:getExit(handle),checkedAt:elapsed(),locked}));
       if(!isDead()) {
         const win = windows().get(pid);
         if(win) postClose(win,16,0,0);
