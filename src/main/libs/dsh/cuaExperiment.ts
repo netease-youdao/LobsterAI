@@ -12,11 +12,18 @@ export const CUA_MANIFEST = 'dshCuaTransport';
 // The npm runtime includes the capture companion but omits the three Desktop
 // transport addons. These signed 0.3.0-rc.5 Desktop inputs remain pinned:
 // both native source trees are identical in 0.4.0-rc.1 (protocol 2).
-const FILES = {
+const LEGACY_FILES = {
   'frame-forwarding.json': '803e6f35b9c0c7aba86b82585f3bb831587f48bce8d4d67fe0baa6895dcbd32d',
   'frame-forwarding.node': 'b63e887a8f619365f2fb1bc47470282ab214a0d4b3028630fef978b924855c7b',
   'shared-texture-hop.node': '37711126df3d0d2a556b09f880f17623b3f31a596352df06aa817e195013b5e3',
   'shared-texture-ingress.node': 'd7c41686e3774a07c0645a78ef6753bfdbf50159b02cb3bf5e852933b369b012',
+};
+
+const FILES = {
+  'frame-forwarding.json': '803e6f35b9c0c7aba86b82585f3bb831587f48bce8d4d67fe0baa6895dcbd32d',
+  'frame-forwarding.node': '7052a6d0dc3363012f1c06311ba215ab6c4f83564320df7df0b31e1884bc21a3',
+  'shared-texture-hop.node': 'e915f476647426bd1d388cfef13bb35d348733f93c5093275bc60705a6de690b',
+  'shared-texture-ingress.node': 'e278abb3fa2a107c213283814bc4badaf5547f79b064a166cb1d61033f66ea0c',
 };
 
 export interface CuaManifest {
@@ -47,7 +54,7 @@ export function verifyCuaTransport(directory: string, manifest: CuaManifest, tar
   return names;
 }
 
-interface CuaPaths { native: string }
+interface CuaPaths { native?: string }
 
 function checkCuaHost(bundle: string) {
   const transport = fs.statSync(path.join(bundle, 'plugins', 'cua-transport.mjs'));
@@ -67,29 +74,48 @@ export function packagedCuaPaths(resources: string, target: string): CuaPaths | 
   return { native };
 }
 
-// Select a single provider for the process, including skill and MCP discovery.
+// Keep the official provider available for settings even while ui-cua.enabled is false.
 let installed: CuaPaths | null | undefined;
-export function officialCuaEnabled(packaged: boolean) {
-  if (!packaged) {
-    return process.env.LOBSTERAI_DSH_CUA === '1'
-      && (TARGET === CuaTarget.AppleSilicon || !!process.env.LOBSTERAI_DSH_CUA_TRANSPORT);
-  }
+export function officialCuaEnabled(packaged: boolean, appRoot = process.cwd()) {
+  if (!process.versions.electron || process.env.LOBSTERAI_WORKBENCH_DISABLE === '1'
+    || process.env.LOBSTERAI_DSH_CUA === '0' || !Object.values(CuaTarget).some(value => value === TARGET)) return false;
   if (installed === undefined) {
     try {
-      installed = packagedCuaPaths(process.resourcesPath, TARGET);
+      const root = packaged ? path.join(process.resourcesPath, 'app.asar') : appRoot;
+      const bundle = path.join(root, 'dsh-bundles', 'lobsterai-host');
+      installed = packaged ? packagedCuaPaths(process.resourcesPath, TARGET) : null;
+      if (!installed) {
+        const runtime = packaged ? path.join(root, 'dsh-runtime') : path.join(root, 'vendor', 'dsh-runtime', 'current');
+        const backend = path.join(runtime, 'node_modules', '@deepseek-ai',
+          TARGET === CuaTarget.Windows ? 'dsh-cua-windows' : 'dsh-cua-macos');
+        if (JSON.parse(fs.readFileSync(path.join(backend, 'package.json'), 'utf8')).version !== VERSION) return false;
+        if (TARGET !== CuaTarget.Windows) {
+          const bin = path.join(backend.replace(/([\\/])app\.asar(?=[\\/])/u, '$1app.asar.unpacked'), 'native', 'bin', TARGET);
+          const { bundle: digest } = JSON.parse(fs.readFileSync(path.join(bin, 'current.json'), 'utf8'));
+          if (!/^[a-f0-9]{64}$/.test(digest)) return false;
+          fs.accessSync(path.join(bin, digest, 'DSH Computer Use.app', 'Contents', 'MacOS', 'dsh-cua-native'), fs.constants.X_OK);
+        }
+        checkCuaHost(bundle);
+        installed = packaged ? {} : prepareCuaExperiment(root, bundle);
+      }
     } catch (error) {
       installed = null;
-      console.warn('[DshCua] Transport unavailable at startup', error);
+      console.warn('[DshCua] Official provider unavailable at startup', error);
     }
   }
   return !!installed;
 }
 
-export function cuaTrialPatch(original: string) {
+export function cuaTrialPatch(original: string, enabled = true, preview = true) {
   const guard = /(^- id: ui-cua\r?\n) {2}disabled: true(?=\r?$)/m;
   if (!guard.test(original)) throw new Error('[DshCua] Missing default ui-cua guard');
-  return original.replace(guard, '$1  disabled: false\n  config:\n    blockSystemInput: true')
-    + `
+  const patch = original.replace(guard, `$1  disabled: false\n  config:\n    enabled: ${enabled}\n    blockSystemInput: true`) + `
+- insert:
+    - id: lobster-cua-context
+      name: './plugins/cua-context.mjs'
+`;
+  if (!preview) return patch + '\n- id: app-cast\n  disabled: true\n';
+  return patch + `
 - id: app-cast
   config:
     turnEndTimeoutMs: 1
@@ -100,16 +126,27 @@ export function cuaTrialPatch(original: string) {
 `;
 }
 
-export function prepareCuaExperiment(root: string, bundle: string) {
+export function prepareCuaExperiment(root: string, bundle: string): CuaPaths {
   if (installed) return installed;
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   if (pkg.dsh?.version !== VERSION) throw new Error('[DshCua] Revalidate the Desktop transport for this DSH version');
   const source = process.env.LOBSTERAI_DSH_CUA_TRANSPORT;
   const native = source || '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar.unpacked/lib/native/darwin-arm64';
+  if (!source && (TARGET !== CuaTarget.AppleSilicon || !fs.existsSync(native))) return {};
   const manifest = source
     ? JSON.parse(fs.readFileSync(path.join(source, 'manifest.json'), 'utf8'))
     : { version: VERSION, target: CuaTarget.AppleSilicon, files: FILES };
-  verifyCuaTransport(native, manifest, TARGET, pkg.dsh.version);
+  try {
+    verifyCuaTransport(native, manifest, TARGET, pkg.dsh.version);
+  } catch (error) {
+    if (source) throw error;
+    try {
+      verifyCuaTransport(native, { ...manifest, files: LEGACY_FILES }, TARGET, pkg.dsh.version);
+    } catch {
+      console.warn('[DshCua] Using bundled provider without optional preview', error);
+      return {};
+    }
+  }
   checkCuaHost(bundle);
   console.info('[DshCua] Official Computer Use enabled for this development launch');
   return { native };

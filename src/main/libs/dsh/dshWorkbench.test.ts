@@ -3,7 +3,8 @@ import { EventEmitter } from 'node:events';
 import type { BrowserWindow } from 'electron';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
+import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
+import { DSH_ECOSYSTEM_PARTITION, DSH_QUESTION_REQUEST_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
 import { BETTER_SIDEBAR_FILES, BETTER_SIDEBAR_PREFIX, SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
 import {
   PREVIEW_ARGUMENT,
@@ -22,6 +23,7 @@ const { createView, createWindow, openExternal } = vi.hoisted(() => ({
 }));
 vi.mock('electron', () => ({
   WebContentsView: class { constructor(options: unknown) { return createView(options); } },
+  ImageView: class { setImage = vi.fn(); setBounds = vi.fn(); },
   BaseWindow: class { constructor() { return createWindow(); } },
   session: { fromPartition: (name: string, options: { cache: boolean }) => ({ name, options }) },
   shell: { openExternal },
@@ -57,7 +59,10 @@ function fixture() {
     setWindowOpenHandler: vi.fn(), isDestroyed: () => false, focus: vi.fn(), send: vi.fn(),
     loadURL: vi.fn(async () => undefined), close: vi.fn(),
   });
-  const view = { webContents: wc, setVisible: vi.fn(), setBounds: vi.fn(), getVisible: vi.fn(() => true) };
+  const view = Object.assign(new EventEmitter(), {
+    webContents: wc, setVisible: vi.fn(), setBounds: vi.fn(), getVisible: vi.fn(() => true),
+    getBounds: vi.fn(() => ({ x: 390, y: 0, width: 810, height: 608 })),
+  });
   createView.mockReturnValue(view);
   createWindow.mockReturnValue(detached);
   const bench = new DshWorkbench('Test');
@@ -75,6 +80,43 @@ function fixture() {
 describe('DSH view lifecycle', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); });
+
+  test('binds a reannounced blocking card to one live local request, ignoring IDs supplied by the client', async () => {
+    const f = fixture();
+    const item = {
+      requestId: DSH_QUESTION_REQUEST_ID_PREFIX + 'first', sessionId: target.coworkSessionId,
+      toolName: ASK_USER_QUESTION_TOOL_NAME, toolInput: { questions: [{ id: 'blocking' }] },
+    };
+    const questions: typeof item[] = [];
+    const canOpen = (id: string) => id === 'selected';
+    const opening = f.bench.open(f.owner as unknown as BrowserWindow, url, target, 'selected', () => f.state.valid, {
+      preview: { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true },
+      canOpen,
+      actions: { current: () => true, canOpen, canUseDraft: () => false, questions: () => questions,
+        model: vi.fn(), permission: vi.fn(), prompt: vi.fn() },
+    });
+    f.ready();
+    f.reply();
+    expect((await opening).ok).toBe(true);
+    f.owner.webContents.send.mockClear();
+    const announce = () => f.wc.ipc.emit(WorkbenchIpc.PreviewInteraction, f.event, 'selected', {
+      question: { ids: ['blocking'], requestId: 'untrusted' },
+    });
+    announce();
+    expect(f.owner.webContents.send).not.toHaveBeenCalled();
+    questions.push(item);
+    announce();
+    expect(f.owner.webContents.send).toHaveBeenCalledExactlyOnceWith(WorkbenchIpc.PreviewInteraction, target.viewId,
+      { question: { ids: ['blocking'], requestId: item.requestId } });
+    const next = { ...item, requestId: DSH_QUESTION_REQUEST_ID_PREFIX + 'next' };
+    questions.push(next);
+    announce();
+    expect(f.owner.webContents.send).toHaveBeenCalledOnce();
+    questions.shift();
+    announce();
+    expect(f.owner.webContents.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewInteraction, target.viewId,
+      { question: { ids: ['blocking'], requestId: next.requestId } });
+  });
 
   test('a file drop and successful submission belong to one confirmed desktop composer', async () => {
     const f = fixture();
@@ -140,6 +182,25 @@ describe('DSH view lifecycle', () => {
     follow();
     expect(f.owner.webContents.send).not.toHaveBeenCalled();
     expect(f.wc.send).not.toHaveBeenCalled();
+  });
+
+  test('sizes a staged history page before attaching it to the window for the first time', async () => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: true, mac: true };
+    const first = f.bench.open(owner, url, { ...target, top: 0 }, 'a', () => true,
+      { staged: true, preview, canOpen: id => id === 'a' });
+    f.ready();
+    expect(f.view.setBounds).not.toHaveBeenCalled();
+    expect(f.owner.contentView.addChildView).not.toHaveBeenCalled();
+    f.bench.resize(target.viewId, 0, 260, 128);
+    expect(f.view.setBounds).toHaveBeenCalledExactlyOnceWith({ x: 390, y: 0, width: 810, height: 608 });
+    expect(f.view.setBounds).toHaveBeenCalledBefore(f.owner.contentView.addChildView);
+    f.reply();
+    expect(f.view.setVisible).not.toHaveBeenCalledWith(true);
+    f.bench.commitPreview(owner, target.viewId);
+    expect((await first).ok).toBe(true);
+    f.bench.dispose();
   });
 
   test.each([true, false])('reveals a staged switch after layout and selection (layout first %s)', async layoutFirst => {
@@ -409,6 +470,79 @@ describe('DSH view lifecycle', () => {
     expect(f.owner.listenerCount('resize')).toBe(0);
   });
 
+  async function stageHistorySwitch() {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const open = (id: string, staged = false) => f.bench.open(owner, url, { ...target, viewId: id, top: 0 },
+      id, () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: session => session === id, staged });
+    const first = open('a');
+    f.ready();
+    f.reply();
+    expect((await first).ok).toBe(true);
+    const capture = Promise.withResolvers<{ isEmpty: () => boolean }>();
+    f.wc.capturePage.mockReturnValue(capture.promise);
+    f.wc.send.mockClear();
+    const next = open('b', true);
+    f.bench.commitPreview(owner, 'b');
+    return { ...f, next, capture };
+  }
+
+  test('holds only a non-interactive last frame through an authorized history switch', async () => {
+    const f = await stageHistorySwitch();
+    expect(f.wc.capturePage).toHaveBeenCalledOnce();
+    f.ready();
+    expect(f.wc.send).not.toHaveBeenCalled();
+    expect(f.bench.commandSession('a')).toBeNull();
+    expect(f.bench.commandSession('b')).toBeNull();
+    const event = { preventDefault: vi.fn() };
+    f.wc.emit('before-mouse-event', event, { type: 'mouseDown' });
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    const image = { isEmpty: () => false };
+    f.capture.resolve(image);
+    await vi.advanceTimersByTimeAsync(1);
+    const still = f.owner.contentView.addChildView.mock.lastCall?.[0];
+    expect(still.setImage).toHaveBeenCalledExactlyOnceWith(image);
+    expect(still.setBounds).toHaveBeenCalledExactlyOnceWith(f.view.getBounds());
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(false);
+    expect(f.wc.send).toHaveBeenCalledOnce();
+    f.reply();
+    expect((await f.next).ok).toBe(true);
+    expect(f.owner.contentView.removeChildView).toHaveBeenCalledExactlyOnceWith(still);
+    expect(f.bench.commandSession('b')).toBe('b');
+    f.bench.dispose();
+  });
+
+  test.each([WorkbenchOutcome.Dismissed, WorkbenchOutcome.Timeout, WorkbenchOutcome.AccessChanged])(
+    'ignores an obsolete switch frame after %s', async reason => {
+      const f = await stageHistorySwitch();
+      if (reason === WorkbenchOutcome.Dismissed) f.bench.hide('b');
+      if (reason === WorkbenchOutcome.Timeout) await vi.advanceTimersByTimeAsync(80);
+      if (reason === WorkbenchOutcome.AccessChanged) f.state.valid = false;
+      f.capture.resolve({ isEmpty: () => false });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.owner.contentView.addChildView).toHaveBeenCalledOnce();
+      if (reason === WorkbenchOutcome.Dismissed) expect(f.wc.send).not.toHaveBeenCalled();
+      else if (reason === WorkbenchOutcome.Timeout) f.reply();
+      expect((await f.next).ok).toBe(reason === WorkbenchOutcome.Timeout);
+      f.bench.dispose();
+    },
+  );
+
+  test.each([true, false])('returns to the desktop transcript on resize or slow history (resize %s)', async resize => {
+    const f = await stageHistorySwitch();
+    f.capture.resolve({ isEmpty: () => false });
+    await vi.advanceTimersByTimeAsync(1);
+    if (resize) f.view.emit('bounds-changed');
+    else await vi.advanceTimersByTimeAsync(300);
+    expect(f.view.listenerCount('bounds-changed')).toBe(0);
+    expect(f.owner.contentView.removeChildView).toHaveBeenCalledExactlyOnceWith(f.owner.contentView.addChildView.mock.lastCall?.[0]);
+    f.reply();
+    expect((await f.next).ok).toBe(true);
+    expect(f.owner.contentView.removeChildView).toHaveBeenCalledOnce();
+    f.bench.dispose();
+  });
+
   test('requests uncompressed startup batches only on the active loopback Host', () => {
     const f = fixture();
     f.bench.warm(f.owner as unknown as BrowserWindow, url, () => true);
@@ -619,6 +753,29 @@ describe('DSH view lifecycle', () => {
     expect(handler({ url: 'https://example.org/' })).toEqual({ action: 'deny' });
     expect(openExternal).not.toHaveBeenCalled();
     f.bench.dispose();
+  });
+
+  test('only a live, authorized main frame may report the preview plugin catalog', () => {
+    const f = fixture();
+    const onCatalog = vi.fn();
+    const bench = new DshWorkbench('Test', onCatalog);
+    const payload = {
+      pluginSlots: [], views: [], tabs: [{ id: BETTER_SIDEBAR_PREFIX + 'git', title: 'Git' }], hasTabsInfo: true,
+    };
+    const send = () => f.wc.ipc.emit(SessionExtensionIpc.RuntimeCatalog, f.event, payload);
+    expect(bench.warm(f.owner as unknown as BrowserWindow, url, () => f.state.valid)).toBe(true);
+    expect(bench.hasLiveClient).toBe(true);
+    f.wc.ipc.emit(SessionExtensionIpc.RuntimeCatalog, { ...f.event, senderFrame: {} }, payload);
+    expect(onCatalog).not.toHaveBeenCalled();
+    send();
+    expect(onCatalog).toHaveBeenCalledWith({ ...payload, tabs: [] });
+    f.state.valid = false;
+    expect(bench.hasLiveClient).toBe(false);
+    send();
+    bench.dispose();
+    f.state.valid = true;
+    send();
+    expect(onCatalog).toHaveBeenCalledTimes(1);
   });
 
   test('allows an authorized initial tabId on cold open and forwards verified runtime catalogs', async () => {

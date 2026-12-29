@@ -47,7 +47,7 @@ class ProfileAppearanceTest {
                                 Surface(color = androidx.compose.material3.MaterialTheme.colorScheme.background) {
                                     ProfileOverview(modifier = Modifier.width(320.dp).height(700.dp).padding(top = 48.dp),
                                         name = "测试用户名称用于验证窄屏显示", language = "跟随系统",
-                                        balanceLabel = "可用积分", planName = "体验版", languageLabel = "语言",
+                                        balanceLabel = "可用积分", planName = "体验版", subscription = null, languageLabel = "语言",
                                         privacyLabel = "隐私与权限", logoutLabel = "退出登录",
                                         onLanguage = { clicks.incrementAndGet(0) },
                                         onPrivacy = { clicks.incrementAndGet(1) }, onAbout = { clicks.incrementAndGet(2) },

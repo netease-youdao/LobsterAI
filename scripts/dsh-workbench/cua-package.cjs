@@ -6,7 +6,7 @@ const asar = require('@electron/asar');
 const { CUA_MANIFEST, CUA_RESOURCE, CuaTarget, cuaTrialPatch, verifyCuaTransport } =
   require('../../src/main/libs/dsh/cuaExperiment.ts');
 
-// Only an explicitly supplied build input can select the alternate provider.
+// Only an explicitly supplied build input can add the Desktop preview transport.
 // Put its hashes in the application archive, separate from the native files.
 function configureCuaPackage(config, directory = process.env.LOBSTERAI_DSH_CUA_TRANSPORT) {
   if (!directory) return;

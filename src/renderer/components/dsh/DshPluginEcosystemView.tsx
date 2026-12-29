@@ -3,8 +3,6 @@ import {
   ArrowsUpDownIcon,
   ArrowTopRightOnSquareIcon,
   ArrowUturnLeftIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
   EllipsisHorizontalIcon,
   FolderOpenIcon,
   InformationCircleIcon,
@@ -66,6 +64,8 @@ import {
   SETTINGS_DESCRIPTION_TEXT,
   SETTINGS_ITEM_TITLE_TEXT,
 } from '../settings/settingsTypography';
+import { AdvancedPluginSettings } from './AdvancedPluginSettings';
+import { BuiltinComputerUseCard, useComputerUse } from './BuiltinComputerUseCard';
 import { DshAdvancedRuntimeModeModal } from './DshAdvancedRuntimeModeModal';
 import { DshPluginDetailModal } from './DshPluginDetailModal';
 import {
@@ -109,13 +109,15 @@ import {
   canOpenEmbeddedPluginPanel,
   canOpenInFullDshView,
   formatPluginVersion,
+  getAdvancedPluginPanels,
+  getSettingsPlugins,
   getSidebarOrderablePlugins,
   hasEmbeddablePluginPanel,
   hasPluginIssue,
+  hasSessionExtension,
   isHostPhaseHealthy,
   matchesPluginSearch,
   MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
-  partitionPlugins,
   pinPluginToSidebarOrder,
   PluginListFilter,
   resolveMutationErrorMessage,
@@ -123,16 +125,15 @@ import {
   resolvePluginDisplayDescription,
   resolvePluginDisplayTitle,
   resolveSidebarPluginPlacement,
-  SIDEBAR_SEARCH_THRESHOLD,
+  sidebarPanelCount,
   SidebarPluginPlacement,
-  sortPluginsByDisplayOrder,
 } from './pluginViewModel';
 import { WorkbenchOfficeSettings } from './WorkbenchPreview';
 
 const NOTICE_AUTO_DISMISS_MS = 3500;
 const HIGHLIGHT_DURATION_MS = 3500;
 
-export const DshPluginEcosystemView: React.FC = () => {
+export const DshPluginEcosystemView: React.FC<{ openComputerUse?: boolean }> = ({ openComputerUse }) => {
   const t = (key: string) => i18nService.t(key);
   const language = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
 
@@ -165,7 +166,6 @@ export const DshPluginEcosystemView: React.FC = () => {
   const [runtimeModeEnabled, setRuntimeModeEnabled] = useState(DEFAULT_DSH_AGENT_PRESET_SETTINGS.enabled);
   const [sessionExtensionsModalOpen, setSessionExtensionsModalOpen] = useState(false);
   const [sessionExtensionsActive, setSessionExtensionsActive] = useState(false);
-  const [coreExpanded, setCoreExpanded] = useState(false);
 
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -230,7 +230,7 @@ export const DshPluginEcosystemView: React.FC = () => {
         dshHostService.pluginRecovery(RecoveryAction.Status),
         loadDismissedDshRecoveryId(),
       ]);
-      if (!mountedRef.current) return [];
+      if (!mountedRef.current || verifyRestoreSeqRef.current !== verifySeq) return [];
       const nextPlugins = pluginRes.plugins ?? [];
       setStatus(nextStatus);
       latestRecoveryRef.current = recoveryStatus;
@@ -352,13 +352,9 @@ export const DshPluginEcosystemView: React.FC = () => {
     return () => clearTimeout(timer);
   }, [noticeMessage]);
 
-  const { userPlugins: rawUserPlugins, coreComponents } = useMemo(
-    () => partitionPlugins(plugins),
-    [plugins],
-  );
   const userPlugins = useMemo(
-    () => sortPluginsByDisplayOrder(rawUserPlugins, pluginOrder),
-    [rawUserPlugins, pluginOrder],
+    () => getSettingsPlugins(plugins, pluginOrder),
+    [plugins, pluginOrder],
   );
   const sidebarOrderablePlugins = useMemo(
     () => getSidebarOrderablePlugins(userPlugins),
@@ -368,9 +364,9 @@ export const DshPluginEcosystemView: React.FC = () => {
     () => resolveSidebarPluginPlacement(userPlugins),
     [userPlugins],
   );
-  const sidebarPanelCount = sidebarOrderablePlugins.length;
-  const hasSidebarOverflow = sidebarPanelCount > MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS;
-  const canReorderSidebarPanels = sidebarPanelCount > 1;
+  const totalPanels = sidebarOrderablePlugins.reduce((count, plugin) => count + sidebarPanelCount(plugin), 0);
+  const hasSidebarOverflow = totalPanels > MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS;
+  const canReorderSidebarPanels = sidebarOrderablePlugins.length > 1;
   const isReorderDisabled =
     !canReorderSidebarPanels || busyPlugin !== null || restarting || recoveryBusy || updateTarget !== null;
 
@@ -562,6 +558,7 @@ export const DshPluginEcosystemView: React.FC = () => {
     dispatchOpenEmbeddedPlugin({
       name: plugin.name,
       panelId: plugin.panelId,
+      panelModule: plugin.panelModule,
       ...(plugin.panelKind ? { panelKind: plugin.panelKind } : {}),
       title,
       ...(plugin.icon ? { icon: plugin.icon } : {}),
@@ -808,7 +805,13 @@ export const DshPluginEcosystemView: React.FC = () => {
     dismissedRecoveryKey,
   });
   const recoveryPluginTitle = resolveRecoveryPluginTitle(recovery.name, plugins, language, t);
-  const showSearchInput = userPlugins.length >= SIDEBAR_SEARCH_THRESHOLD || searchQuery.length > 0;
+  const cua = useComputerUse();
+  const showCua = cua.available && (!searchQuery.trim()
+    || '电脑操作 computer use cua'.includes(searchQuery.trim().toLowerCase()));
+  const advancedPanels = getAdvancedPluginPanels(searchQuery, t);
+  const builtinMatch = showCua || advancedPanels.length > 0;
+  const showInstalledSection = loading || visiblePlugins.length > 0 || !builtinMatch
+    || effectiveFilter !== PluginListFilter.All || (!searchQuery.trim() && !showCua);
   const showBatchSummaryText = Boolean(
     batchUpdateSummary
     && (availableUpdateCount === 0 || batchUpdateSummary.tone === BatchUpdateCheckSummaryTone.Error),
@@ -820,7 +823,7 @@ export const DshPluginEcosystemView: React.FC = () => {
     const versionLabel = formatPluginVersion(plugin.version);
     const isWebOnly = plugin.surface === DshPluginSurface.WebOnly;
     const hasEmbeddedPanel = hasEmbeddablePluginPanel(plugin);
-    const showWebOnlyBadge = isWebOnly && !hasEmbeddedPanel;
+    const showWebOnlyBadge = isWebOnly && !plugin.catalogPending && !hasEmbeddedPanel && !hasSessionExtension(plugin);
     const canOpenPanel = canOpenEmbeddedPluginPanel(plugin);
     const canOpenFull = canOpenInFullDshView(plugin);
     const sidebarPlacement = sidebarPlacementByName[plugin.name];
@@ -879,29 +882,27 @@ export const DshPluginEcosystemView: React.FC = () => {
       {/* Top Toolbar (aligned with Skills & MCP ManagementSearchHeader) */}
       <div className="relative z-20">
         <ManagementSearchHeader description={t('dshPluginsPageSubtitle')}>
-          {showSearchInput && (
-            <div className="management-search-header__search relative min-w-0">
-              <MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-secondary" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(event) => setSearchQuery(event.target.value)}
-                placeholder={t('dshPluginsSearchPlaceholder')}
-                aria-label={t('dshPluginsSearchPlaceholder')}
-                className="h-8 w-full rounded-lg border border-border bg-surface pl-8 pr-7 text-xs text-foreground placeholder-secondary focus:outline-none focus:ring-2 focus:ring-primary"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label={t('close')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-secondary transition-colors hover:text-foreground"
-                >
-                  <XMarkIcon className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
-          )}
+          <div className="management-search-header__search relative min-w-0">
+            <MagnifyingGlassIcon className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-secondary" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder={t('dshPluginsSearchPlaceholder')}
+              aria-label={t('dshPluginsSearchPlaceholder')}
+              className="h-8 w-full rounded-lg border border-border bg-surface pl-8 pr-7 text-xs text-foreground placeholder-secondary focus:outline-none focus:ring-2 focus:ring-primary"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label={t('close')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-secondary transition-colors hover:text-foreground"
+              >
+                <XMarkIcon className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
 
           <button
             type="button"
@@ -1141,8 +1142,9 @@ export const DshPluginEcosystemView: React.FC = () => {
         </div>
       )}
 
-      {/* Installed Plugins Card Grid */}
-      <section className="space-y-3">
+      {showCua && <BuiltinComputerUseCard cua={cua} initiallyOpen={openComputerUse} />}
+      <AdvancedPluginSettings panels={advancedPanels} />
+      {showInstalledSection && <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div className="flex flex-wrap items-center gap-2">
             <h4 className="text-xs font-semibold uppercase tracking-wider text-secondary">
@@ -1232,7 +1234,7 @@ export const DshPluginEcosystemView: React.FC = () => {
             <ArrowPathIcon className="mx-auto mb-2 h-4 w-4 animate-spin text-secondary" />
             {t('dshPluginsLoading')}
           </div>
-        ) : userPlugins.length === 0 ? (
+        ) : userPlugins.length === 0 && !searchQuery.trim() ? (
           <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-border bg-surface/50 px-6 py-10 text-center">
             <span className="inline-flex h-11 w-11 items-center justify-center rounded-xl bg-primary-muted text-primary">
               <PuzzlePieceIcon className="h-5 w-5" />
@@ -1364,57 +1366,7 @@ export const DshPluginEcosystemView: React.FC = () => {
             })}
           </div>
         )}
-      </section>
-
-      {/* Collapsed System Core Components (read-only, hidden by default) */}
-      {coreComponents.length > 0 && (
-        <section className="pt-1">
-          <button
-            type="button"
-            onClick={() => setCoreExpanded((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 px-1 text-xs font-medium text-secondary transition-colors hover:text-foreground"
-          >
-            {coreExpanded
-              ? <ChevronDownIcon className="h-3.5 w-3.5" />
-              : <ChevronRightIcon className="h-3.5 w-3.5" />}
-            <span>
-              {t('dshPluginsCoreComponentsToggle').replace('{count}', String(coreComponents.length))}
-            </span>
-          </button>
-
-          {coreExpanded && (
-            <div className="mt-2 divide-y divide-border rounded-xl border border-border bg-surface/60">
-              {coreComponents.map((component) => {
-                const label = resolvePluginDisplayTitle(component, language, t);
-                const versionLabel = formatPluginVersion(component.version);
-                return (
-                  <div
-                    key={component.name}
-                    className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate font-medium text-foreground">{label}</span>
-                        {versionLabel && (
-                          <span className="font-mono text-[11px] text-secondary">{versionLabel}</span>
-                        )}
-                      </div>
-                      {label !== component.name && (
-                        <div className="truncate font-mono text-[11px] text-secondary/75">
-                          {component.name}
-                        </div>
-                      )}
-                    </div>
-                    <span className="shrink-0 rounded-full bg-surface-raised px-2 py-0.5 text-[11px] text-secondary">
-                      {t('dshEcosystemManagedBadge')}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
+      </section>}
 
       {/* Plugin Detail Modal (App Store product page) */}
       <DshPluginDetailModal
@@ -1453,8 +1405,8 @@ export const DshPluginEcosystemView: React.FC = () => {
         removeTitle={safeModeExitHint ?? t('dshEcosystemRemoveBtn')}
         pinDisabled={isReorderDisabled}
         onClose={() => setSelectedPluginName(null)}
-        onOpenPanel={() => {
-          if (selectedPlugin) handleOpenEmbeddedPanel(selectedPlugin);
+        onOpenPanel={panel => {
+          if (selectedPlugin) handleOpenEmbeddedPanel({ ...selectedPlugin, ...panel });
         }}
         onOpenFullDshView={handleOpenFullDshView}
         onPinToSidebar={() => {
@@ -1501,6 +1453,7 @@ export const DshPluginEcosystemView: React.FC = () => {
 
       {/* Install Modal */}
       <DshPluginInstallModal
+        plugins={plugins}
         isOpen={installModalOpen}
         onClose={() => setInstallModalOpen(false)}
         onInstalled={handleInstalled}

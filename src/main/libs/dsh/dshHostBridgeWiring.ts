@@ -3,7 +3,7 @@
 //    `lobster_memory_get`, `lobster_memory_save`) and `LobsterScheduler`
 //    (`lobster_schedule`)
 // 2. Pluggable native host tool providers (Office, In-App Browser, Credentials,
-//    Computer Use, Media Generation, Decision)
+//    Media Generation, Decision)
 // 3. `tools/pre-execute` approval policy evaluation combining `commandSafety.ts`,
 //    session `executionMode`, and persistent `allow-always` rules.
 

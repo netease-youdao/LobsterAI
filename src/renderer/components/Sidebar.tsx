@@ -394,10 +394,12 @@ const Sidebar: React.FC<SidebarProps> = ({
     let retryCount = 0;
     const MAX_STARTUP_RETRIES = 3;
 
+    let requestId = 0;
     const loadPlugins = async (broadcastToApp = false) => {
+      const current = ++requestId;
       try {
         const res = await dshHostService.listPlugins({ extensionsOnly: !broadcastToApp });
-        if (!active) return;
+        if (!active || current !== requestId) return;
         if (res?.ok) {
           const nextPlugins = res.plugins ?? [];
           setInstalledDshPlugins(nextPlugins);
@@ -419,6 +421,7 @@ const Sidebar: React.FC<SidebarProps> = ({
     const handlePluginsChanged = (event: Event) => {
       const detail = (event as CustomEvent<DshPluginsChangedDetail>).detail;
       if (detail?.plugins) {
+        requestId++;
         setInstalledDshPlugins(detail.plugins);
       } else {
         void loadPlugins();
@@ -477,6 +480,7 @@ const Sidebar: React.FC<SidebarProps> = ({
     onSelectPluginPanel?.({
       name: panel.name,
       panelId: panel.panelId,
+      panelModule: panel.panelModule,
       ...(panel.panelKind ? { panelKind: panel.panelKind } : {}),
       title: panel.title,
       ...(panel.icon ? { icon: panel.icon } : {}),

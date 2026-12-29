@@ -1015,6 +1015,8 @@
 "iap.purchase.preparing" = "Preparing subscription…";
 "iap.purchase.confirming" = "Confirming subscription…";
 "iap.purchase.waiting" = "Subscription pending";
+"iap.purchase.syncing" = "Syncing subscription…";
+"iap.purchase.sync_notice" = "Apple confirmed your subscription. We’re syncing your benefits. Please don’t purchase again.";
 "iap.purchase.approval" = "Awaiting Apple approval";
 "iap.purchase.review" = "Subscription needs review";
 "iap.purchase.loading" = "Loading subscriptions…";
@@ -3050,13 +3052,14 @@
 "iap.refund.section" = "Subscription privacy";
 "iap.refund.settings_title" = "Share refund review information with Apple";
 "iap.refund.title" = "Apple refunds and credits";
-"iap.refund.consent_short" = "Share refund info with Apple (optional)";
-"iap.refund.consent" = "For refunds, share subscription delivery details and a recommendation based on credit use with Apple (optional).";
+"iap.refund.consent_short" = "Share refund info with Apple";
+"iap.refund.consent" = "For refunds, share subscription delivery details and a recommendation based on credit use with Apple. You can still purchase if you uncheck this.";
 "iap.refund.details" = "Learn more";
+"iap.refund.details_inline" = " (%@)";
 "iap.refund.selected" = "Selected";
 "iap.refund.unselected" = "Not selected";
 "iap.refund.agree_action" = "Agree to share refund info and %@";
-"iap.refund.privacy" = "When you request a subscription refund, LobsterAI may tell Apple whether the order was delivered, whether a preview or trial was provided, and our recommendation based on credit use. We never send your chats, file contents, or task details. Apple decides whether to issue a refund.\n\nSharing is optional. Turning it off won’t affect purchases or existing benefits. To change it, go to Profile → Privacy & Permissions → Share refund review information with Apple. Credit adjustments require separate approval.";
+"iap.refund.privacy" = "When you request a subscription refund, LobsterAI may tell Apple whether the order was delivered, whether a preview or trial was provided, and our recommendation based on credit use. We never send your chats, file contents, or task details. Apple decides whether to issue a refund.\n\nSharing is optional. Unchecking this option won’t affect purchases or existing benefits. It may be preselected next time you visit the subscription page. To keep it off, go to Profile → Privacy & Permissions → Share refund review information with Apple. Credit adjustments require separate approval.";
 "iap.refund.load_error" = "Couldn’t load refund review consent. Try again.";
 "iap.refund.save_error" = "Couldn’t confirm the change. Refresh to check.";
 "iap.refund.checkout" = "You approved an adjustment of up to %@ of each eligible future paid period. Select Learn more to pause it.";

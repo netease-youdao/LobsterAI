@@ -302,6 +302,7 @@ import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaun
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
 import { XLoginSession } from './browserXLogin/xLoginSession';
+import { retireComputerUseKit } from './computerUse/retireComputerUseKit';
 import { CapabilityUsageStore } from './contextCleanup/capabilityUsageStore';
 import { ContextCleanupService } from './contextCleanup/contextCleanupService';
 import { readEnvironmentSnapshot } from './conversation/environmentSnapshot';
@@ -2566,6 +2567,7 @@ const getDshBootstrap = (): DshBootstrap => {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
     dshBootstrap = new DshBootstrap({
+      cuaAccount: () => getBrowserAccountScope(),
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       resolveActiveImScheduleDelivery: (sessionId) => imInboundHandler?.resolveActiveImScheduleDelivery(sessionId),
       toolProviders: [
@@ -3161,9 +3163,10 @@ const getEngineNotReadyResponse = (status: DshCompatEngineStatus) => {
 };
 
 const bootstrapEngineFlight = createSingleFlightAsyncTracker<DshCompatEngineStatus>();
+let proxyPreferenceReady = Promise.resolve();
 
 const bootstrapOpenClawEngine = async (
-  options: { forceReinstall?: boolean; reason?: string } = {},
+  options: { forceReinstall?: boolean; reason: string; deferExternalSync?: boolean },
 ): Promise<DshCompatEngineStatus> => bootstrapEngineFlight.run(
   async (): Promise<DshCompatEngineStatus> => {
     if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
@@ -3176,11 +3179,9 @@ const bootstrapOpenClawEngine = async (
     await startAskUserServer().catch((err: unknown) => {
       console.error("[DSH] AskUser server startup failed (non-fatal):", err);
     });
-    const resolvedReason = options.reason || "startup";
-    const isInitialStartup = resolvedReason === "startup";
     const syncInitialConfig = () => syncOpenClawConfig({
-      reason: `bootstrap:${resolvedReason}`,
-      deferExternalSync: isInitialStartup,
+      reason: `bootstrap:${options.reason}`,
+      deferExternalSync: options.deferExternalSync,
       skipHostToolsSync: true,
     });
     return options.forceReinstall
@@ -3229,6 +3230,9 @@ type CoworkEngineAdmission = {
 const ensureOpenClawRunningForCowork = async (
   admission: CoworkEngineAdmission = {},
 ): Promise<DshCompatEngineStatus> => {
+  // Auto-reconnecting IM also enters here. Join the startup flight instead of
+  // launching a second path that waits on external MCP and IM handshakes.
+  await proxyPreferenceReady;
   await waitForCoworkAccount(remoteAccountTransition, () => {
     const model = admission.taskModelRef?.trim() || resolveDefaultAgentModelRef();
     const provider = parsePrimaryModelRef(model)?.providerId;
@@ -3247,7 +3251,11 @@ const ensureOpenClawRunningForCowork = async (
   if (bootstrap.isReadyForTurns()) {
     return bootstrap.getEngineStatus();
   }
-  return bootstrapOpenClawEngine({ reason: "ensure-running-for-cowork" });
+  // An IM reconnect or a first send can win the race with automatic startup.
+  return bootstrapOpenClawEngine({
+    reason: 'ensure-running-for-cowork',
+    deferExternalSync: !bootstrap.isInitialConfigSynced(),
+  });
 };
 const getCoworkStore = () => {
   if (!coworkStore) {
@@ -11367,7 +11375,7 @@ if (!gotTheLock) {
     },
   });
 
-  const warmDefaultWorkbench = registerWorkbenchHandlers({
+  const { warmDefaultWorkbench, ensurePluginCatalog } = registerWorkbenchHandlers({
     commandStages: getAttachmentStageService,
     defaultCwd: () => resolveAgentDefaultWorkingDirectory() || os.homedir(),
     submit: (input, turn) => submitContinue(input, undefined, turn),
@@ -11378,6 +11386,7 @@ if (!gotTheLock) {
     rollout: new WorkbenchRollout({
       environment: () => ({
         packaged: app.isPackaged, platform: process.platform, version: app.getVersion(),
+        builtinCua: !!dshBootstrap?.hostManager.cuaSettings,
         runtime: dshBootstrap?.hostManager.getStatus().runtimeVersion ?? null,
         account: getBrowserAccountScope(), device: getOrCreateInstallationId() ?? '',
         disabled: process.env.LOBSTERAI_WORKBENCH_DISABLE === '1',
@@ -11391,6 +11400,7 @@ if (!gotTheLock) {
   });
 
   registerDshHostHandlers({
+    ensurePluginCatalog,
     getMainWindow: () => mainWindow,
     getHostManager: () => getDshBootstrap().hostManager,
     getSessionExtensionRegistry: () => getDshBootstrap().sessionExtensionRegistry,
@@ -17371,6 +17381,11 @@ if (!gotTheLock) {
       { userDataDir: app.getPath('userData'), authAccessPolicyResult },
     );
     resolvedCloudSyncDefaultPolicy = cloudSyncDefaultPolicyResult.policy;
+    // Overlap proxy detection with local startup, before the first window or IM can request a turn.
+    const appConfig = getStore().get<AppConfigSettings>('app_config');
+    proxyPreferenceReady = applyProxyPreference(getUseSystemProxyFromConfig(appConfig)).catch(error => {
+      console.warn('[Main] Startup proxy preference resolution failed (falling back to DIRECT):', error);
+    });
     resolveAndPersistScheduledTaskRetentionPolicy(store.getDatabase(), {
       userDataDir: app.getPath('userData'),
       authAccessPolicyResult,
@@ -17383,6 +17398,7 @@ if (!gotTheLock) {
         authAccessPolicy: resolvedAuthAccessPolicy, cloudSyncDefaultPolicy: resolvedCloudSyncDefaultPolicy,
       }).catch(error => console.warn('[RemoteSecurity] Startup history recovery deferred', error));
     }
+    retireComputerUseKit(store, app.getPath('userData'));
     initializeSessionExecutionCore();
     initializeRemoteControl();
     const libraryLocalStore = new LibraryLocalStore(store.getDatabase());
@@ -17731,14 +17747,6 @@ if (!gotTheLock) {
     bindCoworkRuntimeForwarder();
     bindOpenClawStatusForwarder();
 
-    // Resolve system proxy asynchronously so it never blocks createWindow();
-    // DSH bootstrap chains onto `proxyPreferenceReady` so the child still
-    // inherits resolved proxy env vars without delaying first paint.
-    const appConfig = getStore().get<AppConfigSettings>('app_config');
-    const proxyPreferenceReady = applyProxyPreference(getUseSystemProxyFromConfig(appConfig)).catch(error => {
-      console.warn('[Main] Startup proxy preference resolution failed (falling back to DIRECT):', error);
-    });
-
     const runAgentModelMigration = () => {
       const defaultAgentModelRef = resolveDefaultAgentModelRef();
       const backfilledAgentModels = getCoworkStore().backfillEmptyAgentModels(defaultAgentModelRef);
@@ -17783,7 +17791,7 @@ if (!gotTheLock) {
       if (isAuthGateBlocked()) return;
       remoteStartupReady = true;
       startRemoteForCurrentAccount();
-      await bootstrapOpenClawEngine({ reason });
+      await bootstrapOpenClawEngine({ reason, deferExternalSync: true });
       await getCoworkEngineRouter().probeRemoteDecisions();
       if (isAuthGateBlocked()) return;
       remoteBridge?.runtimeCapabilitiesChanged();
@@ -17849,16 +17857,7 @@ if (!gotTheLock) {
       startUrl: process.env.ELECTRON_START_URL,
     });
 
-    if (developmentHttpCacheCleared) {
-      profiler.mark('developmentHttpCache');
-      await developmentHttpCacheCleared;
-      profiler.measure('developmentHttpCache');
-    }
-
-    profiler.mark('createWindow');
-    console.log('[Main] initApp: creating window');
-    createWindow();
-    profiler.measure('createWindow');
+    // Boot in parallel with renderer cache maintenance. Neither waits on the other.
     getDshBootstrap().hostManager.on('phaseChange', phase => {
       if (phase === DshHostPhase.Ready) warmDefaultWorkbench();
     });
@@ -17872,6 +17871,18 @@ if (!gotTheLock) {
     } else {
       console.log('[AuthGate] Deferring DSH host, scheduler, and IM startup until authentication completes');
     }
+
+    if (developmentHttpCacheCleared) {
+      profiler.mark('developmentHttpCache');
+      await developmentHttpCacheCleared;
+      profiler.measure('developmentHttpCache');
+    }
+
+    profiler.mark('createWindow');
+    console.log('[Main] initApp: creating window');
+    createWindow();
+    profiler.measure('createWindow');
+    if (getDshBootstrap().hostManager.isReady()) warmDefaultWorkbench();
     desktopCompanionManager = new DesktopCompanionManager({
       enginePhase: getDshBootstrap().getEngineStatus().phase,
       authGateBlocked: isAuthGateBlocked(),

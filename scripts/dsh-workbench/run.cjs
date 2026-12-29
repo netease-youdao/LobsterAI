@@ -88,9 +88,12 @@ async function main() {
     // The package manager needs a fresh store for its install/update fixture.
     // A copied node_modules still points at the source profile's pnpm store.
     const betterSidebar = only === 'better-sidebar';
+    const catalog = only === 'plugin-catalog';
+    if (catalog) assert(process.env.WORKBENCH_PLUGIN_SOURCE, 'Provide plugin samples in WORKBENCH_PLUGIN_SOURCE');
     if (betterSidebar) assert(process.env.WORKBENCH_PLUGIN_SOURCE, 'Provide Better Sidebar in WORKBENCH_PLUGIN_SOURCE');
     profile = createProfile(model, only === 'lifecycle' ? undefined : process.env.WORKBENCH_PLUGIN_SOURCE,
-      betterSidebar ? ['dsh-better-sidebar'] : undefined);
+      catalog ? ['dsh-grind', 'dsh-context', '@zseven-w/dsh-game-studio', '@zseven-w/dsh-openpencil']
+        : betterSidebar ? ['dsh-better-sidebar'] : undefined);
     report.plugins = profile.versions;
     report.versionExemptions = profile.versionExemptions;
     const billing = only === 'plan' || only === 'byok';
@@ -99,11 +102,12 @@ async function main() {
       require('./ledger.cjs').observeLedger(model);
     }
     if (only === 'media') require('./media.cjs').prepareMedia(profile, model);
+    if (only === 'advanced-settings') require('./advanced-settings.cjs').prepareModels(profile);
     if (only === 'appearance') await require('./appearance.cjs').prepareSkin(profile);
     const firstSend = only === 'first-send';
     const standard = only?.endsWith('-original') === true || only === 'history-pages' || firstSend;
     desktop = await launch(profile, model, {
-      disabled: standard, cua: only === 'cua',
+      disabled: standard, cua: only === 'cua', reuseWorkingDirectory: only === 'work-details',
       catalogs: ['panels', 'panels-original', 'delivery'].includes(only),
     });
     report.startupMs = desktop.timeToInput;
@@ -121,9 +125,11 @@ async function main() {
     if (only === 'media') await require('./media.cjs').verifyMedia(context());
     else if (only === 'delivery') await require('./delivery.cjs').verifyDelivery(context());
     if (only === 'lifecycle') await verifyLifecycle(context());
+    if (only === 'advanced-settings') await require('./advanced-settings.cjs').verifyAdvancedSettings({ ...context(), relaunch });
     if (only === 'cua') await verifyCua({
       ...context(), recordFailure: details => { report.counterFailure = details; },
     });
+    if (only === 'cua') await require('./cua-settings.cjs').verifyToggle({ ...context(), relaunch });
     if (only === 'companion') await verifyCompanion(context());
     if (only === 'rollback') {
       await verifyRollback(context());
@@ -132,7 +138,11 @@ async function main() {
       await relaunch(null, {});
       await verifyReenabled(context());
     }
-    if (!only || only === 'plugins' || only === 'views') {
+    if (catalog) {
+      await require('./plugin-catalog.cjs').verifyCatalog(context());
+      await relaunch();
+    }
+    if (!only || only === 'plugins' || only === 'views' || catalog) {
       await verifyPlugins(context());
       assert.deepEqual(desktop.errors, []);
       await desktop.shutdown();
@@ -188,6 +198,7 @@ async function main() {
     if (only === 'conversation' || only === 'conversation-original') {
       await require('./conversation.cjs').verifyConversation(context(), !standard);
     }
+    if (only === 'work-details') await require('./work-details.cjs').verifyWorkDetails(context(), relaunch);
     if (firstSend) await require('./history-pages.cjs').verifyFirstSend(context(), relaunch);
     if (only === 'history-pages') {
       const pages = require('./history-pages.cjs');

@@ -1,4 +1,5 @@
 import type { CoworkSessionSource } from '../../../shared/cowork/constants';
+import { isTranscriptView, resolveTranscriptView } from '../../../shared/dshEngine/transcriptView';
 import { PreviewAction, type PreviewCatalog, type PreviewRequest, type PreviewShortcut, WorkbenchColors } from '../../../shared/dshEngine/workbench';
 import type { CoworkStore } from '../../coworkStore';
 import type { DshBootstrap } from './dshBootstrap';
@@ -23,6 +24,7 @@ export function validPreviewRequest(value: unknown): value is PreviewRequest {
     && (input.staged === undefined || (typeof input.staged === 'boolean' && !(input.staged && input.nativeInput)))
     && (input.currentSessionId === undefined || (typeof input.currentSessionId === 'string'
       && input.currentSessionId.length > 0 && input.currentSessionId.length <= 256))
+    && (input.transcriptView === undefined || isTranscriptView(input.transcriptView))
     && typeof input.dark === 'boolean' && typeof input.language === 'string' && /^(zh|en)$/.test(input.language);
 }
 
@@ -30,7 +32,7 @@ export function buildPreviewCatalog(
   store: CoworkStore,
   bootstrap: DshBootstrap,
   canView: (id: string) => boolean,
-  { language, dark, currentSessionId, left, nativeInput, shortcuts, palette }: PreviewRequest,
+  { language, dark, currentSessionId, left, nativeInput, shortcuts, palette, transcriptView }: PreviewRequest,
   allows: (source?: CoworkSessionSource | null) => boolean = () => true,
 ) {
   const { localDshBindingStore: bindings, runtimeAdapter } = bootstrap;
@@ -61,7 +63,10 @@ export function buildPreviewCatalog(
     const session = resolve(binding.localId);
     return session?.id === id && session.agentId === binding.agentId;
   };
-  const catalog: PreviewCatalog = { language, dark, nativeInput, collapsed: left === 0, mac: process.platform === 'darwin' };
+  const catalog: PreviewCatalog = {
+    language, dark, nativeInput, collapsed: left === 0, mac: process.platform === 'darwin',
+    transcriptView: resolveTranscriptView(transcriptView),
+  };
   if (palette) {
     catalog.palette = {};
     for (const key of WorkbenchColors) {

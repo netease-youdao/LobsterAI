@@ -1,6 +1,6 @@
 /**
  * Pure helpers for progressive on-demand disclosure of LobsterAI's built-in
- * heavy MCP tool groups (`computer-use`, `browser`, `word`, `excel`, `ppt`)
+ * heavy MCP tool groups (`browser`, `word`, `excel`, `ppt`)
  * and scoped host tools (`html-render`, `skin-manage`), combined with
  * user-configured per-server MCP `toolFilter` denials and Goal-mode gating.
  * Zero DSH peer imports so Vitest can test them directly.
@@ -17,12 +17,6 @@ export const GOAL_TOOL_NAMES = Object.freeze([
 const GOAL_TOOL_NAME_SET = new Set(GOAL_TOOL_NAMES);
 
 export const PROGRESSIVE_TOOL_GROUPS = Object.freeze([
-  {
-    id: 'computer-use',
-    prefix: 'mcp__computer-use__',
-    skills: ['computer-use'],
-    label: '桌面键鼠与窗口自动化（仅限用户明确要求操控桌面软件时启用，严禁用于预览或校验文档）',
-  },
   {
     id: 'browser',
     prefix: 'mcp__lobster-browser__',

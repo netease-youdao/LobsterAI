@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, sharedTexture, webUtils } from 'electron';
 
 import { userAttachmentBlock } from '../shared/cowork/userAttachmentLines';
+import { sanitizePluginSlots } from '../shared/dshEngine/pluginSlots';
 import { SessionExtensionIpc } from '../shared/dshEngine/sessionExtensions';
 import {
   CUA_TEXTURE_ARGUMENT,
@@ -12,6 +13,7 @@ import {
   type WorkbenchNavigation,
   workbenchOfficeFormat,
 } from '../shared/dshEngine/workbench';
+import { workbenchDocumentLinks, workbenchDocumentPath } from '../shared/dshEngine/workbenchDocuments';
 import { createCuaTextureReceiver } from './libs/dsh/cuaTextureReceiver';
 import { restoreDshDesktopLayout } from './libs/dsh/desktopLayout';
 import { readPreviewDrop } from './libs/dsh/previewDrop';
@@ -56,18 +58,22 @@ if (process.isMainFrame) {
         }
         return;
       }
-      const link = event.target.closest<HTMLButtonElement>('[data-chat-flow] button[title]');
-      if (!link || !workbenchOfficeFormat(link.title)) return;
+      // DSH renders a plain path as a button, but a file: URI as an anchor.
+      const button = event.target.closest<HTMLButtonElement>('[data-chat-flow] button[title]');
+      const anchor = event.target.closest<HTMLAnchorElement>('[data-chat-flow] a[href^="file:" i]');
+      const file = anchor ? workbenchDocumentPath(anchor.getAttribute('href') ?? '') : button?.title;
+      if (!file || !workbenchOfficeFormat(file)) return;
       // Consume synthetic activations too. Letting them bubble opens DSH's
       // own Office pane and moves the link before a real user can click it.
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (!event.isTrusted || !sessionId || link.disabled) return;
-      ipcRenderer.send(WorkbenchIpc.PreviewDocument, sessionId, link.title);
+      if (!event.isTrusted || !sessionId || button?.disabled) return;
+      ipcRenderer.send(WorkbenchIpc.PreviewDocument, sessionId, file);
     }, true);
     contextBridge.exposeInMainWorld('lobsterWorkbenchPreview', {
       // Pure display parsing. No local state or filesystem access.
       userAttachmentBlock,
+      documentLinks: workbenchDocumentLinks,
       canOpen: (id: unknown) => typeof id === 'string' && id.length <= 256
         && ipcRenderer.invoke(WorkbenchIpc.CanOpenPreviewSession, id),
     });
@@ -165,6 +171,7 @@ if (process.isMainFrame) {
         tabs,
         headerActionCount: typeof data.headerActionCount === 'number' ? data.headerActionCount : 0,
         hasTabsInfo: data.hasTabsInfo === true,
+        pluginSlots: sanitizePluginSlots(data.pluginSlots),
       });
     }
   });

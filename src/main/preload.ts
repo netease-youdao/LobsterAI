@@ -519,9 +519,9 @@ contextBridge.exposeInMainWorld('electron', {
       mcpServers?: unknown[] | null;
       connectors?: unknown[] | null;
     }) =>
-      ipcRenderer.invoke('kits:install', params),
-    uninstall: (kitId: string) => ipcRenderer.invoke('kits:uninstall', kitId),
-    listInstalled: () => ipcRenderer.invoke('kits:listInstalled'),
+      ipcRenderer.invoke(KitIpcChannel.Install, params),
+    uninstall: (kitId: string) => ipcRenderer.invoke(KitIpcChannel.Uninstall, kitId),
+    listInstalled: () => ipcRenderer.invoke(KitIpcChannel.ListInstalled),
   },
   pdf: createPdfBridge(ipcRenderer),
   skin: {
@@ -2282,6 +2282,7 @@ contextBridge.exposeInMainWorld('electron', {
     pluginRecovery: (action: import('../shared/dshEngine/pluginRecovery').RecoveryAction) =>
       ipcRenderer.invoke(DshHostIpc.PluginRecovery, action),
     listPlugins: (options?: { extensionsOnly?: boolean }) => ipcRenderer.invoke(DshHostIpc.ListPlugins, options),
+    computerUse: (enabled?: boolean) => ipcRenderer.invoke(DshHostIpc.ComputerUse, enabled),
     listDesktopPlugins: () => ipcRenderer.invoke(DshHostIpc.ListDesktopPlugins),
     listPluginModels: (options?: { forceRefresh?: boolean }) =>
       ipcRenderer.invoke(DshHostIpc.ListPluginModels, options),

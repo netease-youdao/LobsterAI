@@ -14,6 +14,7 @@ import os.log
     @Published private(set) var entitlements: IAPEntitlements?
     @Published private(set) var entitlementError: String?
     @Published private(set) var refundReview: IAPRefundReview?
+    @Published private var checkoutRefundChoice: (revision: String, selected: Bool)?
     @Published private(set) var updatingRefund = false
     @Published private(set) var refundError: String?
     var refundSession: Int { generation }
@@ -81,6 +82,7 @@ import os.log
         }
     }
     private var purchaseTransactionID: String?
+    private var purchaseMatchesRequest = false
     private var purchasePlanID: String?
     private var purchaseProductID: String?
     private var purchaseOriginalID: String?
@@ -227,6 +229,7 @@ import os.log
         polls.values.forEach { $0.cancel() }; polls.removeAll(); receiptlessPolls.removeAll(); pollAttempts.removeAll(); pollingStarted.removeAll(); markers.removeAll()
         generation += 1
         refundReview = nil
+        checkoutRefundChoice = nil
         updatingRefund = false
         refundError = nil
         updateRenewalCheck(nil)
@@ -383,10 +386,20 @@ import os.log
             else if purchaseTransactionID == nil { checkoutStage = .idle }
         }
     }
+    // Only a verified StoreKit result for this signed-in owner can say Apple succeeded.
+    // Pending approval, preflight and unrelated restores must retain their own guidance.
+    var syncingPurchasedSubscription: Bool {
+        guard !restoreInProgress, checkoutStage == .confirming || checkoutStage == .deferred,
+              purchaseMatchesRequest, let owner, let id = purchaseTransactionID,
+              recovery?.state.transactionOwners[id] == owner, recovery?.state.needsSupport[id] != owner else { return false }
+        return needsConfirmation(id, owner: owner)
+    }
+
     /// Presentation only: distinguish an unresolved Apple request from a server
     /// confirmation. Read the current owner's intent so logout/reentry cannot
     /// retain another account's recovery guidance.
     var checkoutNoticeKey: String? {
+        if syncingPurchasedSubscription { return "iap.purchase.sync_notice" }
         switch checkoutStage {
         case .approval: return "iap.pending.apple"
         case .idle:
@@ -401,17 +414,39 @@ import os.log
         }
     }
 
+    func beginRefundCheckout(session: Int) async {
+        guard session == generation else { return }
+        checkoutRefundChoice = nil
+        await updateRefund(session: session)
+    }
+
+    var checkoutRefundSelected: Bool {
+        guard let review = refundReview else { return false }
+        if let choice = checkoutRefundChoice, choice.revision == review.consentRevision { return choice.selected }
+        return review.checkoutConsentSelected
+    }
+
     var pendingRefundConsentRevision: String? {
-        guard !updatingRefund, let review = refundReview, !review.allowed, review.checkoutConsentSelected else { return nil }
+        guard !updatingRefund, let review = refundReview, !review.allowed, checkoutRefundSelected else { return nil }
         return review.consentRevision
+    }
+
+    func setCheckoutRefundConsent(_ selected: Bool, revision: String, session: Int) async {
+        guard session == generation, !updatingRefund, !purchaseInProgress,
+              let review = refundReview, revision == review.consentRevision, selected != checkoutRefundSelected else { return }
+        checkoutRefundChoice = (revision, selected)
+        // Only the purchase action can grant consent. Record a first decline or withdraw an existing grant now.
+        if !selected && (review.allowed || revision == "0") {
+            await updateRefund(.consent(allowed: false, revision: revision), session: session)
+        }
     }
 
     // Loading the review and handling individual credit adjustments never grant consent.
     func updateRefund(_ change: IAPRefundChange? = nil, session: Int) async {
         guard session == generation, let user, let owner, !updatingRefund else { return }
-        // Checkout can only accept the displayed proposal. Opt-outs belong to Privacy & Permissions.
         if case let .consent(allowed, revision, .purchase)? = change {
-            guard allowed, revision == pendingRefundConsentRevision else { return }
+            guard revision == refundReview?.consentRevision, allowed == checkoutRefundSelected else { return }
+            if allowed && revision != pendingRefundConsentRevision { return }
         }
         updatingRefund = true
         refundError = nil
@@ -424,6 +459,12 @@ import os.log
                   revision > 0 || !result.allowed else { throw IAPError.invalidResponse }
             if case let .consent(expected, _, _)? = change, revision == 0 || result.allowed != expected {
                 throw IAPError.invalidResponse
+            }
+            // A refresh must reflect an active grant if withdrawal failed. Otherwise keep this visit's decline.
+            if result.allowed {
+                checkoutRefundChoice = nil
+            } else if checkoutRefundChoice?.selected == false {
+                checkoutRefundChoice = (result.consentRevision, false)
             }
             refundReview = result
         } catch {
@@ -626,6 +667,7 @@ import os.log
     }
 
     func checkoutTitleKey(for id: String) -> String {
+        if syncingPurchasedSubscription { return "iap.purchase.syncing" }
         if !restoreInProgress, checkoutStage != .idle { return checkoutStage.titleKey }
         if employeeRenews(id) { return "iap.employee.confirmed" }
         if scheduledSource(for: id) != nil { return "iap.change.next_renewal" }
@@ -1360,9 +1402,10 @@ import os.log
                     let chainRef = transaction.originalID.map { self.correlation("chain:" + $0) } ?? "unknown"
                     self.trace("apple_success ref=\(self.correlation(transaction.id)) chain_ref=\(chainRef) requested_plan_present=\(offer.planId != nil) returned_product_matches=\(transaction.productID == id)")
                     self.purchaseOriginalID = transaction.originalID
+                    self.purchaseMatchesRequest = transaction.productID == id && !transaction.revokedOrUpgraded
                     // StoreKit eligibility disappears on refresh. Keep the verified result for this purchase only.
                     self.purchaseFreeWeekEnd = offer.introTrialEligible && offer.store.freeWeek && !offer.grantUpgrade && transaction.isFreeTrial
-                        && transaction.productID == id && !transaction.revokedOrUpgraded ? transaction.expirationDate : nil
+                        && self.purchaseMatchesRequest ? transaction.expirationDate : nil
                     self.purchaseTransactionID = transaction.id
                     self.beginConfirmationWait(transaction.id, owner: owner, epoch: epoch)
                     await self.process(transaction, user: user, owner: owner, epoch: epoch, manual: false, context: context.contextId)
@@ -2467,15 +2510,23 @@ import os.log
                                           user: LoginUser, owner: String, epoch: Int,
                                           loaded: ReadOutcome) async {
         guard current(epoch, owner), purchaseTransactionID == transactionID else { return }
-        if ["granted", "already_granted"].contains(result.fulfillment ?? "") {
-            let confirmed = await confirmPurchasedPlan(user, owner, epoch, initiallyLoaded: loaded)
+        // A short trial can expire while Apple is unavailable. Only fresh, same-chain
+        // renewal evidence can confirm the current plan. Never claim the old trial credits.
+        let renewed = result.fulfillment == "expired" && loaded == .loaded && purchaseEmployeeOffer == nil
+            ? entitlements?.renewalAfterTrial(environment: result.environment, originalID: purchaseOriginalID,
+                planID: purchasePlanID, productID: purchaseProductID, trialEnd: purchaseFreeWeekEnd)
+            : nil
+        if renewed != nil || ["granted", "already_granted"].contains(result.fulfillment ?? "") {
+            let confirmed: PurchaseResolution
+            if let renewed { confirmed = .active(renewed) }
+            else { confirmed = await confirmPurchasedPlan(user, owner, epoch, initiallyLoaded: loaded) }
             guard current(epoch, owner), purchaseTransactionID == transactionID else { return }
             if case .active(let source) = confirmed, let membership = entitlements?.membership {
                 var details = source?.planName ?? membership.effectivePlanName ?? L10n.text("iap.membership.active")
                 let sandbox = result.environment == "sandbox"
                 var trialID: String?
                 if let raw = source?.entitlementExpiresAt, let date = IAPDisplay.date(raw, includeSeconds: sandbox) {
-                    if let trialEnd = purchaseFreeWeekEnd, trialEnd > Date(), let end = IAPPurchaseContext.date(raw),
+                    if renewed == nil, let trialEnd = purchaseFreeWeekEnd, trialEnd > Date(), let end = IAPPurchaseContext.date(raw),
                        abs(end.timeIntervalSince(trialEnd)) < 1, purchaseEmployeeOffer == nil {
                         trialID = purchaseProductID
                         details += " · " + L10n.text("trial.hero.credits")

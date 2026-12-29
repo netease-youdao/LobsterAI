@@ -141,9 +141,10 @@ async function launch(profile, model, options = {}) {
   const env = {
     ...process.env, NODE_ENV: 'development', ELECTRON_START_URL: origin,
     LOBSTERAI_DEV_USER_DATA_DIR: profile.dir, LOBSTER_SERVER_BASE_URL: model.url,
-    LOBSTERAI_DSH_CUA: options.cua ? '1' : '0',
+    LOBSTERAI_DSH_CUA: '0',
     LOBSTERAI_WORKBENCH_DISABLE: options.disabled ? '1' : '0',
   };
+  if (options.cua) delete env.LOBSTERAI_DSH_CUA;
   delete env.WORKBENCH_HISTORY;
   const app = await _electron.launch({
     executablePath: require('electron'), args: [root, '--lang=zh-CN'], env, timeout: 60_000,

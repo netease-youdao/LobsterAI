@@ -250,6 +250,14 @@ test('a remote request without a delegation list has no authorized collaborators
     expect(scope.remoteToolDenied(context, tool)).toBe(true);
     expect(scope.remoteToolDenied({}, tool)).toBe(false);
   }
+  const desktop = mergeBoundSessionContext({}, { desktopComputerUse: true }).context;
+  for (const tool of ['cua', 'cua_run_code']) {
+    expect(scope.remoteToolDenied(desktop, tool)).toBe(false);
+    for (const denied of [undefined, {}, { desktopComputerUse: false }, { ...desktop, sideChat: true },
+      { ...desktop, remoteRequestId: 'remote' }, { ...desktop, remoteAllowedAgentIds: [] }]) {
+      expect(scope.remoteToolDenied(denied, tool)).toBe(true);
+    }
+  }
   expect(scope.remoteToolDenied(context, 'delegate_agent')).toBe(false);
   const selfOnlyRemote = { ...context, agentId: 'main', remoteAllowedAgentIds: ['main'] };
   expect(scope.remoteToolDenied(selfOnlyRemote, 'subagent')).toBe(true);

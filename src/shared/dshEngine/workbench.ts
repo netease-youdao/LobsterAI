@@ -1,4 +1,5 @@
 import { HOME_SHOWCASE_EXPLORE_MORE_ID, HomeShowcaseCategoryId } from '../homeShowcase/constants';
+import type { TranscriptView } from './transcriptView';
 import type { WorkbenchCommand, WorkbenchCommandFiles, WorkbenchCommandResult, WorkbenchCommandTarget } from './workbenchCommands';
 
 // Only the native shell can request a navigation. The DSH page can report UI state.
@@ -45,6 +46,7 @@ export const WorkbenchIpc = {
 
 export const PreviewAction = {
   Artifacts: 'artifacts', FocusInput: 'focusInput', ConversationSearch: 'conversationSearch',
+  ComputerUse: 'computerUse',
   Settings: 'settings', NewTask: 'newTask', Search: 'search', ToggleSidebar: 'toggleSidebar',
   Slides: HomeShowcaseCategoryId.Pptx, Research: HomeShowcaseCategoryId.DeepResearch,
   Website: HomeShowcaseCategoryId.Website, Image: HomeShowcaseCategoryId.ImageCreation, Explore: HOME_SHOWCASE_EXPLORE_MORE_ID,
@@ -69,7 +71,12 @@ export interface PreviewDroppedFile {
   bytes?: ArrayBuffer;
 }
 
-export interface PreviewQuestion { ids: string[]; callId?: string }
+export interface PreviewQuestion {
+  ids: string[];
+  callId?: string;
+  /** Bound by main after validation. Never accepted from a preview page. */
+  requestId?: string;
+}
 export type PreviewInteraction =
   | { question: PreviewQuestion | null } | { draft: string } | { pluginPanelOpen: boolean } | { chineseSlash: boolean };
 
@@ -106,6 +113,7 @@ export type PreviewRequest = Pick<WorkbenchRequest, 'viewId' | 'top'> & {
   shortcuts?: PreviewShortcut[];
   nativeInput: boolean;
   language: string;
+  transcriptView?: TranscriptView;
   palette?: WorkbenchPalette;
   dark: boolean;
   currentSessionId?: string;
@@ -115,6 +123,7 @@ export type PreviewRequest = Pick<WorkbenchRequest, 'viewId' | 'top'> & {
 // Display metadata only. No account credentials, local file paths, prompts or model keys.
 export interface PreviewCatalog {
   language: string;
+  transcriptView?: TranscriptView;
   palette?: WorkbenchPalette;
   dark: boolean;
   collapsed: boolean;

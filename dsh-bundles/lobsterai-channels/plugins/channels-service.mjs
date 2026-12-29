@@ -134,7 +134,9 @@ export function apply(ctx) {
       try {
         switch (action) {
           case 'listStatus':
-            if (!superseded) await ready;
+            // Startup only probes the route. Ordinary status requests still
+            // wait for the initial snapshot so they don't report missing bots.
+            if (!superseded && payload?.waitForRestore !== false) await ready;
             return jsonResponse({
               ok: true,
               result: {

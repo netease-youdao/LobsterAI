@@ -15,6 +15,7 @@ import {
 } from '../shared/appUpdate/constants';
 import { AuthAccessPolicy } from '../shared/auth/constants';
 import { BrowserPasskeyUiEvent } from '../shared/browserWebAccess/passkeys';
+import { OPEN_CUA_SETTINGS } from '../shared/computerUse/constants';
 import { getPersistedCoworkSessionId } from '../shared/cowork/constants';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
 import { DesktopCompanionMainPage } from '../shared/desktopCompanion/constants';
@@ -60,7 +61,7 @@ import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
 import { DailyCheckInCelebrationHost } from './components/DailyCheckInCelebration';
 import { DshEmbeddedPluginView } from './components/dsh/DshEmbeddedPluginView';
 import EngineSoftNoticeBar from './components/dsh/EngineSoftNoticeBar';
-import { getDshPluginPanelKey } from './components/dsh/pluginViewModel';
+import { getDshPluginPanelKey, pluginOwnsPanel } from './components/dsh/pluginViewModel';
 import { appendPluginDraft } from './components/dsh/workbenchInteractions';
 import { useWorkbenchAccess } from './components/dsh/workbenchPreference';
 import { WorkbenchPreview } from './components/dsh/WorkbenchPreview';
@@ -799,6 +800,7 @@ const App: React.FC = () => {
     setPendingRemoteControl(null);
     setSettingsOptions((current) => ({
       initialTab: options?.initialTab,
+      openComputerUse: options?.openComputerUse,
       initialMemoryAgentId: options?.initialMemoryAgentId,
       notice: options?.notice,
       noticeI18nKey: options?.noticeI18nKey,
@@ -866,15 +868,7 @@ const App: React.FC = () => {
       if (!detail?.plugins) return;
       setActivePluginPanel((current) => {
         if (!current) return current;
-        const stillEnabled = detail.plugins!.some(
-          (entry) =>
-            !entry.managed
-            && entry.enabled
-            && !entry.isThemePlugin
-            && Boolean(entry.panelId)
-            && getDshPluginPanelKey({ panelId: entry.panelId!, panelKind: entry.panelKind })
-              === getDshPluginPanelKey(current),
-        );
+        const stillEnabled = detail.plugins!.some(entry => pluginOwnsPanel(entry, current));
         if (!stillEnabled) {
           setMainView((view) => (view === MainView.PluginPanel ? MainView.Cowork : view));
           return null;
@@ -1919,6 +1913,8 @@ const App: React.FC = () => {
   }, [dispatch, isAuthGateRestricted]);
 
   useEffect(() => {
+    const openComputerUse = () => handleShowSettings({ initialTab: SettingsTabId.Plugins, openComputerUse: true });
+    window.addEventListener(OPEN_CUA_SETTINGS, openComputerUse);
     const openBrowserSettings = () => handleShowSettings({ initialTab: 'browserWebAccess' });
     const openImSettings = () => handleShowSettings({ initialTab: SettingsTabId.Im });
     const openMemorySettings = (event: Event) => {
@@ -1938,6 +1934,7 @@ const App: React.FC = () => {
     window.addEventListener(AgentUiEvent.OpenGlobalSkills, openGlobalSkills);
     window.addEventListener(AgentUiEvent.OpenSkillsMarketplace, openGlobalSkills);
     return () => {
+      window.removeEventListener(OPEN_CUA_SETTINGS, openComputerUse);
       window.removeEventListener(BrowserPasskeyUiEvent.OpenBrowserSettings, openBrowserSettings);
       window.removeEventListener(AgentUiEvent.OpenImSettings, openImSettings);
       window.removeEventListener(AgentUiEvent.OpenMemorySettings, openMemorySettings);
@@ -2330,7 +2327,7 @@ const App: React.FC = () => {
               <Settings
                 onShowLogin={handleShowLogin}
                 onClose={handleCloseSettings}
-                initialTab={settingsOptions.initialTab}
+                initialTab={settingsOptions.initialTab} openComputerUse={settingsOptions.openComputerUse}
                 initialMemoryAgentId={settingsOptions.initialMemoryAgentId}
                 initialTabRequestId={settingsOptions.requestId}
                 notice={settingsOptions.notice}
@@ -2564,7 +2561,7 @@ const App: React.FC = () => {
           onShowLogin={handleShowLogin}
           onClose={handleCloseSettings}
           onStartAiSkin={handleStartAiSkinFromSettings}
-          initialTab={settingsOptions.initialTab}
+          initialTab={settingsOptions.initialTab} openComputerUse={settingsOptions.openComputerUse}
           initialMemoryAgentId={settingsOptions.initialMemoryAgentId}
           initialTabRequestId={settingsOptions.requestId}
           notice={settingsOptions.notice}

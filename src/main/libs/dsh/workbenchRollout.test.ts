@@ -23,6 +23,27 @@ function fixture() {
 }
 
 describe('workbench rollout', () => {
+  test('packaged Computer Use stays desktop-only and respects the runtime and emergency gates', () => {
+    const { env } = fixture();
+    const enabled = { ...env, packaged: true, builtinCua: true };
+    expect(workbenchCohort(enabled)?.sources).toEqual([CoworkSessionSource.Desktop]);
+    expect(workbenchCohort({ ...enabled, platform: 'linux' })).toBeNull();
+    expect(workbenchCohort({ ...enabled, disabled: true })).toBeNull();
+    expect(workbenchCohort({ ...enabled, runtime: 'changed' })).toBeNull();
+  });
+
+  test('the catalog is available outside the desktop cohort without granting preview access', () => {
+    const { rollout, env } = fixture();
+    env.packaged = true;
+    expect(rollout.canReadPluginCatalog()).toBe(true);
+    expect(rollout.capture()).toBeNull();
+    env.disabled = true;
+    expect(rollout.canReadPluginCatalog()).toBe(false);
+    env.disabled = false;
+    env.account = '';
+    expect(rollout.canReadPluginCatalog()).toBe(false);
+  });
+
   test('enables the desktop client without a saved preference but keeps release and runtime checks', () => {
     const { rollout, env } = fixture();
     expect(rollout.capture()).toBeNull();

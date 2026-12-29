@@ -1,5 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 
+import { checkChannelsHealth } from '../src/main/libs/dsh/dshStartupChecks';
+
 const REGISTRY_PATH = '../dsh-bundles/lobsterai-channels/plugins/channel-registry.mjs';
 
 function makeFakeEntry(label: string) {
@@ -53,6 +55,14 @@ test('an explicit channel sync proceeds while the mount snapshot is pending and 
     const call = (action: string, payload?: unknown) => route.fetch(new Request('http://localhost', {
       method: 'POST', body: JSON.stringify({ action, payload }),
     }));
+    // A startup health probe only needs the route to be responsive.
+    const healthy = await checkChannelsHealth({
+      postAuthenticatedRoute: async (path, body) => {
+        const response = await route.fetch(new Request('http://localhost' + path, { method: 'POST', body }));
+        return { status: response.status, headers: {}, body: await response.text() };
+      },
+    });
+    expect(healthy).toBe(true);
     const sync = await call('syncInstances', { instances: [] });
     expect((await sync.json()).ok).toBe(true);
     snapshot.resolve(Response.json({ instances: [{ platform: 'wecom', config: { webhookUrl: 'https://test.invalid/' } }] }));

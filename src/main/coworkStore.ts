@@ -74,6 +74,7 @@ import {
   type DshPermissionPreset,
   parseDshPermissionPreset,
 } from '../shared/dshEngine/hostConstants';
+import { workbenchDocumentLinks } from '../shared/dshEngine/workbenchDocuments';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -1747,11 +1748,24 @@ export class CoworkStore {
   }
 
   hasDocumentMention(sessionId: string, file: string): boolean {
-    return !!this.getOne<{ id: string }>(`
+    const direct = this.getOne<{ id: string }>(`
       SELECT id FROM cowork_messages
       WHERE session_id = ? AND type IN ('assistant', 'user') AND (instr(content, ?) OR instr(content, ?))
       LIMIT 1
     `, [sessionId, file, encodeURI(file)]);
+    if (direct) return true;
+
+    // A stored link can escape just the spaces while Chromium also escapes
+    // the non-ASCII filename. Compare decoded destinations, not basenames.
+    const rows = this.db.prepare<[string], { content: string }>(`
+      SELECT content FROM cowork_messages
+      WHERE session_id = ? AND type IN ('assistant', 'user') AND instr(content, '%') AND instr(content, '](')
+      ORDER BY COALESCE(sequence, created_at) DESC, created_at DESC
+    `).iterate(sessionId);
+    for (const { content } of rows) {
+      if (workbenchDocumentLinks(content).some(link => link.path === file)) return true;
+    }
+    return false;
   }
 
   getMessage(sessionId: string, messageId: string): CoworkMessage | null {

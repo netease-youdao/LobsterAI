@@ -41,6 +41,7 @@ interface DshWebviewFailLoadEvent extends Event {
 
 export interface DshEmbeddedPluginViewProps {
   plugin: DshEmbeddedPluginTarget;
+  settingsOnly?: boolean;
   isSidebarCollapsed?: boolean;
   onToggleSidebar?: () => void;
   onNewChat?: () => void;
@@ -56,6 +57,7 @@ const readDocumentTheme = (): 'light' | 'dark' =>
 
 export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   plugin,
+  settingsOnly = false,
   isSidebarCollapsed,
   onToggleSidebar,
   onNewChat,
@@ -86,6 +88,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
     productComposer,
     panelId: plugin.panelId,
     panelKind: plugin.panelKind,
+    panelModule: plugin.panelModule,
     expanded,
     theme: effectiveTheme,
     language,
@@ -94,6 +97,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
     productComposer,
     panelId: plugin.panelId,
     panelKind: plugin.panelKind,
+    panelModule: plugin.panelModule,
     expanded,
     theme: effectiveTheme,
     language,
@@ -124,8 +128,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
 
   const syncEmbedHash = useCallback((node: DshPluginWebviewElement | null) => {
     if (!node?.executeJavaScript) return;
-    const { panelId, panelKind, theme, language: lang } = latestTargetRef.current;
-    const hash = buildDshEmbeddedPluginHash({ panelId, panelKind, theme, language: lang, productComposer: latestTargetRef.current.productComposer });
+    const hash = buildDshEmbeddedPluginHash(latestTargetRef.current);
     const nextHash = `#${hash}${latestTargetRef.current.expanded ? '&full=1' : ''}`;
     void node
       .executeJavaScript(
@@ -292,7 +295,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
       className="relative z-10 flex h-full flex-col bg-background"
     >
       {/* Native LobsterAI Header Strip */}
-      <div className="draggable relative z-20 flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
+      {!settingsOnly && <div className="draggable relative z-20 flex h-12 shrink-0 items-center justify-between border-b border-border px-4">
         <div className="flex min-w-0 items-center gap-2.5 h-8">
           {isSidebarCollapsed && !isWindows && (
             <div className={`non-draggable flex items-center gap-1 ${isMac ? MAC_TRAFFIC_LIGHT_INSET_CLASS : ''}`}>
@@ -421,7 +424,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
             </div>
           )}
         </div>
-      </div>
+      </div>}
 
       {/* Chromeless Embedded Plugin Content */}
       <div className="relative flex-1 min-h-0 bg-background">
@@ -432,17 +435,17 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
             src: initialWebviewUrl,
             partition: DSH_ECOSYSTEM_PARTITION,
             className: unconfirmed ? 'invisible h-full w-full' : 'h-full w-full',
-            allowpopups: 'true',
+            allowpopups: settingsOnly ? undefined : 'true',
           })
         )}
 
         {unconfirmed && missingKey === panelKey && !showLoadingOverlay && !loadError && (
           <div role="status" className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-4 text-center text-sm text-secondary">
             <ExclamationTriangleIcon className="h-6 w-6 text-amber-500" />
-            {t('dshPanelUnavailable')}
+            {t(settingsOnly ? 'dshPluginsEmbeddedLoadFailed' : 'dshPanelUnavailable')}
             <div className="flex items-center gap-4">
               <button type="button" className="text-action underline" onClick={handleReload}>{t('dshPluginsEmbeddedReload')}</button>
-              <button type="button" className="text-action underline" onClick={() => setExpandedKey(panelKey)}>{t('dshPanelExpand')}</button>
+              {!settingsOnly && <button type="button" className="text-action underline" onClick={() => setExpandedKey(panelKey)}>{t('dshPanelExpand')}</button>}
             </div>
           </div>
         )}

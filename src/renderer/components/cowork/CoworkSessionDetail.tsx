@@ -192,10 +192,10 @@ import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery
 import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import { DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
 import { ExternalAgentChoice } from '../dsh/ExternalAgentChoice';
+import { useTranscriptView } from '../dsh/useTranscriptView';
 import { useWorkbenchDocument } from '../dsh/useWorkbenchDocument';
+import { useWorkbenchQuestions } from '../dsh/useWorkbenchQuestions';
 import { useMountedWorkbench } from '../dsh/WorkbenchCommandContext';
-import { workbenchQuestions } from '../dsh/workbenchInteractions';
-import { WorkbenchPanelTabs } from '../dsh/WorkbenchPanelTabs';
 import { useWorkbenchOffice } from '../dsh/workbenchPreference';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
@@ -2560,7 +2560,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const mountedWorkbench = useMountedWorkbench(currentSession?.id ?? '');
   const workbenchPanelAllowed = useWorkbenchOffice(isArtifactPanelVisible
     ? artifactTabsWithArtifacts.find(({ tab }) => tab.id === activeArtifactPreviewTab?.id)?.artifact.filePath : undefined);
-  const questions = workbenchQuestions(pendingPermissions, currentSession?.id ?? '', mountedWorkbench?.question);
+  const questions = useWorkbenchQuestions(pendingPermissions, currentSession?.id ?? '', mountedWorkbench);
   const workbenchEligible = Boolean(
     currentSession
     && !remoteManaged
@@ -2569,6 +2569,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     && !currentSession.legacyContinuationToken
     && questions.compatible,
   );
+  const transcriptView = useTranscriptView();
+  const desktopView = workbenchEligible && !readOnlyHistory && !currentSession?.imPlatform
+    && !currentSession?.scheduledTaskId && (!currentSession?.source || currentSession.source === CoworkSessionSource.Desktop)
+    ? transcriptView : undefined;
   const canOpenWorkbench = workbenchEligible && !pendingPermissions.some(item => item.sessionId === currentSession?.id)
     && Boolean(extractDshSessionId(currentSession?.claudeSessionId));
   const sessionExtensions = useSessionExtensions({
@@ -7221,6 +7225,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             }}
             resolveLocalFilePath={resolveLocalFilePath}
             localServiceDirectory={currentSession?.cwd}
+            transcriptView={desktopView}
+            awaitingRunStart={isAwaitingRunStart}
             showActivityIndicator={!recovery && !stoppingTurn}
             activityStatusOverride={activityStatusOverride}
             activityStartedAt={manualCompactionStartedAt}
@@ -7285,6 +7291,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           && getToolGroupSubagents(item.group).some(subagent => subagent.status === 'running'),
       );
 
+      const turnCompleted = isMessageSpeechTurnCompleted(turn, {
+        isLastTurn: index === lastMessageSpeechTurnIndex,
+        sessionStatus: currentSession.status,
+        isStreaming,
+        hasRunningSubagents: turnHasRunningSubagents,
+      });
       const presentationId = turn.presentationId ?? turn.id;
       const turnKey = resolveTurnKey(entryAnimation, presentationId);
       return (
@@ -7367,18 +7379,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                     />
                   );
                 }}
+                transcriptView={desktopView}
                 showActivityIndicator={showActivityIndicator}
                 activityStatusOverride={activityStatusOverride}
                 activityStartedAt={manualCompactionStartedAt}
                 awaitingRunStart={isAwaitingRunStart}
                 showCopyButtons={!isStreaming || !isLastTurn}
                 compactMeta={isArtifactPanelVisible && !isExportingImage}
-                enableMessageSpeech={!remoteManaged && !isExportingImage && isMessageSpeechTurnCompleted(turn, {
-                  isLastTurn: index === lastMessageSpeechTurnIndex,
-                  sessionStatus: currentSession.status,
-                  isStreaming,
-                  hasRunningSubagents: turnHasRunningSubagents,
-                })}
+                turnCompleted={turnCompleted}
+                sessionCreatedAt={index === 0 && !currentSession.parentSessionId ? currentSession.createdAt : undefined}
+                enableMessageSpeech={!remoteManaged && !isExportingImage && turnCompleted}
                 hiddenSystemMessageId={enterpriseQuotaPromptMessageId}
                 completedGoal={
                   isLastTurn && currentSession.goal?.status === CoworkGoalStatus.Complete
@@ -7804,7 +7814,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             </div>
           )}
           {/* Artifact panel controls */}
-          {isPanelOpen && !isArtifactPanelExpanded && <WorkbenchPanelTabs sessionId={currentSession.id} />}
           {isPanelOpen && (
             <Tooltip
               portal

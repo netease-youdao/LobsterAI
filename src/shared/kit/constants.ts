@@ -63,6 +63,9 @@ export type KitStoreKey = typeof KitStoreKey[keyof typeof KitStoreKey];
 
 export const KitIpcChannel = {
   FetchStore: 'kits:fetchStore',
+  ListInstalled: 'kits:listInstalled',
+  Uninstall: 'kits:uninstall',
+  Install: 'kits:install',
 } as const;
 
 export type KitStoreResponse =
