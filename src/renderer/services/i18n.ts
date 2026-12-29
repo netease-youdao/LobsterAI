@@ -4346,6 +4346,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     lowCreditOfferBadgeLimitedBottom: '优惠',
     lowCreditOfferTaskFirstTitle: '积分已用尽，{discount}折升级订阅套餐',
     lowCreditOfferTaskReturningTitle: '积分已用尽，限时购买{discount}折',
+    lowCreditFloatUpgrade: '{discount}折升级套餐',
+    lowCreditFloatBuy: '立即购买',
     coworkErrorInputTooLong: '输入内容过长，超出模型上下文限制，请缩短对话内容后重试。',
     coworkErrorContextRecoveryFailed: '上下文超出模型限制，自动压缩未能恢复本轮，会话记录已保留。请缩短本次输入，或在新会话中分批发送。',
     coworkErrorContextOverflowCompactionFailed: '上下文超出当前窗口，且自动压缩摘要失败。请尝试切换更大的上下文窗口或模型、手动执行压缩，或新建会话并只保留关键结论。',
@@ -11502,6 +11504,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     lowCreditOfferBadgeLimitedBottom: 'offer',
     lowCreditOfferTaskFirstTitle: 'Credits used up. Upgrade at {discount}0% of the regular price',
     lowCreditOfferTaskReturningTitle: 'Credits used up. Limited {discount}0% price',
+    lowCreditFloatUpgrade: 'Upgrade at {discount}0% price',
+    lowCreditFloatBuy: 'Buy now',
     coworkErrorInputTooLong:
       'Input too long, exceeding model context limit. Please shorten the conversation and try again.',
     coworkErrorContextRecoveryFailed: 'The context exceeds the model limit and automatic compaction could not recover this turn. Your conversation history has been kept. Shorten this input, or split it across a new conversation.',
