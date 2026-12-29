@@ -28,6 +28,26 @@ function view(status='running'){
 const msg=(id,role,firstSeq)=>({messageId:id,role,text:id,firstSeq,runId:'r'});
 const tool=(id,firstSeq)=>({toolCallId:id,firstSeq,runId:'r',name:'read',status:'succeeded'});
 const insets=rows=>Array.from(rows,row=>[row.key,row.rowTop,row.rowBottom]);
+test('compact spacing only joins an answered question to the preceding tool in its run',()=>{
+  const p=view();
+  p.detail.tools=[tool('1','1')];
+  const q={questionId:'q',runId:'r',version:'1',firstSeq:'3',status:'answered'};
+  p.detail.questions=[q];
+  p.updateRows();
+  assert.deepEqual(insets(p.rows).slice(0,2),[['tool/1',10,4],['question/q',0,0]]);
+  p.detail.run.status='succeeded';
+  p.updateRows();
+  assert.deepEqual(insets(p.rows),[['tool/1',10,4],['question/q',0,10]]);
+  for (const other of [{...q,status:'pending'},{...q,status:'expired'},{...q,status:'cancelled'},{...q,runId:'other'}]) {
+    p.detail.questions=[other];
+    p.updateRows();
+    assert.deepEqual(insets(p.rows),[['tool/1',10,22],['question/q',10,10]]);
+  }
+  p.detail.questions=[q];
+  p.detail.messages=[msg('reply','assistant','2')];
+  p.updateRows();
+  assert.deepEqual(insets(p.rows).slice(-2),[['message/reply',2,22],['question/q',10,10]]);
+});
 test('cloud page treats a folded process as one padded section when expanded or collapsed',()=>{
   const p=view('succeeded');
   p.detail.messages=[msg('u','user','1'),msg('final','assistant','4')];
