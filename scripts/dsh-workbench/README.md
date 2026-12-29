@@ -43,7 +43,7 @@
 | --- | --- |
 | 普通 PR，未涉及 DSH 或原生平台 | 只在 Linux 上判定范围，`desktop` 确认按计划跳过工作台矩阵 |
 | DSH 通用逻辑、Host 和通道插件 | Linux 运行时检查、`dsh:e2e`、子任务恢复、工作区隔离，以及账号、审批、用量和导出等专项测试 |
-| 工作台、桌面交互、平台专属代码或核心改动的普通 PR | Linux 和两台 Windows 并行。一台运行 `dsh:e2e`、会话和隔离边界，另一台验证运行时、升级、进程、控制台、取消和 ACL，再测会话恢复与 Office 恢复 |
+| 工作台、桌面交互、平台专属代码或核心改动的普通 PR | Linux 和两台 Windows 并行。一台运行 `dsh:e2e` 和会话，另一台验证运行时、升级、进程、控制台、取消和 ACL，再测会话恢复、隔离边界与 Office 恢复 |
 | 核心改动推送到 `release/**` 或 `main`、手动 `regression`、无法确认完整变更范围 | Linux 专项和运行时检查，Windows 跑全部 27 组桌面回归 |
 | `release/**` 到 `main` 的 PR、`v*` 标签、夜间回归、手动 `full` | Linux 和 Windows 完整回归，另起独立 Windows 机器并行验证安装与覆盖升级 |
 
@@ -53,7 +53,7 @@
 
 [Build Platforms](../../.github/workflows/build-platforms.yml) 在 `v*` 标签的 Windows 构建和完整回归都成功后，创建只带 Windows 安装包的 GitHub 发布草稿，不自动发布。所有自动流程都无需 Mac。涉及 macOS 原生功能或权限的改动应在开发时用真机验证。双端发布时，提前从同一提交在本机打包，或手动运行 Build Platforms，勾选 `build_macos` 并取消 `build_windows`，从 `macos-build` 下载 DMG。核对提交、架构、签名和公证结果后，再将所需 DMG 附到草稿中。
 
-Windows 的预览页和 Vite 构建与桌面模块编译并行。`dsh:e2e` 已包含桌面模块编译，运行它的机器不重复编译。测试等两边准备完成后再启动，同一台机器上各组串行运行，避免窗口争抢焦点。设置 `WORKBENCH_CI_SHARD=windows_sessions` 或 `windows_recovery` 可单独复现两台机器上的桌面用例。
+Windows 的 Vite 构建与桌面模块编译并行。会话分片直接启动 Vite，运行 Office 恢复的分片和完整回归还会构建独立预览页。`dsh:e2e` 已包含桌面模块编译，运行它的机器不重复编译。测试等两边准备完成后再启动，同一台机器上各组串行运行，避免窗口争抢焦点。设置 `WORKBENCH_CI_SHARD=windows_sessions` 或 `windows_recovery` 可单独复现两台机器上的桌面用例。
 
 `desktop` 汇总检查要求所有计划任务成功。普通桌面 PR 的两个 Windows 分片必须分别返回结果，完整回归仍在一台 Windows 上跑完 27 组。各平台的运行时目标必须匹配，DSH 版本与补丁哈希必须跨平台一致。Actions 摘要列出各任务从创建到开工的等待时间及实际运行时间。
 

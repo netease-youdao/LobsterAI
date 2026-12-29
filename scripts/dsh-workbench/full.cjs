@@ -181,11 +181,11 @@ function planGroups({ pluginSource, counter, shard } = {}) {
   run('performance', false, 'performance-empty');
   if (pluginSource) run('performance', true, 'performance-installed');
   if (shard === undefined || shard === 'all') return groups;
-  // Keep one Electron window active at a time on each VM. The shorter pair
-  // shares its VM with the foundation E2E. Local smoke still runs all four.
+  // The sessions VM also runs the foundation E2E, so the other VM has room
+  // for three groups. Keep one Electron window active at a time on each VM.
   const smoke = new Map([
-    [WindowsSmoke.Sessions, ['sessions', 'boundaries']],
-    [WindowsSmoke.Recovery, ['recovery', 'office-recovery']],
+    [WindowsSmoke.Sessions, ['sessions']],
+    [WindowsSmoke.Recovery, ['recovery', 'boundaries', 'office-recovery']],
   ]);
   if (shard === 'smoke' || smoke.has(shard)) {
     const expected = smoke.get(shard) ?? [...smoke.values()].flat();

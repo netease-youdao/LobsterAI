@@ -178,20 +178,21 @@ jobs:
           previewDrop.test pageFileDrop attachmentIntake workbenchHandlers.test
           workbenchAttachment userMessageFileAttachments dshProductShell
           dshTypertClient.test dshStartupAndLegacySeeding
-      # npm run dev builds the preview pages before serving Vite. In parallel,
-      # tsc writes the main/shared modules used by the fixtures. The foundation
-      # E2E already runs tsc. Wait for both paths before launching the desktop.
+      # Build standalone preview pages once with the Office tests and on full
+      # runs. Sessions use the Vite dev server directly. The foundation E2E
+      # includes tsc. Wait for both paths before launching the desktop.
       - name: Exercise the Windows workbench
         if: runner.os == 'Windows'
         id: windows
         env:
           WORKBENCH_BUILD_READY: ${{ runner.temp }}/dsh-workbench.ready
           WORKBENCH_CI_SHARD: ${{ matrix.shard == 'windows' && 'all' || matrix.shard }}
+          SERVER: ${{ matrix.shard == 'windows_sessions' && 'vite' || 'npm run dev --' }}
           PREPARE: ${{ matrix.shard == 'windows_recovery' && 'compile:electron' || 'dsh:e2e' }}
           LOBSTERAI_CI_VERIFY: ${{ needs.changes.outputs.tier == 'windows' && '1' || '0' }}
         run: >-
           npx concurrently --kill-others --success first --names Vite,Electron
-          "cross-env NODE_OPTIONS=--max-old-space-size=4096 npm run dev -- --host 127.0.0.1 --port 5196 --strictPort"
+          "cross-env NODE_OPTIONS=--max-old-space-size=4096 $SERVER --host 127.0.0.1 --port 5196 --strictPort"
           "npm run $PREPARE && npm run dsh:workbench:e2e -- ci"
       - name: Save isolated test reports and screenshots
         if: always() && runner.os == 'Windows'

@@ -239,8 +239,8 @@ describe('DSH desktop CI', () => {
 
   test('splits all four smoke groups exactly once and requires both Windows results', () => {
     const names = (shard: string) => planGroups({ shard }).map(({ name }: { name: string }) => name);
-    expect(names(WindowsSmoke.Sessions)).toEqual(['sessions', 'boundaries']);
-    expect(names(WindowsSmoke.Recovery)).toEqual(['recovery', 'office-recovery']);
+    expect(names(WindowsSmoke.Sessions)).toEqual(['sessions']);
+    expect(names(WindowsSmoke.Recovery)).toEqual(['recovery', 'boundaries', 'office-recovery']);
     const windows = shards(Tier.Windows).filter((name: string) => name !== Tier.Linux);
     expect(windows.flatMap(names).sort()).toEqual(names('smoke').sort());
     for (const shard of windows) {
@@ -254,7 +254,8 @@ describe('DSH desktop CI', () => {
     const step = suites.steps.find((item: { id?: string }) => item.id === Tier.Windows);
     expect(step.env.PREPARE).toContain("matrix.shard == 'windows_recovery' && 'compile:electron' || 'dsh:e2e'");
     expect(step.env.LOBSTERAI_CI_VERIFY).toContain("tier == 'windows' && '1' || '0'");
-    expect(step.run).toContain('npm run dev -- --host 127.0.0.1');
+    expect(step.env.SERVER).toContain("matrix.shard == 'windows_sessions' && 'vite' || 'npm run dev --'");
+    expect(step.run).toContain('$SERVER --host 127.0.0.1');
     expect(JSON.parse(readFileSync('package.json', 'utf8')).scripts.dev).toContain('npm run build:previews && vite');
     expect(step.run).toContain('npm run $PREPARE && npm run dsh:workbench:e2e -- ci');
     const native = suites.steps.find((item: { run?: string }) => item.run?.includes('tests/dshWin'));
