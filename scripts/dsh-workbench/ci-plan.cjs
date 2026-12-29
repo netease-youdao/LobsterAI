@@ -9,6 +9,16 @@ const Tier = Object.freeze({ None: 'none', Linux: 'linux', Windows: 'windows', R
 const WorkflowEvent = Object.freeze({ PullRequest: 'pull_request', Push: 'push', Manual: 'workflow_dispatch' });
 const WindowsSmoke = Object.freeze({ Sessions: 'windows_sessions', Recovery: 'windows_recovery' });
 
+// Balanced against runs 52469060685, 52480112826 and 52484960930. The UI shard
+// also runs foundation E2E, so it gets less desktop time. Keep comparison
+// pairs together: each baseline belongs to one Electron environment.
+const windowsRegression = Object.freeze({
+  windows_ui: ['sessions', 'conversation-original', 'conversation', 'appearance', 'panels-original', 'panels'],
+  windows_history: ['history-pages', 'daily', 'stability', 'recovery', 'performance-empty'],
+  windows_office: ['word', 'office-original', 'office', 'office-recovery', 'documents', 'delivery', 'media', 'rollback'],
+  windows_services: ['plugins', 'lifecycle', 'business', 'plan', 'byok', 'accounts', 'companion', 'boundaries'],
+});
+
 const runtime = [
   'package*.json', '.npmrc', 'dsh-bundles/**', 'scripts/*dsh*', 'tests/dsh*.test.ts',
   'src/main/libs/dsh*.ts', 'src/main/libs/dsh/**', 'src/main/libs/agentEngine/dsh*.ts',
@@ -94,7 +104,7 @@ function changedTier(env, readGit = git) {
 function shards(tier) {
   if (tier === Tier.None) return [];
   if (tier === Tier.Windows) return [Tier.Linux, ...Object.values(WindowsSmoke)];
-  return tier === Tier.Linux ? [Tier.Linux] : [Tier.Linux, Tier.Windows];
+  return tier === Tier.Linux ? [Tier.Linux] : [Tier.Linux, ...Object.keys(windowsRegression)];
 }
 
 if (require.main === module) {
@@ -114,4 +124,4 @@ if (require.main === module) {
   appendFileSync(env.GITHUB_OUTPUT, 'tier=' + tier + '\nshards=' + JSON.stringify(matrix) + '\n');
 }
 
-module.exports = { WorkflowEvent, Tier, WindowsSmoke, changedTier, classify, shards };
+module.exports = { WorkflowEvent, Tier, WindowsSmoke, windowsRegression, changedTier, classify, shards };
