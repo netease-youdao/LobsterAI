@@ -6458,6 +6458,7 @@ if (!gotTheLock) {
       owner: () => accountRuntimeReady ? getCurrentRemoteOwner() : null, displayOwner: () => remoteDisplayOwner, endpoint: getServerApiBaseUrl, token: () => getAuthTokens()?.accessToken ?? null,
       routeEpoch: getRemoteRouteEpoch, headers: getEnterpriseAccountHeaders, fetchWithAuth, defaultModel: resolveDefaultAgentModelRef,
       agents: getAgentManager, agentWorkspace: id => getDshBootstrap().memoryService.getAgentWorkspaceDir(id),
+      scheduler: () => dshBootstrap?.isReadyForTurns() ? dshBootstrap.scheduler : null,
       defaultCwd: resolveAgentDefaultWorkingDirectory, settingsRuntime: remoteSettingsRuntime, notifyAgents: notifyAgentsChanged,
       assertSettingsTurn: (sessionId, requestId, agentId) => getDshBootstrap().runtimeAdapter.assertRemoteDelegation(sessionId, requestId, agentId),
       syncSettings: async () => { const result = await syncOpenClawConfig({ reason: 'remote-agent-settings' }); if (!result.success || !getDshBootstrap().isReadyForTurns()) throw new Error('SETTINGS_OPERATION_PENDING'); },

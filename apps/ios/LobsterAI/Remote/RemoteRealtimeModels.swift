@@ -314,6 +314,7 @@ enum RemoteInboundFrame: Equatable {
     case inputPreparationUpdated(RemoteInputPreparationUpdate)
     case sessionRead(RemoteReadReceipt)
     case sessionDeletionUpdated(RemoteSessionDeletionUpdate)
+    case scheduleHint(DesktopScheduleHint)
     case unknown(String)
 }
 
@@ -341,6 +342,10 @@ enum RemoteFrameCodec {
         case "session.read.changed":
             guard let receipt = try? decoder.decode(RemoteReadReceipt.self, from: data), receipt.isValid else { return .unknown(type) }
             return .sessionRead(receipt)
+        case "desktop-schedule.changed", "desktop-schedule.operation.updated":
+            guard let hint = try? decoder.decode(DesktopScheduleHint.self, from: data),
+                  !hint.deviceId.isEmpty, type == "desktop-schedule.changed" || hint.operationId != nil else { return .unknown(type) }
+            return .scheduleHint(hint)
         case "deletion.changed":
             return .sessionDeletionUpdated(try decoder.decode(RemoteSessionDeletionUpdate.self, from: data))
         default:

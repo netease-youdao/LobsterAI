@@ -41,6 +41,10 @@ export async function requestRemoteJson(conn:InputConnection,path:string,body?:s
     const headers:Record<string,string> = {};
     Object.keys(conn.headers).forEach(k => { headers[k] = conn.headers[k]; });
     if (body) headers['Content-Type'] = 'application/json';
+    if (registered && !body && path === '/api/remote/v1/capabilities') {
+      headers['X-Remote-Desktop-Schedules'] = 'desktop_schedules_v1';
+      headers['X-Remote-Automation-History'] = 'automation_history_v1';
+    }
     if (conn.supportsSessionReads && path === '/api/remote/v1/connection-tickets') headers['X-Remote-Session-Reads'] = '1';
     if (projection) headers['X-Remote-Projection-Version'] = projection;
     const req = http.createHttp();

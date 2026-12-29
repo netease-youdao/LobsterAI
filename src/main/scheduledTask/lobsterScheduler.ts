@@ -102,6 +102,8 @@ interface ParsedCronFields {
 interface TaskRow {
   id: string;
   creation_guard_version: number;
+  config_revision: string;
+  activity_revision: string;
   name: string;
   description: string;
   enabled: number;
@@ -640,7 +642,50 @@ export class LobsterScheduler extends EventEmitter {
       if (!columns.some(column => column.name === 'creation_guard_version')) {
         this.db.exec('ALTER TABLE lobster_scheduled_tasks ADD COLUMN creation_guard_version INTEGER NOT NULL DEFAULT 0');
       }
+      for (const key of ['config_revision', 'activity_revision']) {
+        if (!columns.some(column => column.name === key)) {
+          this.db.exec(`ALTER TABLE lobster_scheduled_tasks ADD COLUMN ${key} TEXT NOT NULL DEFAULT '0'`);
+        }
+      }
+      const fields = ['name', 'description', 'enabled', 'schedule_json', 'session_target', 'wake_mode',
+        'payload_json', 'delivery_json', 'agent_id', 'session_key'];
+      this.db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_schedule_page ON lobster_scheduled_tasks(created_at DESC,id DESC);
+        CREATE INDEX IF NOT EXISTS idx_run_page ON lobster_scheduled_task_runs(task_id,started_at DESC,id DESC);
+        CREATE TRIGGER IF NOT EXISTS schedule_definition_insert AFTER INSERT ON lobster_scheduled_tasks BEGIN
+          UPDATE lobster_scheduled_tasks SET config_revision=lower(hex(randomblob(16))) WHERE id=NEW.id;
+        END;
+        CREATE TRIGGER IF NOT EXISTS schedule_definition_update AFTER UPDATE OF ${fields.join(',')} ON lobster_scheduled_tasks
+          WHEN ${fields.map(key => `OLD.${key} IS NOT NEW.${key}`).join(' OR ')} BEGIN
+          UPDATE lobster_scheduled_tasks SET config_revision=lower(hex(randomblob(16))) WHERE id=NEW.id;
+        END;
+      `);
+      for (const [event, ref] of [['INSERT', 'NEW'], ['UPDATE OF status', 'NEW'], ['DELETE', 'OLD']]) {
+        this.db.exec(`CREATE TRIGGER IF NOT EXISTS schedule_activity_${event.split(' ')[0]} AFTER ${event}
+          ON lobster_scheduled_task_runs BEGIN
+          UPDATE lobster_scheduled_tasks SET activity_revision=lower(hex(randomblob(16))) WHERE id=${ref}.task_id;
+        END;`);
+      }
     })();
+  }
+
+  private afterCommit: Array<() => void> | null = null;
+
+  /** A phone mutation and its durable receipt commit together, before any dispatch or event. */
+  commitWithReceipt<T>(apply: () => T): T {
+    if (this.db.inTransaction || this.afterCommit) throw new Error('Nested remote schedule transaction');
+    const effects: Array<() => void> = [];
+    this.afterCommit = effects;
+    let result: T;
+    try { result = this.db.transaction(apply).immediate(); }
+    finally { this.afterCommit = null; }
+    for (const effect of effects) effect();
+    return result;
+  }
+
+  private afterMutation(effect: () => void): void {
+    if (this.afterCommit) this.afterCommit.push(effect);
+    else effect();
   }
 
   start(): void {
@@ -819,6 +864,7 @@ export class LobsterScheduler extends EventEmitter {
       bind?.(scheduledAutomationSourceId(id));
     })();
 
+    this.afterMutation(() => this.emit('definitionChanged'));
     return this.getTask(id)!;
   }
 
@@ -826,11 +872,15 @@ export class LobsterScheduler extends EventEmitter {
     const existing = this.getTask(taskId);
     if (!existing) return null;
 
+    if (patch.expectedRevision !== undefined && patch.expectedRevision !== existing.revision) {
+      throw new Error(t('scheduleChangedElsewhere'));
+    }
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
     const nextSchedule = patch.schedule !== undefined ? patch.schedule : existing.schedule;
     const nextState: TaskState = {
       ...existing.state,
-      nextRunAtMs: nextEnabled ? computeNextRunAtMs(nextSchedule, this.now()) : null,
+      nextRunAtMs: !nextEnabled ? null : existing.enabled && JSON.stringify(nextSchedule) === JSON.stringify(existing.schedule)
+        ? existing.state.nextRunAtMs : computeNextRunAtMs(nextSchedule, this.now()),
     };
     const rawPayload = patch.payload ?? existing.payload;
     const nextPayload =
@@ -874,7 +924,7 @@ export class LobsterScheduler extends EventEmitter {
       );
 
     const updated = this.getTask(taskId)!;
-    this.emit('statusUpdate', { taskId, state: updated.state, enabled: updated.enabled });
+    this.afterMutation(() => this.emit('statusUpdate', { taskId, state: updated.state, enabled: updated.enabled }));
     return updated;
   }
 
@@ -889,6 +939,7 @@ export class LobsterScheduler extends EventEmitter {
       controller.abort(new Error('Scheduled task deleted'));
     }
     const res = this.db.prepare('DELETE FROM lobster_scheduled_tasks WHERE id = ?').run(taskId);
+    if (res.changes) this.afterMutation(() => this.emit('definitionChanged'));
     return res.changes > 0;
   }
 
@@ -896,7 +947,7 @@ export class LobsterScheduler extends EventEmitter {
     if (!this.canAccess(taskId)) return false;
     const controller = this.runningControllers.get(taskId);
     if (!controller) return false;
-    controller.abort(new Error('Scheduled task stopped by user'));
+    this.afterMutation(() => controller.abort(new Error('Scheduled task stopped by user')));
     return true;
   }
 
@@ -1267,8 +1318,7 @@ export class LobsterScheduler extends EventEmitter {
       this.db.prepare('INSERT INTO scheduled_run_notices(run_id, scope) VALUES (?,?)')
         .run(runId, this.noticeScope(owner));
     })();
-    this.runningControllers.set(task.id, controller);
-    this.emit('statusUpdate', { taskId: task.id, state: nextState, enabled: task.enabled });
+
     const initialRunRecord: ScheduledTaskRun = {
       id: runId,
       taskId: task.id,
@@ -1284,16 +1334,16 @@ export class LobsterScheduler extends EventEmitter {
       deliveryStatus: null,
       deliveryChannel: task.delivery.channel ?? null,
     };
-    this.emit('runUpdate', { run: { ...initialRunRecord, taskName: task.name } });
-
-    const completion = this.finishTaskExecution(
-      task,
-      runId,
-      startedMs,
-      startedIso,
-      controller,
-      options.manual,
-    );
+    const completion = new Promise<ScheduledTaskRun>((resolve, reject) => {
+      this.afterMutation(() => {
+        this.runningControllers.set(task.id, controller);
+        try {
+          this.emit('statusUpdate', { taskId: task.id, state: nextState, enabled: task.enabled });
+          this.emit('runUpdate', { run: { ...initialRunRecord, taskName: task.name } });
+          resolve(this.finishTaskExecution(task, runId, startedMs, startedIso, controller, options.manual));
+        } catch (error) { reject(error); }
+      });
+    });
     return { runId, completion };
   }
 
@@ -1424,6 +1474,8 @@ export class LobsterScheduler extends EventEmitter {
   private rowToTask(row: TaskRow): ScheduledTask {
     return {
       id: row.id,
+      revision: row.config_revision,
+      activityRevision: row.activity_revision,
       ...(row.creation_guard_version > 0 ? {} : { requiresOriginReview: true }),
       name: row.name,
       description: row.description,

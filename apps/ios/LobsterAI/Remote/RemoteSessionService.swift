@@ -2095,3 +2095,59 @@ final class RemoteSessionService {
         return value.addingPercentEncoding(withAllowedCharacters: allowed)
     }
 }
+
+// Keep schedule paths in the authenticated remote stack, including projection,
+// device credential, data target, generation checks and same-ID token refresh.
+extension RemoteSessionService {
+    struct DesktopScheduleClient {
+        let service: RemoteSessionService
+        let user: LoginUser
+        let phone: RemoteLocalDeviceIdentity
+        let owner: RemoteOwnerScope
+        let device: RemoteDesktopDevice
+        let supportsPlans, supportsHistory: Bool
+        let current: () -> Bool
+
+        // Remount page state when the same ID is re-granted with reduced
+        // privileges, the data target changes or a capability disappears.
+        var viewIdentity: [String] {
+            [AppConfiguration.requestRevision, owner.namespaceKey, device.id, device.grant?.grantId ?? "",
+             String(supportsPlans), String(supportsHistory)] + (device.grant?.permissions.sorted() ?? [])
+        }
+
+        private var base: String? {
+            guard current(), phone.registration?.syncTarget?.isValid == true,
+                  let id = service.encoded(device.deviceId), id != ".", id != ".." else { return nil }
+            return "/api/remote/v1/devices/\(id)/desktop-schedules"
+        }
+
+        func access(_ reply: @escaping (Result<DesktopScheduleAccess, Error>) -> Void) {
+            guard supportsPlans, let base else { reply(.failure(RemoteAPIError.invalidConfiguration)); return }
+            service.get(path: base + "/capabilities", query: [], user: user, localDevice: phone, completion: reply)
+        }
+
+        func submit<Value>(_ request: DesktopScheduleRequest, _ reply: @escaping (Result<DesktopScheduleReceipt<Value>, Error>) -> Void) {
+            guard supportsPlans, let base, let bytes = try? JSONEncoder().encode(request),
+                  bytes.count <= 32768 else { reply(.failure(RemoteAPIError.requestEncoding)); return }
+            service.post(path: base + "/operations", body: request, user: user, localDevice: phone, completion: reply)
+        }
+
+        func lookup<Value>(_ id: String, _ reply: @escaping (Result<DesktopScheduleReceipt<Value>, Error>) -> Void) {
+            guard supportsPlans, base != nil, UUID(uuidString: id) != nil else {
+                reply(.failure(RemoteAPIError.requestEncoding)); return
+            }
+            service.get(path: "/api/remote/v1/desktop-schedule-operations/\(id)", query: [], user: user,
+                        localDevice: phone, completion: reply)
+        }
+
+        func history(_ ref: DesktopScheduleRun.Reference, _ reply: @escaping (Result<DesktopHistoryPage.Item, Error>) -> Void) {
+            guard supportsHistory, supportsPlans, base != nil, let id = service.encoded(ref.id), id != ".", id != ".." else {
+                reply(.failure(RemoteAPIError.requestEncoding)); return
+            }
+            let query = [URLQueryItem(name: "deviceId", value: device.deviceId),
+                         URLQueryItem(name: "sourceId", value: ref.sourceId), URLQueryItem(name: "actions", value: "1")]
+            service.get(path: "/api/remote/v1/automation-history/\(id)", query: query, user: user,
+                        localDevice: phone, completion: reply)
+        }
+    }
+}

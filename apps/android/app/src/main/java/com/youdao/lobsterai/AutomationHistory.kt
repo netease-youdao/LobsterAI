@@ -2,7 +2,7 @@ package com.youdao.lobsterai
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -84,15 +84,32 @@ internal data class AutomationHistoryPage(val items: List<AutomationHistoryEntry
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AutomationHistoryButtons(device: RemoteDesktop, client: RemoteDevicesClient,
-    networkAvailable: Boolean, open: (RemoteSessionSummary) -> Unit) {
+    networkAvailable: Boolean, onScheduled: (() -> Unit)? = null, open: (RemoteSessionSummary) -> Unit) {
     val drafts = remember { mutableStateMapOf<String, RunQuestionDraft>() }
     var selection by remember { mutableStateOf<AutomationKind?>(null) }
     Row(Modifier.padding(horizontal = 12.dp)) {
         AutomationKind.entries.forEach { kind ->
-            TextButton(onClick = { selection = kind }) { Text(stringResource(kind.label)) }
+            TextButton(onClick = {
+                if (kind == AutomationKind.SCHEDULED && onScheduled != null) onScheduled() else selection = kind
+            }) { Text(stringResource(kind.label)) }
         }
     }
     val kind = selection ?: return
+    ModalBottomSheet(onDismissRequest = { selection = null }) {
+        AutomationHistoryContents(device, client, networkAvailable, kind, drafts, open = {
+            selection = null
+            open(it)
+        }, dismiss = { selection = null })
+    }
+}
+
+@Composable
+internal fun AutomationHistoryContents(
+    device: RemoteDesktop, client: RemoteDevicesClient, networkAvailable: Boolean, kind: AutomationKind,
+    drafts: MutableMap<String, RunQuestionDraft>, reference: DesktopHistoryRef? = null,
+    embedded: Boolean = false, interactive: Boolean = true,
+    open: (RemoteSessionSummary) -> Unit, dismiss: () -> Unit,
+) {
     val epoch = client.connectionEpoch
     val scope = rememberCoroutineScope()
     val namespace = client.activityTimingNamespace
@@ -127,7 +144,6 @@ internal fun AutomationHistoryButtons(device: RemoteDesktop, client: RemoteDevic
                         val session = runInterruptible(Dispatchers.IO) { client.snapshot(sessionId, device.id).session }
                         if (session != null && current()) {
                             if (drafts[item.id]?.acceptedSessionId == sessionId) drafts.remove(item.id)
-                            selection = null
                             open(session)
                             return@launch
                         }
@@ -151,61 +167,87 @@ internal fun AutomationHistoryButtons(device: RemoteDesktop, client: RemoteDevic
     var request by remember { mutableIntStateOf(0) }
     var busy by remember { mutableStateOf(true) }
     var failed by remember { mutableStateOf(false) }
+    var unavailable by remember { mutableStateOf(false) }
     LaunchedEffect(request, epoch) {
         busy = true
         failed = false
         try {
-            val next = runInterruptible(Dispatchers.IO) { client.automationHistory(device.id, kind, page.next) }
-            if (client.connectionEpoch == epoch && client.historyReadable) page = page.append(next)
-            else selection = null
+            val next = runInterruptible(Dispatchers.IO) {
+                if (reference == null) client.automationHistory(device.id, kind, page.next)
+                else client.scheduleHistory(device.id, reference)
+            }
+            if (current()) page = page.append(next)
+            else dismiss()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            unavailable = reference != null && (e as? RemoteApiException)?.code in setOf(47300, 47002)
             failed = true
         } finally {
             busy = false
         }
     }
-    ModalBottomSheet(onDismissRequest = { selection = null }) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        if (!embedded) {
             Text(stringResource(kind.label), style = MaterialTheme.typography.titleLarge)
             Text(if (kind == AutomationKind.IM) device.name + " · " + stringResource(R.string.desktop_history_read) else device.name,
                 style = MaterialTheme.typography.bodySmall)
-            LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false),
-                contentPadding = PaddingValues(vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(page.items, key = { it.id }) { item ->
-                    Card(Modifier.fillMaxWidth()) {
-                        SelectionContainer {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(item.title, style = MaterialTheme.typography.titleMedium)
-                                Text(RemoteSessionTimeFormatter.format(item.time) + " · " + stringResource(item.status),
-                                    style = MaterialTheme.typography.bodySmall)
-                                if (item.missed) Text(stringResource(R.string.desktop_history_missed), color = MaterialTheme.colorScheme.error)
-                                if (item.question.isNotEmpty()) Text(item.question, style = MaterialTheme.typography.titleSmall)
-                                Text(item.answer.ifEmpty { stringResource(R.string.desktop_history_none) })
-                                if (item.partial && item.answer.isNotEmpty()) Text(stringResource(R.string.desktop_history_partial))
-                            }
-                        }
-                        if (item.linkedSession != null || (item.acceptsQuestion || item.allowsIndependentTask) && client.supportsRunQuestions) {
-                            RunQuestionEditor(device, item.allowsIndependentTask, item.linkedSession != null || item.id in links,
-                                sending != null, pending == item.id, networkAvailable,
-                                drafts[item.id]?.takeUnless { it.acceptedSessionId != null &&
-                                    it.acceptedSessionId == (item.linkedSession ?: links[item.id]) },
-                                { drafts[item.id] = RunQuestionDraft(it) }, { submit(item) })
-                        }
+        }
+        LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false),
+            contentPadding = PaddingValues(vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            itemsIndexed(page.items, key = { _, row -> row.id }) { index, item ->
+                if (embedded) {
+                    val zone = java.time.ZoneId.systemDefault()
+                    val day = item.time.atZone(zone).toLocalDate()
+                    val previous = page.items.getOrNull(index - 1)
+                    if (day != previous?.time?.atZone(zone)?.toLocalDate()) {
+                        Text(day.toString(), Modifier.padding(bottom = 6.dp), style = LobsterTypography.Emphasis)
                     }
                 }
-                item {
-                    when {
-                        busy -> CircularProgressIndicator()
-                        failed -> {
-                            Text(stringResource(R.string.desktop_history_error))
-                            TextButton(onClick = { request++ }) { Text(stringResource(R.string.desktop_history_retry)) }
+                Card(Modifier.fillMaxWidth()) {
+                    SelectionContainer {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (embedded) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                LobsterIcon(LobsterIconName.Computer, 16.dp)
+                                Text(device.displayName, style = LobsterTypography.Caption)
+                            }
+                            Text(item.title, style = MaterialTheme.typography.titleMedium)
+                            Text(RemoteSessionTimeFormatter.format(item.time) + " · " + stringResource(item.status),
+                                style = MaterialTheme.typography.bodySmall)
+                            if (item.missed) Text(stringResource(R.string.desktop_history_missed), color = MaterialTheme.colorScheme.error)
+                            if (item.question.isNotEmpty()) Text(item.question, style = MaterialTheme.typography.titleSmall)
+                            var expanded by remember { mutableStateOf(false) }
+                            var clipped by remember { mutableStateOf(false) }
+                            Text(item.answer.ifEmpty { stringResource(R.string.desktop_history_none) },
+                                maxLines = if (embedded && !expanded) 5 else Int.MAX_VALUE,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                onTextLayout = { if (embedded && !expanded) clipped = it.hasVisualOverflow })
+                            if (embedded && (expanded || clipped)) TextButton({ expanded = !expanded }) {
+                                Text(scheduleExpandLabel(expanded))
+                            }
+                            if (item.partial && item.answer.isNotEmpty()) Text(stringResource(R.string.desktop_history_partial))
                         }
-                        page.next != null -> TextButton(onClick = { request++ }) { Text(stringResource(R.string.desktop_history_more)) }
-                        page.items.isEmpty() -> Text(stringResource(R.string.desktop_history_empty))
                     }
+                    if (interactive && (item.linkedSession != null || (item.acceptsQuestion || item.allowsIndependentTask) && client.supportsRunQuestions)) {
+                        RunQuestionEditor(device, item.allowsIndependentTask, item.linkedSession != null || item.id in links,
+                            sending != null, pending == item.id, networkAvailable,
+                            drafts[item.id]?.takeUnless { it.acceptedSessionId != null &&
+                                it.acceptedSessionId == (item.linkedSession ?: links[item.id]) },
+                            { drafts[item.id] = RunQuestionDraft(it) }, { submit(item) })
+                    }
+                }
+            }
+            item {
+                when {
+                    busy -> CircularProgressIndicator()
+                    unavailable -> Text(scheduleText("暂无可读结果", "No result available"))
+                    failed -> {
+                        Text(stringResource(R.string.desktop_history_error))
+                        TextButton(onClick = { request++ }) { Text(stringResource(R.string.desktop_history_retry)) }
+                    }
+                    page.next != null -> TextButton(onClick = { request++ }) { Text(stringResource(R.string.desktop_history_more)) }
+                    page.items.isEmpty() -> Text(stringResource(R.string.desktop_history_empty))
                 }
             }
         }

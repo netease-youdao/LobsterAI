@@ -650,8 +650,8 @@ private extension RemoteRealtimeCoordinator {
             deviceCredential: credential,
             projectionVersion: context.projectionVersion == .v1 ? nil : context.projectionVersion,
             syncTarget: context.localDevice.registration?.syncTarget,
-            additionalHeaders: context.capabilities.capabilities.contains(RemoteReadReceipt.capability)
-                ? RemoteReadReceipt.headers : [:]
+            additionalHeaders: (context.capabilities.capabilities.contains(RemoteReadReceipt.capability)
+                ? RemoteReadReceipt.headers : [:]).merging([DesktopScheduleWire.header: DesktopScheduleWire.capability]) { _, new in new }
         ) { [weak self] (result: Result<RemoteConnectionTicket, RemoteAPIError>) in
             self?.queue.async {
                 guard let self = self, self.generation == generation, self.isActive else { return }
@@ -911,6 +911,9 @@ private extension RemoteRealtimeCoordinator {
             guard phase == .connected || phase == .subscribingCatalog, let context,
                   context.capabilities.capabilities.contains(RemoteReadReceipt.capability) else { return }
             post(.remoteSessionRead, object: (context.scope, receipt))
+        case .scheduleHint(let hint):
+            guard phase == .connected || phase == .subscribingCatalog else { return }
+            post(DesktopScheduleWire.change, object: hint)
         case .sessionDeletionUpdated(let update):
             guard phase == .connected else { return }
             os_log(

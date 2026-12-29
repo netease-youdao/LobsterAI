@@ -68,6 +68,8 @@ export interface TaskState {
 
 export interface ScheduledTask {
   id: string;
+  revision?: string;
+  activityRevision?: string;
   /** Set by the local store for tasks predating the desktop remote schedule guard. */
   requiresOriginReview?: boolean;
   name: string;
@@ -165,6 +167,8 @@ export interface ScheduledRunSessionRequest {
 }
 
 export interface ScheduledTaskInput {
+  /** Revision captured when the desktop editor was opened. */
+  expectedRevision?: string;
   name: string;
   description: string;
   enabled: boolean;

@@ -143,6 +143,18 @@ export class HistoryContentReader {
     return sessions.every(row => this.validSession(origin, row.id));
   }
 
+  /** Phone access additionally requires explicit ownership of every associated session. */
+  allowsSchedule(taskId: string, agent: string): boolean {
+    const origin: Origin = { kind: HistoryKind.Scheduled, key: '', ref: taskId, source: 'cron:' + taskId,
+      agent, name: '', blocked: true, anonymous: false };
+    if (!sameOwner(this.ctx.owner, this.store.sourceOwner(origin.source))
+      || !this.store.canUseSource(origin.source, this.ctx.owner) || !this.check(origin) || origin.anonymous) return false;
+    const rows = this.db.prepare(`SELECT id FROM cowork_sessions WHERE scheduled_task_id=?
+      UNION SELECT session_id AS id FROM lobster_scheduled_task_runs WHERE task_id=? AND session_id IS NOT NULL`)
+      .all(taskId, taskId) as { id: string }[];
+    return rows.every(row => this.validSession(origin, row.id));
+  }
+
   sources(ref?: string): Origin[] {
     const result: Origin[] = [];
     const add = (item: Origin) => {

@@ -1,5 +1,6 @@
 import type { OwnershipApi } from '@shared/ownership/types';
 import type { RemoteSettingsApi } from '@shared/remote/constants';
+import type { ScheduleAccessApi } from '@shared/remote/desktopSchedules';
 import type { QuestionDecisionOutcome } from '@shared/remote/questions';
 
 import type { OpenClawSessionPatch } from '../../common/openclawSession';
@@ -812,6 +813,7 @@ interface HtmlShareResult {
 
 interface IElectronAPI {
   ownership: OwnershipApi;
+  desktopSchedules: ScheduleAccessApi;
   remote: RemoteSettingsApi;
   messageSpeech: MessageSpeechBridge;
   desktopCompanion: DesktopCompanionBridge;

@@ -28,6 +28,7 @@ import {
   notifyRemoteEnabledWithCloudSync,
   resolveEnableRemoteErrorKey,
 } from './remoteCloudSyncFlow';
+import { ScheduleAccessList } from './ScheduleAccessList';
 
 interface RemoteControlPopoverProps {
   anchorRef: React.RefObject<HTMLButtonElement>;
@@ -35,6 +36,7 @@ interface RemoteControlPopoverProps {
   onLogin: () => void;
   loginAllowed: boolean;
   onOpenDeviceManagement?: () => void;
+  onShowScheduledTasks?: () => void;
 }
 
 const t = (key: string) => i18nService.t(key);
@@ -76,7 +78,7 @@ class MobileEntryQrBoundary extends React.Component<{ children: React.ReactNode;
   }
 }
 
-export function RemoteControlPopover({ anchorRef, onClose, onLogin, loginAllowed, onOpenDeviceManagement }: RemoteControlPopoverProps): React.ReactElement {
+export function RemoteControlPopover({ anchorRef, onClose, onLogin, loginAllowed, onOpenDeviceManagement, onShowScheduledTasks }: RemoteControlPopoverProps): React.ReactElement {
   const { state, busy, error } = useSyncExternalStore(
     remoteSettingsService.subscribe, remoteSettingsService.getSnapshot, remoteSettingsService.getSnapshot,
   );
@@ -456,6 +458,10 @@ export function RemoteControlPopover({ anchorRef, onClose, onLogin, loginAllowed
             {renderSwitch(RemoteSetting.KeepAwake, keepAwake, 'remoteKeepAwake')}
           </div>
 
+          {enabled && !signInRequired && (
+            <ScheduleAccessList key={state?.accountEpoch} online={online}
+              onOpenTasks={onShowScheduledTasks && (() => { restoreFocus.current = false; onClose(); onShowScheduledTasks(); })} />
+          )}
           {hasNotices && (
             <div className="space-y-2 px-4 pb-4 pt-1 text-xs leading-5">
               {showAttention && attention && onOpenDeviceManagement && (

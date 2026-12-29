@@ -11,6 +11,7 @@
     "pages/PurchasePlans",
     "pages/TokenActivity",
     "pages/AgentSettings",
+    "pages/DesktopSchedules",
     "pages/CloudTask"
   ]
 }

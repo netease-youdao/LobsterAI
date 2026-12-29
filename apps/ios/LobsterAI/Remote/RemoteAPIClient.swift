@@ -834,7 +834,7 @@ final class RemoteAPIClient {
         let identifierCollections: Set<String> = [
             "devices", "access-requests", "grants", "sessions", "commands",
             "messages", "tools", "approvals", "runs", "input-assets", "order",
-            "schedules", "schedule-occurrences", "schedule-requests",
+            "schedules", "schedule-occurrences", "schedule-requests", "desktop-schedule-operations", "automation-history",
             "tasks", "questions", "uploads", "input-preparations", "artifacts", "artifact-uploads", "agents", "agent-settings-operations"
         ]
         let staticDeviceRoutes: Set<String> = ["register"]

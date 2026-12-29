@@ -455,7 +455,7 @@ private fun SchedulePeriod(draft: ScheduleDraft, editing: Boolean, supportsRange
 }
 
 @Composable
-private fun ScheduleChoice(name: String, value: String, enabled: Boolean = true, click: () -> Unit) {
+internal fun ScheduleChoice(name: String, value: String, enabled: Boolean = true, click: () -> Unit) {
     val colors = drawerPalette()
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(enabled = enabled, role = Role.Button, onClick = click),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -466,7 +466,7 @@ private fun ScheduleChoice(name: String, value: String, enabled: Boolean = true,
 }
 
 @Composable
-private fun DayButton(text: String, selected: Boolean, enabled: Boolean, modifier: Modifier, click: () -> Unit) {
+internal fun DayButton(text: String, selected: Boolean, enabled: Boolean, modifier: Modifier, click: () -> Unit) {
     Box(modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(22.dp))
         .selectable(selected, enabled = enabled, role = Role.Checkbox, onClick = click).padding(3.dp)
         .background(if (selected) primaryActionSurface() else profileCanvas(), RoundedCornerShape(20.dp))
@@ -548,7 +548,7 @@ private fun SchedulePickerSheet(picker: DraftPicker, draft: ScheduleDraft, store
 }
 
 @Composable
-private fun PickerOption(label: String, selected: Boolean, choose: () -> Unit) {
+internal fun PickerOption(label: String, selected: Boolean, choose: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).selectable(selected, role = Role.RadioButton, onClick = choose).padding(10.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f), style = LobsterTypography.Body)
@@ -557,7 +557,7 @@ private fun PickerOption(label: String, selected: Boolean, choose: () -> Unit) {
 }
 
 @Composable
-private fun ColumnScope.CalendarPicker(initial: String, minimum: LocalDate, apply: (String) -> Unit) {
+internal fun ColumnScope.CalendarPicker(initial: String, minimum: LocalDate, apply: (String) -> Unit) {
     // Material date pickers use midnight UTC for a calendar day, independent of the phone's zone.
     fun millis(date: LocalDate) = date.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
     val begin = runCatching { LocalDate.parse(initial) }.getOrDefault(minimum).coerceAtLeast(minimum)

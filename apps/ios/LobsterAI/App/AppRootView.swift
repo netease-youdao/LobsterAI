@@ -919,11 +919,16 @@ struct AppRootView: View {
                     .onPreferenceChange(HomeInteractionActiveKey.self) { homeInteractionActive = $0 }
 
                 if loginClient.isLoggedIn && (navigation.showsSchedules || navigation.isSearchBackdrop(.schedules)) {
-                    CloudScheduleView(store: schedules, cloud: cloud,
+                    ScheduleHub(store: schedules, cloud: cloud, model: remoteSessionsViewModel,
                                       active: navigation.destination == .schedules && appIsActive && !overlaysCoverReadContent && !isDrawerPresented,
                                       seed: scheduleSeed, drawer: openDrawer,
                                       home: { scheduleEntry = nil; navigation.select(.home) },
                                       open: openScheduledResult, composeSchedule: composeSchedule,
+                                      openSession: { session in
+                                          guard navigation.destination == .schedules, appIsActive,
+                                                !overlaysCoverReadContent, !isDrawerPresented else { return }
+                                          showSession(session, origin: .desktopSchedule)
+                                      },
                                       requestedDetail: $navigation.pendingScheduleDetail)
                         .id(cloud.identityGeneration)
                         .disabled(profileCoversRoot || navigation.destination != .schedules)
@@ -1721,6 +1726,7 @@ struct AppRootView: View {
     }
 
     private var showsScheduleEntry: Bool {
+        if !remoteSessionsViewModel.scheduleDevices.isEmpty { return true }
         if let features = cloud.capabilities?.features { return features.scheduledTasks == true }
         return cloud.discovery != .unsupported
     }
@@ -1809,7 +1815,7 @@ struct AppRootView: View {
             case .history: entry = "history"
             case .search: entry = "search"
             case .agentSpace: entry = "agent_space"
-            case .schedule: entry = "schedules"
+            case .schedule, .desktopSchedule: entry = "schedules"
             }
             AppAnalytics.record(.navigation, [.page: "cloud_conversation", .entry: entry])
         }
@@ -2019,7 +2025,7 @@ struct AppRootView: View {
         if navigation.destination != .conversation(origin) || previousSessionID != session.sessionId {
             let entry: String = {
                 switch origin {
-                case .schedule: return "schedules"
+                case .schedule, .desktopSchedule: return "schedules"
                 case .drawer: return "drawer"
                 case .agentSpace: return "agent_space"
                 case .search: return "search"

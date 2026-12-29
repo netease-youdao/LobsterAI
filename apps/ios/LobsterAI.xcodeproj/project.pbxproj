@@ -60,6 +60,8 @@
 		A7000000000000000000000C /* RemoteSessionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001D /* RemoteSessionModels.swift */; };
 		A7000000000000000000000D /* RemoteSessionService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001E /* RemoteSessionService.swift */; };
 		A7000000000000000000000E /* RemoteSessionsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7000000000000000000001F /* RemoteSessionsViewModel.swift */; };
+		D35C70FA0000000300000000 /* DesktopScheduleEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35C70FA0000000300000001 /* DesktopScheduleEditor.swift */; };
+		D35C70FA0000000200000000 /* DesktopScheduleViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35C70FA0000000200000001 /* DesktopScheduleViews.swift */; };
 		A7000000000000000000000F /* RemoteSessionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000021 /* RemoteSessionsView.swift */; };
 		A70000000000000000000010 /* RemoteMarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000022 /* RemoteMarkdownView.swift */; };
 		A72000000000000000000001 /* MarkdownAssets in Resources */ = {isa = PBXBuildFile; fileRef = A72000000000000000000011 /* MarkdownAssets */; };
@@ -124,6 +126,7 @@
 		AD2710000000000000000003 /* AppNavigationState.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2710000000000000000011 /* AppNavigationState.swift */; };
 		AD2710000000000000000004 /* AppNavigationStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2710000000000000000013 /* AppNavigationStateTests.swift */; };
 		BADC0FFEE000000000000063 /* CloudScheduleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000064 /* CloudScheduleTests.swift */; };
+		D35C70FA0000000400000000 /* DesktopScheduleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35C70FA0000000400000001 /* DesktopScheduleTests.swift */; };
 		BADC0FFEE000000000000065 /* CloudScheduleStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BADC0FFEE000000000000066 /* CloudScheduleStoreTests.swift */; };
 		AE1711000000000000000001 /* RemoteSettingsConversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1711000000000000000003 /* RemoteSettingsConversation.swift */; };
 		AE1711000000000000000002 /* RemoteSettingsConversation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE1711000000000000000003 /* RemoteSettingsConversation.swift */; };
@@ -231,7 +234,11 @@
 		F49EADD23187420A809EB114 /* ModelIconCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = B089975D20A7426C9FA89C5E /* ModelIconCatalog.swift */; };
 		F51000000000000000000001 /* AgentSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F51000000000000000000002 /* AgentSettingsView.swift */; };
 		F62000000000000000000001 /* RemoteAgentSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F62000000000000000000003 /* RemoteAgentSettings.swift */; };
+		D35C70FA0000000100000000 /* DesktopScheduleStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35C70FA0000000100000001 /* DesktopScheduleStore.swift */; };
+		D35C70FA0000000000000000 /* DesktopScheduleModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35C70FA0000000000000001 /* DesktopScheduleModels.swift */; };
 		F62000000000000000000002 /* RemoteAgentSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = F62000000000000000000003 /* RemoteAgentSettings.swift */; };
+		D35C70FA0000000100000002 /* DesktopScheduleStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35C70FA0000000100000001 /* DesktopScheduleStore.swift */; };
+		D35C70FA0000000000000002 /* DesktopScheduleModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35C70FA0000000000000001 /* DesktopScheduleModels.swift */; };
 		F63000000000000000000002 /* RemoteTaskCredits.swift in Sources */ = {isa = PBXBuildFile; fileRef = F63000000000000000000001 /* RemoteTaskCredits.swift */; };
 		F63000000000000000000003 /* RemoteTaskCredits.swift in Sources */ = {isa = PBXBuildFile; fileRef = F63000000000000000000001 /* RemoteTaskCredits.swift */; };
 		F63000000000000000000005 /* RemoteCreditsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F63000000000000000000004 /* RemoteCreditsView.swift */; };
@@ -312,6 +319,8 @@
 		A7000000000000000000001D /* RemoteSessionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionModels.swift; sourceTree = "<group>"; };
 		A7000000000000000000001E /* RemoteSessionService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionService.swift; sourceTree = "<group>"; };
 		A7000000000000000000001F /* RemoteSessionsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionsViewModel.swift; sourceTree = "<group>"; };
+		D35C70FA0000000300000001 /* DesktopScheduleEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopScheduleEditor.swift; sourceTree = "<group>"; };
+		D35C70FA0000000200000001 /* DesktopScheduleViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopScheduleViews.swift; sourceTree = "<group>"; };
 		A70000000000000000000021 /* RemoteSessionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionsView.swift; sourceTree = "<group>"; };
 		A70000000000000000000022 /* RemoteMarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteMarkdownView.swift; sourceTree = "<group>"; };
 		A72000000000000000000011 /* MarkdownAssets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = Resources/MarkdownAssets; sourceTree = "<group>"; };
@@ -358,6 +367,7 @@
 		AD2710000000000000000012 /* AppDrawerShell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDrawerShell.swift; sourceTree = "<group>"; };
 		AD2710000000000000000013 /* AppNavigationStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppNavigationStateTests.swift; sourceTree = "<group>"; };
 		BADC0FFEE000000000000064 /* CloudScheduleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudScheduleTests.swift; sourceTree = "<group>"; };
+		D35C70FA0000000400000001 /* DesktopScheduleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopScheduleTests.swift; sourceTree = "<group>"; };
 		BADC0FFEE000000000000066 /* CloudScheduleStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudScheduleStoreTests.swift; sourceTree = "<group>"; };
 		AE1711000000000000000003 /* RemoteSettingsConversation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LobsterAI/Remote/RemoteSettingsConversation.swift; sourceTree = SOURCE_ROOT; };
 		AF000000000000000000AD02 /* ConversationTranscript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationTranscript.swift; sourceTree = "<group>"; };
@@ -421,6 +431,8 @@
 		F10000000000000000000402 /* AppleIAPTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppleIAPTests.swift; sourceTree = "<group>"; };
 		F51000000000000000000002 /* AgentSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentSettingsView.swift; sourceTree = "<group>"; };
 		F62000000000000000000003 /* RemoteAgentSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteAgentSettings.swift; sourceTree = "<group>"; };
+		D35C70FA0000000100000001 /* DesktopScheduleStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopScheduleStore.swift; sourceTree = "<group>"; };
+		D35C70FA0000000000000001 /* DesktopScheduleModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopScheduleModels.swift; sourceTree = "<group>"; };
 		F63000000000000000000001 /* RemoteTaskCredits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTaskCredits.swift; sourceTree = "<group>"; };
 		F63000000000000000000004 /* RemoteCreditsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteCreditsView.swift; sourceTree = "<group>"; };
 		F829FB7711547359FD2DE145 /* ExpertAvatarStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ExpertAvatarStore.swift; sourceTree = "<group>"; };
@@ -637,6 +649,8 @@
 				A7000000000000000000001D /* RemoteSessionModels.swift */,
 				B02612100000000000000002 /* WrappedVideoFile.swift */,
 				F62000000000000000000003 /* RemoteAgentSettings.swift */,
+				D35C70FA0000000100000001 /* DesktopScheduleStore.swift */,
+				D35C70FA0000000000000001 /* DesktopScheduleModels.swift */,
 				AE1711000000000000000003 /* RemoteSettingsConversation.swift */,
 				AF2710000000000000000011 /* RemoteSessionReadState.swift */,
 				AC7100000000000000000011 /* RemoteActivityTimingStore.swift */,
@@ -647,6 +661,8 @@
 				EA1218000000000000000008 /* OfficePreview.swift */,
 				A7000000000000000000001E /* RemoteSessionService.swift */,
 				A7000000000000000000001F /* RemoteSessionsViewModel.swift */,
+				D35C70FA0000000300000001 /* DesktopScheduleEditor.swift */,
+				D35C70FA0000000200000001 /* DesktopScheduleViews.swift */,
 				A70000000000000000000021 /* RemoteSessionsView.swift */,
 				AF000000000000000000AD02 /* ConversationTranscript.swift */,
 				A91213160000000000000002 /* RemoteSessionListMenu.swift */,
@@ -744,6 +760,7 @@
 			children = (
 				AD2710000000000000000013 /* AppNavigationStateTests.swift */,
 				BADC0FFEE000000000000064 /* CloudScheduleTests.swift */,
+				D35C70FA0000000400000001 /* DesktopScheduleTests.swift */,
 				BADC0FFEE000000000000066 /* CloudScheduleStoreTests.swift */,
 				AF2610260000000000000103 /* RLogReporterTests.swift */,
 				L20000000000000000000011 /* AppLanguageTests.swift */,
@@ -1053,6 +1070,8 @@
 				A7000000000000000000000C /* RemoteSessionModels.swift in Sources */,
 				B02612100000000000000001 /* WrappedVideoFile.swift in Sources */,
 				F62000000000000000000001 /* RemoteAgentSettings.swift in Sources */,
+				D35C70FA0000000100000000 /* DesktopScheduleStore.swift in Sources */,
+				D35C70FA0000000000000000 /* DesktopScheduleModels.swift in Sources */,
 				AE1711000000000000000001 /* RemoteSettingsConversation.swift in Sources */,
 				AF2710000000000000000001 /* RemoteSessionReadState.swift in Sources */,
 				AC7100000000000000000001 /* RemoteActivityTimingStore.swift in Sources */,
@@ -1063,6 +1082,8 @@
 				EA1218000000000000000006 /* OfficePreview.swift in Sources */,
 				A7000000000000000000000D /* RemoteSessionService.swift in Sources */,
 				A7000000000000000000000E /* RemoteSessionsViewModel.swift in Sources */,
+				D35C70FA0000000300000000 /* DesktopScheduleEditor.swift in Sources */,
+				D35C70FA0000000200000000 /* DesktopScheduleViews.swift in Sources */,
 				A7000000000000000000000F /* RemoteSessionsView.swift in Sources */,
 				AF000000000000000000AD01 /* ConversationTranscript.swift in Sources */,
 				A91213160000000000000001 /* RemoteSessionListMenu.swift in Sources */,
@@ -1120,6 +1141,7 @@
 				AD2710000000000000000003 /* AppNavigationState.swift in Sources */,
 				AD2710000000000000000004 /* AppNavigationStateTests.swift in Sources */,
 				BADC0FFEE000000000000063 /* CloudScheduleTests.swift in Sources */,
+				D35C70FA0000000400000000 /* DesktopScheduleTests.swift in Sources */,
 				BADC0FFEE000000000000065 /* CloudScheduleStoreTests.swift in Sources */,
 				AF2610260000000000000303 /* RLogReporterTests.swift in Sources */,
 				L20000000000000000000001 /* AppLanguageTests.swift in Sources */,
@@ -1188,6 +1210,8 @@
 				C20000000000000000000012 /* RemoteSessionModels.swift in Sources */,
 				B02612100000000000000003 /* WrappedVideoFile.swift in Sources */,
 				F62000000000000000000002 /* RemoteAgentSettings.swift in Sources */,
+				D35C70FA0000000100000002 /* DesktopScheduleStore.swift in Sources */,
+				D35C70FA0000000000000002 /* DesktopScheduleModels.swift in Sources */,
 				AE1711000000000000000002 /* RemoteSettingsConversation.swift in Sources */,
 				AF2710000000000000000002 /* RemoteSessionReadState.swift in Sources */,
 				AF2710000000000000000003 /* RemoteSessionReadStateTests.swift in Sources */,

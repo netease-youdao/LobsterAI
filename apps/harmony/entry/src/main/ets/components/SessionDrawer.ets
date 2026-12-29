@@ -1,3 +1,4 @@
+import { discoverSchedules, scheduleConnection } from '../model/DesktopScheduleAccess';
 import { workspaceProfilePath, workspaceTeamId } from '../model/Workspace';
 import json from '@ohos.util.json';
 import { glassMenu } from './GlassSurface';
@@ -58,7 +59,22 @@ export struct SessionDrawer {
     this.nickname = ''; this.avatar = ''; this.plan = undefined;
     this.loadAccount();
   }
+  @StorageProp('remoteInputConnection') @Watch('refreshSchedules') scheduleSource?:InputConnection = undefined;
+  @State scheduleAvailable:boolean = false;
+  private scheduleEpoch:number = 0;
+  private async refreshSchedules():Promise<void> {
+    const epoch = ++this.scheduleEpoch;
+    const conn = scheduleConnection();
+    this.scheduleAvailable = false;
+    if (!conn || !this.active) return;
+    const current = ():boolean => this.active && epoch === this.scheduleEpoch && scheduleConnection() === conn;
+    try {
+      const support = await discoverSchedules(conn,current);
+      if (current()) this.scheduleAvailable = support.plans || support.results;
+    } catch { /* An old or unavailable server does not provide a schedule entry. */ }
+  }
   private drawerOwnerChanged():void {
+    this.refreshSchedules();
     const conn = businessFormsConnection();
     if (conn && this.source && sameBusinessLogin(this.source,conn)) {
       this.source = conn;
@@ -610,6 +626,7 @@ export struct SessionDrawer {
     if (this.desktopError() && !this.desktopBusy) this.retryDesktop();
   }
   private activityChanged(): void {
+    this.refreshSchedules();
     clearTimeout(this.midnightTimer);
     if (!this.active) { this.activity.stop(); this.deleteDialog?.close(); return; }
     this.startCloud(); this.loadAccount(); this.rebuild();
@@ -625,6 +642,7 @@ export struct SessionDrawer {
     this.rebuild(); this.activityChanged();
   }
   aboutToDisappear(): void {
+    this.scheduleEpoch++;
     this.activity.unmount(this.host());
     const hub = this.host().getApplicationContext().eventHub;
     hub.off('cloudTaskRetired',this.onRetired); hub.off('lobsterBackground',this.dismissDeletion);
@@ -636,6 +654,7 @@ export struct SessionDrawer {
   @Prop devicesSelected: boolean = false;
   onCloudOpen:(task:CloudTaskParams)=>void = () => {};
   onDevices: () => void = () => {};
+  onSchedules: () => void = () => {};
   onSearch: () => void = () => {};
   onSelect: (id: string) => void = () => {};
   onNewTask: () => void = () => {};
@@ -695,6 +714,9 @@ export struct SessionDrawer {
             .id('drawer-search').accessibilityText(this.tr('搜索任务')).onClick(() => this.openAccountPage(this.onSearch))
           }.width('100%').padding({ left: 10, bottom: 4 })
           this.rowItem('新建任务', $r('app.media.drawer_compose'), false, () => { playTapFeedback('primary'); this.onNewTask(); })
+          if (this.scheduleAvailable && this.devices.some(d => readable(d) && d.remoteEnabled && !d.connectionBlockReason)) {
+            this.rowItem('定时任务', $r('app.media.activity_schedule'), false, () => this.openAccountPage(this.onSchedules))
+          }
           this.rowItem('连接电脑', $r('app.media.drawer_computer'), true, () => this.openAccountPage(this.onDevices,this.devicesSelected))
           Divider().strokeWidth(0.5).color($r('app.color.border')).margin({left:10,right:10,top:10,bottom:10})
           if (this.accountLabel || localPreview) {

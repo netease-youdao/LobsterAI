@@ -6,6 +6,7 @@ import { dialog, ipcMain, type WebContents } from 'electron';
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../../../shared/remote/connections';
 import { type RemoteConfigureRequest, RemoteInitializationFailure, RemoteIpc, type RemoteOwner, RemoteSettingsError, type RemoteSettingsState } from '../../../shared/remote/constants';
 import { type DesktopDeliveryRequest, DesktopDeliveryState } from '../../../shared/remote/desktopDelivery';
+import { DesktopScheduleWire, type ScheduleAccessChange } from '../../../shared/remote/desktopSchedules';
 import { RemoteTelemetryEvent, RemoteTelemetryIpc } from '../../../shared/remote/telemetry';
 import { validRemoteTelemetryUi } from '../../../shared/remote/telemetryUi';
 import { sameOwner } from '../../remote/canonical';
@@ -56,6 +57,11 @@ export function registerRemoteHandlers(deps: {
       || input.expectedAccountEpoch !== getRemoteAccountEpoch()) return;
     captureRemoteTelemetry().emit(RemoteTelemetryEvent.Ui, { uiInteractionId: input.uiInteractionId,
       uiAction: input.uiAction, uiStage: input.uiStage, surface: input.surface, outcome: input.outcome });
+  });
+  handle(DesktopScheduleWire.Access, () => initializeRemoteBridge().desktopSchedules?.access() ?? null);
+  handle(DesktopScheduleWire.ChangeAccess, (_event, input: ScheduleAccessChange) => {
+    if (!input?.token || typeof input.mode !== 'string') throw new Error('Invalid schedule access');
+    return initializeRemoteBridge().desktopSchedules?.access(input) ?? null;
   });
   const connectionAccount = { getAccountEpoch: getRemoteAccountEpoch, getOwner: getCurrentRemoteOwner };
   handle(RemoteIpc.Connections, (_event, input: RemoteConnectionsRequest) => withRemoteConnectionAccount(input, connectionAccount,

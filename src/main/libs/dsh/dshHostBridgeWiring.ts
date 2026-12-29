@@ -54,6 +54,7 @@ import type {
   DshHostManager,
   DshHostToolDescriptor,
 } from './dshHostManager';
+import { readRemoteScheduleSummaries } from './dshRemoteAgentSettingsTool';
 
 export const BUILTIN_MEMORY_TOOL_NAMES = {
   Search: 'lobster_memory_search',
@@ -698,6 +699,7 @@ export function wireDshHostBridge(options: {
     if (req.remoteRequestId && (req.args.action !== LobsterScheduleAction.List || !req.coworkSessionId || !scheduler.withSessionAccess)) {
       throw new Error(t('remoteScheduleReadOnly'));
     }
+    if (req.remoteRequestId) return readRemoteScheduleSummaries(req);
     const execute = () => executeLobsterScheduleTool(
       scheduler,
       req.args,

@@ -34,8 +34,9 @@ internal fun CloudScheduleScreen(
     cloud: CloudWorkspace, foreground: Boolean, drawerOpen: Boolean, online: Boolean,
     openDrawer: () -> Unit, onHome: () -> Unit, rediscover: suspend () -> Unit,
     compose: (String) -> Unit, open: (ScheduleOccurrence) -> Unit,
+    locations: ScheduleLocations? = null,
 ) = key(cloud, cloud.scheduleNavigation) {
-    SchedulePage(cloud, foreground, drawerOpen, online, openDrawer, onHome, rediscover, compose, open)
+    SchedulePage(cloud, foreground, drawerOpen, online, openDrawer, onHome, rediscover, compose, open, locations)
 }
 
 @Composable
@@ -43,6 +44,7 @@ private fun SchedulePage(
     cloud: CloudWorkspace, foreground: Boolean, drawerOpen: Boolean, online: Boolean,
     openDrawer: () -> Unit, onHome: () -> Unit, rediscover: suspend () -> Unit,
     compose: (String) -> Unit, open: (ScheduleOccurrence) -> Unit,
+    locations: ScheduleLocations?,
 ) {
     val store = cloud.schedules
     val nav = cloud.scheduleNavigation
@@ -80,6 +82,12 @@ private fun SchedulePage(
             actions.editor = ScheduleEditorRoute(chat = nav.seed)
         }
     }
+    LaunchedEffect(nav.createAtLocation, active, actions.canCreate) {
+        if (active && nav.createAtLocation && actions.canCreate) {
+            nav.createAtLocation = false
+            actions.creating = true
+        }
+    }
     SideEffect { nav.editing = editor != null }
     if (editor != null && supported) {
         CloudScheduleEditor(store, editor.initial, editor.copy, editor.chat != null,
@@ -115,10 +123,14 @@ private fun SchedulePage(
                 if (detail) {
                     val item = store.detail
                     if (item == null) Spacer(Modifier.width(48.dp)) else ScheduleMenu(item, actions, detail = true)
-                } else IconButton({ actions.creating = true }, Modifier.testTag("schedule.add"), enabled = actions.canCreate) {
+                } else if (store.results && locations != null) Spacer(Modifier.width(48.dp))
+                else IconButton({
+                    if (nav.allLocations && locations != null) locations.requestCreation() else actions.creating = true
+                }, Modifier.testTag("schedule.add"), enabled = nav.allLocations || actions.canCreate) {
                     LobsterIcon(LobsterIconName.ComposerAdd, 22.dp, contentDescription = newSchedule)
                 }
             }
+            if (!detail && nav.seed == null && locations != null) ScheduleLocationBar(locations)
             if (supported && !detail && store.policy?.supportsResultFeed == true) {
                 Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth()
                     .clip(CircleShape).background(MaterialTheme.colorScheme.onSurface.copy(alpha = .06f)).padding(3.dp)) {
@@ -269,8 +281,8 @@ private fun ScheduleList(
                     Text(notice, Modifier.weight(1f), style = LobsterTypography.SecondaryBody)
                     IconButton({ store.notice = null }) { LobsterIcon(LobsterIconName.Close, 15.dp, contentDescription = scheduleText("关闭", "Close")) }
                 }
-                pending.forEach { key(it.id) { SchedulePendingAction(store, it, actions::resolved) } }
-                if (recovery != null) TextButton({ actions.recover(recovery) }, enabled = store.allowsActivation) {
+                if (!nav.allLocations) pending.forEach { key(it.id) { SchedulePendingAction(store, it, actions::resolved) } }
+                if (!nav.allLocations && recovery != null) TextButton({ actions.recover(recovery) }, enabled = store.allowsActivation) {
                     Text(scheduleText("恢复未提交的草稿", "Recover unsent draft"))
                 }
                 if (completed != null && !detail) TextButton({
@@ -322,8 +334,8 @@ private fun ScheduleList(
                         LobsterIcon(LobsterIconName.ActivitySchedule, 42.dp)
                         Text(scheduleText("让云端按时帮你做事", "Let the cloud run tasks on schedule"),
                             style = LobsterTypography.SectionTitle, textAlign = TextAlign.Center)
-                        LobsterPrimaryButton({ actions.creating = true }, enabled = actions.canCreate) { Text(newSchedule) }
-                        TextButton({
+                        if (!nav.allLocations) LobsterPrimaryButton({ actions.creating = true }, enabled = actions.canCreate) { Text(newSchedule) }
+                        if (!nav.allLocations) TextButton({
                             val example = scheduleExamples.first()
                             if (store.policy?.supportsAgentTools == true) compose(example)
                             else actions.editor = ScheduleEditorRoute(chat = example)
@@ -331,7 +343,7 @@ private fun ScheduleList(
                     }
                 }
             }
-        } else items(plans, key = { it.id }) { SchedulePlanCard(it, actions) }
+        } else items(plans, key = { it.id }) { SchedulePlanCard(it, actions, nav) }
     }
     if (showRecords && page.buffered.isNotEmpty()) {
         Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.TopCenter) {
@@ -423,18 +435,19 @@ private fun CloudSchedule.nextLabel(store: CloudScheduleStore, compact: Boolean)
 }
 
 @Composable
-private fun SchedulePlanCard(plan: CloudSchedule, actions: ScheduleActions) {
+private fun SchedulePlanCard(plan: CloudSchedule, actions: ScheduleActions, nav: ScheduleNavigation) {
     val store = actions.store
     val busy = actions.fetching == plan.id || store.pending.any { it.scheduleId == plan.id && it.id in store.submitting }
     val flight = plan.inFlight
     Column(Modifier.fillMaxWidth().profileCard().testTag("schedule.card." + plan.id)
-        .clickable(enabled = store.online && !busy) { actions.detail(plan.id) }
+        .clickable(enabled = store.online && !busy) { nav.allLocations = false; actions.detail(plan.id) }
         .padding(start = 16.dp, end = 10.dp, top = 7.dp, bottom = 4.dp)) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             LobsterIcon(LobsterIconName.Cloud, 19.dp, contentDescription = scheduleText("云端运行", "Runs in the cloud"))
             Text(plan.title, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis, style = LobsterTypography.CardTitle)
             when {
+                nav.allLocations -> Text(plan.status.label, style = LobsterTypography.Caption)
                 plan.status == ScheduleStatus.FINISHED || plan.status == ScheduleStatus.UNKNOWN -> Unit
                 plan.requiresAttention -> TextButton({ actions.detail(plan.id) }, enabled = store.online && !busy) {
                     Text(scheduleText("去处理", "Review"))
@@ -449,7 +462,7 @@ private fun SchedulePlanCard(plan: CloudSchedule, actions: ScheduleActions) {
             LobsterIcon(LobsterIconName.ActivitySchedule, 15.dp, tint = drawerPalette().secondary)
             Text(plan.rule.summary + " · " + plan.nextLabel(store, true), Modifier.weight(1f),
                 style = LobsterTypography.Caption, color = drawerPalette().secondary)
-            ScheduleMenu(plan, actions)
+            if (!nav.allLocations) ScheduleMenu(plan, actions)
         }
         if (flight != null && flight.waitingForAnswer && flight.canOpen) {
             TextButton({ actions.open(flight) }, enabled = store.online) { Text(flight.openLabel) }

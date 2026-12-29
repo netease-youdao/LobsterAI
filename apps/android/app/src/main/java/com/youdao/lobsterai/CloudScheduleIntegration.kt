@@ -48,6 +48,15 @@ internal fun List<CloudTimelineRow>.scheduledResultIndex(runId: String): Int {
 /** The feed, detail and editor belong to one cloud identity. Never save prompt/result text in a Bundle. */
 internal class ScheduleNavigation(val seed: String? = null, detail: String? = null) {
     var requestedDetail by mutableStateOf(detail)
+    var desktopId by mutableStateOf<String?>(null)
+    var desktopResults by mutableStateOf(false)
+    var desktopFilter by mutableStateOf(DesktopFilter.ALL)
+    var desktopNested by mutableStateOf(false)
+    var desktopAccess by mutableStateOf<String?>(null)
+    var desktopCanCreate by mutableStateOf(false)
+    var allLocations by mutableStateOf(false)
+    var locationChosen by mutableStateOf(seed != null || detail != null)
+    var createAtLocation by mutableStateOf(false)
     var startedSeed by mutableStateOf(false)
     var editing by mutableStateOf(false)
     var runTarget by mutableStateOf<String?>(null)

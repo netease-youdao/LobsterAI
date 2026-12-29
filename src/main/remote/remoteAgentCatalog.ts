@@ -253,6 +253,10 @@ export class RemoteAgentCatalog {
     if (!binding.available) throw remoteAgentFailure('WORKSPACE_UNAVAILABLE');
     return binding.path;
   }
+  syncedAgent(owner: RemoteOwner, deviceId: string, agentId: string): RemoteAgentCatalogItem | undefined {
+    if (!this.isSynced(owner, deviceId, agentId)) return undefined;
+    return this.store.get<CatalogState>(this.key(owner, deviceId))?.syncedItems?.find(item => item.agentId === agentId);
+  }
   isSynced(owner: RemoteOwner, deviceId: string, agentId: string): boolean {
     const state = this.store.get<CatalogState>(this.key(owner, deviceId));
     if (!state?.syncedItems || state.syncedHash !== payloadHash(state.syncedItems)) return false;

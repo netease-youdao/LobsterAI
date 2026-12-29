@@ -420,6 +420,10 @@ describe('wireDshHostBridge', () => {
       expect(() => schedHandler(request)).toThrow();
     }
     expect(scheduler.listTasks()).toHaveLength(0);
+    await expect(schedHandler({
+      toolName: BUILTIN_SCHEDULE_TOOL_NAME, args: { action: LobsterScheduleAction.List },
+      agentId: 'main', remoteRequestId: 'phone-request', coworkSessionId: 'phone-session',
+    })).rejects.toThrow('SCHEDULE_AUTH_REQUIRED');
     // Empty list does not trigger mutation broadcast.
     const emptyList = await schedHandler({
       toolName: BUILTIN_SCHEDULE_TOOL_NAME,

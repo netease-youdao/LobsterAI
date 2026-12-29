@@ -37,6 +37,7 @@ import { RemoteSecurityJournal, RemoteSecurityJournalWorkerIo } from '../remote/
 import { remoteLogMessage } from '../remote/remoteSyncLog';
 import type { SessionCommandService } from '../remote/sessionCommandService';
 import type { SessionDeletionService } from '../remote/sessionDeletionService';
+import type { LobsterScheduler } from '../scheduledTask/lobsterScheduler';
 import type { CoworkEngineRouter } from './agentEngine';
 import { type AgentSettingsFactoryOptions,createAgentSettingsService } from './agentSettings/factory';
 import type { AuthFetch } from './authSessionManager';
@@ -64,7 +65,8 @@ interface MobileRemoteDependencies {
   headers(): Record<string, string>;
   fetchWithAuth(url: string, options?: RequestInit, transport?: AuthFetch): Promise<Response>;
   defaultModel(): string;
-  defaultCwd(): string;
+  defaultCwd(agentId?: string): string;
+  scheduler?(): LobsterScheduler | null;
   expertEndpoint(): string;
   expertAvatar(url: string): string | null;
   hasLock: boolean;
@@ -155,6 +157,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
     stage = RemoteInitializationStage.BridgeConstruct;
     remoteBridge = new RemoteBridge({
       onReadEvent: deps.onReadEvent,
+      desktopSchedules: deps.scheduler ? { scheduler: deps.scheduler, cipher, defaultCwd: deps.defaultCwd } : undefined,
       security, requiresExplicitEnable: !!namespace,
       recoveredStartupHistory: !!namespace && remoteStore.get(RemoteHistoryRestore.StartupHistoryRecovered) === true,
       getAuthAccessPolicy: deps.getAuthAccessPolicy,
@@ -240,6 +243,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
     const detachSettingsReader = attachDshRemoteAgentSettingsReader({
       store: getCoworkStore(), owner: getCurrentRemoteOwner, routeEpoch: deps.routeEpoch,
       protocol: () => remoteBridge?.agentSettingsProtocol() ?? null, assertActiveTurn: deps.assertSettingsTurn,
+      schedules: () => remoteBridge?.desktopSchedules,
     });
     cleanup.push(detachSettingsReader);
     deps.disposeSecurity(() => { detachSettingsReader(); security.close(); });

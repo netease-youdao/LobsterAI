@@ -183,6 +183,8 @@ const operationRoutes: Array<[RegExp, string]> = [
   [/^\/devices\/[A-Za-z0-9_-]{1,64}\/connections(?:\/[A-Za-z0-9_-]{1,64})?$/u, 'connection'],
 ];
 const diagnosticRoutes: Array<[RegExp, string]> = [
+  [/^\/devices\/[^/]+\/desktop-schedules\/(?:access|presence|changed|tool-access|operations(?:\/claim)?)$/u, '/devices/:deviceId/desktop-schedules/:action'],
+  [/^\/desktop-schedule-operations\/[^/]+\/(?:permit|result|settle)$/u, '/desktop-schedule-operations/:operationId/:action'],
   [/^\/devices\/[^/]+\/commands\/unresolved$/u, '/devices/:deviceId/commands/unresolved'],
   [/^\/devices\/[^/]+\/commands\/claim$/u, '/devices/:deviceId/commands/claim'],
   [/^\/devices\/[^/]+\/commands$/u, '/devices/:deviceId/commands'],

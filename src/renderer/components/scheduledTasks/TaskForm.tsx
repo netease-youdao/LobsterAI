@@ -398,6 +398,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
     )
   );
   const initialCleanForm = createScheduledTaskFormState(task, fallbackModelRef);
+  const editing = useRef(task);
   const initialFormRef = useRef<string>(JSON.stringify(initialCleanForm));
   const initialScheduleRef = useRef<string>(serializeScheduleFormState(initialCleanForm));
   const [channelOptions, setChannelOptions] = useState<ScheduledTaskChannelOption[]>(() => {
@@ -454,6 +455,8 @@ const TaskForm: React.FC<TaskFormProps> = ({
   const isSystemEventTask = task?.payload.kind === PayloadKind.SystemEvent;
 
   useEffect(() => {
+    if (task && editing.current?.id === task.id && editing.current.revision !== task.revision) return;
+    editing.current = task;
     const cleanForm = createScheduledTaskFormState(task, fallbackModelRef);
     const nextForm = createScheduledTaskFormState(
       task,
@@ -739,7 +742,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
       const input: ScheduledTaskInput = {
         name: form.name.trim(),
         description: '',
-        enabled: true,
+        enabled: editing.current?.enabled ?? true,
         schedule,
         sessionTarget: SessionTarget.Isolated,
         wakeMode: WakeMode.Now,
@@ -765,7 +768,7 @@ const TaskForm: React.FC<TaskFormProps> = ({
         });
         onSaved(newId ?? undefined);
       } else if (task) {
-        await scheduledTaskService.updateTaskById(task.id, input);
+        await scheduledTaskService.updateTaskById(task.id, { ...input, expectedRevision: editing.current?.revision });
         reportScheduledTaskAction('edit_success', {
           source: 'scheduled_task_form',
           result: 'success',

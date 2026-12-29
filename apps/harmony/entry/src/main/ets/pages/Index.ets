@@ -1,4 +1,5 @@
 import { glassPanel, glassBackFace, navigationBackdrop, navigationHeight } from '../components/GlassSurface';
+import { scheduleConnection, ScheduleDestination } from '../model/DesktopScheduleAccess';
 import { discoveryRead } from '../model/RemoteDiscovery';
 import { terminalRunStatuses } from '../model/DesktopRunPresentation';
 import { analytics } from '../model/AppAnalytics';
@@ -4057,7 +4058,20 @@ struct Index {
       this.refreshCatalog();
       this.restoreHistory(this.currentId,'',this.activityPageLimit,resume);
     }
-    this.syncHistory(); this.recoverHome();
+    const destination = AppStorage.get<ScheduleDestination>('scheduleDestination');
+    if (destination) AppStorage.delete('scheduleDestination');
+    const connection = scheduleConnection();
+    const selected = this.currentId;
+    this.syncHistory().then(() => {
+      if (!destination || !connection || scheduleConnection() !== connection || !this.pageVisible || this.currentId !== selected ||
+        destination.owner !== connection.owner || destination.origin !== connection.origin) return;
+      if (this.remoteIds.has(destination.session) && this.sessions.some(s => s.id === destination.session && s.deviceId === destination.device)) {
+        this.selectSession(destination.session);
+      } else {
+        this.getUIContext().getPromptAction().showToast({message:this.language === 'en' ? 'Conversation is syncing. Check your computer history.' : '会话同步中，请稍后查看电脑历史。'});
+      }
+    });
+    this.recoverHome();
     if (localPreview) { this.accountLabel = '本地调试账号'; this.setDraftOwner('preview:local'); return; }
     const request = ++this.draftAccountRequest;
     accountService.currentAccountId?.().then((id: string) => {
@@ -4335,7 +4349,12 @@ struct Index {
   build() {
     Stack({ alignContent: Alignment.Start }) {
       Column() {
-        SessionDrawer({ server:this.deletionCaps,desktopWindow:(device:string,agent:string,limit:number) => this.drawerCatalogChanged(device,agent,limit),
+        SessionDrawer({ server:this.deletionCaps,
+          onSchedules:() => {
+            if (!scheduleConnection()) return;
+            this.settle(false);
+            router.pushUrl({url:'pages/DesktopSchedules'});
+          },desktopWindow:(device:string,agent:string,limit:number) => this.drawerCatalogChanged(device,agent,limit),
           directories:this.agentDirectories,onDirectory:(device:string,catalog:AgentDirectory) => this.acceptAgentDirectory(device,catalog),agentHome:(device:string,id:string,fresh:boolean,current:()=>boolean) => this.openDrawerAgent(device,id,fresh,current),
           allHome:() => {
             const main = this.agentCatalog?.items.find(a => a.agentId===this.agentCatalog?.defaultAgentId);

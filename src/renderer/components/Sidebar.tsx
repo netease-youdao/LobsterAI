@@ -1236,7 +1236,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         </>
       )}
       {remoteOpen && <RemoteControlPopover anchorRef={remoteControlButton} onClose={closeRemote}
-        onLogin={onShowLogin} loginAllowed={!hideLogin}
+        onLogin={onShowLogin} loginAllowed={!hideLogin} onShowScheduledTasks={onShowScheduledTasks}
         onOpenDeviceManagement={hideDeviceManagement ? undefined : () => onShowSettings({ initialTab: SettingsTabId.RemoteDevices })} />}
       {/* Batch Delete Confirmation Modal */}
       {showBatchDeleteConfirm && (

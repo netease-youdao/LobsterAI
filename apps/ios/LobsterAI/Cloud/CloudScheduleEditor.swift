@@ -780,7 +780,7 @@ struct SchedulePanelScroll<Content: View>: View {
     }
 }
 
-private struct ScheduleZonePicker: View {
+struct ScheduleZonePicker: View {
     @Binding var zone: String
     let date: Date
     let dismiss: () -> Void

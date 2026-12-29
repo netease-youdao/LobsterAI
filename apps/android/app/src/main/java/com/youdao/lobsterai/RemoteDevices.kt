@@ -639,6 +639,7 @@ internal object RemoteCommandParser {
 
 internal object RemoteLogPath {
     private val identifierCollections = setOf("agents", "agent-settings-operations",
+        "desktop-schedule-operations", "automation-history",
         "devices", "access-requests", "grants", "sessions", "commands",
         "messages", "tools", "approvals", "runs", "input-assets",
         "input-preparations", "artifacts", "artifact-uploads",
@@ -1151,6 +1152,34 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         canDisconnect = item.optBoolean("canDisconnect"),
         registeredName = item.nullableString("registeredName"),
     )
+
+    val desktopSchedulesSupported: Boolean get() = isReady &&
+        DesktopScheduleWire.CAPABILITY in controlCapabilities?.capabilities.orEmpty()
+
+    val desktopScheduleSignals = kotlinx.coroutines.flow.MutableSharedFlow<DesktopScheduleSignal>(
+        extraBufferCapacity = 32, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+    )
+
+    private fun schedulePath(deviceId: String) =
+        "/api/remote/v1/devices/${encode(deviceId)}/desktop-schedules"
+
+    fun scheduleCapabilities(deviceId: String) =
+        get(schedulePath(deviceId) + "/capabilities", checkNotNull(accessToken), checkNotNull(deviceCredential))
+
+    fun submitDesktopSchedule(deviceId: String, request: JSONObject) =
+        post(schedulePath(deviceId) + "/operations", request, checkNotNull(accessToken), checkNotNull(deviceCredential))
+
+    fun desktopScheduleReceipt(operationId: String) = get(
+        "/api/remote/v1/desktop-schedule-operations/${encode(operationId)}", checkNotNull(accessToken), checkNotNull(deviceCredential))
+
+    fun scheduleHistory(deviceId: String, reference: DesktopHistoryRef): AutomationHistoryPage {
+        check(historyReadable && desktopSchedulesSupported)
+        val path = "/api/remote/v1/automation-history/${encode(reference.id)}" +
+            "?deviceId=${encode(deviceId)}&sourceId=${encode(reference.sourceId)}&actions=1"
+        val item = get(path, checkNotNull(accessToken), checkNotNull(deviceCredential))
+        check(item.getString("id") == reference.id)
+        return AutomationHistoryPage.decode(JSONObject().put("items", org.json.JSONArray().put(item)), AutomationKind.SCHEDULED)
+    }
 
     val historyReadable: Boolean get() = isReady && "automation_history_read_v1" in controlCapabilities?.capabilities.orEmpty()
 
@@ -3025,6 +3054,10 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             if (credential != null) connection.setRequestProperty("X-Remote-Device-Credential", credential)
             if (path == "/api/remote/v1/capabilities") {
                 connection.setRequestProperty("X-Remote-Automation-History", "automation_history_v1")
+            }
+            if (path == "/api/remote/v1/capabilities" ||
+                (path == "/api/remote/v1/connection-tickets" && desktopSchedulesSupported)) {
+                connection.setRequestProperty("X-Remote-Desktop-Schedules", DesktopScheduleWire.CAPABILITY)
             }
             if (cookie != null) connection.setRequestProperty("Cookie", cookie)
             if (projectionVersion > 1 && credential != null) {

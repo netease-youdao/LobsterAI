@@ -5,6 +5,7 @@ import { type RemoteOwner, RemoteRunStatus } from '../../../shared/remote/consta
 import type { CoworkStore } from '../../coworkStore';
 import { sameOwner } from '../../remote/canonical';
 import type { RemoteAgentSettingsProtocol } from '../../remote/remoteAgentSettingsProtocol';
+import type { RemoteScheduleProtocol } from '../../remote/remoteScheduleProtocol';
 import type { HostToolProvider } from './dshHostBridgeWiring';
 import { DSH_REMOTE_BINDING_VERSION } from './dshRemoteTurnEvidence';
 
@@ -15,6 +16,7 @@ interface ReadDependencies {
   routeEpoch(): number;
   assertActiveTurn(sessionId: string, requestId: string, agentId: string): void;
   protocol(): RemoteAgentSettingsProtocol | null;
+  schedules?(): RemoteScheduleProtocol | undefined;
 }
 const sections: ReadonlySet<string> = new Set([
   RemoteAgentSettingsSection.Identity, RemoteAgentSettingsSection.Memory, RemoteAgentSettingsSection.UserProfile,
@@ -50,6 +52,21 @@ function resolveSource(deps: ReadDependencies, ctx: ToolContext) {
   remote.assertActor(id, account);
   deps.store.assertAgentAccess(agentId, account);
   return { agentId, commandId, runId: run.runId, owner: account, epoch: deps.routeEpoch(), callId };
+}
+
+export async function readRemoteScheduleSummaries(ctx: ToolContext) {
+  const deps = active;
+  const schedules = deps?.schedules?.();
+  if (!deps || !schedules) throw new Error('SCHEDULE_AUTH_REQUIRED');
+  const source = resolveSource(deps, ctx);
+  const tasks = await schedules.toolList(source.commandId, source.runId, () => {
+    const current = resolveSource(deps, ctx);
+    if (active !== deps || deps.schedules?.() !== schedules || current.epoch !== source.epoch
+      || !sameOwner(current.owner, source.owner) || current.runId !== source.runId || current.commandId !== source.commandId) {
+      throw new Error('CONVERSATION_SOURCE_INVALID');
+    }
+  });
+  return { ok: true, tasks, text: JSON.stringify(tasks) };
 }
 
 export function createDshRemoteAgentSettingsProvider(): HostToolProvider {

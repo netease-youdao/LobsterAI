@@ -115,6 +115,7 @@ final class RemoteBootstrapCoordinator: ObservableObject {
         state = .checkingCapabilities
         var headers = RemoteReadReceipt.headers
         headers["X-Remote-Automation-History"] = "automation_history_v1"
+        headers[DesktopScheduleWire.header] = DesktopScheduleWire.capability
         api.get(path: "/api/remote/v1/capabilities", accessToken: token, additionalHeaders: headers) { [weak self] (result: Result<RemoteCapabilities, RemoteAPIError>) in
             guard let self = self, self.isCurrent(generation, ownerKey: ownerKey) else { return }
             switch result {

@@ -14,6 +14,7 @@ import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, REMOTE_DEVICE_CONNECTIONS_PATH
 import { CloudSyncDefaultPolicy, REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, REMOTE_DEVICE_RETIRED_CODE, REMOTE_PROTOCOL_VERSION, REMOTE_TEXT_BYTES, RemoteAdmissionStatus, type RemoteAgentCatalogItem, RemoteAgentIcon, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteConnectionReasonValue, RemoteConnectionStatus, type RemoteOwner, RemoteRead, type RemoteReadEvent, RemoteSettingsError, type RemoteSettingsState, RemoteSyncConflict, type RemoteSyncHealth, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteWorkspace } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { type DesktopDeliveryRequest, type DesktopDeliveryResult, DesktopDeliveryState } from '../../shared/remote/desktopDelivery';
+import { DesktopScheduleWire } from '../../shared/remote/desktopSchedules';
 import type { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteFileCapability } from '../../shared/remote/files';
 import { RemoteInputCapability, RemoteInputReason, RemoteInputRecovery, type RemoteInputRecoveryPage, RemoteInputStatus, type RemotePreparationClaim } from '../../shared/remote/input';
@@ -85,6 +86,7 @@ import { isRecoveryDependencyFailure, RemoteRecoveryDependency } from './remoteR
 import type { RegistrationIdentities, RemoteRegistrationIdentity } from './remoteRegistrationIdentity';
 import { RemoteReplyTransport } from './remoteReplyTransport';
 import { RemoteSyncStateError, retentionSequence } from './remoteRetention';
+import { RemoteScheduleProtocol, type ScheduleDependencies } from './remoteScheduleProtocol';
 import { RemoteSecurityJournalError } from './remoteSecurityJournal';
 import { RemoteSessionDeletionClient, type SessionDeletionDependencies } from './remoteSessionDeletionClient';
 import { RemoteSessionReads } from './remoteSessionReads';
@@ -144,6 +146,7 @@ export interface BridgeDependencies {
   getCloudSyncDefaultPolicy?(): CloudSyncDefaultPolicy;
   defaultRemoteControlEnabled?: boolean;
   agentSettings?: RemoteAgentSettingsDependencies;
+  desktopSchedules?: ScheduleDependencies;
   registrationIdentities?: RegistrationIdentities;
   createSocket?(url: string): RemoteSocket;
   deletion?: Pick<SessionDeletionDependencies, 'service' | 'runtime' | 'reconcileStop'>;
@@ -208,6 +211,7 @@ const WORKSPACE_CHECK_INTERVAL_MS = 30000;
 const WORKSPACE_PROBE_FAILURE_THRESHOLD = 3;
 const InputResultConflict = { Model: 47042, State: 47043 } as const;
 export class RemoteBridge {
+  readonly desktopSchedules?: RemoteScheduleProtocol;
   private readonly agentSettings: RemoteAgentSettingsProtocol | null;
   private agentSettingsCapability = false;
   private readonly availability: RemoteAvailabilityPublisher;
@@ -582,6 +586,25 @@ export class RemoteBridge {
       (owner, deviceId, agentId) => this.inputCapabilities.includes(RemoteInputCapability.Schema) ? deps.getAgentDefaultInput?.(owner, deviceId, agentId) : undefined,
       () => this.accountRoute === deps.getApiBaseUrl() && this.accountRouteEpoch === (deps.getRouteEpoch?.() ?? 0)
         ? this.getSyncTargetId() : null, deps.expertAvatars) : null;
+    if (deps.desktopSchedules && this.agentCatalog && deps.input) {
+      this.desktopSchedules = new RemoteScheduleProtocol({
+        ...deps.desktopSchedules, store: deps.store, agents: this.agentCatalog, models: deps.input.models,
+        historyReadable: () => this.capabilitySnapshot?.capabilities?.includes(HistoryWire.Read) === true,
+        desktopName: () => this.settings().name, connection: () => {
+          const c = this.agentSettingsConnection();
+          return c ? { ...c, active: c.active && this.capabilitySnapshot?.capabilities?.includes(DesktopScheduleWire.Capability) === true } : null;
+        },
+        history: c => {
+          if (!this.targetId || !c.connectionGeneration) return null;
+          const blocked = this.ownershipClaimBlocks(false);
+          return { owner: c.owner, deviceId: c.deviceId, targetId: this.targetId, route: normalizePublicationRoute(c.route),
+            epoch: this.accountGeneration, connection: c.connectionGeneration, writable: false,
+            allowed: (agent, session) => !blocked.blockedAgentIds.has(agent) && (!session || !blocked.blockedSessionIds.has(session))
+              && deps.agentOwnership?.canPublish(agent, c.owner) === true };
+        },
+        request: (path, method, body) => this.api(path, method, body),
+      });
+    }
     deps.agentOwnership?.subscribe(() => this.agentCatalogChanged());
   }
   agentCatalogChanged(): void {
@@ -664,6 +687,7 @@ export class RemoteBridge {
   }
 
   stop(): void {
+    this.desktopSchedules?.detach();
     if (this.stopped) return;
     this.stopped = true;
     this.sessionReads.reset();
@@ -992,7 +1016,7 @@ export class RemoteBridge {
       this.disablingLocally = true;
       this.disconnect();
       this.deps.store.setEnabledOwner(null);
-      this.agentSettings?.fence();
+      this.fenceMobileAccess();
     }
     const onlyDisablingSync = explicitCloudSync === false
       && Object.entries(changes).every(([key, value]) => ['enabled', 'cloudSyncEnabled', 'remoteControlEnabled'].includes(key) || value === undefined);
@@ -1025,7 +1049,7 @@ export class RemoteBridge {
     settings.enabled = nextCloudSync;
     settings.remoteControlEnabled = nextRemoteControl;
     if (wasRemoteControl && !nextRemoteControl) {
-      this.agentSettings?.fence();
+      this.fenceMobileAccess();
       this.agentSettings?.configure(false);
       this.agentSettingsCapability = false;
     }
@@ -1145,7 +1169,7 @@ export class RemoteBridge {
       const routeEpoch = this.deps.getRouteEpoch?.() ?? 0;
       if (route === this.accountRoute && routeEpoch === this.accountRouteEpoch && ((current === null && this.owner === null) || sameOwner(current, this.owner))) return;
       const previous = this.owner;
-      if (previous || this.accountGeneration > 0) this.agentSettings?.fence();
+      if (previous || this.accountGeneration > 0) this.fenceMobileAccess();
       this.agentSettings?.configure(false); this.agentSettingsCapability = false;
       this.accountRouteEpoch = routeEpoch;
       this.displayJob.reset(); this.contentJob.reset();
@@ -1201,7 +1225,7 @@ export class RemoteBridge {
     const wasRemoved = this.connectionRemoved;
     if (wasRemoved && value.connectionState === RemoteDeviceConnectionState.Allowed
       && BigInt(value.connectionVersion) <= BigInt(this.connectionVersion)) return;
-    if (!wasRemoved && value.connectionState === RemoteDeviceConnectionState.Removed) this.agentSettings?.fence();
+    if (!wasRemoved && value.connectionState === RemoteDeviceConnectionState.Removed) this.fenceMobileAccess();
     this.connectionVersion = value.connectionVersion;
     this.connectionRemoved = value.connectionState === RemoteDeviceConnectionState.Removed;
     this.deps.store.put(this.connectionStateKey(), { state: value.connectionState, version: value.connectionVersion });
@@ -1215,6 +1239,10 @@ export class RemoteBridge {
       }
     }
     this.changed();
+  }
+  private fenceMobileAccess(): void {
+    this.desktopSchedules?.fence();
+    this.agentSettings?.fence();
   }
   agentSettingsProtocol(): RemoteAgentSettingsProtocol | null { return this.agentSettings; }
   private syncAgentSettingsCapability(): void {
@@ -1522,7 +1550,10 @@ export class RemoteBridge {
       if (signal.aborted) return;
       if (this.isRemoteControlActive()) this.startInputRecovery();
       this.startOptionalPublications(owner, accountGeneration);
-      if (this.isRemoteControlActive()) this.agentSettings?.tick();
+      if (this.isRemoteControlActive()) {
+        this.agentSettings?.tick();
+        this.desktopSchedules?.tick();
+      }
       this.startDeletionSync();
       remotePerformance.sync(RemotePerformanceStage.BridgeDispatch, () => { this.startHistorySync(); this.syncFiles(); });
       if (!this.syncPaused() && this.generation && Date.now() >= this.transportRetryAt
@@ -1844,6 +1875,10 @@ export class RemoteBridge {
       const headers: Record<string, string> = { 'Content-Type': 'application/json',
         ...remoteSyncTargetHeaders(pathname === '/capabilities' ? null : this.registration?.syncTarget ?? this.discoveredTarget) };
       headers[REMOTE_SYNC_REQUEST_ID_HEADER] = requestId;
+      if (this.desktopSchedules && (pathname === '/capabilities' || pathname === '/connection-tickets'
+        && this.capabilitySnapshot?.capabilities?.includes(DesktopScheduleWire.Capability))) {
+        headers[DesktopScheduleWire.Header] = DesktopScheduleWire.Capability;
+      }
       if (pathname === '/capabilities' || (pathname === '/connection-tickets'
         && this.capabilitySnapshot?.capabilities?.includes(RemoteRead.Capability))) headers[RemoteRead.Header] = '1';
       if (this.capabilitySnapshot?.capabilities?.includes('sync_diagnostics_v1')) headers['X-Remote-Sync-Diagnostics'] = '1';
@@ -1918,7 +1953,7 @@ export class RemoteBridge {
       if (current() && error instanceof RemoteApiError
         && (error.code === CONNECTION_REMOVED_CODE || error.data?.reason === RemoteConnectionReasonCode.Removed)) {
         this.deviceCheck = null; this.quotaBlocked = false;
-        if (!this.connectionRemoved) this.agentSettings?.fence();
+        if (!this.connectionRemoved) this.fenceMobileAccess();
         this.connectionRemoved = true; this.connectionReason = RemoteConnectionReason.Removed;
         const rejectedVersion = error.data?.connectionVersion;
         if (typeof rejectedVersion === 'string' && /^[1-9]\d*$/u.test(rejectedVersion) && BigInt(rejectedVersion) > BigInt(this.connectionVersion)) this.connectionVersion = rejectedVersion;
@@ -2558,6 +2593,7 @@ export class RemoteBridge {
           void this.connections.query().catch((): void => undefined);
         }
         else if (frame.type === RemoteDeletion.Available || frame.type === RemoteDeletion.Changed) { this.deletions?.wake(); this.startDeletionSync(); }
+        else if (frame.type === DesktopScheduleWire.Available && frame.deviceId === this.registration?.deviceId) this.desktopSchedules?.tick(true);
         else if (frame.type === HistoryProtocol.Priority) this.availability.prioritizeHistory(frame.sessionId);
         else if (frame.type === 'commands.available' || frame.type === 'access.requested') { this.commandPollAt = 0; this.schedule(0); }
         else if (frame.type === 'input.preparations.available') { this.inputPollAt = 0; this.inputRetryAt = 0; this.schedule(0); }

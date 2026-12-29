@@ -565,6 +565,38 @@ final class RemoteSessionsViewModel: ObservableObject {
 
     @Published private var capabilities: RemoteCapabilities?
 
+    var supportsDesktopPlans: Bool {
+        capabilities?.capabilities.contains(DesktopScheduleWire.capability) == true
+    }
+
+    var supportsDesktopHistory: Bool {
+        capabilities?.capabilities.contains("automation_history_read_v1") == true
+    }
+
+    var scheduleDevices: [RemoteDesktopDevice] {
+        guard supportsDesktopPlans || supportsDesktopHistory, let target = context?.localDevice.registration?.syncTarget,
+              target.isValid, target == capabilities?.syncTarget else { return [] }
+        return devices.filter { $0.hasReadAccess && $0.remoteEnabled && $0.connectionBlockReason == nil }
+    }
+
+    func scheduleClient(_ device: RemoteDesktopDevice) -> RemoteSessionService.DesktopScheduleClient? {
+        guard let context, scheduleDevices.contains(device) else { return nil }
+        let revision = AppConfiguration.requestRevision
+        return .init(service: service, user: context.user, phone: context.localDevice, owner: context.scope,
+                     device: device, supportsPlans: supportsDesktopPlans, supportsHistory: supportsDesktopHistory) {
+            [weak self, plans = supportsDesktopPlans, history = supportsDesktopHistory] in
+            guard let self, self.context?.scope == context.scope, AppConfiguration.requestRevision == revision,
+                  self.supportsDesktopPlans == plans, self.supportsDesktopHistory == history,
+                  let latest = self.scheduleDevices.first(where: { $0.id == device.id }) else { return false }
+            return latest.grant == device.grant
+        }
+    }
+
+    private func historyDevice(_ id: String) -> RemoteDesktopDevice? {
+        guard supportsDesktopHistory else { return nil }
+        return scheduleDevices.first { $0.deviceId == id }
+    }
+
     var desktopHistoryDevice: RemoteDesktopDevice? {
         guard capabilities?.capabilities.contains("automation_history_read_v1") == true,
               let current = context, current.localDevice.registration?.syncTarget != nil else { return nil }
@@ -582,7 +614,7 @@ final class RemoteSessionsViewModel: ObservableObject {
 
     func canAskAboutRun(on device: RemoteDesktopDevice) -> Bool {
         guard supportsRunQuestions, isNetworkAvailable, !isSubmittingCommand,
-              let latest = desktopHistoryDevice, latest.deviceId == device.deviceId else { return false }
+              let latest = historyDevice(device.id), latest.grant == device.grant else { return false }
         return canCreateSession(on: latest)
     }
 
@@ -594,7 +626,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self, self.context?.scope == expected.scope,
                       self.desktopHistoryTarget == expected.localDevice.registration?.syncTarget,
-                      self.desktopHistoryDevice?.deviceId == device.deviceId else { return }
+                      self.historyDevice(device.id)?.grant == device.grant else { return }
                 let link = try? result.get()
                 completion(UUID(uuidString: link?.sessionId ?? "") == nil ? nil : link)
             }
@@ -603,20 +635,20 @@ final class RemoteSessionsViewModel: ObservableObject {
 
     // Session publication may lag command admission. Only repeat reads, never the send.
     func openRunConversation(_ id: String, device: String, completion: @escaping (RemoteSessionSummary?) -> Void) {
-        guard let expected = context, desktopHistoryDevice?.deviceId == device else { completion(nil); return }
+        guard let expected = context, let grant = historyDevice(device)?.grant else { completion(nil); return }
         if let loaded = sessions.first(where: { $0.sessionId == id && $0.deviceId == device }) {
             completion(loaded)
             return
         }
         func read(_ attempts: Int) {
-            guard self.context?.scope == expected.scope, self.desktopHistoryDevice?.deviceId == device,
+            guard self.context?.scope == expected.scope, self.historyDevice(device)?.grant == grant,
                   self.desktopHistoryTarget == expected.localDevice.registration?.syncTarget else { return }
             self.service.fetchSnapshot(sessionId: id, messageLimit: 1, user: expected.user,
                                        localDevice: expected.localDevice) { [weak self] result in
                 DispatchQueue.main.async {
                     guard let self = self, self.context?.scope == expected.scope,
                           self.desktopHistoryTarget == expected.localDevice.registration?.syncTarget,
-                          self.desktopHistoryDevice?.deviceId == device else { return }
+                          self.historyDevice(device)?.grant == grant else { return }
                     if let session = try? result.get().session, session.sessionId == id, session.deviceId == device {
                         completion(session)
                     } else if attempts > 0 && self.isNetworkAvailable {

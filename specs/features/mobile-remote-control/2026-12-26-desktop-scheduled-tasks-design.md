@@ -1,6 +1,6 @@
 # App 查看与配置电脑定时任务设计
 
-2026-12-26 · 设计稿，待实施。客户端基线 `87c83fba5`。配套服务端协议见 lobsterai-server 仓库 `docs/specs/mobile-remote-control/feature-2026-12-26-desktop-scheduled-tasks.md`。以下新增入口、权限及接口均为拟议行为。
+2026-12-28 · Electron、iOS 和 Android 已在本地接入，待环境联调。HarmonyOS 已接入页面和协议，尚待原生构建和真机验证。初稿于 2026-12-26 核对客户端 `87c83fba5`，此后对照 `9b71ed369` 与 iPhone 真机补充页面设计。配套服务端协议见 lobsterai-server 仓库 `docs/specs/mobile-remote-control/feature-2026-12-26-desktop-scheduled-tasks.md`。第 6 节列出当前代码入口和验证边界，第 7 节用于跨端验收。
 
 ## 1. 目标与现状
 
@@ -11,9 +11,22 @@
 | iOS、Android 抽屉的[云端定时任务](../cloud-scheduled-tasks/2026-12-15-ios-cloud-scheduled-tasks-design.md) | 沿用「任务 / 结果」分段，按能力增加执行位置。原云创建、对话卡、返回路径、模型和用量行为保留 |
 | 远控页的[电脑定时任务和 IM 历史](../account-cloud-sync/2026-12-16-scheduled-and-im-history-design.md) | 原「电脑定时任务」直达该电脑的「结果」。仍可只读、按原资格追问。无管理能力时不要求升级才能看旧结果。IM 入口不变 |
 | 桌面[定时任务页](../../../src/renderer/components/scheduledTasks/ScheduledTasksView.tsx) | 本机和手机操作同一份定义，桌面收到提交后的变更事件。手机无需从会话列表寻找任务 |
-| HarmonyOS 现有[远控抽屉](../../../apps/harmony/entry/src/main/ets/components/SessionDrawer.ets)及电脑管理 | 按电脑入口接入相同的计划和结果页面。该端需新增历史读取与追问接入，先核实设备登记兼容性 |
+| HarmonyOS 现有[远控抽屉](../../../apps/harmony/entry/src/main/ets/components/SessionDrawer.ets)及电脑管理 | 通过现有已登记的远控连接进入计划和结果页，支持结果读取与追问。发布前单独验证设备登记兼容性 |
 
 不把计划导入云端或另一台电脑，不改变云端 `/api/cloud/v1/schedules`、普通远控会话命令、文件授权和 IM 投递。首版以用户明确操作的表单为入口，远控聊天模型不能代用户提交。
+
+### 1.1 真机对照与取舍
+
+2026-12-28 在 iPhone 16 Pro 查看 WorkBuddy 的任务列表、设备选择、空表单、对话入口和已有结果。百度搭子界面沿用 [12 月 15 日的真机走查](../cloud-scheduled-tasks/2026-12-15-ios-cloud-scheduled-tasks-design.md)，本次未复核 1.28.1 的自动化页。此次没有发送消息、创建或执行计划。
+
+| 观察点 | WorkBuddy 2.14.0 | 百度搭子 1.27.0（12 月 15 日） | LobsterAI 本期决策 |
+| --- | --- | --- | --- |
+| 在哪里选电脑 | 底部独立「定时任务」页。左上设备菜单可选「所有设备」「云电脑」或标注在线的具体电脑，有当前选择标记 | 抽屉进入「自动化」。新建表单中单列「执行位置」 | 抽屉仍只有一个入口，页头显示选中位置的名称与图标。位置菜单同时表达连接状态和访问权限 |
+| 计划与结果 | 选中一台电脑时显示「暂无定时任务」。切到「所有设备」后可见带云图标的任务，结果卡有日期、时间、来源和「查看全部」 | 可按全部、进行中、已暂停、已完成筛选并查看数量。卡片有开关和更多菜单，详情下方有执行记录、启停和立即执行 | 保留「任务 / 结果」，结果可在原页展开。加上具体设备名，避免把当前设备为空误认成账号没有计划 |
+| 新建 | 「＋」提供「自定义新建」「以对话方式新建」。在所有设备和单台电脑下打开的空表单均未见独立执行位置行。单台电脑下对话入口带出指定电脑，并预填可编辑的创建引导语 | 「＋」直达全屏表单，右上可对话创建。表单依次填写名称、指令、项目、执行位置、执行周期 | 从汇总页创建先选定唯一执行位置。在表单、预览和回执中始终显示同一台电脑。电脑端首版直接进入表单，云端保留原对话路径 |
+| 时间规则 | 提示词框内选模型，频率分周期、间隔、单次。间隔页还有星期和数值，单次页显示日期和时间。周期及间隔可设有效期 | 底部选重复类型，周几在原页面多选。有效期可选长期或自定义，每日和每周未单列时区 | 顶层只放「周期 / 间隔 / 单次」。只展示当前规则需要的控件。电脑不支持的间隔星期限制和起止有效期不出现在电脑表单 |
+
+[WorkBuddy 移动端说明](https://www.workbuddy.cn/docs/workbuddyapp/features/Auto)把表单指引限定在云端，并提到连接电脑后可接收结果。实机虽能在选中电脑时打开新建页，不能据此判断保存后一定在该电脑运行。[百度搭子移动端说明](https://cloud.baidu.com/doc/Dumate/s/Hmvi3am8p)介绍了「连接电脑执行」开关，打开后可选已连接的电脑，访问其已授权工作区。LobsterAI 在第一步直接列出可选位置，随后只展示该电脑的 Agent、默认工作区名称和可选模型。同名任务也可以按设备区分。
 
 ## 2. 用户路径
 
@@ -31,34 +44,54 @@
 ### 3.1 导航和多设备
 
 - 抽屉保留一个「定时任务」入口。新入口可见性按云计划能力、电脑计划能力、可读电脑历史三者取并集。只有云端时保持旧页面。只有一个可用位置时直接进入。多位置首次从抽屉进入时优先延续原云位置，无云端时让用户明确选择电脑。从电脑或云端的专属入口进入时定位原目标。
-- 顶部位置菜单逐台显示设备名、实例标记和在线状态。两个同名设备用平台、实例标记区分，内部按 deviceId 选取。切换不影响首页默认目标、远控会话筛选或云对话草稿。设备被移除、授权变化或服务异常时不自动选另一台。
-- 位置固定在新建、编辑、预览和删除确认页上方。中途切换须明确放弃当前编辑，不能把指令带入另一位置。返回保留原分段、筛选、展开项和滚动锚点。若当前计划在电脑上被删，关闭编辑并刷新列表，保留提示。
+- 页头以「办公室 Mac ▾」标出位置，点开底部选择器。按能力依次列出「所有设备」「云端」和「我的电脑」分组中的具体设备，当前项带勾。每台电脑显示设备名、实例标记和在线状态，权限另标「仅结果 / 可查看 / 可管理 / 待授权」。尚未取权限时显示「待确认」，进入后再按实际权限开放操作。两个同名设备用平台、实例标记区分，内部按 deviceId 选取。切换不影响首页默认目标、远控会话筛选或云对话草稿。设备被移除、授权变化或服务异常时不自动选另一台。
+- 至少两个位置时才显示「所有设备」。云端与各台电脑分组浏览，初始只展开刚才的位置，展开另一组时收起原组。折叠组不预取能力、任务或计数。空、离线、失败只影响该组。点组名或任务卡进入对应位置，组内不提供写操作。点「＋」先选执行位置，已知不可创建的选项显示原因，未知的在点选后核实。即使只有一个可写目标也由用户点选。
+- 「＋」只在「任务」分段提供。在单台电脑中，只有可管理且在线就绪才可新建。仅结果或仅查看时不露出写按钮。离线时解释需要电脑运行并联网。位置固定在新建、编辑、预览和删除确认页上方。中途切换须明确放弃当前编辑，不能把指令带入另一位置。返回保留原分段、筛选、展开项和滚动锚点。若当前计划在电脑上被删，关闭编辑并刷新列表，保留提示。
 - 「任务」取在线电脑的计划。「结果」取当前电脑已同步的授权历史。只有结果权限时直接进入「结果」并保留连接或授权指引。不能由结果倒推计划总数、运行中数量或设置开关。
 
 ### 3.2 手机示例
+
+选择范围后查看任务。以下示例使用虚构的任务和设备名。
 
 ```text
 ☰         定时任务          ＋       ‹          工作日早报        ⋯
         办公室 Mac ▾                         办公室 Mac
        [任务]    结果                      下次  周一 09:00 上海时间
+[全部]   已启用    已暂停    已结束
 
-工作日早报                已启用         周一至周五 09:00
+工作日早报             已启用  ⋯         周一至周五 09:00
 周一至周五 09:00 · 上海时间             主助手 · 跟随默认模型
 下次 周一 09:00    上次 成功             汇总昨天的公开行业动态，列出来源。
                                        编辑     暂停     立即运行
-项目回顾                  已暂停
+项目回顾               已暂停  ⋯
 每月 1 日 10:00                        运行记录
 上次 12 月 1 日 · 执行失败              12 月 25 日 09:00   成功       ›
                                      12 月 24 日 09:00   执行失败    ›
 ```
 
-1. **列表**按创建时间倒序。每项展示名称、规则、时区、下次时间和最近一次状态。启用、暂停、单次已结束与当前是否运行分别显示。暂停中的试跑可同时显示「已暂停」和「正在运行」。只有读取成功且没有下一页及可见记录时才显示「这台电脑还没有可查看的定时任务」。
-2. **详情**按权限展示完整指令、Agent、模型、工作区名称、计划规则、最近运行和投递状态。执行失败与执行成功但未送达使用不同提示。旧规则和特殊来源显示具体只读原因。超长、无法无损编辑的配置只读，不把截断文字送回电脑。
+1. **任务列表**按同一台电脑上的创建时间倒序排列。单台电脑提供「全部 / 已启用 / 已暂停 / 已结束」，默认全部。由电脑在分页前筛选，不显示从当前页推算的数量。筛选无匹配时提供「查看全部任务」。每项展示名称、规则、时区、下次时间和最近一次状态。启用、暂停、单次已结束与当前是否运行分别显示。暂停中的试跑可同时显示「已暂停」和「正在运行」。只有「全部」读取成功且没有下一页及可见记录时才显示「这台电脑还没有可查看的定时任务」。
+2. 点任务卡进入**详情**，按权限展示完整指令、Agent、模型、工作区名称、计划规则、最近运行和投递状态。执行失败与执行成功但未送达使用不同提示。旧规则和特殊来源显示具体只读原因。超长、无法无损编辑的配置只读，不把截断文字送回电脑。
 3. **运行记录**按开始时间倒序。日期、运行耗时、状态和投递状态来自电脑。只有存在授权历史引用才可阅读该次正文。分别显示「结果同步中」「仅有运行状态」「暂无可读结果」和「结果已删除」，不能把没有同步正文解释为执行失败。无法证明具体原因时用「暂无可读结果」。
-4. **确认与反馈**。暂停只影响后续。运行中允许「停止本次」，收到请求回执先显示「正在停止」，终态以原 runId 为准。不得自动停止下一轮。删除入口置于更多菜单，运行中禁用。二次确认展示电脑和任务名，并说明「将删除这台电脑上的计划和运行记录，相关已同步结果也会按同步规则移除。会话和文件会保留。」执行完毕后的自动清理按原桌面规则处理。
-5. **冲突**。编辑期间变更仅提示，不覆盖输入。用户可对比「电脑当前设置」与「我的修改」，重新选择要提交的字段，再次预览。新版本不能自动替换旧版本静默保存。执行、停止和删除发生冲突时直接刷新状态，不重放危险动作。
+4. **任务操作**放在单台电脑的卡片「⋯」和详情底部，按权限提供编辑、暂停或恢复、立即运行。恢复和立即运行都需预览，因此使用带文字的按钮，回执到达后才更新状态。暂停只影响后续。运行中允许「停止本次」，收到请求回执先显示「正在停止」，终态以原 runId 为准。不得自动停止下一轮。删除入口置于更多菜单，运行中禁用。二次确认展示电脑和任务名，并说明「将删除这台电脑上的计划和运行记录，相关已同步结果也会按同步规则移除。会话和文件会保留。」执行完毕后的自动清理按原桌面规则处理。
+5. **编辑冲突**发生时保留当前输入，提示电脑上的设置已更改。用户可对比「电脑当前设置」与「我的修改」，重新选择要提交的字段，再次预览。新版本不能自动替换旧版本静默保存。执行、停止和删除发生冲突时直接刷新状态，不重放危险动作。
+
+**结果分段**按日期分组。卡头显示执行时间、位置图标、电脑名称与任务名，卡内展示本次状态和已同步正文。长文折叠时显示「展开 / 收起」，保持滚动位置。若历史标记 `partial`，展开后仍标注「仅同步了部分内容」，不尝试从同名会话补齐。只读结果页不显示计划管理按钮，追问要由用户主动发起。
+
+下面是同一台电脑在位置菜单和结果页的显示。位置菜单内的权限仅展示已核实的信息。离线提示不能遮挡已授权的历史结果。
+
+```text
+选择查看范围                         办公室 Mac ▾
+  所有设备                         任务    [结果]
+  云端
+  我的电脑                         12 月 25 日
+✓ 办公室 Mac   在线 · 可管理         09:00  办公室 Mac · 工作日早报
+  家用电脑      离线 · 仅结果         已完成 · 昨日发布了三项更新……
+                                  展开         追问
+```
 
 ### 3.3 新建与编辑
+
+全屏表单从上到下依次为位置、名称、指令、Agent 与模型、执行时间。模型选择贴近指令区，底部固定「下一步」。执行时间采用分段选择，切换只影响当前草稿。切回原分段恢复刚才的输入，向电脑预览时仅序列化当前分段，其他分段的字段不混入请求。
 
 | 字段 | 表单行为与映射 |
 | --- | --- |
@@ -66,11 +99,27 @@
 | 执行位置和 Agent | 锁定选中电脑，从该电脑的 `/agents` 读取启用且默认工作区可用的项。提交 `agentId,version,defaultWorkspaceId`，默认选可用主助手。现有计划不换 Agent |
 | 模型与目录 | 默认跟随电脑上的 Agent，或从同机 `/models` 选 `modelRef,expectedVersion`。展示名称和倍率仅供参考。工作区仅展示默认目录名称，不允许手机提交本机路径或浏览目录 |
 | 执行一次 | 在明确时区中选未来时间，将用户选定瞬间转为 UTC `at`。不存在的本地时间要求改选，重复小时展示偏移供用户确认。新建禁止 deleteAfterRun |
-| 日历周期 | 每小时、每天、每周多选、每月 1–31 日和自定义五段 cron。工作日 09:00 为 `0 9 * * 1-5`。提示每月 31 日在短月跳过。默认时区来自电脑，新规则附 IANA tz，手机时区不同则并列本地对照 |
+| 日历周期 | 每小时、每天、每周多选、每月 1–31 日和自定义五段 cron。每周提供「周一至周五」「周末」快捷选择与单日切换。工作日 09:00 为 `0 9 * * 1-5`。提示每月 31 日在短月跳过。默认时区来自电脑，新规则附 IANA tz，手机时区不同则并列本地对照 |
 | 固定间隔 | 1 分钟至 365 天的整分钟，明确首个时点，用 `everyMs,anchorMs` 持久化。与每天固定钟点区分，编辑无关字段不漂移 |
 | 生效方式 | 新建可选「保存并启用」或「保存为暂停」。编辑保持启停状态，启用、恢复、立即运行是独立意图。暂不提供 IM、Webhook、收件人、会话绑定、自动删除或附件配置 |
 
 点「下一步」才向电脑发起 preview，不在每次输入时联网。确认页给出位置、Agent、工作区、模型、规则、至多三个候选时间和启停状态。暂停计划显示「恢复后预计」，不显示虚假的下次执行。提示电脑需开机并运行应用、任务可能使用完整权限自动调用工具和消耗积分。跨过首个候选时间、目录或规则改变、预览过期后需重新确认。保存期间禁用重复提交。
+
+[12 月 16 日的对话验证](../cloud-scheduled-tasks/2026-12-16-agent-schedule-tools-design.md)记录了两类误导，分别是操作失败后提示完成、单次日期被保存成按年重复。电脑计划在确认页明确写出次数和完整日期。以下以电脑在上海、手机在东京为例。
+
+```text
+‹ 确认新建
+办公室 Mac · 主助手 · 默认工作区
+跟随默认模型
+汇总项目进度
+仅一次 · 2027 年 5 月 20 日
+上海 10:23  ·  手机 11:23
+电脑需运行应用，执行可能消耗积分。
+任务可以使用电脑完整权限调用工具。
+            [保存并启用]
+```
+
+该例只提交 `{"kind":"at","at":"2027-05-20T02:23:00.000Z"}` 作为时间规则，预览只允许一个相同的瞬间。切换回「间隔」不沿用单次日期。提交后显示「等待办公室 Mac 确认…」。只有收到 `applied` 才显示「已保存到办公室 Mac」，进入任务详情复核时间。没有收到保存回执时继续核对原操作，整个过程不创建会话。
 
 ## 4. 实现方案
 
@@ -97,9 +146,10 @@
 - 沿用登录身份、手机或电脑自身设备凭据和成对数据目标头。新端在 `GET /api/remote/v1/capabilities` 和原连接票据请求中自愿携带 `X-Remote-Desktop-Schedules: desktop_schedules_v1`。不修改原设备注册能力数组。原历史读与追问能力分别协商。新桌面按当前 connectionGeneration 发布定时能力，重连重发。
 - 使用前缀 `/api/remote/v1/devices/{deviceId}/desktop-schedules`。手机 GET `/capabilities` 获取 timeZone、serverTime、binding、actions 与限制，POST `/operations` 提交 list、get、runs、preview、create、update、setEnabled、runNow、stopRun 或 delete。查看和管理分开判断。pause、resume 是 setEnabled 两个方向的权限值。电脑经 `/presence`、`/access`、`/operations/claim`、`/changed` 声明、维护授权、领取和通知。
 - 手机保存操作 ID 后发送。请求携带 schemaVersion=1、operationId、type、bindingId、bindingVersion、accountEpoch、issuedAt、expiresAt 和动作参数。计数版本和账号代次用十进制字符串，两个修订值均作不透明字符串处理。新建、编辑、恢复、立即运行带 previewId，编辑仅发送 patch。操作既有任务带 scheduleId 与 expectedRevision，试跑和删除还带 expectedActivityRevision，停止带 expectedRunId，删除带 confirmDelete=true。
+- 「所有设备」保留在页面导航状态，不能用作 deviceId。单台电脑的 `list` 可传 `stateFilter=all|enabled|paused|ended`，省略为 all。响应项新增 `scheduleState`。电脑用本页 observedAt 和桌面列表的 [isFinishedOneShotTask](../../../src/scheduledTask/retention.ts) 判断已结束。单次已停用、无在跑轮次，且有过运行或时间已到时归 ended。其余按启停划分。已结束不表示执行成功，提前试跑后暂停的未来单次也可能在此组，能否恢复看 allowedActions。切换筛选重取首页，丢弃旧请求的迟到响应。
 - `GET /api/remote/v1/desktop-schedule-operations/{operationId}` 只查原 ID。读到 accepted 或 claimed 显示「等待电脑」，applying 显示「正在处理」，reconciling 显示「结果待核对」。succeeded 为读取完成，applied 为本机变更已提交，rejected、expired 保留原因。试跑的 applied 仅表示已登记启动，结束状态来自 runs。HTTP 成功不能直接关闭编辑页。
 - `desktop-schedule.operation.updated` 到达后查原回执，`desktop-schedule.changed` 合并刷新当前前台页。服务端 `retryAfterMs` 优先，前台操作查询按 1、2、4、8 秒退避，后台停止轮询。只读取当前设备，恢复连接先查原 ID 或 `GET /operations?unresolved=true`。只读操作至多 30 秒，修改至多 60 秒，预览最多 2 分钟。新页面不反复触发上一页请求。
-- 以服务来源、用户、scope、dataSpaceId、dataGeneration、手机、电脑、授权版本划分页面和待核对标识。配置、预览、草稿与原始正文仅在前台内存。只持久化必要的非正文操作标识。列表游标按设备及页面类型隔离。失效回首页。修改回执丢失先读原 ID，在有效期内只能重送相同 ID 和原始请求。内容已丢失就只查，不根据表单重建。
+- 以服务来源、用户、scope、dataSpaceId、dataGeneration、手机、电脑、授权版本划分页面和待核对标识。配置、预览、草稿与原始正文仅在前台内存。只持久化必要的非正文操作标识。列表游标按设备、页面类型及筛选隔离。失效回首页。修改回执丢失先读原 ID，在有效期内只能重送相同 ID 和原始请求。内容已丢失就只查，不根据表单重建。
 
 ### 4.3 Electron 保存和调度
 
@@ -130,19 +180,28 @@
 | 版本冲突、运行刚结束、历史页被删 | 显示最新事实，仅在用户重新确认后发新意图。任务不存在与权限不足不泄露他人资源。历史不可访问时关闭已过期正文 |
 | 服务端限流、远程调度模块故障 | 合并请求、遵从 retryAfterMs，不新建 WS 或密集轮询。不阻塞桌面本地启动、普通会话、审批和原定时任务 |
 
-## 6. 实施落点
+## 6. 代码入口与验证边界
+
+联调环境先执行服务端 `V171__remote_desktop_schedules.sql` 并配置独立密钥。新旧端通过 `desktop_schedules_v1` 协商，未满足条件时保留原有云计划和已获授权的历史。准备一台已登录、在线且开启远控的电脑和一台已绑定的手机。先验证默认无管理权，再从「连接手机」授权查看、管理，最后切回关闭。授权变化后，已协商实时通知的手机收到仅含电脑 ID 的刷新提示，重新查询权限并清除失效的编辑内容。断线时以下次拉取的授权为准。
 
 | 端 | 入口和拆分 |
 | --- | --- |
-| Electron | `src/shared/remote` 放稳定常量和类型，`src/main/remote` 独立协议与访问校验，`src/main/scheduledTask` 维护调度提交与本机证据。桌面授权 UI 通过独立 IPC handler、preload、renderer service 与主进程通信。保持本地表单与手机冲突提示一致 |
-| iOS | [AppRootView](../../../apps/ios/LobsterAI/App/AppRootView.swift) 和 [AppDrawerShell](../../../apps/ios/LobsterAI/App/AppDrawerShell.swift) 拆开云能力与页面路由。在 Remote 下新增独立视图、状态与协议，复用 [RemoteSessionService](../../../apps/ios/LobsterAI/Remote/RemoteSessionService.swift) 和 [历史页](../../../apps/ios/LobsterAI/Remote/RemoteSessionsView.swift)。补 API 路径脱敏、工程引用、双语、iOS 15 回退、分屏、大字号和 VoiceOver |
-| Android | [MainActivity](../../../apps/android/app/src/main/java/com/youdao/lobsterai/MainActivity.kt) 只路由。新增 Compose 页面与独立状态，沿用 [RemoteDevices](../../../apps/android/app/src/main/java/com/youdao/lobsterai/RemoteDevices.kt) 的设备与网络栈、RemoteLogPath 脱敏，复用 [AutomationHistory](../../../apps/android/app/src/main/java/com/youdao/lobsterai/AutomationHistory.kt)。处理配置变化、进程恢复、TalkBack 与中英文资源 |
-| HarmonyOS | [Index](../../../apps/harmony/entry/src/main/ets/pages/Index.ets) 和 SessionDrawer 增加电脑入口。沿用 [DesktopCatalog](../../../apps/harmony/entry/src/main/ets/model/DesktopCatalog.ts)、[RemoteJsonRequest](../../../apps/harmony/entry/src/main/ets/model/RemoteJsonRequest.ets)，补齐协商头、历史与本功能模型。不得把写请求加入通用自动重放列表。当前服务端手机登记仅接受 ios、android，先用实际账号服务核对 mobile 设备身份与数据目标头。若需新平台值，先完成单独兼容升级，不冒报平台 |
-| 共同 | 可复用云端页面控件，不共用云计划 ID、持久化队列、日历计算、云会话标签或请求地址。公开构建只包含公共协议和 UI，沿用既有登录与环境抽象 |
+| Electron | [共享类型](../../../src/shared/remote/desktopSchedules.ts)、[授权面板](../../../src/renderer/components/remote/ScheduleAccessList.tsx)、[领取与回执](../../../src/main/remote/remoteScheduleProtocol.ts)、[预览、校验和提交](../../../src/main/remote/remoteScheduleTasks.ts)、[本机调度器](../../../src/main/scheduledTask/lobsterScheduler.ts)。授权经独立 IPC、preload 和 renderer service 到主进程，协议用例见 [remoteScheduleProtocol.test](../../../src/main/remote/remoteScheduleProtocol.test.ts) |
+| iOS | [AppRootView](../../../apps/ios/LobsterAI/App/AppRootView.swift) 和 [AppDrawerShell](../../../apps/ios/LobsterAI/App/AppDrawerShell.swift) 拆开云能力与页面路由。[任务页](../../../apps/ios/LobsterAI/Remote/DesktopScheduleViews.swift)、[编辑器](../../../apps/ios/LobsterAI/Remote/DesktopScheduleEditor.swift)、[状态管理](../../../apps/ios/LobsterAI/Remote/DesktopScheduleStore.swift) 和[模型](../../../apps/ios/LobsterAI/Remote/DesktopScheduleModels.swift)复用 [RemoteSessionService](../../../apps/ios/LobsterAI/Remote/RemoteSessionService.swift) 和 [历史页](../../../apps/ios/LobsterAI/Remote/RemoteSessionsView.swift)。见 [DesktopScheduleTests](../../../apps/ios/LobsterAITests/DesktopScheduleTests.swift)。真机需验收 iOS 15 回退、分屏、大字号和 VoiceOver |
+| Android | [MainActivity](../../../apps/android/app/src/main/java/com/youdao/lobsterai/MainActivity.kt) 负责路由。[位置选择](../../../apps/android/app/src/main/java/com/youdao/lobsterai/ScheduleLocations.kt)、[任务页](../../../apps/android/app/src/main/java/com/youdao/lobsterai/DesktopScheduleScreen.kt)、[编辑器](../../../apps/android/app/src/main/java/com/youdao/lobsterai/DesktopScheduleEditor.kt)、[状态管理](../../../apps/android/app/src/main/java/com/youdao/lobsterai/DesktopScheduleStore.kt) 和[请求会话](../../../apps/android/app/src/main/java/com/youdao/lobsterai/DesktopScheduleSession.kt)沿用 [RemoteDevices](../../../apps/android/app/src/main/java/com/youdao/lobsterai/RemoteDevices.kt) 的设备与网络栈、RemoteLogPath 脱敏，复用 [AutomationHistory](../../../apps/android/app/src/main/java/com/youdao/lobsterai/AutomationHistory.kt)。见 [DesktopScheduleTest](../../../apps/android/app/src/test/java/com/youdao/lobsterai/DesktopScheduleTest.kt)。真机需验收进程恢复、TalkBack 和中英文显示 |
+| HarmonyOS | [抽屉](../../../apps/harmony/entry/src/main/ets/components/SessionDrawer.ets)经 [Index](../../../apps/harmony/entry/src/main/ets/pages/Index.ets) 打开[电脑定时任务页](../../../apps/harmony/entry/src/main/ets/pages/DesktopSchedules.ets)。[访问与回执](../../../apps/harmony/entry/src/main/ets/model/DesktopScheduleAccess.ets)校验现有远控连接，沿用 [RemoteJsonRequest](../../../apps/harmony/entry/src/main/ets/model/RemoteJsonRequest.ets)。[协议](../../../apps/harmony/entry/src/main/ets/model/DesktopSchedules.ts)通过 HTTP 发现能力、读取结果、校验预览和查询回执。写请求不加入通用重放，见[协议用例](../../../apps/harmony/tests/desktop-schedules.test.mjs) |
+| 共同 | 位置菜单复用 iOS [RemoteDeviceSwitcher](../../../apps/ios/LobsterAI/Remote/RemoteDeviceSwitcher.swift) 与 Android [HomeDevicePickerSheet](../../../apps/android/app/src/main/java/com/youdao/lobsterai/HomeDevicePickerSheet.kt) 的设备行外观。周选择和日期控件复用 [SwiftUI 编辑器](../../../apps/ios/LobsterAI/Cloud/CloudScheduleEditor.swift) 和 [Compose 编辑器](../../../apps/android/app/src/main/java/com/youdao/lobsterai/CloudScheduleEditor.kt)，结果展开参考 [ScheduleAnswerText](../../../apps/ios/LobsterAI/Cloud/CloudScheduleResultsView.swift)。不触发首页设备切换或首页轮询。可复用云端页面控件，不共用云计划 ID、持久化队列、日历计算、云会话标签或请求地址。公开构建只包含公共协议和 UI，沿用既有登录与环境抽象 |
 
-## 7. 验收标准（待执行）
+### 6.1 本地验证记录（2026-12-28）
 
-先接入 iOS、Android，HarmonyOS 在设备登记兼容性完成核实后独立放量。
+- Electron 主进程编译、渲染器类型检查和修改文件的 ESLint 通过。17 个测试文件串行复测 626 项通过。隔离用户目录下验证了未登录窗口启动，尚未验证登录后的真实运行。
+- Android 公开构建的 Debug APK 已生成，JVM 测试 1,089 项通过。iOS 公开版模拟器构建成功，单进程运行五组回归共 237 项，236 项通过，含定时任务 11 项和导航 43 项。唯一失败是 [RemoteAPIClientTests](../../../apps/ios/LobsterAITests/RemoteAPIClientTests.swift) 中的 `testHTMLPreviewResolvesLocalBaseAndRejectsRemoteBase`，组合运行时等待 WebKit 超过 15 秒。当前版本和改动前的版本单跑均通过，原因待查。
+- HarmonyOS 仅复用现有已登记、已授权、带数据目标的 mobile 连接，不改登记接口和平台值。页面以单台电脑为范围，前台通过 HTTP 复核权限，未接入实时提示、跨电脑汇总或云计划。提供周期快捷选项和五段 cron，单次与间隔起点使用带时区偏移的 ISO 8601 时间。协议模型通过 TypeScript 检查，Node 用例 1,102 项通过，含 7 项新增用例。缺少 DevEco / Hvigor 环境，HAP 构建和真机账号、凭证、前后台及回执恢复仍待验证。
+- 双端对照时记录目标设备、计划版本、操作 ID、运行 ID 和执行次数。不要记录指令、密钥和结果正文。当前没有向共享测试环境写入数据，也没有执行真实定时任务。
+
+## 7. 跨端联调验收标准（待执行）
+
+首批放量覆盖 iOS、Android，HarmonyOS 在设备登记兼容性完成核实后独立放量。
 
 1. 对 iOS、Android、HarmonyOS 使用相同契约样例，分别连接 macOS、Windows。覆盖仅云端、仅电脑、两者皆有、历史只读、多台同名电脑、旧 App 和旧桌面。切换无错路由，远控老入口仍可用。
 2. 在手机新建、编辑、暂停、恢复、立即运行、停止与删除，核对电脑页面、SQLite、实际 DSH 启动次数和重启后状态。反向从电脑改动并在手机刷新，双端同时保存只有匹配版本的一方成功。
@@ -151,3 +210,6 @@
 5. 在受理、领取、许可、提交、回执各阶段断网并重启，模拟快速连点、双手机并发、停止旧轮、撤权后结算。原操作最多一次本地变更或启动，结果无法证明时保留待核对。
 6. 同一会话连续运行两次、两项同名计划、未同步、正文截断、投递失败、删除与清理、追问已关联分别验收。确认正文精确对应所选运行，不自动发消息或改变计划。
 7. 页面进后台、设备切换、手机无网、服务端限流和降级期间核对日志与磁盘不含指令或私密目标。对照关闭该能力时本机启动、定时触发、前台审批与普通远控延迟，验证无空轮询。
+8. 在「所有设备」切换云端、离线电脑和仅结果电脑。检查只查询展开组，错误不覆盖其他位置，从「＋」返回未选择时没有写操作，首页目标和草稿保持原样。
+9. 构造超过一页的启用任务，后面放暂停中的试跑、提前试跑后暂停的未来单次和过期未跑的单次。按状态筛选核对桌面分组，切换筛选不复用旧游标，运行状态和执行结果独立可见。
+10. 从周期切到单次，核对上海和东京示例的两个时钟、唯一 UTC 时间与实际提交规则。预览期间离线或仅收到 accepted 时不报成功，不回退到云端。

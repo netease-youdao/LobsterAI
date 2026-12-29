@@ -246,6 +246,7 @@ import type { ModelThinkingLevel } from '../shared/providers/modelThinking';
 import type { RemoteConnectionOperationRequest, RemoteConnectionRemoveRequest, RemoteConnectionResumeRequest, RemoteConnectionsRequest } from '../shared/remote/connections';
 import { type RemoteConfigureRequest, RemoteIpc, type RemoteReadEvent, type RemoteReadRequest, type RemoteSettingsState } from '../shared/remote/constants';
 import type { DesktopDeliveryRequest } from '../shared/remote/desktopDelivery';
+import { DesktopScheduleWire, type ScheduleAccessChange } from '../shared/remote/desktopSchedules';
 import { RemoteTelemetryIpc } from '../shared/remote/telemetry';
 import type { RemoteTelemetryUiInput } from '../shared/remote/telemetryUi';
 import {
@@ -395,6 +396,10 @@ contextBridge.exposeInMainWorld('electron', {
       ipcRenderer.on(OwnershipIpc.BatchProgress, handler);
       return () => ipcRenderer.removeListener(OwnershipIpc.BatchProgress, handler);
     },
+  },
+  desktopSchedules: {
+    access: () => ipcRenderer.invoke(DesktopScheduleWire.Access),
+    change: (input: ScheduleAccessChange) => ipcRenderer.invoke(DesktopScheduleWire.ChangeAccess, input),
   },
   remote: {
     readRequest: (request: RemoteReadRequest) => ipcRenderer.send(RemoteIpc.ReadRequest, request),

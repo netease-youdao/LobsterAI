@@ -1637,7 +1637,8 @@ class MainActivity : AdaptiveOrientationActivity() {
         AppRevealDrawer(
             state = drawerState,
             gesturesEnabled = hasDrawer && (screen != Screen.SCHEDULES ||
-                (cloudWorkspace?.scheduleNavigation?.editing != true && cloudWorkspace?.schedules?.detailId == null)) &&
+                (cloudWorkspace?.scheduleNavigation?.editing != true && cloudWorkspace?.schedules?.detailId == null &&
+                    cloudWorkspace?.scheduleNavigation?.desktopNested != true)) &&
                 (screen != Screen.SESSION_DETAIL ||
                 (!showRemoteArtifactsSheet && previewRemoteAttachment == null && !showRemoteDeleteConfirmation)),
             onDragStarted = { focusManager.clearFocus(); keyboardController?.hide(); cancelVoiceInput() },
@@ -1721,10 +1722,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                                     availableVersion?.takeIf { !updateDismissed && drawerState.isClosedAndSettled &&
                                         !openHistoryDrawer && !drawerNavigationPending }) { updateDismissed = true }
                                 Screen.SCHEDULES -> if (cloudWorkspace != null) {
-                                    CloudScheduleScreen(cloudWorkspace, readForeground, drawerState.isOpen, networkAvailable,
+                                    ScheduleHub(cloudWorkspace, remoteClient, remoteSnapshot, readForeground, drawerState.isOpen, networkAvailable,
                                         openDrawer, onHome = { screen = Screen.HOME },
                                         rediscover = { cloudWorkspace.discover(selectedRemoteDeviceId != null) },
                                         compose = { beginScheduleChat(cloudWorkspace, it) },
+                                        openSession = { openRemoteSession(it, Screen.SCHEDULES) },
                                         open = { occurrence ->
                                             if (workspace === cloudWorkspace && screen == Screen.SCHEDULES && readForeground &&
                                                 !drawerState.isOpen && occurrence.canOpen) {
@@ -2024,7 +2026,7 @@ class MainActivity : AdaptiveOrientationActivity() {
                             startNewTaskFromDrawer()
                         } },
                     )
-                    if (workspace?.let { it.caps.offersSchedules ||
+                    if (remoteClient.scheduleDevices(remoteSnapshot).isNotEmpty() || workspace?.let { it.caps.offersSchedules ||
                             it.caps == null && it.catalogProblem != CloudWorkspace.CatalogProblem.UNSUPPORTED } != false) {
                         DrawerMenuRow(label = scheduleTitle, icon = LobsterIconName.ActivitySchedule,
                             selected = screen == Screen.SCHEDULES,
@@ -7214,7 +7216,16 @@ class MainActivity : AdaptiveOrientationActivity() {
                         val historyClient = remoteClient
                         if (historyDevice != null && historyClient?.historyReadable == true) {
                             androidx.compose.runtime.key(user?.userId, historyClient, historyClient.activityTimingNamespace, historyDevice.id) {
-                                AutomationHistoryButtons(historyDevice, historyClient, networkAvailable) { session ->
+                                AutomationHistoryButtons(historyDevice, historyClient, networkAvailable,
+                                    onScheduled = if (historyClient.desktopSchedulesSupported && workspace != null) ({
+                                        workspace?.openScheduleList()
+                                        workspace?.scheduleNavigation?.apply {
+                                            locationChosen = true
+                                            desktopId = historyDevice.id
+                                            desktopResults = true
+                                        }
+                                        screen = Screen.SCHEDULES
+                                    }) else null) { session ->
                                     openRemoteSession(session, Screen.SESSIONS)
                                 }
                             }

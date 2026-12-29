@@ -301,23 +301,24 @@ private fun DevicePickerHint(message: String) {
 }
 
 @Composable
-private fun DevicePickerRow(
+internal fun DevicePickerRow(
     device: RemoteDesktop,
     status: String,
     presentation: RemoteDesktopVisualState,
     isSelected: Boolean,
     success: Color,
     largeText: Boolean,
+    enabled: Boolean = device.hasReadAccess,
     onClick: () -> Unit,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     Row(
         Modifier.fillMaxWidth().heightIn(min = 62.dp).background(devicePickerRowColor(isSelected))
-            .alpha(if (!device.hasReadAccess) .55f else if (pressed) .65f else 1f)
+            .alpha(if (!enabled) .55f else if (pressed) .65f else 1f)
             .semantics { selected = isSelected; stateDescription = status }
             .clickable(interactionSource = interaction, indication = null,
-                enabled = device.hasReadAccess, role = Role.Button, onClick = onClick)
+                enabled = enabled, role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),

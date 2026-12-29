@@ -43,9 +43,18 @@ struct RemoteSessionsView: View {
         }
         .sheet(item: $historyKind) { kind in
             if let device = viewModel.desktopHistoryDevice {
-                DesktopHistorySheet(model: viewModel, device: device, kind: kind, drafts: $runDrafts) { session in
-                    historyKind = nil
-                    openSession(session)
+                if kind == .scheduled, viewModel.supportsDesktopPlans, let client = viewModel.scheduleClient(device) {
+                    DesktopSchedulePageView(model: viewModel, client: client, active: isActive,
+                                            drawer: { historyKind = nil }, openSession: { session in
+                                                historyKind = nil
+                                                openSession(session)
+                                            }, inHistory: true)
+                        .id(client.viewIdentity)
+                } else {
+                    DesktopHistorySheet(model: viewModel, device: device, kind: kind, drafts: $runDrafts) { session in
+                        historyKind = nil
+                        openSession(session)
+                    }
                 }
             }
         }
@@ -9764,7 +9773,7 @@ private struct DesktopHistorySheet: View {
     }
 }
 
-private struct RunQuestionEditor: View {
+struct RunQuestionEditor: View {
     @ObservedObject var model: RemoteSessionsViewModel
     let device: RemoteDesktopDevice
     let item: DesktopHistoryPage.Item

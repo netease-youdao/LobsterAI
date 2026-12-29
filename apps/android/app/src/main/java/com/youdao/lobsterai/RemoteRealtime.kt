@@ -283,6 +283,14 @@ internal class RemoteRealtime(context: Context,
                 cancelSubscriptionRetry()
                 subscriptionRetryAttempts = 0
             }
+            "desktop-schedule.changed", "desktop-schedule.operation.updated" -> if (ready) {
+                val data = frame.optJSONObject("data") ?: frame
+                val id = data.optString("deviceId").takeIf { it.isNotBlank() } ?: return
+                val receipt = if (frame.optString("type") == "desktop-schedule.operation.updated")
+                    data.field("operationId") ?: return else null
+                client?.takeIf { it.connectionEpoch == clientEpoch && it.desktopSchedulesSupported }
+                    ?.desktopScheduleSignals?.tryEmit(DesktopScheduleSignal(id, receipt))
+            }
             "catalog.changed", "device.changed", "device.connection.changed", "access.changed",
             "command.changed", "session.event", "artifact.changed" -> {
                 val data = frame.optJSONObject("data") ?: frame

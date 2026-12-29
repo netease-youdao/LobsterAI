@@ -11,7 +11,6 @@ import type {
 import {
   DeliveryMode,
   GatewayStatus,
-  InternalTaskMarker,
   IpcChannel,
   OpenClawSystemPayloadKind,
   PayloadKind,
@@ -19,6 +18,7 @@ import {
   ScheduleKind,
   TaskStatus,
 } from './constants';
+import { isInternalScheduledTaskJob } from './internalTask';
 import { createRunFilter } from './runFilter';
 import type {
   RunFilter,
@@ -181,41 +181,7 @@ export interface ScheduledTaskJobDelivery {
   channel?: string;
 }
 
-type InternalScheduledTaskCandidate = {
-  description?: string | null;
-  payload?: {
-    kind?: string;
-    message?: string;
-    text?: string;
-  } | null;
-};
-
-export function isInternalScheduledTaskJob(job: InternalScheduledTaskCandidate): boolean {
-  const description = job.description?.trim() ?? '';
-  if (description.startsWith(InternalTaskMarker.MemoryCoreManagedDescriptionPrefix)) {
-    return true;
-  }
-
-  const payload = job.payload;
-  if (
-    payload?.kind === OpenClawSystemPayloadKind.Heartbeat ||
-    payload?.kind === OpenClawSystemPayloadKind.SkillCollectionReview
-  ) {
-    return true;
-  }
-
-  let payloadText: string | undefined;
-  if (payload?.kind === PayloadKind.SystemEvent) {
-    payloadText = payload.text;
-  } else if (payload?.kind === PayloadKind.AgentTurn) {
-    payloadText = payload.message;
-  }
-
-  return (
-    typeof payloadText === 'string' &&
-    payloadText.trim().startsWith(InternalTaskMarker.MemoryCorePayloadPrefix)
-  );
-}
+export { isInternalScheduledTaskJob } from './internalTask';
 
 /**
  * Coerce a value to a finite number, returning `fallback` when the value is

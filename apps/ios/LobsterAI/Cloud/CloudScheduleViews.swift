@@ -180,6 +180,10 @@ struct CloudScheduleView: View {
     let open: (ScheduleOccurrence) -> Void
     var composeSchedule: ((String) -> Void)?
     var requestedDetail: Binding<AppNavigationState.ScheduleLink?> = .constant(nil)
+    var location: ScheduleLocationBar?
+    var creationHandled: () -> Void = {}
+    private var grouped: Bool { location?.grouped == true }
+    private var createHere: Bool { location?.requestCreation == true && canCreate && observing }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.lobsterDuoEnabled) private var duo
     @Environment(\.sizeCategory) private var sizeCategory
@@ -265,7 +269,10 @@ struct CloudScheduleView: View {
                 editor = nil
             }
         }
-        .onAppear { syncSchedulePage(observing) }
+        .onAppear {
+            syncSchedulePage(observing)
+            if createHere { creating = true; creationHandled() }
+        }
         // The iOS 15 onChange closure captures the previous view's `active` input.
         // Always forward the new value when the drawer or foreground state changes.
         .onChange(of: observing, perform: syncSchedulePage)
@@ -278,6 +285,9 @@ struct CloudScheduleView: View {
             confirmation = nil
         }
         .onChange(of: cloud.activityRevision) { _ in store.scheduleRefresh() }
+        .onChange(of: createHere) { ready in
+            if ready { creating = true; creationHandled() }
+        }
         .onChange(of: canCreate) { ready in
             if ready { startSeed() } else { creating = false }
         }
@@ -391,12 +401,16 @@ struct CloudScheduleView: View {
                 Spacer()
                 Text(L10n.text("cloud.schedule.title")).lobsterFont(size: 18, weight: .semibold).accessibilityAddTraits(.isHeader)
                 Spacer()
-                Button { creating = true } label: {
+                Button {
+                    if let location, grouped { location.chooseNew() } else { creating = true }
+                } label: {
                     Image(systemName: "plus").font(.system(size: 19)).frame(width: 44, height: 44)
                         .lobsterGlassControl(in: Circle())
                 }.accessibilityLabel(Text(L10n.text("cloud.schedule.new"))).accessibilityIdentifier("schedule.add")
-                    .disabled(!canCreate).opacity(canCreate ? 1 : 0.4)
+                    .disabled((!canCreate && !grouped) || (grouped && store.results))
+                    .opacity(grouped ? (store.results ? 0 : 1) : (canCreate ? 1 : 0.4))
             }.foregroundColor(.primary).padding(.horizontal, 16).padding(.vertical, 8)
+            if let location { location }
             if hasResultsTab {
                 Picker(L10n.text("cloud.schedule.title"), selection: Binding(get: { store.results }, set: selectTab)) {
                     Text(L10n.text("cloud.schedule.tasks")).tag(false)
@@ -495,9 +509,11 @@ struct CloudScheduleView: View {
         VStack(spacing: 16) {
             LobsterIcon(.activitySchedule, size: 38)
             Text(L10n.text("cloud.schedule.empty")).lobsterFont(size: 19, weight: .semibold)
-            Button { creating = true } label: { Text(L10n.text("cloud.schedule.new")).schedulePrimary() }
-                .disabled(!canCreate).opacity(canCreate ? 1 : 0.4)
-            Button(L10n.text("cloud.schedule.example1")) { begin(text: L10n.text("cloud.schedule.example1")) }.disabled(!canCreate)
+            if !grouped {
+                Button { creating = true } label: { Text(L10n.text("cloud.schedule.new")).schedulePrimary() }
+                    .disabled(!canCreate).opacity(canCreate ? 1 : 0.4)
+                Button(L10n.text("cloud.schedule.example1")) { begin(text: L10n.text("cloud.schedule.example1")) }.disabled(!canCreate)
+            }
         }.padding(20).padding(.top, 36)
     }
 
@@ -526,7 +542,7 @@ struct CloudScheduleView: View {
                 SchedulePendingView(store: store, intent: intent)
             }
         }
-        if let intent = store.closedDraft, !store.redacting {
+        if let intent = store.closedDraft, !store.redacting, !grouped {
             Button(L10n.text("cloud.schedule.recoverDraft")) { recover(intent) }
                 .frame(minHeight: 44).disabled(!store.allowsActivation || store.locked(intent.scheduleId))
         }
@@ -571,9 +587,9 @@ struct CloudScheduleView: View {
                         Spacer(minLength: 0)
                     }.frame(minHeight: 44).contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                if !sizeCategory.isAccessibilityCategory { toggle(item) }
+                if !grouped && !sizeCategory.isAccessibilityCategory { toggle(item) }
             }
-            if sizeCategory.isAccessibilityCategory { toggle(item) }
+            if !grouped && sizeCategory.isAccessibilityCategory { toggle(item) }
             Button { store.showDetail(item.id) } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(item.promptPreview ?? item.prompt ?? "").lineLimit(2).lobsterFont(size: 15).foregroundColor(.secondary)
@@ -589,7 +605,7 @@ struct CloudScheduleView: View {
                         .lobsterFont(size: 13).foregroundColor(.secondary).multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                menu(item)
+                if !grouped { menu(item) }
             }
         }.scheduleCard().accessibilityIdentifier("schedule.card." + item.id)
     }
