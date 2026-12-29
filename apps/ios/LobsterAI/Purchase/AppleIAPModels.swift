@@ -619,8 +619,9 @@ struct IAPEntitlements: Decodable {
 
         struct Preview: Equatable {
             let transactionId: String
+            let planCredits: Decimal
             let adjustment: Decimal
-            let available: Decimal
+            var available: Decimal { planCredits + adjustment }
 
             var summary: String {
                 let total = IAPDisplay.credits(NSDecimalNumber(decimal: available).stringValue)
@@ -651,7 +652,7 @@ struct IAPEntitlements: Decodable {
             var rounded = Decimal()
             NSDecimalRound(&rounded, &value, 0, .plain)
             let adjustment = difference < 0 ? -min(total, rounded) : rounded
-            return Preview(transactionId: transactionId, adjustment: adjustment, available: total + adjustment)
+            return Preview(transactionId: transactionId, planCredits: total, adjustment: adjustment)
         }
 
         var settledMessage: String? {

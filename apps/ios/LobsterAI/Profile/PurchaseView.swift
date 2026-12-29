@@ -166,7 +166,10 @@ import os.log
             let trialPage = trialProductID != nil && !(selectedOffer.map { $0.isEmployee && model.isCurrentPlan($0.id) } ?? false)
             let trialComplete = trialPage && model.trialCheckoutComplete
             let showCheckout = !trialPage || (!trialComplete && selectedOffer != nil)
+            let preview = trialPage || checkoutChecksMembership || appleManagementNotice != nil || checkoutUnavailableMessage != nil
+                ? nil : model.upgradePreview(for: selectedPlanID)
             let inlineCheckout = sizeCategory.isAccessibilityCategory || geometry.size.height < (trialPage ? 600 : 500)
+                || (preview != nil && geometry.size.height < 680)
             let compact = geometry.size.height < 740 || geometry.size.width < 370
             let pageInset: CGFloat = trialPage ? 20 : 16
             ScrollView(showsIndicators: false) {
@@ -195,7 +198,7 @@ import os.log
                         membershipContent
                     }
                     if showCheckout && inlineCheckout {
-                        checkoutBar(trialPage: trialPage).padding(.horizontal, -pageInset)
+                        checkoutBar(trialPage: trialPage, preview: preview).padding(.horizontal, -pageInset)
                     }
                 }
                 .padding(.horizontal, pageInset)
@@ -206,7 +209,7 @@ import os.log
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if showCheckout && !inlineCheckout {
-                    checkoutBar(trialPage: trialPage)
+                    checkoutBar(trialPage: trialPage, preview: preview)
                 }
             }
             .onAppear {
@@ -1086,7 +1089,7 @@ import os.log
         }
     }
 
-    private func checkoutBar(trialPage: Bool) -> some View {
+    private func checkoutBar(trialPage: Bool, preview: IAPEntitlements.Upgrade.Preview?) -> some View {
         let buttonEnabled = canUseCheckoutAction || canReviewTrialConsent
         let refundConsentRevision = model.pendingRefundConsentRevision
         return VStack(spacing: 0) {
@@ -1116,15 +1119,10 @@ import os.log
             } else if let reason = checkoutUnavailableMessage {
                 unavailableNotice(reason)
                     .padding(.bottom, 10)
-            } else if !checkoutChecksMembership, let preview = model.upgradePreview(for: selectedPlanID) {
-                Text(preview.summary)
-                    .lobsterFont(size: 14, weight: .semibold)
-                    .foregroundColor(titleInk)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity)
+            } else if let preview {
+                UpgradeCreditDetails(preview: preview)
+                    .id(selectedPlanID)
                     .padding(.bottom, 10)
-                    .accessibilityIdentifier("purchase.upgrade.preview")
             }
             if showsTrialCampaign, let offer = selectedOffer {
                 Text(trialRenewalNotice(offer))
@@ -1608,6 +1606,111 @@ import os.log
 
     private var selectedProductTitle: String {
         plans.first(where: { $0.id == selectedPlanID })?.title ?? ""
+    }
+}
+
+private struct UpgradeCreditDetails: View {
+    let preview: IAPEntitlements.Upgrade.Preview
+    @State private var expanded = true
+    @Environment(\.sizeCategory) private var sizeCategory
+
+    private var guideURL: URL? {
+        let testHost = Bundle.main.object(forInfoDictionaryKey: "LobsterTestPortalHost") as? String
+        var url = URLComponents()
+        url.scheme = "https"
+        url.host = "lobsterai.youdao.com"
+        if AppConfiguration.environment != .production, let testHost, !testHost.isEmpty {
+            url.host = testHost
+        }
+        url.path = L10n.language == .english ? "/en/docs/plan" : "/docs/plan"
+        url.fragment = "apple"
+        return url.url
+    }
+
+    private func credits(_ amount: Decimal) -> String {
+        IAPDisplay.credits(NSDecimalNumber(decimal: amount).stringValue)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button { expanded.toggle() } label: {
+                HStack(spacing: 6) {
+                    Text(L10n.text("iap.upgrade.details_title"))
+                        .lobsterFont(size: 14, weight: .semibold)
+                        .foregroundColor(LobsterTheme.Colors.titleText)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
+                    if expanded {
+                        Text(L10n.text("iap.upgrade.hide_details")).lobsterFont(.caption)
+                    } else {
+                        Text(credits(preview.available)).lobsterFont(.cardTitle)
+                            .foregroundColor(LobsterTheme.Colors.titleText)
+                    }
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .lobsterFont(.caption).accessibilityHidden(true)
+                }
+                .foregroundColor(LobsterTheme.Colors.purchasePrimaryText)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(L10n.text("iap.upgrade.details_title")))
+            .accessibilityValue(Text(preview.summary))
+            .accessibilityHint(Text(expanded ? L10n.text("iap.upgrade.hide_details") : L10n.text("iap.upgrade.show_details")))
+            .accessibilityIdentifier("purchase.upgrade.preview")
+
+            if expanded {
+                VStack(spacing: 9) {
+                    row(L10n.text("iap.upgrade.plan_credits"), "+ " + credits(preview.planCredits))
+                    if preview.adjustment > 0 {
+                        row(L10n.text("iap.upgrade.expected_bonus"), "+ " + credits(preview.adjustment))
+                    } else if preview.adjustment < 0 {
+                        row(L10n.text("iap.upgrade.expected_freeze"), "− " + credits(abs(preview.adjustment)))
+                    } else {
+                        row(L10n.text("iap.upgrade.no_adjustment"), credits(0))
+                    }
+                    Divider()
+                    row(L10n.text("iap.upgrade.expected_total"), credits(preview.available), total: true)
+                }
+                .padding(12)
+                .background(LobsterTheme.Colors.purchaseStatusSurface)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(LobsterTheme.Colors.purchaseBenefitsBorder, lineWidth: 0.5))
+                if let guideURL {
+                    Link(destination: guideURL) {
+                        HStack(spacing: 3) {
+                            Text(L10n.text("iap.upgrade.rules"))
+                            Image(systemName: "chevron.right").accessibilityHidden(true)
+                        }
+                        .lobsterFont(.caption)
+                        .foregroundColor(LobsterTheme.Colors.purchasePrimaryText)
+                        .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("purchase.upgrade.rules")
+                }
+            }
+        }
+    }
+
+    private func row(_ title: String, _ value: String, total: Bool = false) -> some View {
+        let label = Text(title)
+            .lobsterFont(size: 14, weight: total ? .semibold : .regular)
+            .foregroundColor(total ? LobsterTheme.Colors.titleText : LobsterTheme.Colors.secondaryText)
+        let number = Text(value)
+            .lobsterFont(size: total ? 17 : 14, weight: total ? .bold : .medium)
+            .monospacedDigit()
+            .foregroundColor(LobsterTheme.Colors.titleText)
+        return Group {
+            if sizeCategory.isAccessibilityCategory {
+                VStack(alignment: .leading, spacing: 4) { label; number }
+            } else {
+                HStack(spacing: 8) { label; Spacer(minLength: 0); number.layoutPriority(1) }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 }
 

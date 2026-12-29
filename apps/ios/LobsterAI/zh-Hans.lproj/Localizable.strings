@@ -1078,6 +1078,15 @@
 "iap.change.scheduled_date" = "当前继续享用%@，%@将于下次续订（%@）生效。";
 "iap.change.upgrade_hint" = "使用原 Apple 账户升级后立即生效。如有退款，Apple 按剩余时长计算。";
 "iap.upgrade.estimate_at" = "使用原 Apple 账户升级后立即生效。按 %@ 的剩余时长估算退款，积分用量和升级时间都会影响结算。";
+"iap.upgrade.details_title" = "升级后预计可用积分";
+"iap.upgrade.hide_details" = "收起明细";
+"iap.upgrade.show_details" = "展开明细";
+"iap.upgrade.plan_credits" = "新套餐积分";
+"iap.upgrade.expected_bonus" = "预计补发";
+"iap.upgrade.expected_freeze" = "预计冻结";
+"iap.upgrade.no_adjustment" = "预计无需调整";
+"iap.upgrade.expected_total" = "本次预计到账";
+"iap.upgrade.rules" = "查看升级折算规则";
 "iap.upgrade.preview_bonus" = "预计补发 %@ 积分，升级后本期可用 %@ 积分";
 "iap.upgrade.preview_freeze" = "预计冻结 %@ 积分，升级后本期可用 %@ 积分";
 "iap.upgrade.even" = "预计无需调整，升级后本期可用 %@ 积分";
