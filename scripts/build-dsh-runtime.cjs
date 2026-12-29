@@ -340,12 +340,6 @@ const PATCH_SENTINELS = [
     expect,
     occurrences: 1,
   })),
-  {
-    patch: '20-gateway-retry.cjs',
-    file: 'node_modules/@deepseek-ai/dsh-llm-retry/lib/index.js',
-    expect: 'ctx.bail("lobsterai/gateway-retry-policy", policy, failure)',
-    occurrences: 1,
-  },
   ...[
     ['dsh-atomic-write/lib/credential-lock.mjs', 'async function recoverCredentialLock('],
     ['dsh-atomic-write/lib/index.js', 'if (managed) await publishCredentialLock(lockPath);'],

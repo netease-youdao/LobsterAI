@@ -54,6 +54,19 @@ describe('parseModelRetryEvent', () => {
 });
 
 describe('applyModelRetryEvent', () => {
+  test('reuses just the matching DSH chain and clears an earlier HTTP failure at the next delay', () => {
+    const current = retrying({ retryId: 'a', httpCode: '503', retryStarted: true });
+    const event = {
+      phase: ModelRetryPhase.Retrying, retryId: 'a', attempt: 3, maxAttempts: 5, delayMs: 2000, errorCode: 'TIMEOUT',
+    } as const;
+    const next = applyModelRetryEvent(current, event, 1000);
+    expect(next.messageId).toBe(current.messageId);
+    expect(buildModelReconnectMetadata(next, 'run', 1000)).toMatchObject({
+      retryId: 'a', retryStarted: false, retryAt: 3000, delayMs: 2000, errorCode: 'TIMEOUT', httpCode: null,
+    });
+    expect(applyModelRetryEvent(current, { ...event, retryId: 'b' }, 1000).messageId).toBeNull();
+  });
+
   test('a later attempt of the same drop keeps its row', () => {
     const next = applyModelRetryEvent(retrying(), {
       phase: ModelRetryPhase.Retrying,

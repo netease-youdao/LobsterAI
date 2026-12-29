@@ -49,12 +49,14 @@ const DSH_STREAM_DROP_FAILURE_CODES: ReadonlySet<string> = new Set(
 const DSH_FAILURE_LOG_CODES = new Set<string>([
   ...DSH_STREAM_DROP_FAILURE_CODES, MODEL_SERVER_ERROR, ContextOverflowFailureCode.ContextWindowExceeded,
   'PI_AI_ERROR', 'AUTH', 'INVALID_CREDENTIAL', 'INVALID_REQUEST', 'QUOTA', 'ACCOUNT_QUOTA',
+  'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_TOKEN_INVALID', 'CLIENT_UPGRADE_REQUIRED', 'UNKNOWN_MODEL',
+  'MODEL_UNSUPPORTED', 'INVALID_RESPONSE', 'UNSUPPORTED_CONTENT', 'UNSUPPORTED_OPTION', 'MISSING_CREDENTIAL',
   'RATE_LIMIT', 'EMPTY_RESPONSE', 'MALFORMED_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'CONTENT_REFUSED', 'ABORTED',
 ]);
 
 export function getDshFailureLogCode(code: string | null): string {
   if (!code) return 'none';
-  return DSH_FAILURE_LOG_CODES.has(code) ? code : 'other';
+  return DSH_FAILURE_LOG_CODES.has(code) || /^HTTP_[45]\d\d$/.test(code) ? code : 'other';
 }
 
 export const DSH_CONTEXT_OVERFLOW_MESSAGE_PATTERN =
@@ -77,34 +79,35 @@ export function isDshStreamDropFailureCode(code: unknown): code is DshStreamDrop
 export function normalizedGatewayMessage(code: unknown, status: unknown, message: unknown): string | undefined {
   const gateway = getGatewayHttpCode(code, status, message);
   if (gateway) return `HTTP ${gateway}`;
+  if (code === MODEL_SERVER_ERROR && /^5\d\d$/.test(String(status))
+    && typeof message === 'string' && /<(?:!doctype|html|body)\b/i.test(message)) {
+    return 'HTTP ' + String(status);
+  }
   if (status != null && getGatewayHttpCode(code, undefined, message)) {
     return /^(?:4|5)\d\d$/.test(String(status)) ? `HTTP ${status}` : undefined;
   }
   return undefined;
 }
 
-/**
- * Translate a DSH `llm/retry` session event into a Cowork `ModelRetryEvent`
- * for stream drops and transient HTTP gateway failures. Other retries
- * (such as EMPTY_RESPONSE and RATE_LIMIT) stay silent.
- */
+/** The DSH producer decides which failures to retry. Never persist provider bodies here. */
 export function parseDshLlmRetryEvent(data: unknown): ModelRetryEvent | null {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
   const record = data as Record<string, unknown>;
   const attempt = readPositiveInteger(record.retry);
-  const maxAttempts = readPositiveInteger(record.maxRetries);
+  const maxAttempts = record.mode === 'always' ? 0 : readPositiveInteger(record.maxRetries);
   if (attempt === null || maxAttempts === null) return null;
 
   const failure = record.failure;
   if (!failure || typeof failure !== 'object' || Array.isArray(failure)) return null;
   const failureRecord = failure as Record<string, unknown>;
-  const errorCode = readNonEmptyString(failureRecord.code);
-  const httpCode = getGatewayHttpCode(errorCode, failureRecord.status, failureRecord.message);
-  if (!httpCode && !isDshStreamDropFailureCode(errorCode)) return null;
-
-  // Never copy a gateway's HTML or provider payload into the reconnect row.
-  const error = httpCode ? undefined : readNonEmptyString(failureRecord.message);
-  const step = httpCode && readPositiveInteger(record.step);
+  const code = readNonEmptyString(failureRecord.code);
+  if (!code) return null;
+  const errorCode = getDshFailureLogCode(code);
+  const retryId = readNonEmptyString(record.retryId);
+  const httpCode = /^[45]\d{2}$/.test(String(failureRecord.status))
+    ? String(failureRecord.status)
+    : getGatewayHttpCode(code, failureRecord.status, failureRecord.message);
+  const step = readPositiveInteger(record.step);
   const delayMs = typeof record.delayMs === 'number' && Number.isFinite(record.delayMs)
     ? Math.max(0, Math.round(record.delayMs))
     : undefined;
@@ -116,14 +119,14 @@ export function parseDshLlmRetryEvent(data: unknown): ModelRetryEvent | null {
     ...(delayMs !== undefined ? { delayMs } : {}),
     ...(step ? { step } : {}),
     ...(httpCode ? { httpCode } : {}),
-    ...(error ? { error } : {}),
+    ...(retryId ? { retryId } : {}),
     errorCode,
   };
 }
 
 /**
- * Settle a visible retry as failed only for a connection or gateway failure.
- * An unrelated terminal error (e.g. auth) needs its own recovery instructions.
+ * DSH associates the final retry with the turn outcome. Legacy connection
+ * rows only describe failures caused by a dropped stream or gateway.
  */
 export function shouldSettleDshReconnectAsFailed(
   reconnectState: ModelReconnectState | undefined,
@@ -131,6 +134,7 @@ export function shouldSettleDshReconnectAsFailed(
   errorMessage: string,
 ): boolean {
   if (reconnectState?.status !== ModelReconnectStatus.Retrying) return false;
+  if (reconnectState.retryId) return true;
   if (getGatewayHttpCode(errorCode, undefined, errorMessage)) return true;
   if (isDshStreamDropFailureCode(errorCode)) return true;
   const normalizedCode = readNonEmptyString(errorCode);
@@ -160,7 +164,7 @@ export function logGatewayRetry(
   now: number,
   delayMs?: number,
 ): void {
-  if (!state.httpCode) return;
+  if (!getGatewayHttpCode(state.errorCode, state.httpCode)) return;
   const providerHash = turn.provider ? createHash('sha256').update(turn.provider).digest('hex').slice(0, 12) : 'unknown';
   const elapsed = turn.modelRequestStartedAt === undefined ? undefined : Math.max(0, now - turn.modelRequestStartedAt);
   console.debug(
@@ -285,6 +289,8 @@ export function formatDshTurnFailure(params: FormatDshTurnFailureParams): Format
 
   return {
     errorText: rawMessage,
+    ...(params.reconnectState?.retryId && isDshStreamDropFailureCode(normalizedCode)
+      ? { modelStreamInterrupted: true } : {}),
     ...(errorDetail ? { errorDetail } : {}),
   };
 }

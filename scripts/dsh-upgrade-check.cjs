@@ -126,7 +126,7 @@ function checkRuntimePackages() {
     }
   }
   for (const [pkg, markers] of Object.entries({
-    'dsh-llm-retry': ['ctx.bail("lobsterai/gateway-retry-policy", policy, failure)'],
+    'dsh-llm-retry': ['llm/retry-started'],
     'dsh-app-boot': ['/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)', 'writeFileSync(tmp, JSON.stringify(manifest, void 0, 2)'],
     'dsh-config-editor': ['/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
     'dsh-atomic-write': ['await publishCredentialLock(lockPath)', 'canProbeCredentialOwner(lockPath)', 'flush: !!lobsterProfile'],

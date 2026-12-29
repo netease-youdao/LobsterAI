@@ -23,7 +23,6 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
 import { classifyStreamRejection, guardEmptyStopStream } from './empty-stop-guard.mjs';
-import { createGatewayRetryPolicy } from './gateway-retry.mjs';
 import { isHostIpcUrl } from './host-ipc-client.mjs';
 import {
   applyLobsterRequestHeaders,
@@ -71,7 +70,6 @@ const DEFAULT_MAX_TOKENS = 32_768;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
 const CONNECTION_PROBE_TIMEOUT_MS = 30_000;
 const CONNECTION_PROBE_MAX_TOKENS = 64;
-const retryPolicies = createGatewayRetryPolicy(resolveRetryPolicy);
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGES = 50;
 const DEFAULT_REQUEST_IMAGE_BUDGET_COUNT = 20;
@@ -570,9 +568,7 @@ function buildResolvedProfile(
     // This is pi-ai's resolved profile, after requestImageMaxBytes is normalized.
     maxImageBytes: DEFAULT_REQUEST_IMAGE_MAX_BYTES,
     requestImageBudgetCount: DEFAULT_REQUEST_IMAGE_BUDGET_COUNT,
-    retryPolicy: entry.retryPolicy == null
-      ? retryPolicies.defaultPolicy
-      : resolveRetryPolicy(entry.retryPolicy, `lobster-model-bridge: "${provider}"`),
+    retryPolicy: resolveRetryPolicy(entry.retryPolicy ?? undefined, `lobster-model-bridge: "${provider}"`),
     configuredMaxTokens,
     nativeOutputLimitModels,
     verifiedThinkingModels,
@@ -604,7 +600,6 @@ async function* runIterableInRequestContext(requestContextStorage, reqCtx, creat
 
 export function apply(ctx) {
   const state = getHostState(ctx);
-  ctx.on('lobsterai/gateway-retry-policy', retryPolicies.forFailure);
   /** @type {AsyncLocalStorage<{ provider?: string; model?: string; reasoningEffort?: string; purpose?: string; sessionId?: string; outputBudget?: number }>} */
   const requestContextStorage = new AsyncLocalStorage();
   const getRequestContext = () => requestContextStorage.getStore();

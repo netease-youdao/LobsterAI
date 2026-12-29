@@ -3,7 +3,6 @@ import { describe, expect, test, vi } from 'vitest';
 // Pure ESM guard module inside LobsterAI's DSH host bundle.
 import {
   classifyStreamRejection,
-  DEFAULT_LOBSTER_RETRY_POLICY,
   EMPTY_RESPONSE_CODE,
   guardEmptyStopStream,
   PI_AI_ERROR_CODE,
@@ -114,16 +113,7 @@ describe('guardEmptyStopStream', () => {
     expect(output[output.length - 1]).toEqual(finish);
   });
 
-  test('DEFAULT_LOBSTER_RETRY_POLICY retries EMPTY_RESPONSE, STREAM_CLOSED, and MALFORMED_RESPONSE', () => {
-    expect(DEFAULT_LOBSTER_RETRY_POLICY.mode).toBe('normal');
-    expect(DEFAULT_LOBSTER_RETRY_POLICY.maxRetries).toBeGreaterThanOrEqual(2);
-    expect(DEFAULT_LOBSTER_RETRY_POLICY.retryableCodes).toContain(EMPTY_RESPONSE_CODE);
-    expect(DEFAULT_LOBSTER_RETRY_POLICY.retryableCodes).toContain(STREAM_CLOSED_CODE);
-    expect(DEFAULT_LOBSTER_RETRY_POLICY.retryableCodes).toContain('MALFORMED_RESPONSE');
-    expect(DEFAULT_LOBSTER_RETRY_POLICY.retryableCodes).toContain('INVALID_TOOL_ARGUMENTS');
-  });
-
-  test('reclassifies mid-stream incomplete-response PI_AI_ERROR into retryable STREAM_CLOSED', async () => {
+  test('reclassifies mid-stream incomplete-response PI_AI_ERROR into STREAM_CLOSED', async () => {
     const { output, logger } = await collectChunks(
       [
         { type: 'block-start', index: 0, blockType: 'reasoning' },
