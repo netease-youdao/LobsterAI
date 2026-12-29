@@ -228,7 +228,7 @@ describe('DSH desktop CI', () => {
     const steps = suites.steps as { run?: string; if?: string }[];
     expect(steps).toContainEqual({ run: 'npm run dsh:runtime:host' });
     for (const cmd of ['dsh:runtime:verify', 'dsh:upgrade-check']) {
-      expect(steps).toContainEqual({ run: 'npm run ' + cmd, if: "matrix.shard != 'windows_sessions'" });
+      expect(steps).toContainEqual({ run: 'npm run ' + cmd, if: "runner.os == 'Linux'" });
     }
     expect(steps).toContainEqual({ run: 'npm run dsh:e2e', if: "runner.os == 'Linux'" });
     expect(steps.find(step => step.run?.includes('imApprovalRelay'))?.if).toBe("runner.os == 'Linux'");
@@ -252,14 +252,16 @@ describe('DSH desktop CI', () => {
 
   test('builds previews alongside Windows preparation and starts tests only after it succeeds', () => {
     const step = suites.steps.find((item: { id?: string }) => item.id === Tier.Windows);
-    expect(step.env.PREPARE).toContain("matrix.shard == 'windows_recovery' && 'compile:electron' || 'dsh:e2e'");
     expect(step.env.LOBSTERAI_CI_VERIFY).toContain("tier == 'windows' && '1' || '0'");
-    expect(step.env.SERVER).toContain("matrix.shard == 'windows_sessions' && 'vite' || 'npm run dev --'");
-    expect(step.run).toContain('$SERVER --host 127.0.0.1');
+    expect(step.run).toContain('server="npm run dev --"');
+    expect(step.run).toContain('prepare="npm run dsh:e2e"');
+    expect(step.run).toContain('== "' + WindowsSmoke.Recovery + '"');
+    expect(step.run).toContain('prepare="npm run compile:electron"');
+    expect(step.run).toContain('!= "' + WindowsSmoke.Sessions + '"');
+    expect(step.run).toContain('npm run dsh:runtime:verify && npm run dsh:upgrade-check && npm test -- --maxWorkers=2 tests/dshWin && $prepare');
+    expect(step.run).toContain('$server --host 127.0.0.1');
     expect(JSON.parse(readFileSync('package.json', 'utf8')).scripts.dev).toContain('npm run build:previews && vite');
-    expect(step.run).toContain('npm run $PREPARE && npm run dsh:workbench:e2e -- ci');
-    const native = suites.steps.find((item: { run?: string }) => item.run?.includes('tests/dshWin'));
-    expect(native.if).toBe("runner.os == 'Windows' && matrix.shard != 'windows_sessions'");
+    expect(step.run).toContain('$prepare && npm run dsh:workbench:e2e -- ci');
   });
 
   test('checks Linux and never ignores missing Windows smoke results', () => {

@@ -136,22 +136,10 @@ jobs:
           fi
       - run: npm run setup:mingit -- --required
         if: runner.os == 'Windows'
-      # Run each native check once. The sessions VM runs the foundation E2E.
       - run: npm run dsh:runtime:verify
-        if: matrix.shard != 'windows_sessions'
+        if: runner.os == 'Linux'
       - run: npm run dsh:upgrade-check
-        if: matrix.shard != 'windows_sessions'
-      # Only trusted pushes publish the validated platform directory.
-      - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && matrix.shard != 'windows_sessions' && steps.restore.outputs.cache-hit != 'true'
-        with:
-          path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
-          key: ${{ steps.restore.outputs.cache-primary-key }}
-      - name: Check native Windows process, console, cancellation and sandbox behavior
-        if: runner.os == 'Windows' && matrix.shard != 'windows_sessions'
-        run: |
-          test -s vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js
-          npm test -- --maxWorkers=2 tests/dshWin
+        if: runner.os == 'Linux'
       - run: npm run dsh:e2e
         if: runner.os == 'Linux'
       - name: Check Linux child recovery and workspace isolation on the actual runtime
@@ -178,22 +166,36 @@ jobs:
           previewDrop.test pageFileDrop attachmentIntake workbenchHandlers.test
           workbenchAttachment userMessageFileAttachments dshProductShell
           dshTypertClient.test dshStartupAndLegacySeeding
-      # Build standalone preview pages once with the Office tests and on full
-      # runs. Sessions use the Vite dev server directly. The foundation E2E
-      # includes tsc. Wait for both paths before launching the desktop.
+      # Build standalone previews during the longer foundation E2E (which
+      # includes tsc). Recovery uses Vite directly and runs native checks
+      # while Vite builds. Wait for both paths before opening any windows.
       - name: Exercise the Windows workbench
         if: runner.os == 'Windows'
         id: windows
         env:
           WORKBENCH_BUILD_READY: ${{ runner.temp }}/dsh-workbench.ready
           WORKBENCH_CI_SHARD: ${{ matrix.shard == 'windows' && 'all' || matrix.shard }}
-          SERVER: ${{ matrix.shard == 'windows_sessions' && 'vite' || 'npm run dev --' }}
-          PREPARE: ${{ matrix.shard == 'windows_recovery' && 'compile:electron' || 'dsh:e2e' }}
           LOBSTERAI_CI_VERIFY: ${{ needs.changes.outputs.tier == 'windows' && '1' || '0' }}
-        run: >-
-          npx concurrently --kill-others --success first --names Vite,Electron
-          "cross-env NODE_OPTIONS=--max-old-space-size=4096 $SERVER --host 127.0.0.1 --port 5196 --strictPort"
-          "npm run $PREPARE && npm run dsh:workbench:e2e -- ci"
+        run: |
+          server="npm run dev --"
+          prepare="npm run dsh:e2e"
+          if [[ "$WORKBENCH_CI_SHARD" == "windows_recovery" ]]; then
+            server="vite"
+            prepare="npm run compile:electron"
+          fi
+          if [[ "$WORKBENCH_CI_SHARD" != "windows_sessions" ]]; then
+            test -s vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js
+            prepare="npm run dsh:runtime:verify && npm run dsh:upgrade-check && npm test -- --maxWorkers=2 tests/dshWin && $prepare"
+          fi
+          npx concurrently --kill-others --success first --names Vite,Electron \
+            "cross-env NODE_OPTIONS=--max-old-space-size=4096 $server --host 127.0.0.1 --port 5196 --strictPort" \
+            "$prepare && npm run dsh:workbench:e2e -- ci"
+      # Only trusted pushes publish the platform directory after its checks.
+      - uses: actions/cache/save@v4
+        if: github.event_name == 'push' && matrix.shard != 'windows_sessions' && steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
+          key: ${{ steps.restore.outputs.cache-primary-key }}
       - name: Save isolated test reports and screenshots
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4

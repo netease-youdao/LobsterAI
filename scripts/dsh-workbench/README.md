@@ -53,7 +53,7 @@
 
 [Build Platforms](../../.github/workflows/build-platforms.yml) 在 `v*` 标签的 Windows 构建和完整回归都成功后，创建只带 Windows 安装包的 GitHub 发布草稿，不自动发布。所有自动流程都无需 Mac。涉及 macOS 原生功能或权限的改动应在开发时用真机验证。双端发布时，提前从同一提交在本机打包，或手动运行 Build Platforms，勾选 `build_macos` 并取消 `build_windows`，从 `macos-build` 下载 DMG。核对提交、架构、签名和公证结果后，再将所需 DMG 附到草稿中。
 
-Windows 的 Vite 构建与桌面模块编译并行。会话分片直接启动 Vite，运行 Office 恢复的分片和完整回归还会构建独立预览页。`dsh:e2e` 已包含桌面模块编译，运行它的机器不重复编译。测试等两边准备完成后再启动，同一台机器上各组串行运行，避免窗口争抢焦点。设置 `WORKBENCH_CI_SHARD=windows_sessions` 或 `windows_recovery` 可单独复现两台机器上的桌面用例。
+Windows 会话分片和完整回归在运行 `dsh:e2e` 时并行构建独立预览页并启动 Vite。`dsh:e2e` 已包含桌面模块编译。恢复分片在 Vite 构建期间验证运行时和 Windows 原生行为并编译桌面模块。桌面测试等两边准备完成后再启动，同一台机器上各组串行运行，避免窗口争抢焦点。设置 `WORKBENCH_CI_SHARD=windows_sessions` 或 `windows_recovery` 可单独复现两台机器上的桌面用例。
 
 `desktop` 汇总检查要求所有计划任务成功。普通桌面 PR 的两个 Windows 分片必须分别返回结果，完整回归仍在一台 Windows 上跑完 27 组。各平台的运行时目标必须匹配，DSH 版本与补丁哈希必须跨平台一致。Actions 摘要列出各任务从创建到开工的等待时间及实际运行时间。
 
