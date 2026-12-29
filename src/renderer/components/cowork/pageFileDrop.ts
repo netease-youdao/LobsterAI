@@ -214,11 +214,13 @@ export const createPageFileDropController = (
     }
   };
 
-  // Normal pointer events do not fire during a native OS file drag, so any
-  // pointer movement/click or Escape while active guarantees instant recovery
-  // if the OS aborts a drag without dispatching a terminal dragleave.
-  const handlePointerActivity = (): void => {
-    if (active || dragDepth > 0) reset();
+  // On Windows, hiding the native chat can send a stationary pointermove
+  // to the newly exposed page during a file drag. Only actual movement
+  // signals that an OS drag ended without a terminal dragleave.
+  const handlePointerMove = (rawEvent: Event): void => {
+    if (!active && dragDepth === 0) return;
+    const { movementX, movementY } = rawEvent as PointerEvent;
+    if (movementX !== 0 || movementY !== 0) reset();
   };
 
   const handleKeyDown = (rawEvent: Event): void => {
@@ -234,8 +236,8 @@ export const createPageFileDropController = (
   windowTarget.addEventListener('drop', handleDrop);
   windowTarget.addEventListener('dragend', handleDragEnd);
   windowTarget.addEventListener('blur', handleBlur);
-  windowTarget.addEventListener('pointermove', handlePointerActivity);
-  windowTarget.addEventListener('pointerdown', handlePointerActivity);
+  windowTarget.addEventListener('pointermove', handlePointerMove);
+  windowTarget.addEventListener('pointerdown', reset);
   windowTarget.addEventListener('keydown', handleKeyDown);
   documentTarget.addEventListener('visibilitychange', handleVisibilityChange);
 
@@ -247,8 +249,8 @@ export const createPageFileDropController = (
     windowTarget.removeEventListener('drop', handleDrop);
     windowTarget.removeEventListener('dragend', handleDragEnd);
     windowTarget.removeEventListener('blur', handleBlur);
-    windowTarget.removeEventListener('pointermove', handlePointerActivity);
-    windowTarget.removeEventListener('pointerdown', handlePointerActivity);
+    windowTarget.removeEventListener('pointermove', handlePointerMove);
+    windowTarget.removeEventListener('pointerdown', reset);
     windowTarget.removeEventListener('keydown', handleKeyDown);
     documentTarget.removeEventListener('visibilitychange', handleVisibilityChange);
   };

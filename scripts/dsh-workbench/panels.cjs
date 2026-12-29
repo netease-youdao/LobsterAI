@@ -136,11 +136,18 @@ async function verifyPanels({ desktop, model, step, capture, profile }, enabled)
   });
   await step('A1 / A5 · ' + mode + '从会话最右上角打开原版预览面板', async () => {
     const source = enabled ? await waitMounted(desktop, title) : page;
-    // Use the visible corner. Looking up the button by label alone missed
-    // the second, almost identical icon beside the session title.
-    const corner = await source.evaluate(() => ({ x: innerWidth - 32, y: 24 }));
+    // The Windows caption bar sits above the original session header.
+    // The rightmost control must still be the preview, not a second lookalike.
+    const toggle = button(source, '打开预览面板');
+    const atCorner = await toggle.evaluate(node => {
+      const header = node.closest('[data-skin-session-titlebar], [data-slot="conversation.header"] > header');
+      if (!header) return false;
+      const { top, height } = header.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(innerWidth - 32, top + height / 2));
+    });
+    assert(atCorner, 'Expected the preview toggle at the right edge of the session header');
     await capture(source, 'artifact-closed');
-    await source.mouse.click(corner.x, corner.y);
+    await toggle.click();
     // Keep the pointer off the cards for original/workbench image comparison.
     await page.mouse.move(90, 540);
     await waitForArtifact(page, source);
