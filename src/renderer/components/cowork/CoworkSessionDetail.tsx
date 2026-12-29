@@ -196,7 +196,6 @@ import { useTranscriptView } from '../dsh/useTranscriptView';
 import { useWorkbenchDocument } from '../dsh/useWorkbenchDocument';
 import { useWorkbenchQuestions } from '../dsh/useWorkbenchQuestions';
 import { useMountedWorkbench } from '../dsh/WorkbenchCommandContext';
-import { WorkbenchPanelTabs } from '../dsh/WorkbenchPanelTabs';
 import { useWorkbenchOffice } from '../dsh/workbenchPreference';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
@@ -7815,7 +7814,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             </div>
           )}
           {/* Artifact panel controls */}
-          {isPanelOpen && !isArtifactPanelExpanded && <WorkbenchPanelTabs sessionId={currentSession.id} />}
           {isPanelOpen && (
             <Tooltip
               portal

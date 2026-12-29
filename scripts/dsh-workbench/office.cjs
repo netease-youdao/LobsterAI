@@ -58,30 +58,6 @@ async function verifyWord({ desktop, model, profile, step, capture }) {
       await waitForArtifact(page, client);
       await wordTab.click();
       await until(hasNote, 'unsaved Word content after plugin switch');
-      const tools = page.getByRole('combobox', { name: '与当前标签页一起打开插件' });
-      const open = async label => {
-        const selected = await tools.locator('optgroup[label="' + label + '"] option').filter({ hasText: '上下文' }).getAttribute('value');
-        assert(selected);
-        await tools.selectOption(selected);
-      };
-      await open('并排打开');
-      await button(page, '收起并排插件').waitFor();
-      await client.waitForFunction(() => {
-        const dock = document.querySelector('[data-sidebar-right-open] [data-dockkit-host="dock"]');
-        return dock && dock.getBoundingClientRect().left <= 1 && dock.getBoundingClientRect().width >= innerWidth - 2;
-      });
-      await client.locator('[data-sidebar-right-open]').getByText('Token 统计', { exact: true }).first().waitFor();
-      assert(await wordTab.isVisible() && await hasNote());
-      await capture(client, 'word-beside-context');
-      await client.locator('[data-sidebar-right-open] [data-sidebar-right-toggle]:visible').first().click();
-      await button(page, '收起并排插件').waitFor({ state: 'hidden' });
-      assert(await wordTab.isVisible() && await hasNote());
-      await open('并排打开');
-      await button(page, '收起并排插件').click();
-      await button(page, '收起并排插件').waitFor({ state: 'hidden' });
-      await open('在窗口内浮动');
-      await client.getByText('Token 统计', { exact: true }).filter({ visible: true }).first().waitFor();
-      await capture(client, 'word-floating-context');
       assert(await wordTab.isVisible() && await hasNote());
       assert.equal(await input().inputValue(), '待核对的文档');
       assert.equal(model.calls.length, before);
