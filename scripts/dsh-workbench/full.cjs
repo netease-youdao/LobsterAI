@@ -181,7 +181,7 @@ function planGroups({ pluginSource, counter, shard } = {}) {
   if (pluginSource) run('performance', true, 'performance-installed');
   if (shard === undefined || shard === 'all') return groups;
   if (shard === 'smoke') {
-    // Exercise real Electron sessions on Windows without repeating the Mac matrix on every PR.
+    // Keep ordinary desktop PRs on four groups. Integration runs cover the full suite.
     const smoke = ['sessions', 'recovery', 'boundaries', 'office-recovery'];
     const selected = groups.filter(group => smoke.includes(group.name));
     assert.deepEqual(selected.map(group => group.name), smoke);

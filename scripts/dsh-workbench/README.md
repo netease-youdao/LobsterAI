@@ -42,16 +42,16 @@
 | 变更或事件 | 工作台任务 |
 | --- | --- |
 | 普通 PR，未涉及 DSH 或原生平台 | 只在 Linux 上判定范围，`desktop` 确认按计划跳过工作台矩阵 |
-| DSH 通用逻辑、Host 和通道插件 | Linux 运行时检查、`dsh:e2e`、子任务恢复和工作区隔离 |
-| 工作台、桌面交互、Windows 相关逻辑 | Linux 和 Windows 并行。Windows 验证内置 Git、进程、控制台、取消、ACL、`dsh:e2e`，再测会话、恢复、隔离边界和 Office 恢复 4 组 |
-| Mac 专属路径、DSH 核心运行时与补丁、Electron 升级、无法确认完整变更范围 | 上述任务与 macOS 的 27 组桌面检查并行 |
-| `release/**` 到 `main` 的 PR、`v*` 标签、夜间回归、手动 `full` | 三个平台完整计划。Windows 扩展为 27 组，另起独立机器验证安装与覆盖升级 |
+| DSH 通用逻辑、Host 和通道插件 | Linux 运行时检查、`dsh:e2e`、子任务恢复、工作区隔离，以及账号、审批、用量和导出等专项测试 |
+| 工作台、桌面交互、平台专属代码或核心改动的普通 PR | Linux 和 Windows 并行。Windows 验证内置 Git、进程、控制台、取消、ACL、`dsh:e2e`，再测会话、恢复、隔离边界和 Office 恢复 4 组 |
+| 核心改动推送到 `release/**` 或 `main`、手动 `regression`、无法确认完整变更范围 | Linux 专项和运行时检查，Windows 跑全部 27 组桌面回归 |
+| `release/**` 到 `main` 的 PR、`v*` 标签、夜间回归、手动 `full` | Linux 和 Windows 完整回归，另起独立 Windows 机器并行验证安装与覆盖升级 |
 
-各平台都构建或恢复本机 DSH 运行时，验证固定版本、补丁和升级兼容性。只有 push 能保存已校验的运行时缓存。未分配 Mac 时，Linux 接手工作台账号、审批、用量等专项 Vitest。单独修改 `package.json` 构建命令不触发 Mac，调整 DSH 配置、Electron 或 electron-builder 版本会触发。
+核心改动包括 DSH 运行时构建、补丁、启动入口、适配器、Host 管理器、Electron 构建配置、工作台工作流及其分级脚本，以及 DSH 配置、Electron 或 electron-builder 版本变化。单独修改 `package.json` 的构建命令只跑 Linux。各平台都构建或恢复本机 DSH 运行时，验证固定版本、补丁和升级兼容性。只有 push 能保存已校验的运行时缓存。
 
-需要额外验证 Mac 时，在 Actions 的 DSH workbench 中选择目标分支和 `macos` 计划。手动运行默认选择 `full`。工作流进入默认分支后，每日北京时间 03:37 触发完整计划。标签构建复用同一个工作流，创建发布草稿前必须通过完整回归。Windows 安装任务在临时机器上使用同一份源码生成版本号为 0.0.1 的测试安装包，静默安装后用当前版本覆盖，最后通过 `dsh:e2e -- --resources` 检查安装目录。此过程不发布产物，历史签名包和真实用户数据升级仍需单独验收。
+在 Actions 的 DSH workbench 中手动运行时默认选择 `full`。工作流进入默认分支后，每日北京时间 03:37 触发完整计划。Windows 安装任务在临时机器上使用同一份源码生成版本号为 0.0.1 的测试安装包，静默安装后用当前版本覆盖，最后通过 `dsh:e2e -- --resources` 检查安装目录。此过程不发布产物，历史签名包和真实用户数据升级仍需单独验收。
 
-每台 Mac 按顺序启动各组独立的 Electron 实例，避免窗口争抢焦点。两片以 `recovery` 为界，会话和面板的对照组分别留在同一台机器。两片都构建预览页，第一片显式编译桌面模块，第二片由 `dsh:e2e` 编译。只有一个 Mac 名额时，将 Actions 变量 `DSH_WORKBENCH_MAC_JOBS` 设为 `1`，单机执行 27 组和两项专项检查。删除变量即可恢复双机模式。Windows 和 Linux 的计划保持不变。
+[Build Platforms](../../.github/workflows/build-platforms.yml) 在 `v*` 标签的 Windows 构建和完整回归都成功后，创建只带 Windows 安装包的 GitHub 发布草稿，不自动发布。所有自动流程都无需 Mac。涉及 macOS 原生功能或权限的改动应在开发时用真机验证。双端发布时，提前从同一提交在本机打包，或手动运行 Build Platforms，勾选 `build_macos` 并取消 `build_windows`，从 `macos-build` 下载 DMG。核对提交、架构、签名和公证结果后，再将所需 DMG 附到草稿中。
 
 `desktop` 汇总检查要求所有计划任务成功，每个平台的运行时目标匹配，DSH 版本与补丁哈希跨平台一致。Actions 摘要列出各任务从创建到开工的等待时间及实际运行时间。
 
