@@ -201,7 +201,7 @@ test('collapsed tool result display summarizes large output without full formatt
 test('activity indicator status defaults to thinking and escalates for long waits', () => {
   expect(getActivityIndicatorStatusText()).toBe('正在思考');
   expect(getActivityIndicatorStatusText(true)).toBe('正在整理上下文...');
-  expect(getActivityIndicatorStatusText(false, true)).toBe('模型仍在响应，请耐心等待…');
+  expect(getActivityIndicatorStatusText(false, true)).toBe('等待模型回复');
   // Once the turn has shown content, the label switches to "working".
   expect(getActivityIndicatorStatusText(false, false, true)).toBe('正在处理');
 });
@@ -594,6 +594,19 @@ test('gateway retry labels distinguish recovery, cancellation and exhaustion fro
   expect(label(ModelReconnectStatus.Recovered)).toBe('模型服务已恢复，已继续执行');
   expect(label(ModelReconnectStatus.Failed)).toBe('模型服务未恢复，已重试 4 次');
   expect(label(ModelReconnectStatus.Stopped)).toBe('已停止重试模型请求');
+});
+
+test('DSH labels use the actual retry budget and distinguish a cancelled delay from a started attempt', () => {
+  const label = (status: ModelReconnectStatus, retryStarted: boolean, maxAttempts = 5) => {
+    const row = reconnectMessage(status, 3);
+    return getModelReconnectMessageLabel({
+      ...row, metadata: { ...row.metadata, retryId: 'chain', retryStarted, maxAttempts },
+    });
+  };
+  expect(label(ModelReconnectStatus.Retrying, false)).toBe('正在重试模型请求（3/5）');
+  expect(label(ModelReconnectStatus.Retrying, true, 0)).toBe('正在重试模型请求（3/∞）');
+  expect(label(ModelReconnectStatus.Stopped, false)).toBe('模型请求重试已取消（3/5）');
+  expect(label(ModelReconnectStatus.Failed, true)).toBe('已重试模型请求（3/5）');
 });
 
 test('a reconnect row folds into the process instead of the answer', () => {

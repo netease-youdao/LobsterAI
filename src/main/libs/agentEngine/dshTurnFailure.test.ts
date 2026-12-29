@@ -41,8 +41,9 @@ describe('parseDshLlmRetryEvent', () => {
     expect(normalizedGatewayMessage(failure.code, failure.status, failure.message)).toBe('HTTP 503');
     expect(normalizedGatewayMessage(failure.code, 500, failure.message)).toBe('HTTP 500');
     expect(normalizedGatewayMessage(failure.code, undefined, failure.message)).toBe('HTTP 502');
+    expect(normalizedGatewayMessage(failure.code, 500, '<html>upstream</html>')).toBe('HTTP 500');
     expect(normalizedGatewayMessage(failure.code, 500, '500 internal')).toBeUndefined();
-    expect(parseDshLlmRetryEvent({ retry: 1, maxRetries: 3, failure: { ...failure, status: 500 } })).toBeNull();
+    expect(parseDshLlmRetryEvent({ retry: 1, maxRetries: 3, failure: { ...failure, status: 500 } })).toMatchObject({ httpCode: '500' });
   });
 
   test.each([
@@ -68,14 +69,21 @@ describe('parseDshLlmRetryEvent', () => {
       attempt: 2,
       maxAttempts: 3,
       delayMs: 974,
-      error: 'terminated: other side closed (UND_ERR_SOCKET)',
+      retryId: 'r-1',
+      step: 1,
       errorCode: code,
     });
   });
 
+  test.each(['EMPTY_RESPONSE', 'RATE_LIMIT', 'INVALID_TOOL_ARGUMENTS'])('shows %s without provider data', code => {
+    const event = parseDshLlmRetryEvent({
+      retryId: 'chain', retry: 1, mode: 'always', delayMs: 200, failure: { code, message: 'private' },
+    });
+    expect(event).toMatchObject({ retryId: 'chain', attempt: 1, maxAttempts: 0, delayMs: 200, errorCode: code });
+    expect(event).not.toHaveProperty('error');
+  });
+
   test.each([
-    ['empty response retry', { retry: 1, maxRetries: 3, failure: { code: 'EMPTY_RESPONSE', message: 'empty' } }],
-    ['rate limit retry', { retry: 1, maxRetries: 3, failure: { code: 'RATE_LIMIT', message: '429' } }],
     ['missing maxRetries', { retry: 1, failure: { code: 'TRANSPORT', message: 'terminated' } }],
     ['missing failure payload', { retry: 1, maxRetries: 3 }],
     ['non-object', null],
@@ -210,7 +218,6 @@ describe('formatDshTurnFailure', () => {
       attempt: 1,
       maxAttempts: 3,
       errorCode: DshStreamDropFailureCode.StreamClosed,
-      error: 'The model failed to generate a complete response. Please retry.',
     });
 
     const formatted = formatDshTurnFailure({
