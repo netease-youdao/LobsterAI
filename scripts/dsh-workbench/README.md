@@ -2,6 +2,8 @@
 
 从仓库根目录运行。Node、npm、Electron 和 DSH 版本按根目录约定准备，Playwright 使用项目内的 `playwright-core`。每套用例启动独立 Electron、SQLite、Host 和回环模型。临时配置关闭系统全局划词，桌面伴侣使用任务输入和结果卡。会话、插件配置、草稿和临时项目随测试目录清理。切勿把日常用户目录传给 `LOBSTERAI_DEV_USER_DATA_DIR` 做测试。
 
+本机和 CI 共用网络隔离。启动器为每次启动和重启设置 `LOBSTERAI_WORKBENCH_E2E=1` 和 `KEYFROM=dsh_e2e`，在独立配置中开启测试模式。主进程跳过正式更新和灰度更新检查。Electron 在启动应用前加载 `isolate.cjs`，把允许的测试目录请求发到回环服务。访问生产 Overmind 或未登记的测试路径会被阻断并使本组失败。增加资源接口时，请在 `catalogs.cjs` 中补充本地响应。
+
 ## 运行
 
 1. 使用 `npm run dsh:runtime:host` 构建当前固定版本，执行 `npm run compile:electron` 生成主进程模块和共享测试目录。在一个终端执行 `npm run dev -- --host 127.0.0.1 --port 5175 --strictPort`。等到 Vite 完成主进程、preload 和渲染进程构建。
