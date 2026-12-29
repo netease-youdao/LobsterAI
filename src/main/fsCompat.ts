@@ -15,7 +15,27 @@ export function cpRecursiveSync(
   opts: { dereference?: boolean; force?: boolean; errorOnExist?: boolean } = {}
 ): void {
   const { dereference = false, force = false } = opts;
-  const stat = dereference ? fs.statSync(src) : fs.lstatSync(src);
+  let stat: fs.Stats;
+  if (dereference) {
+    try {
+      stat = fs.statSync(src);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error;
+      }
+      // A dangling symlink/junction has no dereferenced target. Skip it so a
+      // broken link in the source tree never aborts the whole copy.
+      try {
+        fs.lstatSync(src);
+      } catch {
+        throw error;
+      }
+      console.warn('[fsCompat] skipping dangling symlink during dereferenced copy:', src);
+      return;
+    }
+  } else {
+    stat = fs.lstatSync(src);
+  }
 
   if (stat.isDirectory()) {
     if (!fs.existsSync(dest)) {
