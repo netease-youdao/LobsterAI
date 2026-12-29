@@ -14,6 +14,7 @@ import os.log
     @Published private(set) var entitlements: IAPEntitlements?
     @Published private(set) var entitlementError: String?
     @Published private(set) var refundReview: IAPRefundReview?
+    @Published private var checkoutRefundChoice: (revision: String, selected: Bool)?
     @Published private(set) var updatingRefund = false
     @Published private(set) var refundError: String?
     var refundSession: Int { generation }
@@ -228,6 +229,7 @@ import os.log
         polls.values.forEach { $0.cancel() }; polls.removeAll(); receiptlessPolls.removeAll(); pollAttempts.removeAll(); pollingStarted.removeAll(); markers.removeAll()
         generation += 1
         refundReview = nil
+        checkoutRefundChoice = nil
         updatingRefund = false
         refundError = nil
         updateRenewalCheck(nil)
@@ -412,17 +414,39 @@ import os.log
         }
     }
 
+    func beginRefundCheckout(session: Int) async {
+        guard session == generation else { return }
+        checkoutRefundChoice = nil
+        await updateRefund(session: session)
+    }
+
+    var checkoutRefundSelected: Bool {
+        guard let review = refundReview else { return false }
+        if let choice = checkoutRefundChoice, choice.revision == review.consentRevision { return choice.selected }
+        return review.checkoutConsentSelected
+    }
+
     var pendingRefundConsentRevision: String? {
-        guard !updatingRefund, let review = refundReview, !review.allowed, review.checkoutConsentSelected else { return nil }
+        guard !updatingRefund, let review = refundReview, !review.allowed, checkoutRefundSelected else { return nil }
         return review.consentRevision
+    }
+
+    func setCheckoutRefundConsent(_ selected: Bool, revision: String, session: Int) async {
+        guard session == generation, !updatingRefund, !purchaseInProgress,
+              let review = refundReview, revision == review.consentRevision, selected != checkoutRefundSelected else { return }
+        checkoutRefundChoice = (revision, selected)
+        // Only the purchase action can grant consent. Record a first decline or withdraw an existing grant now.
+        if !selected && (review.allowed || revision == "0") {
+            await updateRefund(.consent(allowed: false, revision: revision), session: session)
+        }
     }
 
     // Loading the review and handling individual credit adjustments never grant consent.
     func updateRefund(_ change: IAPRefundChange? = nil, session: Int) async {
         guard session == generation, let user, let owner, !updatingRefund else { return }
-        // Checkout can only accept the displayed proposal. Opt-outs belong to Privacy & Permissions.
         if case let .consent(allowed, revision, .purchase)? = change {
-            guard allowed, revision == pendingRefundConsentRevision else { return }
+            guard revision == refundReview?.consentRevision, allowed == checkoutRefundSelected else { return }
+            if allowed && revision != pendingRefundConsentRevision { return }
         }
         updatingRefund = true
         refundError = nil
@@ -435,6 +459,12 @@ import os.log
                   revision > 0 || !result.allowed else { throw IAPError.invalidResponse }
             if case let .consent(expected, _, _)? = change, revision == 0 || result.allowed != expected {
                 throw IAPError.invalidResponse
+            }
+            // A refresh must reflect an active grant if withdrawal failed. Otherwise keep this visit's decline.
+            if result.allowed {
+                checkoutRefundChoice = nil
+            } else if checkoutRefundChoice?.selected == false {
+                checkoutRefundChoice = (result.consentRevision, false)
             }
             refundReview = result
         } catch {

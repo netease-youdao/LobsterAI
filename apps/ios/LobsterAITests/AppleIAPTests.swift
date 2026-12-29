@@ -28,7 +28,77 @@ import Combine
         XCTAssertEqual(model.refundReview?.allowed, false)
     }
 
-    func testCheckoutCannotChangeRefundPreference() async throws {
+    func testCheckoutCanDeclineDefaultAndStillBuyAfterRefresh() async throws {
+        let api = IAPAPIStub()
+        let store = IAPStoreStub()
+        store.outcome = .cancelled
+        let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        let session = model.refundSession
+        let initial = try XCTUnwrap(model.pendingRefundConsentRevision)
+        XCTAssertTrue(model.checkoutRefundSelected)
+        await model.setCheckoutRefundConsent(false, revision: initial, session: session)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+        await model.updateRefund(session: session)
+        XCTAssertFalse(model.checkoutRefundSelected)
+        XCTAssertNil(model.pendingRefundConsentRevision)
+        XCTAssertTrue(model.canPurchase("monthly"))
+        model.buy("monthly", refundConsentRevision: initial) // A stale button must not change the choice.
+        try await idle(model)
+        XCTAssertEqual(store.purchases, 1)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+
+        await model.beginRefundCheckout(session: session)
+        XCTAssertTrue(model.checkoutRefundSelected)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+    }
+
+    func testCheckoutWithdrawsGrantAndReselectingNeedsPurchaseConfirmation() async throws {
+        let api = IAPAPIStub()
+        api.refundChoices[user.userID] = (7, true)
+        let store = IAPStoreStub()
+        store.outcome = .cancelled
+        let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        let session = model.refundSession
+        await model.setCheckoutRefundConsent(false, revision: "7", session: session)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+        XCTAssertFalse(model.checkoutRefundSelected)
+        await model.setCheckoutRefundConsent(true, revision: "7", session: session)
+        XCTAssertFalse(model.checkoutRefundSelected)
+        await model.setCheckoutRefundConsent(true, revision: "8", session: session)
+        XCTAssertTrue(model.checkoutRefundSelected)
+        XCTAssertEqual(model.pendingRefundConsentRevision, "8")
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+        model.buy("monthly", refundConsentRevision: model.pendingRefundConsentRevision)
+        try await idle(model)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, true)
+    }
+
+    func testFailedCheckoutWithdrawalShowsActualGrantOnRetry() async throws {
+        let api = IAPAPIStub()
+        api.refundChoices[user.userID] = (7, true)
+        let model = AppleIAPCoordinator(api: api, store: IAPStoreStub(), recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        let session = model.refundSession
+        api.refundUnavailable = true
+        await model.setCheckoutRefundConsent(false, revision: "7", session: session)
+        XCTAssertNotNil(model.refundError)
+        XCTAssertNil(model.pendingRefundConsentRevision)
+        XCTAssertTrue(model.canPurchase("monthly"))
+        api.refundUnavailable = false
+        await model.updateRefund(session: session)
+        XCTAssertTrue(model.checkoutRefundSelected)
+        XCTAssertEqual(model.refundReview?.allowed, true)
+    }
+
+    func testCheckoutCannotOverrideSettingsWithoutAnExplicitSelection() async throws {
         let api = IAPAPIStub()
         let model = AppleIAPCoordinator(api: api, store: IAPStoreStub(), recovery: try makeStore(), readInterval: 0)
         model.configure(user: user)
@@ -6472,10 +6542,10 @@ private enum IAPFixture {
         refundUsers.append(user.userID)
         if refundUnavailable { throw IAPError.invalidResponse }
         var choice = refundChoices[user.userID] ?? (revision: 0, allowed: false)
-        if case let .consent(value, revision, _)? = change {
+        if case let .consent(value, revision, entryPoint)? = change {
             guard revision == String(choice.revision) else { throw IAPError.invalidResponse }
             if choice.revision == 0 || choice.allowed != value || legacyCheckoutDecline {
-                legacyCheckoutDecline = false
+                legacyCheckoutDecline = !value && entryPoint == .purchase
                 choice = (choice.revision + 1, value)
                 refundChoices[user.userID] = choice
             }
