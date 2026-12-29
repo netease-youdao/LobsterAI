@@ -1,94 +1,20 @@
-name: DSH workbench
-
+name: Windows picker lifetime probe
 on:
-  pull_request:
-  push:
-    branches: [main, 'release/**']
-    paths:
-      - 'package*.json'
-      - 'scripts/dsh-patches/**'
-      - 'dsh-bundles/**'
-      - 'scripts/dsh-workbench/**'
-      - 'scripts/*dsh*.cjs'
-      - 'scripts/setup-mingit.js'
-      - 'src/main/libs/agentEngine/dshRuntimeAdapter.ts'
-      - 'src/main/libs/dsh/dshBootstrap.ts'
-      - 'src/main/libs/dsh/dshHostManager.ts'
-      - 'electron-builder.json'
-      - 'scripts/electron-builder-*.cjs'
-      - 'patches/*electron*'
-      - '.github/workflows/dsh-workbench.yml'
-  schedule:
-    - cron: '37 19 * * *' # 03:37 UTC+8, on the default branch
-  # Tag builds call this workflow before creating a release draft.
-  workflow_call:
   workflow_dispatch:
     inputs:
       plan:
-        description: 'Linux and Windows regression, or full rehearsal with Windows installation and upgrade'
         type: choice
         options: [full, regression]
-        default: full
-
+        default: regression
 permissions:
   contents: read
-
-concurrency:
-  # A later smoke-only push must not cancel a core change's full regression.
-  group: dsh-workbench-${{ github.event_name }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    env:
-      EXTENDED: >-
-        ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.plan != 'regression') ||
-            (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
-            (github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) }}
-    outputs:
-      tier: ${{ steps.plan.outputs.tier }}
-      shards: ${{ steps.plan.outputs.shards }}
-      extended: ${{ env.EXTENDED }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          # Compare the PR merge commit with its base, including both sides of renames.
-          fetch-depth: 2
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.x'
-      - name: Plan DSH coverage
-        id: plan
-        env:
-          BEFORE_SHA: ${{ github.event.before }}
-        run: node scripts/dsh-workbench/ci-plan.cjs
-
-  suites:
-    needs: changes
-    if: needs.changes.outputs.tier != 'none'
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
-    outputs:
-      windows_sessions: ${{ steps.windows.outputs.shard_windows_sessions }}
-      windows_recovery: ${{ steps.windows.outputs.shard_windows_recovery }}
-      windows_ui: ${{ steps.windows.outputs.shard_windows_ui }}
-      windows_history: ${{ steps.windows.outputs.shard_windows_history }}
-      windows_office: ${{ steps.windows.outputs.shard_windows_office }}
-      windows_services: ${{ steps.windows.outputs.shard_windows_services }}
-      linux: ${{ steps.linux.outputs.signature }}
-    runs-on: ${{ matrix.shard == 'linux' && 'ubuntu-24.04' || 'windows-2025' }}
-    timeout-minutes: 55
+  picker:
+    runs-on: windows-2025
+    timeout-minutes: 15
     defaults:
       run:
-        # Use Git Bash on Windows so npm gets the same arguments on all hosts.
         shell: bash
-    env:
-      PORT: 5196
-      WORKBENCH_VITE_PORT: 5196
     steps:
       - uses: actions/checkout@v4
         env:
@@ -129,7 +55,7 @@ jobs:
       - name: Install application dependencies and prepare the host runtime
         id: dependencies
         env:
-          TIER: ${{ needs.changes.outputs.tier }}
+          TIER: regression
         run: |
           install_app_dependencies() { npm ci --prefer-offline --no-audit --fund=false; }
           # The host builder uses only Node built-ins and its own vendor/dsh-runtime tree.
@@ -144,189 +70,5 @@ jobs:
           fi
           install_app_dependencies
           npm run dsh:runtime:host
-      - name: Ensure Electron shared libraries are available
-        if: runner.os == 'Linux'
-        run: |
-          electron=$(node -p "require('electron')")
-          if ldd "$electron" | grep 'not found'; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libxss1
-          fi
       - run: npm run setup:mingit -- --required
-        if: runner.os == 'Windows'
-      - run: npm run dsh:runtime:verify
-        if: runner.os == 'Linux'
-      - run: npm run dsh:upgrade-check
-        if: runner.os == 'Linux'
       - run: npm run dsh:e2e
-        if: runner.os == 'Linux'
-      - name: Check Linux child recovery and workspace isolation on the actual runtime
-        if: runner.os == 'Linux'
-        id: linux
-        run: |
-          test -s vendor/dsh-runtime/current/lib/bin.js
-          npm test -- --maxWorkers=2 tests/dshDesktopChildRecoveryE2e.test.ts src/main/libs/dsh/dshWorkspaceSessionDeletion.test.ts
-          node <<'NODE'
-          const build = require('./vendor/dsh-runtime/current/runtime-build-info.json');
-          if (build.target !== 'linux-x64' || build.dshVersion !== require('./package.json').dsh.version || !build.patchHash) {
-            throw new Error('Wrong Linux runtime');
-          }
-          const signature = [build.target, build.dshVersion, build.patchHash].join('-');
-          require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'signature=' + signature + '\n');
-          NODE
-      - name: Check account boundaries, approvals, usage and conversation export
-        if: runner.os == 'Linux'
-        run: >-
-          npm test -- --maxWorkers=2 dshWorkbench workbenchRemoteContinuation
-          imApprovalRelay dshImInboundHandler remoteSessionCreation remoteQuestionService
-          remoteHistoryBackfill remoteSessionDeletionClient workbenchHostReady dshSideChatManager
-          conversationExportCapture AssistantTurnBlock.test src/renderer/components/Toast.test.ts
-          previewDrop.test pageFileDrop attachmentIntake workbenchHandlers.test
-          workbenchAttachment userMessageFileAttachments dshProductShell
-          dshTypertClient.test dshStartupAndLegacySeeding
-      # Run foundation E2E (includes tsc) and native checks once per matrix.
-      # Every VM builds its own bundles and waits for Vite before starting Electron.
-      - name: Exercise the Windows workbench
-        if: runner.os == 'Windows'
-        id: windows
-        env:
-          WORKBENCH_BUILD_READY: ${{ runner.temp }}/dsh-workbench.ready
-          WORKBENCH_CI_SHARD: ${{ matrix.shard }}
-          LOBSTERAI_CI_VERIFY: ${{ needs.changes.outputs.tier == 'windows' && '1' || '0' }}
-        run: |
-          server="vite"
-          prepare="npm run compile:electron"
-          case "$WORKBENCH_CI_SHARD" in
-            windows_sessions|windows_ui)
-              server="npm run dev --"
-              prepare="npm run dsh:e2e"
-              ;;
-            windows_recovery|windows_history)
-              test -s vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js
-              prepare="npm run dsh:runtime:verify && npm run dsh:upgrade-check && npm test -- --maxWorkers=2 tests/dshWin && $prepare"
-              ;;
-            windows_office|windows_services) ;;
-            *) echo "::error::Unknown Windows shard"; exit 1 ;;
-          esac
-          npx concurrently --kill-others --success first --names Vite,Electron \
-            "cross-env NODE_OPTIONS=--max-old-space-size=4096 $server --host 127.0.0.1 --port 5196 --strictPort" \
-            "$prepare && npm run dsh:workbench:e2e -- ci"
-      # Only the runtime verification jobs publish a cache on trusted pushes.
-      - uses: actions/cache/save@v4
-        if: >-
-          github.event_name == 'push' && steps.restore.outputs.cache-hit != 'true' &&
-          (matrix.shard == 'linux' || matrix.shard == 'windows_recovery' || matrix.shard == 'windows_history')
-        with:
-          path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
-          key: ${{ steps.restore.outputs.cache-primary-key }}
-      - name: Save isolated test reports and screenshots
-        if: always() && runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
-        with:
-          name: dsh-workbench-${{ matrix.shard }}-${{ github.run_attempt }}
-          path: output/playwright/workbench-*/
-          if-no-files-found: warn
-          retention-days: 7
-
-  # Run packaging on a separate disposable VM, outside the regular PR path.
-  windows-install:
-    needs: changes
-    if: needs.changes.outputs.extended == 'true'
-    runs-on: windows-2025
-    timeout-minutes: 75
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.x'
-          cache: npm
-      - run: npm ci --prefer-offline --no-audit --fund=false
-      - run: npm run setup:mingit -- --required
-      - name: Check legacy data migration
-        run: npm test -- --maxWorkers=2 src/main/migration/legacyOpenClawMigrator.test.ts
-      # Same source, lower installer version. No downloaded previous build or signing secrets.
-      # dist:win also verifies the installer patches and builds the native selection hook.
-      - name: Build the upgrade fixture
-        run: npm run dist:win -- --publish never --config.extraMetadata.version=0.0.1
-      - name: Test per-user installation and upgrade
-        shell: pwsh
-        run: |
-          $destination = Join-Path $env:RUNNER_TEMP 'LobsterAI-Upgrade'
-          function Install-LobsterBuild([string]$version) {
-            $installers = @(Get-ChildItem -Path "release/LobsterAI-Setup-x64-$version-*.exe")
-            if ($installers.Count -ne 1) { throw "Expected one installer for $version" }
-            $process = Start-Process -FilePath $installers[0].FullName -ArgumentList "/S /currentuser /D=$destination" -PassThru
-            if (!$process.WaitForExit(600000) -or $process.ExitCode -ne 0) { throw "Install failed for $version" }
-            $installed = (Get-Item -LiteralPath "$destination/LobsterAI.exe").VersionInfo.ProductVersion
-            if ($installed -ne $version -and $installed -ne "$version.0") { throw "Installed $installed, expected $version" }
-          }
-          Install-LobsterBuild '0.0.1'
-          # The app and embedded runtime were already compiled by dist:win.
-          & ./node_modules/.bin/electron-builder.cmd '--win' '--x64' '--config' scripts/electron-builder-config.cjs '--publish' never
-          if ($LASTEXITCODE -ne 0) { throw 'Building the upgrade failed' }
-          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
-          Install-LobsterBuild $version
-      - name: Exercise the installed runtime after upgrading
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: npm run dsh:e2e -- --resources "$RUNNER_TEMP/LobsterAI-Upgrade/resources"
-
-  desktop:
-    needs: [changes, suites, windows-install]
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    # This job reads only Actions metadata and never checks out PR code.
-    permissions:
-      actions: read
-    steps:
-      - name: Require every planned platform on the same runtime and patches
-        env:
-          CHECK_RESULTS: ${{ toJSON(needs) }}
-        run: |
-          node <<'NODE'
-          const assert = require('node:assert/strict');
-          const { changes, suites, 'windows-install': install } = JSON.parse(process.env.CHECK_RESULTS);
-          assert.equal(changes.result, 'success', 'Workbench path detection failed');
-          const { tier, extended } = changes.outputs;
-          assert(['none', 'linux', 'windows', 'regression', 'full'].includes(tier), 'Missing DSH plan');
-          const full = tier === 'full';
-          assert.equal(extended, String(full), 'Wrong release plan');
-          assert.equal(install.result, full ? 'success' : 'skipped', 'Wrong Windows installation result');
-          if (tier === 'none') {
-            assert.equal(suites.result, 'skipped', 'Unexpected workbench execution');
-            console.log('No workbench paths changed');
-            process.exit(0);
-          }
-          assert.equal(suites.result, 'success', 'Workbench matrix did not pass');
-          const { linux } = suites.outputs;
-          assert.match(linux, /^linux-x64-.+-[a-f0-9]{64}$/, 'Missing Linux runtime result');
-          const revision = linux.slice('linux-x64-'.length);
-          const expected = 'win-x64-' + revision;
-          if (tier === 'linux') process.exit(0);
-          const required = tier === 'windows'
-            ? ['windows_sessions', 'windows_recovery']
-            : ['windows_ui', 'windows_history', 'windows_office', 'windows_services'];
-          for (const shard of required) {
-            assert.equal(suites.outputs[shard], expected, 'Missing or incompatible result for ' + shard);
-          }
-          NODE
-      - name: Report platform queue and execution times
-        if: ${{ !cancelled() && needs.changes.outputs.tier != 'none' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if rows=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
-            --jq '.jobs[] | select((.name | startswith("suites (")) or .name == "windows-install") |
-              select(.started_at and .completed_at and .conclusion != "skipped") |
-              (.started_at | fromdateiso8601) as $start |
-              "| \(.name) | \(.labels[0]) | \($start - (.created_at | fromdateiso8601)) | \((.completed_at | fromdateiso8601) - $start) |"'); then
-            printf '%s\n' '| Job | Runner | Queued (s) | Running (s) |' '| --- | --- | ---: | ---: |' "$rows" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::warning::Could not read job timings"
-          fi

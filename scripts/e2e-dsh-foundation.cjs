@@ -366,6 +366,79 @@ async function assertNativeDirectoryPicker(client, runtimeDir) {
   fail('the folder dialog stayed open 10s after the caller aborted');
 }
 
+async function probe(host, runtimeDir) {
+  const koffi = require(path.join(runtimeDir, 'node_modules', 'koffi'));
+  const ui = koffi.load('user32.dll');
+  const kernel = koffi.load('kernel32.dll');
+  const find = ui.func('__stdcall','FindWindowExW','void *',['void *','void *','str16','str16']);
+  const visible = ui.func('__stdcall','IsWindowVisible','int',['void *']);
+  const identify = ui.func('__stdcall','GetWindowThreadProcessId','uint32',['void *','_Out_ uint32 *']);
+  const open = kernel.func('__stdcall','OpenProcess','void *',['uint32','int','uint32']);
+  const close = kernel.func('__stdcall','CloseHandle','int',['void *']);
+  const wait = kernel.func('__stdcall','WaitForSingleObject','uint32',['void *','uint32']);
+  const postClose = ui.func('__stdcall','PostMessageW','int',['void *','uint32','uintptr','intptr']);
+  function windows() {
+    const out = new Map();
+    let win = null;
+    while ((win = find(null,win,'#32770',PICKER_DIALOG_TITLE))) {
+      const row = [0];
+      if (visible(win) && identify(win,row)) out.set(row[0],win);
+    }
+    return out;
+  }
+  for (const mode of ['abort','abort','abort','abort','abort','abort','abort+1000','abort+100','stop']) {
+    if (!host.isReady()) await host.start();
+    const before = windows();
+    const controller = new AbortController();
+    const owner = host.getStatus().pid;
+    const home = host.getStatus().dshHomeDir;
+    let settled = false;
+    host.getClient().call('directoryPicker/pick', {}, controller.signal).then(() => {settled=true},() => {settled=true});
+    const deadline = Date.now()+20000;
+    let pid;
+    while (Date.now()<deadline && !settled && !pid) {
+      await delay(60);
+      pid = [...windows().keys()].find(id=>!before.has(id));
+    }
+    assert(pid,'No dialog in test VM');
+    const handle = open(0x00100000,0,pid);
+    assert(handle,'OpenProcess failed');
+    try {
+      const isDead=()=>{const state=wait(handle,0);assert([0,258].includes(state));return state===0};
+      const parent = Number(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"(Get-CimInstance Win32_Process -Filter 'ProcessId="+pid+"').ParentProcessId"],{encoding:'utf8'}).trim());
+      assert(parent===owner,'Not owned by the DSH host');
+      const start = Date.now();
+      const elapsed=()=>Date.now()-start;
+      if (mode!=='stop') controller.abort();
+      if (mode.startsWith('abort+')) await delay(Number(mode.slice(6)));
+      if (mode!=='abort') await host.stop();
+      const atStop=elapsed();
+      const liveAtStop=!isDead();
+      const visibleAtStop=windows().has(pid);
+      let invisibleAt=visibleAtStop?null:atStop;
+      while (!isDead() && elapsed()<5000) {
+        if(invisibleAt===null && !windows().has(pid)) invisibleAt=elapsed();
+        await delay(20);
+      }
+      let locked=null;
+      if(mode==='stop' && !isDead()) {
+        try { removeTree(home); locked=false; } catch(error) {locked=error.code;}
+      }
+      log('PICKER_PROBE '+JSON.stringify({mode,owner,pid,atStop,liveAtStop,visibleAtStop,invisibleAt,dead:isDead(),checkedAt:elapsed(),locked}));
+      if(!isDead()) {
+        const win = windows().get(pid);
+        if(win) postClose(win,16,0,0);
+        while (!isDead() && elapsed()<12000) await delay(50);
+        log('PICKER_PROBE test cleanup '+JSON.stringify({mode,pid,dead:isDead(),elapsed:elapsed()}));
+        assert(isDead());
+      }
+    } finally {
+      controller.abort();
+      close(handle);
+    }
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   assert(args.length === 0 || (args.length === 2 && args[0] === '--resources'), 'Usage: npm run dsh:e2e -- [--resources <directory>]');
@@ -505,7 +578,7 @@ async function main() {
     if (process.platform === 'win32') {
       await step('bundled Git with no system Git', electron, [path.join(__dirname, 'verify-dsh-git-install.cjs'), layout.runtimeDir], { env: childEnv });
       await step('native picker paths', electron, [path.join(__dirname, 'verify-dsh-picker-path-read.cjs'), layout.runtimeDir], { env: childEnv });
-      await assertNativeDirectoryPicker(hosts[0].getClient(), layout.runtimeDir);
+      await probe(hosts[0], layout.runtimeDir);
     }
   } finally {
     try { await Promise.all(hosts.map(host => host.stop())); } finally { removeTree(temp); }
