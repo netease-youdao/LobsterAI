@@ -1440,10 +1440,11 @@ const deriveNpmPackageBaseName = (spec: string): string => {
   return spec.replace(/^@[^/]+\//, '').replace(/@.*$/, '');
 };
 
+/** Remote Skill archives are downloaded over HTTPS only; plain http can be tampered with. */
 const isRemoteZipUrl = (source: string): boolean => {
   try {
     const url = new URL(source);
-    return (url.protocol === 'http:' || url.protocol === 'https:')
+    return url.protocol === 'https:'
       && url.pathname.toLowerCase().endsWith('.zip');
   } catch {
     return false;
@@ -3554,4 +3555,5 @@ export const __skillManagerTestUtils = {
   resolveInstallTarget,
   deriveNpmPackageBaseName,
   deriveZipUrlBaseName,
+  isRemoteZipUrl,
 };
