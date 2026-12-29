@@ -120,7 +120,7 @@ interface CapturedLlmRequest {
 
 const DisclosureTool = {
   Enable: 'lobster_enable_tools',
-  ListWindows: 'mcp__computer-use__list_windows',
+  ListTabs: 'mcp__lobster-browser__list_tabs',
   RunCode: 'run_code',
 } as const;
 
@@ -149,8 +149,8 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
 
       const capturedRequests: CapturedLlmRequest[] = [];
       const programs: CapturedLlmRequest[] = [];
-      const listProgram = `inspect(await tools["${DisclosureTool.ListWindows}"]({}))`;
-      const enableArgs = { capabilities: [DshProgressiveCapability.ComputerUse] };
+      const listProgram = `inspect(await tools["${DisclosureTool.ListTabs}"]({}))`;
+      const enableArgs = { capabilities: [DshProgressiveCapability.Browser] };
       const programSteps = [
         listProgram,
         `inspect(await tools.${DisclosureTool.Enable}(${JSON.stringify(enableArgs)}))`,
@@ -182,10 +182,10 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
             return;
           }
           if (currentStep === 1 || currentStep === 3) {
-            sendSseChunks(res, makeToolCallSse(`call-list-${currentStep}`, DisclosureTool.ListWindows, {}));
+            sendSseChunks(res, makeToolCallSse(`call-list-${currentStep}`, DisclosureTool.ListTabs, {}));
             return;
           }
-          sendSseChunks(res, makeFinalTextSse('Computer-use tools unlocked cleanly.'));
+          sendSseChunks(res, makeFinalTextSse('Browser tools unlocked cleanly.'));
         });
       });
 
@@ -200,8 +200,8 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         bootTimeoutMs: 30_000,
       });
       manager.setApprovalEvaluator(() => ({ kind: 'allow' }));
-      const listWindows = vi.fn(() => ({ content: [{ type: 'text', text: 'mock-window-list' }] }));
-      manager.registerBridgeToolHandler(DisclosureTool.ListWindows, listWindows);
+      const listTabs = vi.fn(() => ({ content: [{ type: 'text', text: 'mock-tab-list' }] }));
+      manager.registerBridgeToolHandler(DisclosureTool.ListTabs, listTabs);
 
       try {
         await manager.start();
@@ -221,8 +221,8 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         });
         await manager.syncHostTools([
           {
-            name: DisclosureTool.ListWindows,
-            description: 'Mock Computer Use list windows tool',
+            name: DisclosureTool.ListTabs,
+            description: 'Mock browser list tabs tool',
             inputSchema: { type: 'object', properties: {} },
           },
           {
@@ -260,7 +260,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
           await client.promptSession({
             sessionId: created.sessionId,
             requestId: 'req-disclosure-1',
-            content: [{ type: 'text', text: 'Enable computer-use tools' }],
+            content: [{ type: 'text', text: 'Enable browser tools' }],
             mode: 'queue',
           });
           for await (const frame of stream) {
@@ -284,7 +284,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         expect(firstStepTools).toContain(DisclosureTool.Enable);
         expect(firstStepTools).not.toContain('ask_user_question');
         expect(firstStepTools).not.toContain('todo_write');
-        expect(firstStepTools).not.toContain(DisclosureTool.ListWindows);
+        expect(firstStepTools).not.toContain(DisclosureTool.ListTabs);
         expect(firstStepTools).not.toContain('lobsterai_render_html_to_image');
         expect(firstStepTools).not.toContain('lobsterai_skin_manage');
         expect(firstStepTools).toContain('subagent');
@@ -299,18 +299,18 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
 
         expect(toolResults).toHaveLength(2);
         expect(toolResults.some(result => result.isError)).toBe(false);
-        expect(listWindows).toHaveBeenCalledOnce();
-        expect(JSON.stringify(capturedRequests[2].messages.at(-1))).toContain('mock-window-list');
+        expect(listTabs).toHaveBeenCalledOnce();
+        expect(JSON.stringify(capturedRequests[2].messages.at(-1))).toContain('mock-tab-list');
         const secondStepToolResultText = capturedRequests[1].messages
           .filter((m) => m.role === 'tool')
           .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
           .join('\n');
-        expect(secondStepToolResultText).toContain('computer-use 已启用');
-        expect(secondStepToolResultText).toContain(DisclosureTool.ListWindows);
+        expect(secondStepToolResultText).toContain('browser 已启用');
+        expect(secondStepToolResultText).toContain(DisclosureTool.ListTabs);
         expect(secondStepToolResultText).not.toContain('content.some is not a function');
 
         const secondStepTools = (capturedRequests[1].tools ?? []).map((t) => t.function?.name).filter(Boolean);
-        expect(secondStepTools.sort()).toEqual([...firstStepTools, DisclosureTool.ListWindows].sort());
+        expect(secondStepTools.sort()).toEqual([...firstStepTools, DisclosureTool.ListTabs].sort());
 
         // A direct call by a second session must not reuse the first one's unlock.
         const other = await client.createSession({ cwd: workspaceDir, agentPreset: 'lobsterai' });
@@ -324,7 +324,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
           content: [{ type: 'text', text: 'Try calling a locked tool directly' }],
         });
         await client.call('session/wait', { request: { sessionId: other.sessionId, timeoutMs: 10_000 } });
-        expect(capturedRequests[3].tools?.map(t => t.function?.name)).not.toContain(DisclosureTool.ListWindows);
+        expect(capturedRequests[3].tools?.map(t => t.function?.name)).not.toContain(DisclosureTool.ListTabs);
         const events = await client.getSessionEvents(other.sessionId);
         expect(events.records).toContainEqual(expect.objectContaining({
           event: expect.objectContaining({
@@ -332,7 +332,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
             data: expect.objectContaining({ message: expect.objectContaining({ toolCallId: 'call-list-3', isError: true }) }),
           }),
         }));
-        expect(listWindows).toHaveBeenCalledOnce();
+        expect(listTabs).toHaveBeenCalledOnce();
 
         // PTC can only declare run_code. Its nested bindings must be filtered
         // before the unlock and rebuilt for the very next step.
@@ -352,12 +352,12 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         expect(programs[0].tools?.map(t => t.function?.name)).toEqual([DisclosureTool.RunCode]);
         const initialProgram = JSON.stringify(programs[0].messages);
         expect(initialProgram).toContain(DisclosureTool.Enable);
-        expect(initialProgram).not.toContain(DisclosureTool.ListWindows);
+        expect(initialProgram).not.toContain(DisclosureTool.ListTabs);
         expect(initialProgram).not.toContain('todo_write');
         expect(initialProgram).not.toContain('ask_user_question');
-        expect(JSON.stringify(programs[1].messages)).not.toContain('mock-window-list');
-        expect(JSON.stringify(programs[3].messages.at(-1))).toContain('mock-window-list');
-        expect(listWindows).toHaveBeenCalledTimes(2);
+        expect(JSON.stringify(programs[1].messages)).not.toContain('mock-tab-list');
+        expect(JSON.stringify(programs[3].messages.at(-1))).toContain('mock-tab-list');
+        expect(listTabs).toHaveBeenCalledTimes(2);
       } finally {
         await manager.stop();
       }

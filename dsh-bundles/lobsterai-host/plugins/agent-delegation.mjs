@@ -40,9 +40,12 @@ import {
   resolveCollaboratorDescription,
   resolveCollaborators,
   resolveTargetAgentInput,
+  selfSubagentDepthLimit,
+  selfSubagentModelOptions,
   SELF_AGENT_ID,
   SEND_MESSAGE_TOOL_NAME,
   SUBAGENT_TOOL_NAME,
+  subagentModelChoices,
 } from './agent-delegation-helpers.mjs';
 import { isDefaultLobsterAgentPreset, resolveAssemblyAgentPresetId } from './persona-helpers.mjs';
 import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
@@ -50,6 +53,7 @@ import { callLobsterBridge, getHostState, resolveSessionContext, resolveSessionI
 export const name = 'lobster-agent-delegation';
 export const inject = ['tools', 'subagents', 'systemPrompt', 'agents'];
 
+const MODEL_SELECTION_SERVICE = 'subagentModelSelection';
 const SUBAGENT_BINDING_BRIDGE_PATH = '/dsh-bridge/subagent-binding';
 const DEFAULT_AGENT_ID = 'main';
 
@@ -89,14 +93,6 @@ function collectAncestorAgentIds(ctx, state, agent) {
     break;
   }
   return ancestorIds;
-}
-
-function getCurrentAgentId(ctx, state, agent) {
-  const sessionId = resolveSessionId(agent);
-  const bound = resolveSessionContext(ctx, state, sessionId);
-  return bound && typeof bound.agentId === 'string' && bound.agentId.trim().length > 0
-    ? bound.agentId.trim()
-    : DEFAULT_AGENT_ID;
 }
 
 function collectTakenChildNames(parent) {
@@ -181,12 +177,29 @@ async function resolveTargetAgentModelOptions(ctx, targetAgent, signal) {
 export function apply(ctx) {
   const state = getHostState(ctx);
 
+  function checkDepth(parent, limit) {
+    const depth = delegationDepthOf(parent);
+    if (depth >= limit) {
+      throw new Error(
+        `Delegation depth ${depth + 1} exceeds maximum allowed delegation depth (${limit}). Complete the task directly or report back to your parent agent.`,
+      );
+    }
+  }
+
+  function canStartSelf(agent) {
+    const bound = resolveSessionContext(ctx, state, resolveSessionId(agent));
+    return !bound?.sideChat && !Array.isArray(bound?.remoteAllowedAgentIds)
+      && delegationDepthOf(agent) < selfSubagentDepthLimit(ctx.subagents);
+  }
+
   const getAvailableCollaboratorsForAgent = (agent) => {
-    if (!agent) return [];
-    const currentAgentId = getCurrentAgentId(ctx, state, agent);
+    if (!agent || delegationDepthOf(agent) >= DELEGATE_MAX_DEPTH) return [];
+    const bound = resolveSessionContext(ctx, state, resolveSessionId(agent));
+    if (bound?.sideChat) return [];
+    const currentAgentId = bound?.agentId || DEFAULT_AGENT_ID;
     const ancestors = collectAncestorAgentIds(ctx, state, agent);
     const collaborators = resolveCollaborators(state.agents, state.agentOrder, currentAgentId, ancestors);
-    const allowed = resolveSessionContext(ctx, state, resolveSessionId(agent))?.remoteAllowedAgentIds;
+    const allowed = bound?.remoteAllowedAgentIds;
     return Array.isArray(allowed) ? collaborators.filter((target) => allowed.includes(target.id)) : collaborators;
   };
 
@@ -196,12 +209,7 @@ export function apply(ctx) {
       throw new Error('subagent requires a calling agent (exec.agent was undefined)');
     }
 
-    const depth = delegationDepthOf(parent);
-    if (depth >= DELEGATE_MAX_DEPTH) {
-      throw new Error(
-        `Delegation depth ${depth + 1} exceeds maximum allowed delegation depth (${DELEGATE_MAX_DEPTH}). Complete the task directly or report back to your parent agent.`,
-      );
-    }
+    checkDepth(parent, DELEGATE_MAX_DEPTH);
 
     const collaborators = getAvailableCollaboratorsForAgent(parent);
     const targetResolution = resolveTargetAgentInput(collaborators, rawAgentId);
@@ -333,15 +341,12 @@ export function apply(ctx) {
       throw new Error('subagent requires a calling agent (exec.agent was undefined)');
     }
 
-    const depth = delegationDepthOf(parent);
-    if (depth >= DELEGATE_MAX_DEPTH) {
-      throw new Error(
-        `Delegation depth ${depth + 1} exceeds maximum allowed delegation depth (${DELEGATE_MAX_DEPTH}). Complete the task directly or report back to your parent agent.`,
-      );
-    }
+    const limit = selfSubagentDepthLimit(ctx.subagents);
+    checkDepth(parent, limit);
 
     const parentSessionId = resolveSessionId(parent);
     const remoteScope = resolveSessionContext(ctx, state, parentSessionId);
+    if (remoteScope?.sideChat) throw new Error('Delegation is disabled in side conversations.');
     if (Array.isArray(remoteScope?.remoteAllowedAgentIds)) {
       throw new Error('Remote delegation requires specifying an authorized specialist `agent_id`.');
     }
@@ -362,6 +367,7 @@ export function apply(ctx) {
       }
     }
 
+    const agentOptions = selfSubagentModelOptions(ctx.get(MODEL_SELECTION_SERVICE), args);
     const takenNames = collectTakenChildNames(parent);
     const nameResolution = deriveDelegationChildName(null, takenNames, args.name);
     const explicitCwd = typeof args.cwd === 'string' && args.cwd.trim().length > 0
@@ -377,7 +383,8 @@ export function apply(ctx) {
       ...(candidateName !== undefined ? { name: candidateName } : {}),
       ...(explicitCwd !== undefined ? { cwd: explicitCwd } : {}),
       prompt: [{ type: 'text', text: args.prompt }],
-      maxDepth: DELEGATE_MAX_DEPTH,
+      ...(agentOptions ? { agentOptions } : {}),
+      maxDepth: limit,
       signal: exec.signal,
       delivery: 'parent',
     });
@@ -429,6 +436,9 @@ export function apply(ctx) {
         type: 'string',
         description: 'Optional short name for this run (auto-normalized if non-ASCII/invalid; `lead` is reserved).',
       },
+      provider: { type: 'string', description: 'Authorized provider ID for a generic subtask only. Requires model.' },
+      model: { type: 'string', description: 'Authorized model ID. Omit both fields for the user default.' },
+      reasoning_effort: { type: 'string', description: 'Optional effort for the explicitly selected provider and model.' },
     },
     output: {
       schema: {
@@ -461,6 +471,8 @@ export function apply(ctx) {
       if (!rawAgentId || isExplicitSelfAgentId(rawAgentId)) {
         return executeSelfSubagent(args, exec, { explicitSelf: isExplicitSelfAgentId(rawAgentId) });
       }
+      // A named expert owns its model route. Generic model hints must neither
+      // override it nor prevent an otherwise authorized delegation.
       return executeSpecialistDelegation(args, exec, rawAgentId);
     },
   });
@@ -589,12 +601,11 @@ export function apply(ctx) {
     if (hasToolInRequestHeader(agent, tool.name)) return true;
     if (tool === legacyDelegateTool) return false;
     if (!isDefaultLobsterAgentPreset(resolveAssemblyAgentPresetId(ctx, { agent }))) return false;
-    if (!ctx.subagents.getProvider('spawn') || delegationDepthOf(agent) >= DELEGATE_MAX_DEPTH) return false;
+    if (!ctx.subagents.getProvider('spawn')) return false;
     if (tool === listCollaboratorsTool) {
       return getAvailableCollaboratorsForAgent(agent).length > MAX_INLINE_COLLABORATORS;
     }
-    const bound = resolveSessionContext(ctx, state, resolveSessionId(agent));
-    return !Array.isArray(bound?.remoteAllowedAgentIds) || getAvailableCollaboratorsForAgent(agent).length > 0;
+    return canStartSelf(agent) || getAvailableCollaboratorsForAgent(agent).length > 0;
   }
   const disposeDelegationTools = ctx.tools.include({
     get: (name, scope) => delegationTools.find((tool) => tool.name === name && visibleTo(tool, scope)),
@@ -611,10 +622,11 @@ export function apply(ctx) {
         return '';
       }
       const collaborators = getAvailableCollaboratorsForAgent(agent);
-      const bound = resolveSessionContext(ctx, state, resolveSessionId(agent));
+      const specialistsOnly = !canStartSelf(agent);
+      if (specialistsOnly && !collaborators.length) return '';
       return buildUnifiedSubagentSectionPrompt({
         hasCollaborators: collaborators.length > 0,
-        remoteOnlySpecialists: Array.isArray(bound?.remoteAllowedAgentIds),
+        specialistsOnly,
       });
     },
   });
@@ -629,18 +641,22 @@ export function apply(ctx) {
       if (!agent) return '';
       if (!isDefaultLobsterAgentPreset(resolveAssemblyAgentPresetId(ctx, assemblyCtx))) return '';
       if (!ctx.subagents.getProvider('spawn')) return '';
-      const depth = delegationDepthOf(agent);
-      if (depth >= DELEGATE_MAX_DEPTH) {
+      const collaborators = getAvailableCollaboratorsForAgent(agent);
+      const roster = formatCollaboratorRosterPrompt(collaborators, { maxInline: MAX_INLINE_COLLABORATORS });
+      if (!canStartSelf(agent)) {
+        if (roster) {
+          return `${roster}\nOnly listed specialists may be delegated to. Supply their \`agent_id\`. Generic subtasks and model overrides are unavailable.`;
+        }
         if (
           hasToolInRequestHeader(agent, SUBAGENT_TOOL_NAME)
           || hasToolInRequestHeader(agent, DELEGATE_AGENT_TOOL_NAME)
         ) {
-          return `Delegation depth for \`${SUBAGENT_TOOL_NAME}\`: current ${depth}, maximum ${DELEGATE_MAX_DEPTH}, remaining levels 0. Do not call \`${SUBAGENT_TOOL_NAME}\` at this depth; carry out the work directly.`;
+          return 'No new delegations are available. Complete the task directly or message an existing collaborator.';
         }
         return '';
       }
-      const collaborators = getAvailableCollaboratorsForAgent(agent);
-      return formatCollaboratorRosterPrompt(collaborators, { maxInline: MAX_INLINE_COLLABORATORS });
+      return [roster, subagentModelChoices(ctx.get(MODEL_SELECTION_SERVICE))]
+        .filter(Boolean).join('\n');
     },
   });
 
@@ -654,11 +670,15 @@ export function apply(ctx) {
       order: ctx.systemPrompt.getContextOrder('SUBAGENT_DELEGATION'),
       required: true,
       interpolate: false,
-      text: ({ scope }) => formatRootSubagentIdentity(ROOT_AGENT_NAME, {
-        canDelegate: ctx.tools.get(SUBAGENT_TOOL_NAME, scope) === unifiedSubagentTool,
-        canMessage: Boolean(ctx.tools.get(SEND_MESSAGE_TOOL_NAME, scope)),
-        hasCollaborators: getAvailableCollaboratorsForAgent(agent).length > 0,
-      }),
+      text: ({ scope }) => {
+        const hasCollaborators = getAvailableCollaboratorsForAgent(agent).length > 0;
+        return formatRootSubagentIdentity(ROOT_AGENT_NAME, {
+          canDelegate: (hasCollaborators || canStartSelf(agent))
+            && ctx.tools.get(SUBAGENT_TOOL_NAME, scope) === unifiedSubagentTool,
+          canMessage: Boolean(ctx.tools.get(SEND_MESSAGE_TOOL_NAME, scope)),
+          hasCollaborators,
+        });
+      },
     });
   });
 

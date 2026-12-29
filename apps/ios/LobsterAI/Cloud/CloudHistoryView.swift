@@ -406,6 +406,7 @@ struct CloudTaskDetailView: View {
         return cloud.snapshot?.run?.id != scheduleTarget
     }
     @State private var followup = ""
+    @State private var scheduleReviewRequest = 0
     @State private var voiceInput = VoiceInputController()
     @State private var showsAttachments = false
     @State private var files: [HomeAttachment] = []
@@ -847,7 +848,8 @@ struct CloudTaskDetailView: View {
                 startsInHistory: readingEarlierRun,
                 initialEntryID: searchStopped ? nil : target,
                 onHistoryInteraction: { searchStopped = true },
-                onReturnToLatest: { viewingLatest = true }
+                onReturnToLatest: { viewingLatest = true },
+                returnToLatestRequest: scheduleReviewRequest
             ) {
                 timeline(
                     snapshot,
@@ -1177,6 +1179,19 @@ struct CloudTaskDetailView: View {
     private func sendFollowup(_ task: CloudTaskSummary, text: String, analytics: AnalyticsOperation) -> Bool {
         guard !readingEarlierRun, uploadStatus == nil, !cloud.sending, cloud.snapshot?.task.id == task.id,
               cloud.snapshot?.canSendFollowup == true else { return false }
+        if files.isEmpty, explicitModel == nil, cloud.capabilities?.supportsScheduleAgent == true,
+           let current = cloud.snapshot, let review = ScheduleCardReference.creationReview(for: text, in: current) {
+            guard isActive, applicationActive, scheduleVisible, !cloud.detailLoading, !cloud.hasPendingTurn,
+                  cloud.pendingControl == nil, cloud.openedTask?.id == task.id, current.task.version == task.version else {
+                showComposerFeedback(L10n.text("cloud.turn.changed"))
+                return false
+            }
+            resetFollowup()
+            scheduleReviewRequest &+= 1
+            showComposerFeedback(L10n.text(review.card.valid(at: Date())
+                ? "cloud.schedule.agent.tapToCreate" : "cloud.schedule.agent.stale"))
+            return true
+        }
         let draft = draftID, identity = cloud.identityGeneration, request = UUID()
         let selected = files
         let model = explicitModel == nil ? nil : selectedFollowupModel
@@ -1391,9 +1406,21 @@ struct CloudTaskDetailView: View {
                     .remoteConversationRow(top: ConversationMessageSpacing.top(role: row.item.role),
                                            bottom: ConversationMessageSpacing.bottom(role: row.item.role))
                 case .question(let row):
-                    questionCard(row, snapshot: snapshot)
-                        .remoteConversationRow(top: ConversationMessageSpacing.top(role: nil),
-                                               bottom: ConversationMessageSpacing.bottom(role: nil))
+                    if let summary = row.item.answeredQuestionSummary {
+                        let beforeStatus = entryIndex == entries.count - 1 && row.item.runId == snapshot.run?.id
+                            && snapshot.run?.isTerminal == false
+                        CloudAnsweredQuestionRow(summary: summary, prompt: row.item.prompt)
+                            .id(row.item.questionKey)
+                            .remoteConversationRow(
+                                top: snapshot.toolPrecedesAnsweredQuestion(at: entryIndex, in: entries)
+                                    ? 0 : ConversationMessageSpacing.top(role: nil),
+                                bottom: beforeStatus ? 0 : ConversationMessageSpacing.bottom(role: nil)
+                            )
+                    } else {
+                        questionCard(row, snapshot: snapshot)
+                            .remoteConversationRow(top: ConversationMessageSpacing.top(role: nil),
+                                                   bottom: ConversationMessageSpacing.bottom(role: nil))
+                    }
                 case .response(let id, let runId, let sections, _):
                     let isRunInProgress = snapshot.run?.isTerminal == false
                         && ((runId != nil && runId == snapshot.run?.id) || (runId == nil && id == lastResponseID))
@@ -1459,8 +1486,11 @@ struct CloudTaskDetailView: View {
                             runStatus(snapshot)
                         }
                     }
-                    .remoteConversationRow(top: ConversationMessageSpacing.top(role: "assistant"),
-                                           bottom: ConversationMessageSpacing.bottom(role: "assistant"))
+                    .remoteConversationRow(
+                        top: ConversationMessageSpacing.top(role: "assistant"),
+                        bottom: snapshot.toolPrecedesAnsweredQuestion(at: entryIndex + 1, in: entries)
+                            ? 4 : ConversationMessageSpacing.bottom(role: "assistant")
+                    )
                 }
             }
             .id(entry.id)
@@ -1854,8 +1884,11 @@ struct CloudTaskDetailView: View {
         } else if !item.displayText.isEmpty {
             if item.role == "user", let text = ScheduleAgentDraft.untag(item.displayText) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Label(L10n.text("cloud.schedule.title"), systemImage: "clock")
-                        .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock").accessibilityHidden(true)
+                        Text(L10n.text("cloud.schedule.title"))
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
                     ConversationUserMessageText(source: text)
                 }
             } else if item.role == "user" { ConversationUserMessageText(source: item.displayText) }
@@ -1977,6 +2010,41 @@ private struct CloudInputAttachment: View {
                     ConversationInlineImageCache.shared.store(preview, forKey: key)
                     thumbnail = preview
                 }
+            }
+        }
+    }
+}
+
+private struct CloudAnsweredQuestionRow: View {
+    let summary: String
+    let prompt: String?
+    @State private var isExpanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                LobsterHaptics.play(.selectionChanged)
+                isExpanded.toggle()
+            } label: {
+                RemoteProcessRowLabel(title: L10n.text("cloud.answer.answered"), summary: summary,
+                                      icon: .check, isExpanded: isExpanded)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(Text(L10n.text(isExpanded ? "remote.error.expanded" : "remote.error.collapsed")))
+
+            if isExpanded {
+                // Keep the toggle in reach when the transcript follows the latest message.
+                ConversationAdaptiveQuestionBody(maxHeight: 300) {
+                    RemoteReadableText(
+                        source: prompt ?? L10n.text("cloud.history.questions"),
+                        markdown: true,
+                        foregroundColor: LobsterTheme.Colors.titleText,
+                        typography: .body
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(14)
+                .background(LobsterTheme.Colors.elevatedSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
         }
     }
@@ -2198,7 +2266,6 @@ private extension CloudTaskSnapshot.Item {
     var questionKey: String { [runId, questionId, version].compactMap { $0 }.joined(separator: "/") }
     var questionStatus: String? {
         switch status {
-        case "answered": return L10n.text("cloud.answer.answered")
         case "cancelled": return L10n.source("已取消")
         case "expired": return L10n.source("问题已过期")
         case "pending" where expiresAt.flatMap(RemoteISO8601.date(from:)).map({ $0 <= Date() }) == true:

@@ -4,7 +4,7 @@
 // 1. Preparing LobsterAI's isolated App-Owned Profile (`<userData>/dsh-profile`)
 //    and `dsh` CLI shim.
 // 2. Running Electron Main's authenticated local loopback bridge for host tools
-//    (Memory, Office, Browser, Credentials, Computer Use, Media, Decision),
+//    (Memory, Office, Browser, Credentials, Media, Decision),
 //    tool pre-execution approval evaluation, and IM channel callbacks.
 // 3. Spawning, supervising, authenticating (`DshTypertClient`), and auto-replaying
 //    synced state (providers, MCP servers, skills policy, host tools) on restarts.
@@ -68,6 +68,7 @@ import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
 import { cuaTrialPatch } from './cuaExperiment';
 import type { CuaPresentation } from './cuaPresentation';
+import type { CuaSettings } from './cuaSettings';
 import { createConfigRetry, isConfigConnectionReset } from './dshConfigRetry';
 import { BundleDirectory, managedBundlePaths, prepareManagedBundles } from './dshManagedBundles';
 import {
@@ -278,6 +279,7 @@ export type DshBridgeSubagentBindingHandler = (
 ) => Promise<void> | void;
 
 export interface DshHostSessionContext {
+  desktopComputerUse?: boolean;
   sessionTitle?: { channelTitle?: string; desktopTitle: string };
   remoteAllowedAgentIds?: readonly string[] | null;
   remoteRequestId?: string | null;
@@ -457,6 +459,7 @@ export interface DshChildEnvAdditions {
 }
 
 export interface DshHostManagerOptions {
+  cuaSettings?: CuaSettings;
   presentation?: CuaPresentation;
   /** Electron userData directory (e.g. `app.getPath('userData')`). */
   userDataDir: string;
@@ -847,6 +850,8 @@ export class DshHostManager extends EventEmitter {
       },
     });
   }
+
+  get cuaSettings() { return this.options.cuaSettings; }
 
   getStatus(): DshHostStatus {
     return {
@@ -1418,9 +1423,12 @@ export class DshHostManager extends EventEmitter {
   // ── Internal Boot & Supervision ────────────────────────────────────────────
 
   private prepareBundleCopies(refresh: boolean): void {
+    const settings = this.cuaSettings;
     this.activeChannelsBundleDir = prepareManagedBundles(
       this.dshHomeDir, this.options.hostBundleDir, this.options.channelsBundleDir, refresh,
-      this.options.presentation ? cuaTrialPatch : undefined,
+      settings ? original => cuaTrialPatch(
+        original, settings.initialEnabled(), !!this.options.presentation,
+      ) : undefined,
     );
     this.channelsUnavailable = !!this.options.channelsBundleDir && !this.activeChannelsBundleDir;
   }
@@ -1570,6 +1578,7 @@ export class DshHostManager extends EventEmitter {
       });
       await client.connect(launchUrl);
       await checkHostHealth(client, this.activeHostBundleDir, profileBundle);
+      if (!this.isBaseProfile()) await this.cuaSettings?.bindAccount(client);
       if (this.activeChannelsBundleDir) this.channelsUnavailable = !await checkChannelsHealth(client);
       await this.pluginRecovery.verify(client);
       const healthyAt = performance.now();

@@ -4565,6 +4565,54 @@ final class RemoteSettingsConversationTests: XCTestCase {
 }
 
 extension RemoteAPIClientTests {
+    func testCloudCompactSpacingOnlyBetweenToolAndAnsweredQuestionInSameRun() throws {
+        func page(_ items: [[String: String]]) -> [String: Any] {
+            ["snapshotId": "s", "snapshotSeq": "5", "items": items]
+        }
+        func snapshot(status: String = "answered", run: String = "r", withReply: Bool = false) throws -> CloudTaskSnapshot {
+            let reply = ["firstSeq": "2", "messageId": "m", "role": "assistant", "runId": "r", "text": "Reply"]
+            let payload: [String: Any] = [
+                "task": ["id": "t", "version": "1", "title": "", "canContinue": false],
+                "snapshotId": "s", "snapshotSeq": "5", "run": ["id": "r", "version": "1", "status": "running"],
+                "messages": page(withReply ? [reply] : []), "artifacts": page([]),
+                "tools": page([["firstSeq": "1", "toolCallId": "c", "runId": "r", "status": "succeeded"]]),
+                "questions": page([["firstSeq": "3", "questionId": "q", "runId": run, "status": status]])
+            ]
+            return try JSONDecoder().decode(CloudTaskSnapshot.self, from: JSONSerialization.data(withJSONObject: payload))
+        }
+        let sample = try snapshot()
+        let entries = sample.conversationEntries
+        XCTAssertTrue(sample.toolPrecedesAnsweredQuestion(at: 1, in: entries))
+        XCTAssertFalse(sample.toolPrecedesAnsweredQuestion(at: 0, in: entries))
+        XCTAssertFalse(sample.toolPrecedesAnsweredQuestion(at: entries.count, in: entries))
+        for other in try [snapshot(status: "pending"), snapshot(run: "other"), snapshot(withReply: true)] {
+            XCTAssertFalse(other.toolPrecedesAnsweredQuestion(at: 1, in: other.conversationEntries))
+        }
+    }
+
+    func testCloudAnsweredQuestionSummaryKeepsOriginalDetailsAndOnlyCollapsesAnsweredRows() throws {
+        func question(_ status: String, _ prompt: String) throws -> CloudTaskSnapshot.Item {
+            let data = try JSONEncoder().encode(["questionId": "q", "status": status, "prompt": prompt])
+            return try JSONDecoder().decode(CloudTaskSnapshot.Item.self, from: data)
+        }
+        let prompt = "是否使用 Seedream 5.5 生成一张 2K PNG 图片？本次最多使用 23 积分。\n\n图片描述\nHeadphones"
+        for status in ["pending", "cancelled", "expired"] {
+            XCTAssertNil(try question(status, prompt).answeredQuestionSummary)
+        }
+        let item = try question("answered", prompt)
+        let expected = L10n.text("cloud.answer.imageQuote", "Seedream 5.5", "23")
+        XCTAssertEqual(item.answeredQuestionSummary, expected)
+        XCTAssertEqual(item.prompt, prompt)
+        let multiline = prompt.replacingOccurrences(of: "？", with: "？\n")
+        for lineBreak in ["\n", "\r\n"] {
+            let original = multiline.replacingOccurrences(of: "\n", with: lineBreak)
+            let row = try question("answered", original)
+            XCTAssertEqual(row.answeredQuestionSummary, expected)
+            XCTAssertEqual(row.prompt, original)
+        }
+        XCTAssertEqual(try question("answered", "**Which size?**\nDetails").answeredQuestionSummary, "Which size?")
+    }
+
     func testCloudQuestionKeepsOptionIDsAndChecksCurrentRunVersionAndExpiry() throws {
         func page(_ items: [[String: Any]]) -> [String: Any] {
             ["snapshotId": "s", "snapshotSeq": "4", "items": items]

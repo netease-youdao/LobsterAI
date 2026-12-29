@@ -11,6 +11,12 @@ on:
       - 'scripts/dsh-workbench/**'
       - 'scripts/*dsh*.cjs'
       - 'scripts/setup-mingit.js'
+      - 'src/main/libs/agentEngine/dshRuntimeAdapter.ts'
+      - 'src/main/libs/dsh/dshBootstrap.ts'
+      - 'src/main/libs/dsh/dshHostManager.ts'
+      - 'electron-builder.json'
+      - 'scripts/electron-builder-*.cjs'
+      - 'patches/*electron*'
       - '.github/workflows/dsh-workbench.yml'
   schedule:
     - cron: '37 19 * * *' # 03:37 UTC+8, on the default branch
@@ -19,16 +25,17 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: 'Desktop checks with macOS, or the full release rehearsal'
+        description: 'Linux and Windows regression, or full rehearsal with Windows installation and upgrade'
         type: choice
-        options: [full, macos]
+        options: [full, regression]
         default: full
 
 permissions:
   contents: read
 
 concurrency:
-  group: dsh-workbench-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  # A later smoke-only push must not cancel a core change's full regression.
+  group: dsh-workbench-${{ github.event_name }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -36,10 +43,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       EXTENDED: >-
-        ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.plan != 'macos') ||
-            startsWith(github.ref, 'refs/tags/v') ||
+        ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.plan != 'regression') ||
+            (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
             (github.base_ref == 'main' && startsWith(github.head_ref, 'release/')) }}
-      SINGLE: ${{ vars.DSH_WORKBENCH_MAC_JOBS == '1' }}
     outputs:
       tier: ${{ steps.plan.outputs.tier }}
       shards: ${{ steps.plan.outputs.shards }}
@@ -67,22 +73,17 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.changes.outputs.shards) }}
     outputs:
-      shard_1: ${{ steps.exercise.outputs.shard_1 }}
-      shard_2: ${{ steps.exercise.outputs.shard_2 }}
-      shard_all: ${{ steps.exercise.outputs.shard_all }}
-      windows_smoke: ${{ steps.windows.outputs.shard_smoke }}
+      windows_sessions: ${{ steps.windows.outputs.shard_windows_sessions }}
+      windows_recovery: ${{ steps.windows.outputs.shard_windows_recovery }}
       windows_all: ${{ steps.windows.outputs.shard_all }}
       linux: ${{ steps.linux.outputs.signature }}
-    runs-on: >-
-      ${{ matrix.shard == 'linux' && 'ubuntu-24.04' ||
-          matrix.shard == 'windows' && 'windows-2025' || 'macos-15' }}
-    timeout-minutes: ${{ matrix.shard == 'windows' && needs.changes.outputs.extended == 'true' && 90 || 55 }}
+    runs-on: ${{ matrix.shard == 'linux' && 'ubuntu-24.04' || 'windows-2025' }}
+    timeout-minutes: ${{ matrix.shard == 'windows' && 90 || 55 }}
     defaults:
       run:
         # Use Git Bash on Windows so npm gets the same arguments on all hosts.
         shell: bash
     env:
-      WORKBENCH_CI_SHARD: ${{ matrix.shard }}
       PORT: 5196
       WORKBENCH_VITE_PORT: 5196
     steps:
@@ -114,7 +115,7 @@ jobs:
         id: runtime
         run: |
           node <<'NODE'
-          const os = { darwin: 'mac', win32: 'win', linux: 'linux' }[process.platform];
+          const os = { win32: 'win', linux: 'linux' }[process.platform];
           if (!os) throw new Error('Unexpected runner: ' + process.platform);
           require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'target=' + os + '-' + process.arch + '\n');
           NODE
@@ -136,23 +137,11 @@ jobs:
       - run: npm run setup:mingit -- --required
         if: runner.os == 'Windows'
       - run: npm run dsh:runtime:verify
+        if: runner.os == 'Linux'
       - run: npm run dsh:upgrade-check
-      # Only one trusted push job publishes the validated platform directory.
-      - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && matrix.shard != '2' && steps.restore.outputs.cache-hit != 'true'
-        with:
-          path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
-          key: ${{ steps.restore.outputs.cache-primary-key }}
-      - name: Check native Windows process, console, cancellation and sandbox behavior
-        if: runner.os == 'Windows'
-        run: |
-          test -s vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js
-          npm test -- --maxWorkers=2 tests/dshWin
-      # Foundation E2E compiles desktop modules internally.
+        if: runner.os == 'Linux'
       - run: npm run dsh:e2e
-        if: matrix.shard != '1'
-      - run: npm run compile:electron
-        if: matrix.shard == '1'
+        if: runner.os == 'Linux'
       - name: Check Linux child recovery and workspace isolation on the actual runtime
         if: runner.os == 'Linux'
         id: linux
@@ -168,10 +157,7 @@ jobs:
           require('node:fs').appendFileSync(process.env.GITHUB_OUTPUT, 'signature=' + signature + '\n');
           NODE
       - name: Check account boundaries, approvals, usage and conversation export
-        # Keep the targeted checks even when a PR does not need a Mac.
-        if: >-
-          (runner.os == 'macOS' && matrix.shard != '2') ||
-          (runner.os == 'Linux' && (needs.changes.outputs.tier == 'linux' || needs.changes.outputs.tier == 'windows'))
+        if: runner.os == 'Linux'
         run: >-
           npm test -- --maxWorkers=2 dshWorkbench workbenchRemoteContinuation
           imApprovalRelay dshImInboundHandler remoteSessionCreation remoteQuestionService
@@ -180,48 +166,38 @@ jobs:
           previewDrop.test pageFileDrop attachmentIntake workbenchHandlers.test
           workbenchAttachment userMessageFileAttachments dshProductShell
           dshTypertClient.test dshStartupAndLegacySeeding
-      - run: npm run build:previews
-        if: runner.os != 'Linux'
+      # Build standalone previews during the longer foundation E2E (which
+      # includes tsc). Recovery uses Vite directly and runs native checks
+      # while Vite builds. Wait for both paths before opening any windows.
       - name: Exercise the Windows workbench
         if: runner.os == 'Windows'
         id: windows
         env:
           WORKBENCH_BUILD_READY: ${{ runner.temp }}/dsh-workbench.ready
-          WORKBENCH_CI_SHARD: ${{ needs.changes.outputs.extended == 'true' && 'all' || 'smoke' }}
-        run: >-
-          npx concurrently --kill-others --success first --names Vite,Electron
-          "cross-env NODE_OPTIONS=--max-old-space-size=4096 vite --host 127.0.0.1 --port 5196 --strictPort"
-          "npm run dsh:workbench:e2e -- ci"
-      - name: Exercise Electron against the pinned DSH runtime
-        if: runner.os == 'macOS'
-        id: exercise
-        env:
-          WORKBENCH_BUILD_READY: ${{ runner.temp }}/dsh-workbench.ready
+          WORKBENCH_CI_SHARD: ${{ matrix.shard == 'windows' && 'all' || matrix.shard }}
+          LOBSTERAI_CI_VERIFY: ${{ needs.changes.outputs.tier == 'windows' && '1' || '0' }}
         run: |
-          # GitHub's macos-15 virtual display defaults to 1024x768, clamping the
-          # 1280x800 acceptance window to 976x684 and collapsing toolbars/turn rails.
-          clang -fobjc-arc -framework Foundation -framework CoreGraphics \
-            scripts/dsh-workbench/ci-display.m -o "$RUNNER_TEMP/ci-display"
-          READY_FILE="$RUNNER_TEMP/ci-display.ready"
-          rm -f "$READY_FILE"
-          "$RUNNER_TEMP/ci-display" --ready-file "$READY_FILE" &
-          DISPLAY_PID=$!
-          trap 'kill "$DISPLAY_PID" 2>/dev/null || true' EXIT
-          for _ in $(seq 1 100); do
-            [ -f "$READY_FILE" ] && break
-            kill -0 "$DISPLAY_PID" 2>/dev/null || break
-            sleep 0.1
-          done
-          if ! grep -q '^ready ' "$READY_FILE"; then
-            echo "::error::Could not prepare a display for the 1280x800 acceptance window"
-            exit 1
+          server="npm run dev --"
+          prepare="npm run dsh:e2e"
+          if [[ "$WORKBENCH_CI_SHARD" == "windows_recovery" ]]; then
+            server="vite"
+            prepare="npm run compile:electron"
           fi
-          cat "$READY_FILE"
+          if [[ "$WORKBENCH_CI_SHARD" != "windows_sessions" ]]; then
+            test -s vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js
+            prepare="npm run dsh:runtime:verify && npm run dsh:upgrade-check && npm test -- --maxWorkers=2 tests/dshWin && $prepare"
+          fi
           npx concurrently --kill-others --success first --names Vite,Electron \
-            "cross-env NODE_OPTIONS=--max-old-space-size=4096 vite --host 127.0.0.1 --port 5196 --strictPort" \
-            "npm run dsh:workbench:e2e -- ci"
+            "cross-env NODE_OPTIONS=--max-old-space-size=4096 $server --host 127.0.0.1 --port 5196 --strictPort" \
+            "$prepare && npm run dsh:workbench:e2e -- ci"
+      # Only trusted pushes publish the platform directory after its checks.
+      - uses: actions/cache/save@v4
+        if: github.event_name == 'push' && matrix.shard != 'windows_sessions' && steps.restore.outputs.cache-hit != 'true'
+        with:
+          path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
+          key: ${{ steps.restore.outputs.cache-primary-key }}
       - name: Save isolated test reports and screenshots
-        if: always() && runner.os != 'Linux'
+        if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: dsh-workbench-${{ matrix.shard }}-${{ github.run_attempt }}
@@ -289,14 +265,13 @@ jobs:
       - name: Require every planned platform on the same runtime and patches
         env:
           CHECK_RESULTS: ${{ toJSON(needs) }}
-          SINGLE: ${{ vars.DSH_WORKBENCH_MAC_JOBS == '1' }}
         run: |
           node <<'NODE'
           const assert = require('node:assert/strict');
           const { changes, suites, 'windows-install': install } = JSON.parse(process.env.CHECK_RESULTS);
           assert.equal(changes.result, 'success', 'Workbench path detection failed');
           const { tier, extended } = changes.outputs;
-          assert(['none', 'linux', 'windows', 'macos', 'full'].includes(tier), 'Missing DSH plan');
+          assert(['none', 'linux', 'windows', 'regression', 'full'].includes(tier), 'Missing DSH plan');
           const full = tier === 'full';
           assert.equal(extended, String(full), 'Wrong release plan');
           assert.equal(install.result, full ? 'success' : 'skipped', 'Wrong Windows installation result');
@@ -306,19 +281,15 @@ jobs:
             process.exit(0);
           }
           assert.equal(suites.result, 'success', 'Workbench matrix did not pass');
-          const { shard_all, shard_1, shard_2, windows_smoke, windows_all, linux } = suites.outputs;
+          const { windows_sessions, windows_recovery, windows_all, linux } = suites.outputs;
           assert.match(linux, /^linux-x64-.+-[a-f0-9]{64}$/, 'Missing Linux runtime result');
           const revision = linux.slice('linux-x64-'.length);
-          if (tier !== 'linux') {
-            assert.equal(full ? windows_all : windows_smoke, 'win-x64-' + revision,
-              'Missing Windows result or different DSH version/patches');
-          }
-          if (tier === 'macos' || full) {
-            const single = process.env.SINGLE === 'true';
-            const mac = single ? shard_all : shard_1;
-            assert.match(mac, /^mac-(arm64|x64)-/);
-            assert.equal(mac.replace(/^mac-(arm64|x64)-/, ''), revision, 'Different Mac runtime or patches');
-            if (!single) assert.equal(shard_2, mac, 'Missing or incompatible second Mac shard');
+          const expected = 'win-x64-' + revision;
+          if (tier === 'windows') {
+            assert.equal(windows_sessions, expected, 'Missing or incompatible Windows session checks');
+            assert.equal(windows_recovery, expected, 'Missing or incompatible Windows recovery checks');
+          } else if (tier !== 'linux') {
+            assert.equal(windows_all, expected, 'Missing or incompatible full Windows result');
           }
           NODE
       - name: Report platform queue and execution times

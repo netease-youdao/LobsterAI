@@ -753,6 +753,7 @@ export const dshHostService = {
     return res;
   },
 
+  computerUse(enabled?: boolean) { return window.electron.dshHost.computerUse(enabled); },
   listDesktopPlugins() { return window.electron.dshHost.listDesktopPlugins(); },
 
   listPlugins(options?: { extensionsOnly?: boolean }): Promise<{

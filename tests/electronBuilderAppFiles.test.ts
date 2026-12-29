@@ -25,8 +25,6 @@ const RUNTIME_DEPENDENCIES: Record<string, string> = {
   // require('protobufjs/minimal'); without it the main process fails to start.
   protobufjs: 'top-level require() in the bundled Lark SDK',
   'pptx-preview': 'htmlPreviewServer serves its UMD build through require.resolve',
-  '@modelcontextprotocol/sdk': 'imported by the spawned computer-use MCP server script',
-  zod: 'imported by the spawned computer-use MCP server script',
   npm: 'CLI spawned from app.asar.unpacked',
   // coworkUtil puts app.asar/node_modules on NODE_PATH for skill processes.
   cheerio: 'legacy/marketplace content-planner scripts',

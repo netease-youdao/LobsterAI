@@ -44,7 +44,7 @@ import { CloudRunNotice } from './CloudRunNotice';
 import { recoverCloudWrites,activeCloudWrites,cloudTurnJournal,cloudCommandJournal } from '../model/CloudCommandStore';
 import { textTurn,resolveFollowTurn,TurnModel } from '../model/CloudFollowTurn';
 import { util } from '@kit.ArkTS';
-import { CloudQuestion,CloudChoice,CloudPromptLayout,cloudPromptLayout,questionDraftKey,toggleAnswerOption,pendingQuestion,questionStatus,cloudAnswer,sendCloudCommand } from '../model/CloudQuestions';
+import { CloudQuestion,CloudChoice,CloudPromptLayout,cloudPromptLayout,questionDraftKey,toggleAnswerOption,pendingQuestion,questionStatus,answeredQuestionSummary,cloudAnswer,sendCloudCommand } from '../model/CloudQuestions';
 import { CloudMessageReference } from './CloudMessageReference';
 import { ConversationMessageSpacing, CloudSpacingRow, cloudRowSpacing } from '../model/ConversationMessageSpacing';
 import { ActivityRow,cloudActivityRows } from '../model/CloudActivity';
@@ -179,6 +179,7 @@ export struct CloudDetailContent {
   @State attachmentFailures:Map<string,string> = new Map();
   @State originals:Map<string,CloudShareFile[]> = new Map();
   private expandedGroups:string[] = [];
+  @State expandedAnswers:string[] = [];
   private readonly stepHeight:number = 32;
   private readonly groupHeight:number = 36;
   private openThoughts:Set<string> = new Set();
@@ -932,11 +933,12 @@ export struct CloudDetailContent {
       if (index>0 && key===lastKey) return;
       lastKey = key;
       const section = row.sectionKind || (row.question ? 'questions' : row.artifact ? 'artifacts' : 'messages');
-      groups.push({section,role:row.message?.role,runId:row.owner || row.message?.runId || row.tool?.runId || row.question?.runId || row.artifact?.runId});
+      groups.push({section,role:row.message?.role,endsWithTool:row.endsWithTool,questionStatus:row.question?.status,
+        runId:row.owner || row.message?.runId || row.tool?.runId || row.question?.runId || row.artifact?.runId});
       starts.push(index);
     });
     starts.forEach((start,index) => {
-      const spacing = cloudRowSpacing(groups,index);
+      const spacing = cloudRowSpacing(groups,index,this.stopRunStatus ? this.detail.run?.id : undefined);
       rows[start].rowTop = spacing.top;
       rows[(starts[index+1] ?? rows.length)-1].rowBottom = spacing.bottom;
     });
@@ -1406,6 +1408,37 @@ export struct CloudDetailContent {
     }.accessibilityGroup(true).accessibilityText(this.tr('积分')+' '+this.tr(value))
   }
   @Builder
+  answeredQuestion(q:CloudQuestion,key:string,summary:string) {
+    Column({space:8}) {
+      Button({type:ButtonType.Normal,stateEffect:false}) {
+        Row({space:6}) {
+          Image($r('app.media.device_check')).width('14fp').height('14fp').colorFilter(iconTint($r('app.color.process_text')))
+          Text(this.tr('已回答')).fontSize(14).lineHeight('20fp').fontColor($r('app.color.process_text')).maxLines(1)
+          Circle().width(2.5).height(2.5).fill($r('app.color.process_text')).opacity(0.5)
+          Text(summary).minFontSize(12).maxFontSize(14).lineHeight('20fp')
+            .fontColor($r('app.color.process_text')).opacity(0.75)
+            .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).flexShrink(1)
+          Image($r('app.media.reply_chevron_right')).width('12fp').height('12fp')
+            .colorFilter(iconTint($r('app.color.process_text'))).rotate({angle:this.expandedAnswers.includes(key) ? 90 : 0})
+        }.width('100%').constraintSize({minHeight:44})
+      }.width('100%').constraintSize({minHeight:44}).padding(0).backgroundColor(Color.Transparent)
+        .accessibilityText([this.tr('已回答'),summary,this.tr(this.expandedAnswers.includes(key) ? '已展开' : '已收起')].join(', '))
+        .onClick(() => {
+          playTapFeedback();
+          this.expandedAnswers = this.expandedAnswers.includes(key) ?
+            this.expandedAnswers.filter(value => value!==key) : this.expandedAnswers.concat(key);
+        })
+      if (this.expandedAnswers.includes(key)) {
+        Column() {
+          Scroll() {
+            QuestionMarkdown({source:q.prompt || this.tr('任务提问'),textSize:15.5,lineHeight:'22fp',weight:400})
+          }.width('100%').constraintSize({maxHeight:300}).align(Alignment.TopStart).scrollBar(BarState.Off)
+            .nestedScroll({scrollForward:NestedScrollMode.SELF_FIRST,scrollBackward:NestedScrollMode.SELF_FIRST})
+        }.width('100%').padding(14).backgroundColor($r('app.color.surface')).borderRadius(16)
+      }
+    }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+  @Builder
   toolRow(tool:CloudTool) {
     Column() {
       // The tool's execution status follows its name, including on rows without details.
@@ -1455,6 +1488,9 @@ export struct CloudDetailContent {
             else if (row.continuationHint) {
               Text(this.tr(row.continuationHint)).fontSize(14).lineHeight(20).fontColor($r('app.color.secondary'))
                 .padding({top:8,bottom:8}).width('100%')
+            } else if (row.question?.status==='answered') {
+              this.answeredQuestion(row.question!,questionDraftKey(this.taskId,row.question),
+                answeredQuestionSummary(row.question!,s => this.tr(s)))
             } else if (row.question) {
               Column() {
                 Text(row.question!.prompt || this.tr('待回答')).fontSize(14).lineHeight('20fp').fontColor($r('app.color.ink'))

@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
+import { TranscriptView } from '../../../shared/dshEngine/transcriptView';
 import type { CoworkStore } from '../../coworkStore';
 import type { DshBootstrap } from './dshBootstrap';
 import { buildPreviewCatalog, validPreviewRequest } from './previewCatalog';
@@ -8,7 +9,7 @@ const request = {
   viewId: '8b873570-427f-4f02-8dc7-123456789abc', top: 0, left: 260, bottom: 128, nativeInput: false, language: 'zh', dark: false, currentSessionId: 'first',
 };
 
-function fixture() {
+function fixture(transcriptView?: TranscriptView) {
   const state = { allowed: true, excluded: false, forward: true, reverse: true, agent: 'research', enabled: true };
   const store = {
     remoteCreationOwner: () => null,
@@ -28,13 +29,18 @@ function fixture() {
       resolveExistingDshSessionId: (id: string) => id === 'moved' ? null : 'native-' + id,
     },
   } as unknown as DshBootstrap;
-  const snapshot = buildPreviewCatalog(store, bootstrap, id => state.allowed && id !== 'private', request);
+  const snapshot = buildPreviewCatalog(store, bootstrap, id => state.allowed && id !== 'private', { ...request, transcriptView });
   return { state, ...snapshot };
 }
 
 describe('preview agent catalog', () => {
   test('checks host metadata before creating a page', () => {
     expect(validPreviewRequest(request)).toBe(true);
+    for (const transcriptView of Object.values(TranscriptView)) {
+      expect(validPreviewRequest({ ...request, transcriptView })).toBe(true);
+      expect(fixture(transcriptView).catalog.transcriptView).toBe(transcriptView);
+    }
+    expect(validPreviewRequest({ ...request, transcriptView: 'unknown' })).toBe(false);
     expect(validPreviewRequest({ ...request, staged: true })).toBe(true);
     expect(validPreviewRequest({ ...request, staged: true, nativeInput: true })).toBe(false);
     expect(validPreviewRequest({ ...request, staged: true, currentSessionId: undefined })).toBe(false);
@@ -48,7 +54,7 @@ describe('preview agent catalog', () => {
 
   test('keeps sidebar data in LobsterAI and only grants access to the selected task and adopted drafts', () => {
     const { catalog, initialSessionId, canOpen, bind } = fixture();
-    expect(catalog).toEqual({ language: 'zh', dark: false, nativeInput: false, collapsed: false, mac: process.platform === 'darwin' });
+    expect(catalog).toEqual({ language: 'zh', transcriptView: TranscriptView.Standard, dark: false, nativeInput: false, collapsed: false, mac: process.platform === 'darwin' });
     expect(initialSessionId).toBe('native-first');
     expect(canOpen('native-first')).toBe(true);
     expect(canOpen('native-new')).toBe(false);

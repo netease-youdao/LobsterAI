@@ -23,6 +23,15 @@ function fixture() {
 }
 
 describe('workbench rollout', () => {
+  test('packaged Computer Use stays desktop-only and respects the runtime and emergency gates', () => {
+    const { env } = fixture();
+    const enabled = { ...env, packaged: true, builtinCua: true };
+    expect(workbenchCohort(enabled)?.sources).toEqual([CoworkSessionSource.Desktop]);
+    expect(workbenchCohort({ ...enabled, platform: 'linux' })).toBeNull();
+    expect(workbenchCohort({ ...enabled, disabled: true })).toBeNull();
+    expect(workbenchCohort({ ...enabled, runtime: 'changed' })).toBeNull();
+  });
+
   test('the catalog is available outside the desktop cohort without granting preview access', () => {
     const { rollout, env } = fixture();
     env.packaged = true;

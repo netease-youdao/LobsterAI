@@ -18,10 +18,13 @@ export class DshStartupError extends Error {
 
 export class DshProfileLinkLostError extends DshStartupError {}
 
-export async function checkChannelsHealth(client: DshTypertClient): Promise<boolean> {
+// Check the local route and response shape without waiting for bots to log in.
+export async function checkChannelsHealth(client: Pick<DshTypertClient, 'postAuthenticatedRoute'>): Promise<boolean> {
   try {
     const response = await client.postAuthenticatedRoute(
-      DSH_CHANNELS_ROUTE_PATH, JSON.stringify({ action: DshChannelsAction.ListStatus }), AbortSignal.timeout(6_000),
+      DSH_CHANNELS_ROUTE_PATH,
+      JSON.stringify({ action: DshChannelsAction.ListStatus, payload: { waitForRestore: false } }),
+      AbortSignal.timeout(6_000),
     );
     const data = JSON.parse(response.body);
     if (response.status === 200 && data?.ok === true && Array.isArray(data.result?.statuses)) return true;

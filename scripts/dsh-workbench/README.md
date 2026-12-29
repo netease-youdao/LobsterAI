@@ -10,6 +10,7 @@
 
 | 组名 | 验证内容 |
 | --- | --- |
+| `advanced-settings` | 在插件高级设置里搜索并切换子智能体、Agent 循环和终端。验证 DSH 表单校验、保存、重启回读、普通子任务的模型和深度限制，以及专家按协作白名单链式委派时的独立身份和模型。 |
 | `plugins` 和 `views` | 原生插件交互、历史重开、输入草稿后在隔离进程触发紧急停用。拦截一次嵌入插件的页面就绪通知，核对面板恢复和草稿合并。使用游戏工坊样本时，从已展开的预览面板自动切到新项目，再从游戏墙重开试玩。`views` 还要求安装样本，运行画布和双文档对照。 |
 | `plugin-catalog` | 从 `WORKBENCH_PLUGIN_SOURCE` 复制 DSH-Grind、Context、Game Studio 和 OpenPencil。检查原生注册的入口、详情、热停用和启用，再重启检查全局面板与会话交互。 |
 | `better-sidebar` | 单独检查 Better Sidebar 只读文件树、Markdown 与原文切换、超长行文件分页、原有文件入口和草稿。验证越界路径、切换前的旧会话、直接下载、写入和 Git 请求都被拒绝。 |
@@ -23,7 +24,7 @@
 | `daily` | 隔离库生成历史记录。连续创建三条任务，验证中文合成事件、短文和长文各 16 次轻微上滑、向下回底、搜索最早记录、快捷键焦点和连点切换后的草稿。追加一条分段回复，在首段完成时上滑，再传入余下内容，核对阅读位置和回底。 |
 | `stability` | 在临时子视图中触发两次渲染进程崩溃，随后拦截一次挂载回执，等实际的 15 秒超时。检查回退时历史可读、草稿完整，核实在途请求的调用数和恢复后落库条数，核对主进程诊断计数。随后整窗重启，沿用已设置的工作目录，立即打开历史。在本地输入框保留中文拼音直至预览挂载，再确认并续写，核对事件顺序与零误发。 |
 | `companion`、`boundaries` | 桌面伴侣接续、读取范围、拒绝未授权操作、旧记录与停用插件后的恢复。 |
-| `word`、`office-original`、`office`、`office-recovery` | 真实三种 Office 文件、选区、编辑、另一个进程修改文件、恢复与重开。安装上下文插件时，`word` 还在保存前切到插件，操作并排与浮动布局，返回后核对文档内容、草稿和模型请求数。 |
+| `word`、`office-original`、`office`、`office-recovery` | 真实三种 Office 文件、选区、编辑、另一个进程修改文件、恢复与重开。安装上下文插件时，`word` 还在保存前切到插件，返回后核对文档内容、草稿和模型请求数。 |
 | `documents` | 含 240 段正文、中英字体、题注和表格的 Word，5,000 行含冻结、合并、筛选和跨表公式的双工作表 Excel，跨任务切换、编辑、撤销、重做、存盘和宏标志只读保护。 |
 | `appearance` | 14 个内置主题和一个本地构造的沉浸式皮肤，逐项切换中英文和 90%、120%、100% 缩放，核对 DSH 原生标签、会话配色、草稿和焦点。 |
 | `delivery` | 本地 MCP 文档授权、检索、引用和撤销。PPT 技能制稿，检查脚本触发链接时两个预览面板均保持关闭。实际点击打开并修改，按回车重开，检查 12 页的表格、标题、字体和重开结果，逐字节核对图片、内嵌工作簿、图表和备注。套件安装、即时调用和卸载。专家技能与任务归属。 |
@@ -41,18 +42,20 @@
 | 变更或事件 | 工作台任务 |
 | --- | --- |
 | 普通 PR，未涉及 DSH 或原生平台 | 只在 Linux 上判定范围，`desktop` 确认按计划跳过工作台矩阵 |
-| DSH 通用逻辑、Host 和通道插件 | Linux 运行时检查、`dsh:e2e`、子任务恢复和工作区隔离 |
-| 工作台、桌面交互、Windows 相关逻辑 | Linux 和 Windows 并行。Windows 验证内置 Git、进程、控制台、取消、ACL、`dsh:e2e`，再测会话、恢复、隔离边界和 Office 恢复 4 组 |
-| Mac 专属路径、DSH 核心运行时与补丁、Electron 升级、无法确认完整变更范围 | 上述任务与 macOS 的 27 组桌面检查并行 |
-| `release/**` 到 `main` 的 PR、`v*` 标签、夜间回归、手动 `full` | 三个平台完整计划。Windows 扩展为 27 组，另起独立机器验证安装与覆盖升级 |
+| DSH 通用逻辑、Host 和通道插件 | Linux 运行时检查、`dsh:e2e`、子任务恢复、工作区隔离，以及账号、审批、用量和导出等专项测试 |
+| 工作台、桌面交互、平台专属代码或核心改动的普通 PR | Linux 和两台 Windows 并行。一台运行 `dsh:e2e` 和会话，另一台验证运行时、升级、进程、控制台、取消和 ACL，再测会话恢复、隔离边界与 Office 恢复 |
+| 核心改动推送到 `release/**` 或 `main`、手动 `regression`、无法确认完整变更范围 | Linux 专项和运行时检查，Windows 跑全部 27 组桌面回归 |
+| `release/**` 到 `main` 的 PR、`v*` 标签、夜间回归、手动 `full` | Linux 和 Windows 完整回归，另起独立 Windows 机器并行验证安装与覆盖升级 |
 
-各平台都构建或恢复本机 DSH 运行时，验证固定版本、补丁和升级兼容性。只有 push 能保存已校验的运行时缓存。未分配 Mac 时，Linux 接手工作台账号、审批、用量等专项 Vitest。单独修改 `package.json` 构建命令不触发 Mac，调整 DSH 配置、Electron 或 electron-builder 版本会触发。
+核心改动包括 DSH 运行时构建、补丁、启动入口、适配器、Host 管理器、Electron 构建配置、工作台工作流及其分级脚本，以及 DSH 配置、Electron 或 electron-builder 版本变化。单独修改 `package.json` 的构建命令只跑 Linux。各平台都构建或恢复本机 DSH 运行时，验证固定版本、补丁和升级兼容性。只有 push 能保存已校验的运行时缓存。
 
-需要额外验证 Mac 时，在 Actions 的 DSH workbench 中选择目标分支和 `macos` 计划。手动运行默认选择 `full`。工作流进入默认分支后，每日北京时间 03:37 触发完整计划。标签构建复用同一个工作流，创建发布草稿前必须通过完整回归。Windows 安装任务在临时机器上使用同一份源码生成版本号为 0.0.1 的测试安装包，静默安装后用当前版本覆盖，最后通过 `dsh:e2e -- --resources` 检查安装目录。此过程不发布产物，历史签名包和真实用户数据升级仍需单独验收。
+在 Actions 的 DSH workbench 中手动运行时默认选择 `full`。工作流进入默认分支后，每日北京时间 03:37 触发完整计划。Windows 安装任务在临时机器上使用同一份源码生成版本号为 0.0.1 的测试安装包，静默安装后用当前版本覆盖，最后通过 `dsh:e2e -- --resources` 检查安装目录。此过程不发布产物，历史签名包和真实用户数据升级仍需单独验收。
 
-每台 Mac 按顺序启动各组独立的 Electron 实例，避免窗口争抢焦点。两片以 `recovery` 为界，会话和面板的对照组分别留在同一台机器。两片都构建预览页，第一片显式编译桌面模块，第二片由 `dsh:e2e` 编译。只有一个 Mac 名额时，将 Actions 变量 `DSH_WORKBENCH_MAC_JOBS` 设为 `1`，单机执行 27 组和两项专项检查。删除变量即可恢复双机模式。Windows 和 Linux 的计划保持不变。
+[Build Platforms](../../.github/workflows/build-platforms.yml) 在 `v*` 标签的 Windows 构建和完整回归都成功后，创建只带 Windows 安装包的 GitHub 发布草稿，不自动发布。所有自动流程都无需 Mac。涉及 macOS 原生功能或权限的改动应在开发时用真机验证。双端发布时，提前从同一提交在本机打包，或手动运行 Build Platforms，勾选 `build_macos` 并取消 `build_windows`，从 `macos-build` 下载 DMG。核对提交、架构、签名和公证结果后，再将所需 DMG 附到草稿中。
 
-`desktop` 汇总检查要求所有计划任务成功，每个平台的运行时目标匹配，DSH 版本与补丁哈希跨平台一致。Actions 摘要列出各任务从创建到开工的等待时间及实际运行时间。
+Windows 会话分片和完整回归在运行 `dsh:e2e` 时并行构建独立预览页并启动 Vite。`dsh:e2e` 已包含桌面模块编译。恢复分片在 Vite 构建期间验证运行时和 Windows 原生行为并编译桌面模块。桌面测试等两边准备完成后再启动，同一台机器上各组串行运行，避免窗口争抢焦点。设置 `WORKBENCH_CI_SHARD=windows_sessions` 或 `windows_recovery` 可单独复现两台机器上的桌面用例。
+
+`desktop` 汇总检查要求所有计划任务成功。普通桌面 PR 的两个 Windows 分片必须分别返回结果，完整回归仍在一台 Windows 上跑完 27 组。各平台的运行时目标必须匹配，DSH 版本与补丁哈希必须跨平台一致。Actions 摘要列出各任务从创建到开工的等待时间及实际运行时间。
 
 本地复现时先执行 `npm run dsh:runtime:host`。Windows 另需 `npm run setup:mingit -- --required`。然后运行 `npm run dsh:runtime:verify`、`npm run dsh:upgrade-check` 和 `npm run dsh:e2e`。启动 Vite 后运行 `npm run dsh:workbench:e2e -- ci`。脚本等桌面入口的全部构建文件就绪。本机默认串行运行全部 27 组，设置 `WORKBENCH_CI_SHARD=1` 或 `2` 可复现对应分片，设为 `smoke` 可复现 4 组 Windows 冒烟检查。`full` 不受该变量影响。
 
@@ -71,7 +74,7 @@ CI 使用内置回环插件源和生成的历史，长会话对照各启动 1 �
 - `better-sidebar` 单独运行，不改变 `full` 的六个插件样本和 A9 对照条件。把 `WORKBENCH_PLUGIN_SOURCE` 指向只装了 `dsh-better-sidebar@0.36.0` 和依赖的临时目录，执行 `WORKBENCH_PLUGIN_SOURCE="$sidebar_dir" npm run dsh:workbench:e2e -- better-sidebar`。使用插件原包，无需版本豁免。工作台只开放当前会话工作目录内的只读文件面板，保留龙虾原有的文件和 Artifact 入口。
 - 歸藏设计 0.1.4 声明的 DSH 版本上限为 `<0.3.0`。0.4.0-rc.1 默认拒绝加载，设置中保留失败信息。仅当已审查该测试样本并愿意在一次性目录中执行时，设置 `WORKBENCH_TEST_GUIZANG_RC1=1` 可重跑依赖该面板的原有用例。脚本只为这两个精确版本写入临时 `compatibility.json`，报告记录 `versionExemptions`。该结果不代表默认配置能运行此插件。
 - `WORKBENCH_SAMPLES` 指向含 `deep-view/package` 和 `dsh-zh-slash/package` 两个已解包样本的父目录。对应 deep-view 0.1.2 和 dsh-zh-slash 0.1.1。与上一项一起使用。
-- `WORKBENCH_COUNT_LAB` 指向本地测试程序 `CountLab.app`。使用已解锁的 Apple 芯片 Mac、具备辅助功能和屏幕录制权限的官方原生组件。首次启动从 `/Applications/DeepSeek Harness.app` 按固定摘要校验并加载已核对的 0.3.0-rc.5 签名组件。0.4.0-rc.1 的 Desktop 共享纹理和帧转发原生源码与该版一致，协议版本仍是 2。测试仅对隔离配置中的 CountLab 发起请求。锁屏时独立验证 `SESSION_LOCKED`、计数和帧数为零，后续授权、投屏、停止、续作、重连和撤销记入 `blocked`。执行中出错仍按失败处理。`report.json` 的 `counterFailure` 保留操作前后计数、目标次数、当前工具回执分类和帧接收、释放数，无原始界面文本。计数已变但投屏失败时，可据此区分原生操作和投屏的状态。脚本不会自动重发本轮动作。
+- `WORKBENCH_COUNT_LAB` 指向本地测试程序 `CountLab.app`。使用已解锁的 Apple 芯片 Mac、具备辅助功能和屏幕录制权限的官方原生组件。开发版从 `/Applications/DeepSeek Harness.app` 按固定摘要校验 0.4.0-rc.1 或兼容的 0.3.0-rc.5 签名投屏组件，协议版本为 2。测试不设置启用变量，直接验证默认路径。测试仅对隔离配置中的 CountLab 发起请求。锁屏时独立验证 `SESSION_LOCKED`、计数和帧数为零，后续授权、投屏、停止、续作、重连和撤销记入 `blocked`。执行中出错仍按失败处理。`report.json` 的 `counterFailure` 保留操作前后计数、目标次数、当前工具回执分类和帧接收、释放数，无原始界面文本。计数已变但投屏失败时，可据此区分原生操作和投屏的状态。脚本不会自动重发本轮动作。
 
 可用随附的 Swift 源文件构建本地计数器。临时签名只用于开发测试。
 
@@ -85,7 +88,7 @@ codesign --force --sign - "$WORKBENCH_COUNT_LAB"
 npm run dsh:workbench:e2e -- cua
 ```
 
-开发版中符合条件的桌面会话默认使用 DSH WebUI。「设置 → 插件」保留 Office 并排编辑格式。对照组通过 `LOBSTERAI_WORKBENCH_DISABLE=1` 启动，工作台组直接使用默认行为。仅在隔离测试进程内模拟停用与恢复，检查在途操作和关闭后内存。官方执行器需另用 `npm run electron:dev:dsh-cua` 选择，默认启动使用产品原有执行器。升级 DSH 前先跑 `dsh:runtime:verify`、`dsh:upgrade-check` 和 `dsh:e2e`，再对照同一版本插件的 `full` 报告。复核原生组件和客户端接口后更新工作台允许的运行时版本。
+开发版中符合条件的桌面会话默认使用 DSH WebUI。「设置 → 插件」保留 Office 并排编辑格式。对照组通过 `LOBSTERAI_WORKBENCH_DISABLE=1` 启动，工作台组直接使用默认行为。仅在隔离测试进程内模拟停用与恢复，检查在途操作和关闭后内存。在配有官方助手的受支持平台上，`npm run electron:dev:dsh` 默认加载官方电脑操作。旧版明确关闭的用户保持关闭。进入「设置 → 插件 → 内置插件 → 电脑操作」切换 `ui-cua.enabled`，或在「管理权限」打开官方 `plugins.item` 页面。关闭不会注册旧 MCP。回退测试可在独立进程中指定 `LOBSTERAI_DSH_CUA=0`。升级 DSH 前先跑 `dsh:runtime:verify`、`dsh:upgrade-check` 和 `dsh:e2e`，再对照同一版本插件的 `full` 报告。复核原生组件和客户端接口后更新工作台允许的运行时版本。
 
 ## 业务回归
 
@@ -124,4 +127,4 @@ npm run dsh:workbench:e2e -- cua
 | `target` | `darwin-arm64`、`darwin-x64` 或 `win32-x64`，每个架构单独构建 |
 | `files` | 以上四个组件文件名到小写 SHA-256 摘要的映射 |
 
-`frame-forwarding.json` 的 `platform` 与目标一致，`protocolVersion` 为 2。macOS 使用具有有效 Developer ID 签名的组件，打包时核对签名并保留原始字节。生成的 `app.asar` 存放文件摘要。启动时校验组件和独立 Host 配置，校验失败时走龙虾执行器。开发构建可用 `LOBSTERAI_DSH_CUA=1` 选择同一份显式输入。签名安装、升级、系统权限、跨平台投屏和退出回收需要在目标机器验收。
+`frame-forwarding.json` 的 `platform` 与目标一致，`protocolVersion` 为 2。macOS 使用具有有效 Developer ID 签名的组件，打包时核对签名并保留原始字节。生成的 `app.asar` 存放文件摘要。随包助手可独立执行电脑操作，实时投屏另需上述组件。若安装包声明提供投屏组件但校验失败，或缺少官方执行器，本次启动禁用电脑操作。旧套件已移除，不提供自动回退。开发构建可用 `LOBSTERAI_DSH_CUA_TRANSPORT` 指向同一份显式输入。签名安装、升级、系统权限、跨平台投屏和退出回收需要在目标机器验收。

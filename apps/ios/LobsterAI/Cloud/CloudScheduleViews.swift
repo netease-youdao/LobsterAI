@@ -14,7 +14,7 @@ extension View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return self.frame(maxWidth: .infinity, alignment: .leading).padding(16)
             .background(shape.fill(LobsterTheme.Colors.elevatedSurface))
-            .overlay(shape.stroke(LobsterTheme.Colors.subtleBorder, lineWidth: 0.5))
+            .overlay(shape.strokeBorder(LobsterTheme.Colors.secondaryText.opacity(0.28), lineWidth: 0.75))
     }
     func schedulePrimary() -> some View {
         self.lobsterFont(size: 16, weight: .semibold).frame(maxWidth: .infinity, minHeight: 48)
@@ -244,6 +244,7 @@ struct CloudScheduleView: View {
             }
         }
         .background(LobsterTheme.Colors.groupedCanvas.ignoresSafeArea())
+        .tint(LobsterTheme.Colors.primaryText)
         .alert(item: $confirmation) { $0.alert }
         .schedulePanel(isPresented: creating || actionItem != nil, dismiss: dismissPanel) {
             if let item = actionItem {
@@ -530,11 +531,33 @@ struct CloudScheduleView: View {
             Button(L10n.text("cloud.schedule.recoverDraft")) { recover(intent) }
                 .frame(minHeight: 44).disabled(!store.allowsActivation || store.locked(intent.scheduleId))
         }
-        if let item = store.completed, store.detailID == nil, !store.redacting {
-            Button(L10n.text("cloud.schedule.seeResult")) {
-                store.completed = nil
-                store.showDetail(item.scheduleId, focus: item.id)
-            }.frame(minHeight: 44)
+        if let item = store.completed, store.detailID == nil, !store.redacting,
+           let plan = store.plans.first(where: { $0.id == item.scheduleId }) {
+            HStack(alignment: .top, spacing: 8) {
+                Button {
+                    store.completed = nil
+                    store.showDetail(item.scheduleId, focus: item.id)
+                } label: {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(plan.title).lobsterFont(size: 16, weight: .semibold)
+                        Text(item.runStatus == "succeeded" && item.resultUnavailable != true
+                             ? L10n.text("cloud.schedule.success") : item.statusText(now: store.clock?.now))
+                            .lobsterFont(size: 14).foregroundColor(.secondary)
+                        HStack(spacing: 5) {
+                            Text(L10n.text("cloud.schedule.seeResult"))
+                            Image(systemName: "chevron.right").font(.caption).accessibilityHidden(true)
+                        }.lobsterFont(size: 14, weight: .medium)
+                    }
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("schedule.completed.result")
+                Button { store.completed = nil } label: {
+                    Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel(Text(L10n.text("common.close")))
+                .accessibilityIdentifier("schedule.completed.close")
+            }.buttonStyle(.plain).scheduleCard()
         }
     }
 
@@ -647,12 +670,13 @@ struct CloudScheduleView: View {
 
     private func repairChoices(_ item: CloudSchedule) -> some View {
         choices {
-            VStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text(item.title).lobsterFont(size: 17, weight: .semibold).lineLimit(2)
                 Text(L10n.text("cloud.schedule.resumeConfigurationUnavailable"))
                     .lobsterFont(size: 15).foregroundColor(.secondary)
             }
-            .multilineTextAlignment(.center).padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 18).padding(.vertical, 14)
             actionRow(L10n.text("cloud.schedule.edit"), icon: "pencil") { openEditor(for: item) }
                 .disabled(!store.allowsActivation)
         }
@@ -661,8 +685,9 @@ struct CloudScheduleView: View {
     private func managementChoices(_ item: CloudSchedule) -> some View {
         let detail = actionTarget?.detail == true
         return choices {
-            Text(item.title).lobsterFont(size: 15, weight: .medium).foregroundColor(.secondary)
-                .multilineTextAlignment(.center).lineLimit(2).padding(.horizontal, 16).padding(.vertical, 14)
+            Text(item.title).lobsterFont(size: 17, weight: .semibold).lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 18).padding(.vertical, 14)
                 .accessibilityAddTraits(.isHeader)
             if item.status == .finished {
                 if !detail {
@@ -693,7 +718,8 @@ struct CloudScheduleView: View {
 
     @ViewBuilder private func actionRow(_ label: String, icon: String, role: ButtonRole? = nil,
                                         action: @escaping () -> Void) -> some View {
-        Divider().padding(.horizontal, 16)
+        Rectangle().fill(LobsterTheme.Colors.primaryText.opacity(0.18))
+            .frame(height: 1).padding(.horizontal, 18).accessibilityHidden(true)
         Button(role: role) {
             dismissPanel()
             action()
@@ -772,6 +798,7 @@ struct CloudScheduleView: View {
                 }
             }
             Divider()
+            Label(store.space, systemImage: "person.2")
             Label(item.rule.summary + " · " + item.rule.timeZone, systemImage: "clock")
             if let start = item.rule.startDate, let end = item.rule.endDate { Text(start + " – " + end) }
             Text(primary(item))

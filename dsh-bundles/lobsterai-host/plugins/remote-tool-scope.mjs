@@ -24,7 +24,13 @@ function isRemoteSubagentDenied(bound, args) {
   return false;
 }
 
+export function computerUseDenied(bound, name) {
+  return (name === 'cua_run_code' || name === 'cua')
+    && (!bound?.desktopComputerUse || bound.sideChat || !!bound.remoteRequestId || Array.isArray(bound.remoteAllowedAgentIds));
+}
+
 export function remoteToolDenied(bound, toolName, args, browserInApp) {
+  if (computerUseDenied(bound, toolName)) return true;
   return Array.isArray(bound?.remoteAllowedAgentIds) && (localOnly.has(toolName)
     || (toolName === 'subagent' && isRemoteSubagentDenied(bound, args))
     || (toolName?.startsWith('mcp__lobster-browser__') && browserInApp !== true)

@@ -1,5 +1,5 @@
 import { ArrowUturnLeftIcon } from '@heroicons/react/24/outline';
-import { CoworkSessionStatusValue } from '@shared/cowork/constants';
+import { CoworkSessionStatusValue, getPersistedCoworkSessionId } from '@shared/cowork/constants';
 import { isSpeechActive } from '@shared/desktopCompanion/languageTools';
 import { DshHostPhase } from '@shared/dshEngine/hostConstants';
 import { PreviewAction, type PreviewQuestion, PreviewTurnCommandKind, WorkbenchColors, WorkbenchOffice, type WorkbenchTab } from '@shared/dshEngine/workbench';
@@ -16,9 +16,11 @@ import { messageSpeechService } from '@/services/messageSpeech';
 import { type RootState, store } from '@/store';
 import { closePanel } from '@/store/slices/artifactSlice';
 
+import { OPEN_CUA_SETTINGS } from '../../../shared/computerUse/constants';
 import { CoworkUiEvent } from '../cowork/constants';
 import { revealFileAttachment } from '../cowork/fileAttachmentPresentation';
 import { getMessageSpeechText } from '../cowork/messageSpeech/text';
+import { useTranscriptView } from './useTranscriptView';
 import { findSubmittedFile } from './workbenchAttachment';
 import { SetCommandAccessContext } from './WorkbenchCommandContext';
 import { useWorkbenchComposer, watchComposerMenus, workbenchShortcuts } from './workbenchComposer';
@@ -87,6 +89,7 @@ function ComposerPreview(props: ComposerPreviewProps) {
   const blocked = useSyncExternalStore(observePortals, hasPortal);
   const setAccess = useContext(SetCommandAccessContext);
   const { currentSessionId, preferenceKey } = props;
+  const transcriptView = useTranscriptView();
   const staged = useRef<PreparedSwitch | null>(null);
 
   useLayoutEffect(() => {
@@ -96,11 +99,11 @@ function ComposerPreview(props: ComposerPreviewProps) {
       if (!root || warmedKey !== preferenceKey || hasPortal()) return null;
       return {
         top: 0, left: 0, bottom: 0, nativeInput: false,
-        language: currentLanguage(), palette: readPalette(root),
+        language: currentLanguage(), transcriptView, palette: readPalette(root),
         dark: document.documentElement.classList.contains('dark'), shortcuts: workbenchShortcuts(),
       };
     }, staged, () => {});
-  }, [blocked, currentSessionId, preferenceKey]);
+  }, [blocked, currentSessionId, preferenceKey, transcriptView]);
 
   useLayoutEffect(() => () => {
     if (staged.current) dshHostService.workbench.hide(staged.current.viewId);
@@ -182,8 +185,8 @@ function ComposerPreview(props: ComposerPreviewProps) {
   return (
     <>
       <span ref={marker} hidden />
-      {composer && currentSessionId && !blocked && (
-        <PreviewFrame {...props} dock={composer} staged={staged} />
+      {composer && getPersistedCoworkSessionId(currentSessionId) && !blocked && (
+        <PreviewFrame {...props} transcriptView={transcriptView} dock={composer} staged={staged} />
       )}
     </>
   );
@@ -210,6 +213,7 @@ function readPalette(dock: HTMLElement) {
 interface FrameProps extends ComposerPreviewProps {
   staged: { current: PreparedSwitch | null };
   dock: HTMLElement;
+  transcriptView: ReturnType<typeof useTranscriptView>;
 }
 
 function PreviewFrame(props: FrameProps) {
@@ -223,7 +227,7 @@ function PreviewFrame(props: FrameProps) {
   const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const currentSession = useSelector((state: RootState) => state.cowork.currentSession);
   const enterpriseContext = useSelector(selectEnterpriseAccountContext);
-  const { currentSessionId, dock, preferenceKey } = props;
+  const { currentSessionId, dock, preferenceKey, transcriptView } = props;
   const setAccess = useContext(SetCommandAccessContext);
   const anchor = useRef<HTMLDivElement>(null);
   const handlers = useRef(props);
@@ -370,7 +374,7 @@ function PreviewFrame(props: FrameProps) {
           tab.id === value.tabs[index].id && tab.title === value.tabs[index].title)) return;
         tabs = value.tabs;
       } else if ('question' in value) {
-        if (question === value.question) return;
+        if (question === value.question || (question?.requestId && question.requestId === value.question?.requestId)) return;
         question = value.question;
       } else if ('chineseSlash' in value) {
         if (chineseSlash === value.chineseSlash) return;
@@ -391,6 +395,7 @@ function PreviewFrame(props: FrameProps) {
       const actions: Partial<Record<PreviewAction, () => void>> = {
         [PreviewAction.Artifacts]: () => sessionShortcut(CoworkUiEvent.ShortcutToggleArtifacts),
         [PreviewAction.ConversationSearch]: () => sessionShortcut(CoworkUiEvent.ShortcutConversationSearch),
+        [PreviewAction.ComputerUse]: () => window.dispatchEvent(new Event(OPEN_CUA_SETTINGS)),
         [PreviewAction.Settings]: current.onSettings,
         [PreviewAction.FocusInput]: () => {
           window.dispatchEvent(new CustomEvent(CoworkUiEvent.FocusInput, { detail: { clear: false } }));
@@ -459,13 +464,14 @@ function PreviewFrame(props: FrameProps) {
         async () => (await dshHostService.getStatus())?.phase === DshHostPhase.Ready,
         api.onPreviewWarmed, controller.signal, deadline,
       );
+      let bindingDelay = 100;
       let hostReady = warm;
       if (!hostReady && !(await waitHostReady())) return fail();
       while (active) {
         liveViewIds.current.add(viewId);
         layout = bounds();
         const request = {
-          viewId, ...layout, language, palette: readPalette(dock),
+          viewId, ...layout, language, transcriptView, palette: readPalette(dock),
           currentSessionId, dark, nativeInput, shortcuts: workbenchShortcuts(),
         };
         const prepared = staged.current;
@@ -509,7 +515,8 @@ function PreviewFrame(props: FrameProps) {
         setAccess({ sessionId: currentSessionId });
         setPhase(Phase.Original);
         if (!running.current || Date.now() >= deadline) return;
-        await new Promise(resolve => window.setTimeout(resolve, 500));
+        await new Promise(resolve => window.setTimeout(resolve, bindingDelay));
+        bindingDelay = Math.min(bindingDelay * 2, 1000);
       }
     };
     // A layout effect can be replaced within the same commit (including
@@ -530,13 +537,13 @@ function PreviewFrame(props: FrameProps) {
       stopStarted();
       stopClosed();
     };
-  }, [attempt, currentSessionId, dark, dispatch, dock, language, nativeInput, preferenceKey, setAccess, skinId, staged, theme]);
+  }, [attempt, currentSessionId, dark, dispatch, dock, language, nativeInput, preferenceKey, setAccess, skinId, staged, theme, transcriptView]);
 
   return (
     <>
       <div ref={anchor} hidden={phase !== Phase.Ready}
         className={phase !== Phase.Ready ? 'hidden' : 'non-draggable absolute inset-x-0 top-0 z-[50] flex flex-col bg-background text-foreground'}>
-        {still && <img alt="" draggable={false} className="pointer-events-none h-full w-full" src={still} />}
+        {still && <img alt="" draggable={false} className="pointer-events-none h-full w-full object-contain object-top" src={still} />}
       </div>
       {editorVisible && (
         <div className="non-draggable absolute bottom-0 left-0 z-[61] flex h-9 items-center gap-2 px-4 text-xs text-secondary">

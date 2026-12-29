@@ -2,13 +2,9 @@ import crypto from 'crypto';
 import { app, BrowserWindow } from 'electron';
 import path from 'path';
 
-import { COMPUTER_USE_MCP_TOOL_CALL_TIMEOUT_MS } from '../../shared/computerUse/constants';
 import { CoworkIpcChannel } from '../../shared/cowork/constants';
 import { ASK_USER_QUESTION_TOOL_NAME, SESSION_AGNOSTIC_PERMISSION_SESSION_ID } from '../../shared/cowork/constants';
-import {
-  DSH_BRIDGE_ASK_USER_PATH,
-  LOBSTER_HOST_IPC_ORIGIN,
-} from '../../shared/dshEngine/hostConstants';
+import { DSH_BRIDGE_ASK_USER_PATH } from '../../shared/dshEngine/hostConstants';
 import { McpAuthMode } from '../../shared/mcp/auth';
 import { McpIpcChannel, McpManagedConnection } from '../../shared/mcp/constants';
 import type { McpToolDiscoveryRequest } from '../../shared/mcp/toolDiscovery';
@@ -24,18 +20,10 @@ import {
 } from '../../shared/media/confirmation';
 import { NeteaseMail } from '../../shared/neteaseMail/constants';
 import { getNeteaseMailNativeTools, getNeteaseMailScopes } from '../../shared/neteaseMail/scopes';
-import {
-  isComputerUseKitInstalled,
-  isComputerUseSkillEnabled,
-  syncComputerUseSkillFromRuntime,
-} from '../computerUse/computerUseKit';
-import { resolveComputerUseMcpServer } from '../computerUse/computerUseMcpServer';
-import { installComputerUseRuntime } from '../computerUse/computerUseRuntime';
 import { t } from '../i18n';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { AskUserBridge } from '../libs/askUserBridge';
 import { ensureElectronNodeShim, getElectronNodeRuntimePath } from '../libs/coworkUtil';
-import { officialCuaEnabled } from '../libs/dsh/cuaExperiment';
 import {
   type AskUserOptions,
   type AskUserRequest,
@@ -458,14 +446,6 @@ export class McpRuntime {
       };
     }
     return await this.mediaGenerationHandler(request);
-  }
-
-  getAskUserCallbackUrl(): string | null {
-    return this.hostIpcSocketPath ? `${LOBSTER_HOST_IPC_ORIGIN}${DSH_BRIDGE_ASK_USER_PATH}` : null;
-  }
-
-  getHostIpcSocketPath(): string | null {
-    return this.hostIpcSocketPath;
   }
 
   getBridgeSecret(): string {
@@ -951,9 +931,7 @@ export class McpRuntime {
     let optimizedCount = 0;
     let skippedCount = 0;
     let rawCount = 0;
-    let builtInCount = 0;
 
-    const electronPath = getElectronNodeRuntimePath();
     // toolFilter / supportsParallelToolCalls / timeouts ride along to openclaw.json regardless of transport.
     const passthroughFields = (server: typeof enabledServers[number]) => ({
       ...(server.toolFilter ? { toolFilter: server.toolFilter } : {}),
@@ -1058,41 +1036,8 @@ export class McpRuntime {
       }
     }
 
-    const askUserCallbackUrl = this.getAskUserCallbackUrl();
-    const shouldEnableComputerUse = !officialCuaEnabled(app.isPackaged) && askUserCallbackUrl !== null
-      && isComputerUseKitInstalled(this.deps.getStore())
-      && isComputerUseSkillEnabled(this.deps.getStore());
-    if (shouldEnableComputerUse) {
-      const installResult = await installComputerUseRuntime();
-      if (!installResult.success) {
-        console.warn(`[MCP] failed to install Computer Use runtime: ${installResult.error || 'unknown error'}`);
-      } else {
-        try {
-          syncComputerUseSkillFromRuntime(this.deps.getStore(), installResult.paths?.skillDir);
-        } catch (error) {
-          console.warn('[MCP] failed to refresh the Computer Use skill from its runtime:', error);
-        }
-      }
-    }
-
-    const computerUseServer = shouldEnableComputerUse
-      ? resolveComputerUseMcpServer({
-        askUserCallbackUrl,
-        electronNodePath: electronPath,
-        hostIpcSocketPath: this.getHostIpcSocketPath(),
-        hostPid: process.pid,
-      })
-      : null;
-    if (computerUseServer) {
-      resolved.push({
-        ...computerUseServer,
-        requestTimeoutMs: computerUseServer.requestTimeoutMs ?? COMPUTER_USE_MCP_TOOL_CALL_TIMEOUT_MS,
-      });
-      builtInCount++;
-    }
-
     console.log(
-      `[MCP] resolved ${resolved.length}/${enabledServers.length} enabled server(s) for OpenClaw in ${Date.now() - startedAt}ms; optimized=${optimizedCount}, raw=${rawCount}, skipped=${skippedCount}, builtIn=${builtInCount}`,
+      `[MCP] resolved ${resolved.length}/${enabledServers.length} enabled server(s) for OpenClaw in ${Date.now() - startedAt}ms; optimized=${optimizedCount}, raw=${rawCount}, skipped=${skippedCount}`,
     );
     return resolved;
   }

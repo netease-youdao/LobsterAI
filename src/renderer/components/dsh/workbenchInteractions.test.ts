@@ -16,6 +16,11 @@ describe('workbench plugin interactions', () => {
   test('only hides the original question dock for an unambiguous matching native card', () => {
     expect(workbenchQuestions([pending], sessionId, card)).toEqual({ compatible: true, native: true });
     expect(workbenchQuestions([pending], sessionId).native).toBe(false);
+    const confirmed = { ...card, requestId: pending.requestId };
+    expect(workbenchQuestions([pending], sessionId, confirmed).native).toBe(true);
+    const next = { ...pending, requestId: DSH_QUESTION_REQUEST_ID_PREFIX + '2' };
+    expect(workbenchQuestions([next], sessionId, confirmed).native).toBe(false);
+    expect(previewInteraction({ question: confirmed })).toEqual({ question: card });
     expect(workbenchQuestions([pending], 'other', card).native).toBe(false);
     expect(workbenchQuestions([pending], sessionId, { ids: ['other'] }).native).toBe(false);
     expect(workbenchQuestions([pending, pending], sessionId, card).native).toBe(false);

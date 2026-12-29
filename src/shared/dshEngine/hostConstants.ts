@@ -3,6 +3,12 @@
 export const DSH_PROFILE_DIR_NAME = 'dsh-profile';
 export const DSH_PROFILE_NAME = 'lobsterai';
 export const DSH_ECOSYSTEM_PARTITION = 'persist:dsh-ecosystem';
+export const DshAdvancedPluginPanel = {
+  Subagent: 'subagent',
+  AgentLoop: 'agent-loop',
+  Shell: 'shell',
+} as const;
+export type DshAdvancedPluginPanel = typeof DshAdvancedPluginPanel[keyof typeof DshAdvancedPluginPanel];
 export const DSH_HOST_BUNDLE_NAME = '@lobsterai/dsh-bundle';
 export const DSH_CHANNELS_BUNDLE_NAME = '@lobsterai/dsh-channels';
 export const DSH_BASE_BUNDLE_NAME = '@deepseek-ai/dsh-base';
@@ -317,7 +323,6 @@ export const DshSearchPolicy = {
 export type DshSearchPolicy = typeof DshSearchPolicy[keyof typeof DshSearchPolicy];
 
 export const DshProgressiveCapability = {
-  ComputerUse: 'computer-use',
   Browser: 'browser',
   Word: 'word',
   Excel: 'excel',
@@ -339,6 +344,7 @@ export const DshPluginPanelKind = {
   Main: 'main',
   SettingsSection: 'settings-section',
   PluginsTab: 'plugins-tab',
+  PluginsItem: 'plugins-item',
 } as const;
 export type DshPluginPanelKind = typeof DshPluginPanelKind[keyof typeof DshPluginPanelKind];
 
@@ -425,6 +431,7 @@ export const DshHostIpc = {
   CloseEcosystemView: 'dshHost:closeEcosystemView',
   PluginRecovery: 'dshHost:pluginRecovery',
   ListPlugins: 'dshHost:listPlugins',
+  ComputerUse: 'dshHost:computerUse',
   ListDesktopPlugins: 'dshHost:listDesktopPlugins',
   ListPluginModels: 'dshHost:listPluginModels',
   ListAgentPresets: 'dshHost:listAgentPresets',

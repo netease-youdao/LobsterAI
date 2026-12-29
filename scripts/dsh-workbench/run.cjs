@@ -102,11 +102,12 @@ async function main() {
       require('./ledger.cjs').observeLedger(model);
     }
     if (only === 'media') require('./media.cjs').prepareMedia(profile, model);
+    if (only === 'advanced-settings') require('./advanced-settings.cjs').prepareModels(profile);
     if (only === 'appearance') await require('./appearance.cjs').prepareSkin(profile);
     const firstSend = only === 'first-send';
     const standard = only?.endsWith('-original') === true || only === 'history-pages' || firstSend;
     desktop = await launch(profile, model, {
-      disabled: standard, cua: only === 'cua',
+      disabled: standard, cua: only === 'cua', reuseWorkingDirectory: only === 'work-details',
       catalogs: ['panels', 'panels-original', 'delivery'].includes(only),
     });
     report.startupMs = desktop.timeToInput;
@@ -124,9 +125,11 @@ async function main() {
     if (only === 'media') await require('./media.cjs').verifyMedia(context());
     else if (only === 'delivery') await require('./delivery.cjs').verifyDelivery(context());
     if (only === 'lifecycle') await verifyLifecycle(context());
+    if (only === 'advanced-settings') await require('./advanced-settings.cjs').verifyAdvancedSettings({ ...context(), relaunch });
     if (only === 'cua') await verifyCua({
       ...context(), recordFailure: details => { report.counterFailure = details; },
     });
+    if (only === 'cua') await require('./cua-settings.cjs').verifyToggle({ ...context(), relaunch });
     if (only === 'companion') await verifyCompanion(context());
     if (only === 'rollback') {
       await verifyRollback(context());
@@ -195,6 +198,7 @@ async function main() {
     if (only === 'conversation' || only === 'conversation-original') {
       await require('./conversation.cjs').verifyConversation(context(), !standard);
     }
+    if (only === 'work-details') await require('./work-details.cjs').verifyWorkDetails(context(), relaunch);
     if (firstSend) await require('./history-pages.cjs').verifyFirstSend(context(), relaunch);
     if (only === 'history-pages') {
       const pages = require('./history-pages.cjs');

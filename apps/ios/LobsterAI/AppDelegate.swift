@@ -140,11 +140,35 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         handleURLs(URLContexts)
     }
 
+    #if DEBUG || LOBSTER_UI_TESTING
+    private var previousIdleTimerDisabled: Bool?
+
+    private func restoreIdleTimer() {
+        guard let previous = previousIdleTimerDisabled else { return }
+        UIApplication.shared.isIdleTimerDisabled = previous
+        previousIdleTimerDisabled = nil
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        restoreIdleTimer()
+    }
+    #endif
+
     func sceneDidBecomeActive(_ scene: UIScene) {
         (UIApplication.shared.delegate as? AppDelegate)?.window = window
+        #if DEBUG || LOBSTER_UI_TESTING
+        if previousIdleTimerDisabled == nil,
+           ProcessInfo.processInfo.arguments.contains("--automation-keep-awake") {
+            previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        #endif
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {
+        #if DEBUG || LOBSTER_UI_TESTING
+        restoreIdleTimer()
+        #endif
         guard let delegate = UIApplication.shared.delegate as? AppDelegate,
               delegate.window === window else { return }
         delegate.window = nil

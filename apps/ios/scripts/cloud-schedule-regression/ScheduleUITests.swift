@@ -22,7 +22,11 @@ final class ScheduleUITests: XCTestCase {
 
     private func launch(_ scenario: String = "empty", chinese: Bool = false, seed: String? = nil) {
         continueAfterFailure = false
-        app.launchArguments = ["-AppleLanguages", chinese ? "(zh-Hans)" : "(en)", "-AppleLocale", chinese ? "zh_CN" : "en_US"]
+        app.launchArguments = [
+            "--automation-keep-awake",
+            "-AppleLanguages", chinese ? "(zh-Hans)" : "(en)",
+            "-AppleLocale", chinese ? "zh_CN" : "en_US"
+        ]
         app.launchEnvironment["CASE"] = scenario
         app.launchEnvironment["SCHEDULE_TEST_SEED"] = seed
         app.launch()
@@ -276,10 +280,12 @@ final class ScheduleUITests: XCTestCase {
         XCTAssertLessThan(tag.frame.midX, app.frame.midX)
         XCTAssertLessThan(tag.frame.midY, editor.frame.minY)
         XCTAssertFalse(generate.isEnabled)
+        text("输入执行时间和任务内容")
+        XCTAssertTrue(app.buttons["每月 1 日 09:00，汇总上月国内航天发射动态"].exists)
         capture("Dialog dark")
 
         let first = "每天 08:30，整理三条 AI 新闻"
-        let second = "每周五 17:00，推荐周末活动"
+        let second = "每周五 17:00，推荐三部适合周末看的科幻电影"
         button(first)
         XCTAssertEqual(editor.value as? String, first)
         XCTAssertTrue(generate.isEnabled)
@@ -299,7 +305,7 @@ final class ScheduleUITests: XCTestCase {
         button("schedule.chat.edit")
         let prompt = app.textViews["schedule.prompt"]
         XCTAssertTrue(prompt.waitForExistence(timeout: 8))
-        XCTAssertEqual(prompt.value as? String, "推荐周末活动")
+        XCTAssertEqual(prompt.value as? String, "推荐三部适合周末看的科幻电影")
     }
 
     func testDialogLongSeedStaysReadableBeforeEditing() {
@@ -326,7 +332,7 @@ final class ScheduleUITests: XCTestCase {
         button("Describe a task")
         XCTAssertTrue(app.buttons["Send"].waitForExistence(timeout: 8))
         capture("Dialog light")
-        button("Every Friday at 17:00 suggest weekend activities")
+        button("Every Friday at 17:00 suggest three sci-fi films for the weekend")
         button("Remove the schedule tag and go back")
         tap(app.alerts.buttons["Cancel"])
         button("Send")
@@ -340,7 +346,7 @@ final class ScheduleUITests: XCTestCase {
         button("schedule.chat.edit")
         let prompt = app.textViews["schedule.prompt"]
         XCTAssertTrue(prompt.waitForExistence(timeout: 10))
-        XCTAssertEqual(prompt.value as? String, "suggest weekend activities")
+        XCTAssertEqual(prompt.value as? String, "suggest three sci-fi films for the weekend")
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS 'Weekly'")).firstMatch.exists)
     }
 
@@ -425,6 +431,27 @@ final class ScheduleUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Create manually"].waitForExistence(timeout: 8))
     }
 
+    func testCompletionNoticeNamesTheTaskAndOpensItsResult() {
+        app.launchEnvironment["SCHEDULE_TEST_DARK"] = "1"
+        launch("completed", chinese: true)
+        let result = app.buttons["schedule.completed.result"]
+        XCTAssertTrue(result.waitForExistence(timeout: 12))
+        for label in ["Weekly report", "已完成", "查看结果"] { XCTAssertTrue(result.label.contains(label)) }
+        capture("Completed schedule")
+        tap(result)
+        text("个人空间")
+        text("First lines")
+        XCTAssertFalse(result.exists)
+        capture("Scheduled result detail")
+    }
+
+    func testCompletionNoticeDismissesWithoutOpeningTheTask() {
+        launch("completed")
+        button("schedule.completed.close")
+        XCTAssertFalse(app.buttons["schedule.completed.result"].exists)
+        XCTAssertTrue(add.isHittable)
+    }
+
     func testListSwitchesKeepOtherRowsStillWhileWaitingAndAfterRefresh() {
         launch("switches")
         let other = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Other report'")).firstMatch
@@ -472,6 +499,7 @@ final class ScheduleUITests: XCTestCase {
     }
 
     func testRejectedRunKeepsTheSavedModel() {
+        app.launchEnvironment["SCHEDULE_TEST_DARK"] = "1"
         launch("run-failure", chinese: true)
         button("更多操作")
         let cancel = app.buttons["schedule.actions.cancel"]
@@ -673,7 +701,17 @@ final class ScheduleUITests: XCTestCase {
         tap(agentTag)
         button("添加附件")
         XCTAssertFalse(agentTag.exists)
-        button("composer.schedule")
+        let schedule = app.buttons["composer.schedule"]
+        XCTAssertTrue(schedule.waitForExistence(timeout: 5))
+        for label in ["相机", "照片与视频", "文件"] {
+            let row = app.buttons[label]
+            XCTAssertTrue(row.exists, label)
+            XCTAssertEqual(row.frame.minX, schedule.frame.minX, accuracy: 1)
+            XCTAssertEqual(row.frame.width, schedule.frame.width, accuracy: 1)
+            XCTAssertEqual(row.frame.height, schedule.frame.height, accuracy: 1)
+        }
+        capture("Attachment menu with scheduled tasks")
+        tap(schedule)
         XCTAssertTrue(agentTag.waitForExistence(timeout: 5))
         XCTAssertEqual(app.textViews.firstMatch.value as? String, example)
         XCTAssertFalse(agentCard.exists)
@@ -689,6 +727,14 @@ final class ScheduleUITests: XCTestCase {
         XCTAssertTrue(agentApplied.waitForExistence(timeout: 5))
         XCTAssertFalse(agentTag.exists)
         XCTAssertFalse(app.buttons["schedule.agent.confirm"].exists)
+        let title = app.staticTexts["定时任务"].firstMatch
+        let request = app.staticTexts[example].firstMatch
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertTrue(request.exists)
+        // The hidden clock and its gap should take only about one caption line of width.
+        let offset = title.frame.minX - request.frame.minX
+        XCTAssertGreaterThan(offset, 0)
+        XCTAssertLessThanOrEqual(offset, title.frame.height * 1.5)
         capture("Created from a tagged cloud request")
     }
 
@@ -713,12 +759,52 @@ final class ScheduleUITests: XCTestCase {
         XCTAssertTrue(agentCard.waitForExistence(timeout: 10))
         text("Summarize news with sources")
         XCTAssertFalse(agentApplied.exists)
-        XCTAssertTrue(app.buttons["schedule.agent.cancel"].exists)
+        let cancel = app.buttons["schedule.agent.cancel"]
+        let confirm = app.buttons["schedule.agent.confirm"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        XCTAssertEqual(cancel.frame.width, confirm.frame.width, accuracy: 1)
+        XCTAssertEqual(cancel.frame.height, confirm.frame.height, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(cancel.frame.height, 48)
         capture("Review schedule from context")
         button("schedule.agent.confirm")
         XCTAssertTrue(agentApplied.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["schedule.agent.confirm"].exists)
         XCTAssertTrue(app.buttons["Send"].exists)
+    }
+
+    func testSchedulePromptStaysReadableAfterConfirmation() throws {
+        let prompt = (1...6).map { "Summarize news from source \($0)." }.joined(separator: "\n")
+        app.launchEnvironment["SCHEDULE_TEST_REVIEW_PROMPT"] = prompt
+        try sendInConversation("Every day at 09:00 use this format")
+        let body = app.staticTexts.matching(NSPredicate(format: "label == %@", prompt)).firstMatch
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        let reviewHeight = body.frame.height
+        XCTAssertGreaterThan(reviewHeight, 80)
+        capture("Full schedule prompt before confirmation")
+        button("schedule.agent.confirm")
+        XCTAssertTrue(agentApplied.waitForExistence(timeout: 5))
+        XCTAssertTrue(body.exists)
+        XCTAssertGreaterThanOrEqual(body.frame.height, reviewHeight - 1)
+        capture("Full schedule prompt after confirmation")
+    }
+
+    func testRepeatedChatAssentKeepsReviewUntilCardTap() throws {
+        try sendInConversation("Every day at 09:00 use this format")
+        let confirm = app.buttons["schedule.agent.confirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        for reply in ["Confirm.", "Confirm"] {
+            let editor = try XCTUnwrap(app.textViews.allElementsBoundByIndex.max { $0.frame.midY < $1.frame.midY })
+            tap(editor)
+            editor.typeText(reply)
+            button("Send")
+            let cleared = XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == false"), object: app.buttons["Send"])
+            XCTAssertEqual(XCTWaiter.wait(for: [cleared], timeout: 5), .completed)
+            XCTAssertTrue(confirm.isEnabled)
+            XCTAssertFalse(agentApplied.exists)
+        }
+        tap(confirm)
+        XCTAssertTrue(agentApplied.waitForExistence(timeout: 5))
+        XCTAssertFalse(confirm.exists)
     }
 
     func testConversationCancelsScheduleReview() throws {

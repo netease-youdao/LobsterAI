@@ -138,6 +138,7 @@ import { appendPythonRuntimeToEnv } from '../pythonRuntime';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
 import { officialCuaEnabled, prepareCuaExperiment } from './cuaExperiment';
 import { CuaPresentation } from './cuaPresentation';
+import { CuaSettings } from './cuaSettings';
 import { probeWindowsAdapter } from './cuaWindowsAdapter';
 import { createConfigBatch } from './dshConfigRetry';
 import { DshDelegatedMemoryRecorder } from './dshDelegatedMemoryRecorder';
@@ -246,6 +247,7 @@ export interface DshBootstrapStartOptions {
 }
 
 export interface DshBootstrapOptions {
+  cuaAccount?: () => string;
   resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
   resolveActiveImScheduleDelivery?: ResolveActiveImScheduleDelivery;
   userDataDir: string;
@@ -667,12 +669,12 @@ export class DshBootstrap {
       appRootDir: app.getAppPath(),
       resourcesDir: process.resourcesPath,
     });
-    const trial = officialCuaEnabled(app.isPackaged)
+    const trial = officialCuaEnabled(app.isPackaged, app.getAppPath())
       ? prepareCuaExperiment(app.getAppPath(), bundled.hostBundleDir) : undefined;
-    const presentation = trial && new CuaPresentation(
+    const presentation = trial?.native ? new CuaPresentation(
       trial.native, sharedTexture, () => app.getGPUFeatureStatus().gpu_compositing?.startsWith('enabled') === true,
       undefined, process.platform === 'win32' ? probeWindowsAdapter : undefined,
-    );
+    ) : undefined;
     const editorLinks = new WorkbenchEditorLinks(options.db, safeStorage);
     this.workbench = new DshWorkbench(
       options.ecosystemWindowTitle ?? 'DeepSeek Harness',
@@ -762,6 +764,7 @@ export class DshBootstrap {
     });
 
     this.hostManager = new DshHostManager({
+      cuaSettings: trial ? new CuaSettings(this.kvStorage, options.cuaAccount) : undefined,
       presentation,
       userDataDir: options.userDataDir,
       runtimeDir: this.runtimeDir,

@@ -5,7 +5,9 @@ const { appendFileSync } = require('node:fs');
 const { matchesGlob } = require('node:path');
 const { isDeepStrictEqual } = require('node:util');
 
-const Tier = Object.freeze({ None: 'none', Linux: 'linux', Windows: 'windows', Mac: 'macos', Full: 'full' });
+const Tier = Object.freeze({ None: 'none', Linux: 'linux', Windows: 'windows', Regression: 'regression', Full: 'full' });
+const WorkflowEvent = Object.freeze({ PullRequest: 'pull_request', Push: 'push', Manual: 'workflow_dispatch' });
+const WindowsSmoke = Object.freeze({ Sessions: 'windows_sessions', Recovery: 'windows_recovery' });
 
 const runtime = [
   'package*.json', '.npmrc', 'dsh-bundles/**', 'scripts/*dsh*', 'tests/dsh*.test.ts',
@@ -15,7 +17,7 @@ const runtime = [
 ];
 
 const desktop = [
-  '.github/workflows/dsh-workbench.yml', 'scripts/dsh-workbench/**', 'scripts/e2e-dsh-foundation.cjs',
+  'scripts/dsh-workbench/**', 'scripts/e2e-dsh-foundation.cjs',
   'scripts/setup-mingit.js', 'scripts/*dsh*win*', 'scripts/nsis-installer.nsh',
   'tests/windowsInstallerContract.test.ts', 'tests/dshWin*.test.ts', 'tests/dshWorkbench*.test.ts',
   'src/main/libs/agentEngine/*[Ww]indows*.ts', 'src/main/migration/legacyOpenClawMigrator*.ts',
@@ -31,16 +33,18 @@ const desktop = [
   'src/renderer/components/cowork/*ConversationSearch.ts*', 'src/renderer/components/cowork/CoworkPromptInput.tsx',
   'src/renderer/components/cowork/{*PageFileDrop*,pageFileDrop*,usePromptDraftSelection}.ts*',
   'src/renderer/services/attachmentIntake*.ts', 'src/renderer/services/workbench*.ts',
-];
-
-const native = [
-  'scripts/dsh-patches/**', 'scripts/{build,pack,sync}-dsh-runtime*.cjs', 'scripts/dsh-runtime-host.cjs',
-  'src/main/libs/agentEngine/dshRuntimeAdapter.ts', 'src/main/libs/dsh/{dshBootstrap,dshHostManager}.ts',
-  'electron-builder.json', 'scripts/electron-builder-*.cjs', 'patches/*electron*',
+  // Keep cross-platform smoke coverage for platform-specific edits.
   'build/entitlements*.plist', 'build/icons/mac/**', 'resources/node-runtime/darwin/**',
   'scripts/**/*.{m,mm,swift}', 'src/**/*.{m,mm,swift}', 'scripts/notarize.js', 'scripts/*mac-*', 'tests/*Mac*.test.ts',
   '{src,scripts,tests,resources}/**/{mac[A-Z]*,*[Mm]ac[Oo][Ss]*,*[Dd]arwin*,*-mac.*,*-mac@*}',
   '{src,scripts,tests,resources}/**/{mac,macos,darwin}/**',
+];
+
+const core = [
+  '.github/workflows/dsh-workbench.yml', 'scripts/dsh-workbench/ci-plan.cjs',
+  'scripts/dsh-patches/**', 'scripts/{build,pack,sync}-dsh-runtime*.cjs', 'scripts/dsh-runtime-host.cjs',
+  'src/main/libs/agentEngine/dshRuntimeAdapter.ts', 'src/main/libs/dsh/{dshBootstrap,dshHostManager}.ts',
+  'electron-builder.json', 'scripts/electron-builder-*.cjs', 'patches/*electron*',
 ];
 
 function pins(file, manifest) {
@@ -51,13 +55,15 @@ function pins(file, manifest) {
   return ['electron', 'electron-builder'].map(name => manifest.packages['node_modules/' + name]);
 }
 
-function classify(files, manifestAt) {
+function classify(files, manifestAt, event = WorkflowEvent.PullRequest) {
   const touches = patterns => files.some(file => patterns.some(pattern => matchesGlob(file, pattern)));
-  if (touches(native)) return Tier.Mac;
+  // Run the whole desktop suite on the integration branch, before tagging.
+  const coreTier = event === WorkflowEvent.Push ? Tier.Regression : Tier.Windows;
+  if (touches(core)) return coreTier;
   for (const file of ['package.json', 'package-lock.json']) {
     if (files.includes(file) && !isDeepStrictEqual(
       pins(file, manifestAt(file, true)), pins(file, manifestAt(file, false)),
-    )) return Tier.Mac;
+    )) return coreTier;
   }
   if (touches(desktop)) return Tier.Windows;
   return touches(runtime) ? Tier.Linux : Tier.None;
@@ -72,41 +78,40 @@ function changedTier(env, readGit = git) {
   // different base, and the PR file count is not a limit on a local git diff.
   const [head, base, source] = readGit('rev-list', '-1', '--parents', 'HEAD').trim().split(' ');
   if (!base || head !== env.GITHUB_SHA) throw new Error('Missing revision or first parent');
-  if (env.GITHUB_EVENT_NAME === 'pull_request') {
+  if (env.GITHUB_EVENT_NAME === WorkflowEvent.PullRequest) {
     if (!source || !/^refs\/pull\/\d+\/merge$/.test(env.GITHUB_REF)) throw new Error('Missing PR merge parents');
-  } else if (env.GITHUB_EVENT_NAME !== 'push' || base !== env.BEFORE_SHA) {
+  } else if (env.GITHUB_EVENT_NAME !== WorkflowEvent.Push || base !== env.BEFORE_SHA) {
     throw new Error('Previous push tip unavailable');
   }
   // A rename out of a monitored directory must also match the deleted path.
   const paths = readGit('diff', '--name-only', '--no-renames', '-z', base, 'HEAD', '--').split('\0').filter(Boolean);
   if (!paths.length) throw new Error('Empty change list');
   console.log('Comparing', paths.length, 'paths against', base);
-  return classify(paths, (file, before) => JSON.parse(readGit('show', (before ? base : 'HEAD') + ':' + file)));
+  const manifestAt = (file, before) => JSON.parse(readGit('show', (before ? base : 'HEAD') + ':' + file));
+  return classify(paths, manifestAt, env.GITHUB_EVENT_NAME);
 }
 
-function shards(tier, single) {
+function shards(tier) {
   if (tier === Tier.None) return [];
-  const result = [Tier.Linux];
-  if (tier !== Tier.Linux) result.push(Tier.Windows);
-  if (tier === Tier.Mac || tier === Tier.Full) result.push(...(single ? ['all'] : ['1', '2']));
-  return result;
+  if (tier === Tier.Windows) return [Tier.Linux, ...Object.values(WindowsSmoke)];
+  return tier === Tier.Linux ? [Tier.Linux] : [Tier.Linux, Tier.Windows];
 }
 
 if (require.main === module) {
   const env = process.env;
-  let tier = Tier.Mac;
+  let tier = Tier.Regression;
   if (env.EXTENDED === 'true') tier = Tier.Full;
-  else if (env.GITHUB_EVENT_NAME !== 'workflow_dispatch') {
+  else if (env.GITHUB_EVENT_NAME !== WorkflowEvent.Manual) {
     try {
       tier = changedTier(env);
     } catch (error) {
-      console.warn('::warning::Unable to verify the complete diff. Running all three platforms.');
+      console.warn('::warning::Unable to verify the complete diff. Running Linux and the full Windows suite.');
       console.log('Reason:', error.name, error.message.split('\n')[0].slice(0, 120));
     }
   }
-  const matrix = shards(tier, env.SINGLE === 'true');
+  const matrix = shards(tier);
   console.log('DSH plan', tier, matrix);
   appendFileSync(env.GITHUB_OUTPUT, 'tier=' + tier + '\nshards=' + JSON.stringify(matrix) + '\n');
 }
 
-module.exports = { Tier, changedTier, classify, shards };
+module.exports = { WorkflowEvent, Tier, WindowsSmoke, changedTier, classify, shards };

@@ -31,6 +31,7 @@ window.__ModuleLoader__.load({
         cards: ['制作幻灯片', '深度调研', '创建网站', '图像创作', '探索更多'],
         submitted: '已提交', canceled: '已取消', confirmed: '确认', declined: '取消',
         revealFile: '点击在文件夹中显示', file: '文件', folder: '文件夹',
+        openPreview: '打开预览', documents: { docx: '文档', xlsx: '表格', pptx: '幻灯片' },
         readOnly: '只读', showSource: '查看原文', backToPreview: '返回预览', noPreview: '此文件暂时无法预览',
         markdown: { code: { copyLabel: '复制', copiedLabel: '已复制' }, footnotes: '脚注' },
         readAloud: '朗读', readAloudStop: '停止朗读',
@@ -42,6 +43,7 @@ window.__ModuleLoader__.load({
         cards: ['Make slides', 'Research', 'Build a website', 'Create images', 'Explore more'],
         submitted: 'Submitted', canceled: 'Canceled', confirmed: 'Confirm', declined: 'Cancel',
         revealFile: 'Click to reveal in folder', file: 'File', folder: 'Folder',
+        openPreview: 'Open preview', documents: { docx: 'Document', xlsx: 'Spreadsheet', pptx: 'Presentation' },
         readOnly: 'Read-only', showSource: 'Show source', backToPreview: 'Back to preview', noPreview: 'Preview unavailable',
         markdown: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' }, footnotes: 'Footnotes' },
         readAloud: 'Read aloud', readAloudStop: 'Stop reading',
@@ -306,11 +308,51 @@ window.__ModuleLoader__.load({
         color:var(--lob-text); text-align:left; box-shadow:0 1px 2px rgb(0 0 0 / .06);
       }
       .lob-file-list button.lob-file { cursor:pointer; }
-      .lob-file-list button.lob-file:is(:hover,:focus-visible) { border-color:var(--lob-accent); }
+      .lob-file-list:not(.lob-documents) button.lob-file:is(:hover,:focus-visible) { border-color:var(--lob-accent); }
       .lob-file-icon { display:grid; place-items:center; width:36px; height:36px; flex-shrink:0; border-radius:8px; background:var(--lob-line); }
       .lob-file-info { min-width:0; font-size:13px; font-weight:500; line-height:16px; }
       .lob-file-info > * { display:block; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; }
       .lob-file-info small { font-size:11px; font-weight:400; margin-top:2px; color:var(--lob-muted); }
+      .lob-documents .lob-file {
+        width:100%; height:68px; gap:14px; padding:12px 14px; border-radius:16px;
+        border-color:color-mix(in srgb, var(--lob-text) 8%, transparent);
+        box-shadow:0 1px 2px rgb(0 0 0 / .035);
+        transition:background-color 140ms ease,border-color 140ms ease,box-shadow 160ms ease;
+      }
+      .lob-documents button.lob-file:hover {
+        background-color:color-mix(in srgb, var(--lob-shelf) 36%, var(--lob-card));
+        border-color:color-mix(in srgb, var(--lob-text) 13%, transparent);
+        box-shadow:0 2px 8px rgb(0 0 0 / .055);
+      }
+      body[data-ds-dark-theme] .lob-documents .lob-file {
+        border-color:rgb(255 255 255 / .09);
+        background-color:color-mix(in srgb, var(--lob-card) 88%, var(--lob-background, var(--dsw-alias-bg-base, #0f1117)));
+        box-shadow:0 1px 3px rgb(0 0 0 / .24);
+      }
+      body[data-ds-dark-theme] .lob-documents button.lob-file:hover {
+        border-color:rgb(255 255 255 / .15);
+        background-color:var(--lob-shelf);
+        box-shadow:0 4px 12px rgb(0 0 0 / .32);
+      }
+      .lob-documents button.lob-file:focus-visible {
+        outline:2px solid color-mix(in srgb, var(--lob-accent) 50%, transparent);
+        outline-offset:-2px;
+      }
+      .lob-documents .lob-file-icon {
+        box-sizing:border-box; width:42px; height:42px; border-radius:12px;
+        border:1px solid color-mix(in srgb, var(--lob-text) 5.5%, transparent);
+        background-color:color-mix(in srgb, var(--lob-shelf) 76%, var(--lob-card));
+      }
+      body[data-ds-dark-theme] .lob-documents .lob-file-icon {
+        border-color:rgb(255 255 255 / .08);
+        background-color:rgb(255 255 255 / .06);
+      }
+      .lob-documents .lob-file-info { flex:1; font-size:14px; line-height:18px; }
+      .lob-documents .lob-file-info small { font-size:12px; }
+      .lob-documents .lob-doc-hover { display:none; }
+      .lob-documents button.lob-file:hover .lob-doc-meta { display:none; }
+      .lob-documents button.lob-file:hover .lob-doc-hover { display:block; }
+      .lob-documents button > svg { color:var(--lob-muted); flex-shrink:0; }
       [data-chat-flow-kind="user"]:not(:hover,:focus-within) [data-clock="start"] { opacity:0; }
       [data-chat-flow] [data-clock] > button { width:26px; height:26px; padding:0; border-radius:6px; color:var(--lob-muted); }
       [data-chat-flow] [data-clock] > button:not([data-unavailable]):hover { background:var(--lob-shelf); color:var(--lob-text); }
@@ -539,6 +581,34 @@ window.__ModuleLoader__.load({
         }));
       }
       register('conversation.user.text.node', FileCards, { key: attachmentKey, priority: 100 });
+      // Derive the card from this completed turn, including on history
+      // remounts. The isolated preload handles activation just like a file link.
+      const officeIcons = {
+        docx: ['W', '#2563eb'], xlsx: ['X', '#19975e'], pptx: ['P', '#ea681b'],
+      };
+      function DocumentCards({ turn }) {
+        const copy = useLabels();
+        const blocks = turn.data.get('turn-tail')?.closing?.blocks;
+        const files = useMemo(() => preview.documentLinks?.(collectTailText(blocks)), [blocks]);
+        if (!files?.length) return null;
+        return h('div', { className: 'lob-file-list lob-documents', 'data-turn-card': '' }, files.map(file => {
+          const [letter, color] = officeIcons[file.format];
+          return h('button', {
+            key: file.path, className: 'lob-file', type: 'button', title: file.path,
+            'data-lob-document': file.format, 'aria-label': file.name + ' — ' + copy.openPreview,
+          },
+            h('span', { className: 'lob-file-icon' }, h('svg', {
+              viewBox: '0 0 24 24', width: 24, height: 24, 'aria-hidden': true,
+            }, h('path', { d: 'M5 2h9l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 1-2z', fill: color }),
+            h('path', { d: 'M14 2v6h6', fill: '#fff', opacity: 0.5 }),
+            h('text', { x: 12, y: 17, textAnchor: 'middle', fontSize: 10, fontWeight: 700, fill: '#fff' }, letter))),
+            h('span', { className: 'lob-file-info' }, h('span', null, file.name),
+              h('small', { className: 'lob-doc-meta' }, copy.documents[file.format] + ' · ' + file.format.toUpperCase()),
+              h('small', { className: 'lob-doc-hover', 'aria-hidden': true }, copy.openPreview)),
+            svgPath('M9 6l6 6-6 6', 16));
+        }));
+      }
+      register('conversation.chat.turnTail', DocumentCards, { id: 'lobster-documents' });
       // The Host receives the structured answer. Use the native text rule
       // to display its summary while leaving the original event intact.
       ctx.inject?.(['uiConversation'], scope => {
@@ -644,17 +714,30 @@ window.__ModuleLoader__.load({
       ctx.inject?.(['uiSession'], scope => {
         const pending = scope.uiSession.pendingInteractions;
         if (!pending?.subscribe) return;
+        // A blocking card can reach the WebUI before the desktop adapter has
+        // registered its local request. Re-advertise only that same live card.
+        let retry;
         syncQuestion = () => {
+          window.clearTimeout(retry);
           const sessionId = mounted.getSnapshot();
           if (!initialized || catalog.nativeInput !== false || !sessionId || sessionId !== lastHostSession) return;
           const current = pending.getSnapshot().get(sessionId);
           const question = current?.kind === 'question' && Array.isArray(current.questions)
             ? { ids: current.questions.map(item => item.id), callId: current.callId } : null;
-          post({ type: channel.interaction, sessionId, question });
+          const announce = attempt => {
+            if (!initialized || catalog.nativeInput !== false || sessionId !== lastHostSession
+              || mounted.getSnapshot() !== sessionId || pending.getSnapshot().get(sessionId) !== current) return;
+            post({ type: channel.interaction, sessionId, question });
+            if (question && !question.callId && attempt < 2) {
+              retry = window.setTimeout(() => announce(attempt + 1), attempt ? 400 : 100);
+            }
+          };
+          announce(0);
         };
         const off = pending.subscribe(syncQuestion);
         syncQuestion();
         return () => {
+          window.clearTimeout(retry);
           off();
           syncQuestion = () => {};
           if (lastHostSession) post({ type: channel.interaction, sessionId: lastHostSession, question: null });
@@ -666,34 +749,25 @@ window.__ModuleLoader__.load({
       };
       const listed = id => ctx.sessions.list.getSnapshot().byId[id]?.id === id
         && !ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(id);
-      const waitForMounted = (id, isCurrent) => new Promise(resolve => {
-        if (mounted.getSnapshot() === id) return resolve(true);
-        let settled = false;
-        let stopSub = () => {};
-        let poll;
-        let deadline;
-        const done = ok => {
-          if (settled) return;
-          settled = true;
-          stopSub();
-          window.clearTimeout(poll);
-          window.clearTimeout(deadline);
-          resolve(ok);
+      const SessionOpenState = { Open: 'open', Error: 'error' };
+      // The right pane publishes its selection before Chat has replayed history.
+      // Check again after layout, when ResizeObserver has had a chance to fill
+      // a short first page. Hidden Electron views can wait a second for another
+      // animation frame. The host cancels this selection on timeout or hide.
+      const waitForTranscript = (id, isCurrent) => new Promise(resolve => {
+        const check = afterLayout => {
+          if (!isCurrent()) return resolve(false);
+          const state = mounted.getSnapshot() === id ? ctx.sessions.binding(id)?.session.getSnapshot() : null;
+          if (state?.openState === SessionOpenState.Error) return resolve(false);
+          if (state?.openState !== SessionOpenState.Open || state.loadingOlder || !window.innerWidth || !window.innerHeight) {
+            window.requestAnimationFrame(() => check(false));
+          } else if (afterLayout) {
+            resolve(true);
+          } else {
+            window.setTimeout(() => check(true), 0);
+          }
         };
-        const check = () => {
-          if (!isCurrent()) return done(false);
-          if (mounted.getSnapshot() === id) return done(true);
-        };
-        if (typeof mounted.subscribe === 'function') {
-          stopSub = mounted.subscribe(check) || (() => {});
-        }
-        const tick = () => {
-          check();
-          if (!settled) poll = window.setTimeout(tick, 16);
-        };
-        poll = window.setTimeout(tick, 16);
-        deadline = window.setTimeout(() => done(false), 4000);
-        check();
+        window.requestAnimationFrame(() => check(false));
       });
       async function selectSession(id, allowed, onFailure) {
         const sequence = ++selection;
@@ -706,12 +780,20 @@ window.__ModuleLoader__.load({
             if (initialized && typeof reactDom?.flushSync === 'function') reactDom.flushSync(() => ctx.uiWorkspace.openSession(id));
             else ctx.uiWorkspace.openSession(id);
           }
-          if (await waitForMounted(id, () => sequence === selection)) return true;
+          if (await waitForTranscript(id, () => sequence === selection)) return true;
         } catch { /* Display the same recovery action for missing and inaccessible tasks. */ }
         if (sequence === selection) onFailure();
         return false;
       }
       const action = name => post({ type: channel.action, action: name });
+      // The approval and first-use cards ask DSH to open this item. Route
+      // only that item to the product's settings, just like the kit shortcut.
+      ctx.inject?.(['pluginNavigation'], scope => {
+        const navigation = scope.pluginNavigation;
+        const openItem = navigation.openItem;
+        navigation.openItem = id => id === 'ui-cua' ? action('computerUse') : openItem.call(navigation, id);
+        scope.effect(() => () => { navigation.openItem = openItem; });
+      });
       function Leading() {
         const { collapsed } = useCatalog();
         if (!collapsed) return null;
@@ -1033,23 +1115,27 @@ window.__ModuleLoader__.load({
         document.head.append(style);
         applyIcons();
         let current = 0;
+        let confirmed = false;
         let timer;
         let checkReady;
-        // Project the product locale into this client's settings mirror.
-        // locale.setLocale also writes the Host's global preference.
+        // Project desktop display choices into this client only. Preserve the
+        // Host's other chat preferences and its settings for independent clients.
         let settings;
-        const projectLocale = () => {
-          const language = catalog.language;
-          if (!settings || !Object.hasOwn(strings, language)) return;
-          const row = settings.getSnapshot().view?.namespaces.find(item => item.ns === 'locale');
-          if (row && row.value?.preference !== language) {
-            settings.acceptView({ ...row, value: { ...row.value, preference: language } });
-          }
+        const projectDisplay = () => {
+          if (!settings || !Object.hasOwn(strings, catalog.language)) return;
+          const project = (ns, key, value) => {
+            const row = settings.getSnapshot().view?.namespaces.find(item => item.ns === ns);
+            if (row && row.value?.[key] !== value) {
+              settings.acceptView({ ...row, value: { ...row.value, [key]: value } });
+            }
+          };
+          project('locale', 'preference', catalog.language);
+          if (catalog.transcriptView) project('ui-chat', 'transcriptView', catalog.transcriptView);
         };
         const stopLocale = ctx.inject?.(['configForms'], scope => {
           settings = scope.configForms.describe();
-          const stop = settings.subscribe(() => queueMicrotask(projectLocale));
-          projectLocale();
+          const stop = settings.subscribe(() => queueMicrotask(projectDisplay));
+          projectDisplay();
           return () => {
             stop();
             settings = undefined;
@@ -1137,10 +1223,8 @@ window.__ModuleLoader__.load({
           catalog = request.preview;
           if (catalog.nativeInput !== false && showEditor) activateEditor();
           const localeChanged = catalog.language !== previous.language;
-          if (localeChanged) {
-            labels = strings[catalog.language] || strings.zh;
-            projectLocale();
-          }
+          if (localeChanged) labels = strings[catalog.language] || strings.zh;
+          if (localeChanged || catalog.transcriptView !== previous.transcriptView) projectDisplay();
           // A session-only switch need not rescan the icon sprite, write
           // every color variable, or invalidate the entire shell.
           if (!initialized || localeChanged || previous.dark !== catalog.dark
@@ -1150,7 +1234,9 @@ window.__ModuleLoader__.load({
             applyAppearance();
             changes.forEach(fn => fn());
           }
-          const navigate = !initialized || lastHostSession !== request.sessionId || (request.sessionId && mounted.getSnapshot() !== request.sessionId);
+          // A cancelled selection can already own the sidebar while its
+          // transcript is still loading. Only resume a confirmed selection.
+          const navigate = !confirmed || lastHostSession !== request.sessionId || (request.sessionId && mounted.getSnapshot() !== request.sessionId);
           const target = navigate && request.sessionId;
           // Check access while the session list refreshes. The main process
           // checks the binding again before revealing the selected view.
@@ -1161,7 +1247,7 @@ window.__ModuleLoader__.load({
           let selected = false;
           let failed = false;
           let refreshed = false;
-          let confirmed = false;
+          confirmed = false;
           const confirm = () => {
             if (current !== generation || failed || confirmed) return;
             const sessions = ctx.sessions.list.getSnapshot();

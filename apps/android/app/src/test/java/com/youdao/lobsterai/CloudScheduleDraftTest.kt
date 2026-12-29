@@ -52,7 +52,30 @@ class CloudScheduleDraftTest {
         }
         assertEquals(31, ScheduleChatInput.parse("每月三十一日09:00 月报", now, base).rule?.dayOfMonth)
         assertEquals(listOf(7), ScheduleChatInput.parse("Every Sunday at 11:00 plan meals", now, base).rule?.weekdays)
-        scheduleExamples.forEach { assertNotNull(it, ScheduleChatInput.parse(it, now, base).rule) }
+    }
+
+    @Test fun suggestedRequestsGiveCompleteInstructionsAndExactTimes() {
+        val expected = listOf(
+            ScheduleRule(ScheduleFrequency.DAILY, "08:30", shanghai.id),
+            ScheduleRule(ScheduleFrequency.WEEKLY, "17:00", shanghai.id, weekdays = listOf(5)),
+            ScheduleRule(ScheduleFrequency.MONTHLY, "09:00", shanghai.id, dayOfMonth = 1)
+        )
+        val previous = AppLanguage.resolve(listOf(L10n.languageTag))
+        try {
+            for (language in AppLanguage.entries) {
+                L10n.configure(language)
+                val examples = scheduleExamples
+                assertEquals(expected.size, examples.size)
+                examples.forEachIndexed { index, example ->
+                    val draft = ScheduleChatInput.parse(example, now, base)
+                    assertEquals(example, expected[index], draft.rule)
+                    assertTrue(example, draft.prompt.isNotBlank())
+                    assertFalse(example, ScheduleChatInput.needsReview(example))
+                }
+            }
+        } finally {
+            L10n.configure(previous)
+        }
     }
 
     @Test fun invalidOrAmbiguousReplacementCannotReuseTime() {

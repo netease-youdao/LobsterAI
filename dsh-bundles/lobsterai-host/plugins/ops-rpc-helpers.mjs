@@ -156,6 +156,7 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     ...mediaTurnInstructionPatch,
     ...(typeof p.executionMode === 'string' ? { executionMode: p.executionMode } : {}),
     ...(typeof p.memoryEnabled === 'boolean' ? { memoryEnabled: p.memoryEnabled } : {}),
+    ...(typeof p.desktopComputerUse === 'boolean' ? { desktopComputerUse: p.desktopComputerUse } : {}),
     ...(typeof p.sideChat === 'boolean' ? { sideChat: p.sideChat } : {}),
     ...(nextPreset ? { permissionPreset: nextPreset } : {}),
     permissionPresetExplicit,

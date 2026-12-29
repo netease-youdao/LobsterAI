@@ -580,6 +580,7 @@ internal object L10n {
         "问题已过期" to "Question expired",
         "问题状态正在同步，可在电脑上回答" to "Question status is syncing. You can answer on your computer.",
         "已回答" to "Answered",
+        "生成图片 · %s · 最多 %s 积分" to "Image generation · %s · Up to %s credits",
         "已取消" to "Cancelled",
         "问题已更新，请刷新后重试" to "This question has changed. Refresh and try again.",
         "填写回答" to "Enter your answer",

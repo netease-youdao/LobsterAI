@@ -1,5 +1,5 @@
 // Engine-independent MCP server descriptor resolved by McpRuntime and
-// built-in MCP servers (Office, Computer Use, Web Search, etc.).
+// built-in MCP servers (Office, Web Search, etc.).
 
 import type { McpToolFilter } from '../../shared/mcp/toolFilter';
 

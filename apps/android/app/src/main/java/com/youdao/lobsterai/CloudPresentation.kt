@@ -95,6 +95,23 @@ internal fun JSONObject.cloudArtifact(task: String): RemoteArtifact {
 
 internal fun JSONObject.cloudQuestionExpiry(): Instant? = field("expiresAt")?.let { runCatching { Instant.parse(it) }.getOrNull() }
 
+private val imageQuoteHeader = Regex(
+    """^是否使用\s*(.+?)\s*生成一张\s*[^？?\n]+图片[？?]\s*本次最多使用\s*(\d+(?:\.\d+)?)\s*积分。?[ \t]*(?:$|[\r\n])"""
+)
+
+internal fun JSONObject.isAnsweredCloudQuestion() = field("status") == "answered"
+
+internal fun JSONObject.cloudAnsweredSummary(translate: (String) -> String): String? {
+    if (!isAnsweredCloudQuestion()) return null
+    // Only shorten the known quote format. An answer can also be a refusal.
+    val header = field("prompt").orEmpty().take(256).trim().replace("**", "")
+    val quote = imageQuoteHeader.find(header)
+    if (quote != null) {
+        return translate("生成图片 · %s · 最多 %s 积分").format(quote.groupValues[1], quote.groupValues[2])
+    }
+    return header.lineSequence().first().ifBlank { translate("任务提问") }
+}
+
 internal fun JSONObject.cloudQuestionPending(run: JSONObject?, now: Instant): Boolean =
     run?.field("status") == "waiting_user" && run.field("id") != null && field("runId") == run.field("id") &&
         field("questionId") != null && field("version") != null && field("status") == "pending" && cloudQuestionExpiry()?.isAfter(now) == true

@@ -4,14 +4,20 @@ import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { userAttachmentBlock } from '../src/shared/cowork/userAttachmentLines';
-import { PreviewAction, PreviewTurnCommandKind, PreviewTurnCreditsState, WorkbenchIpc } from '../src/shared/dshEngine/workbench';
+import { PreviewAction, PreviewTurnCommandKind, PreviewTurnCreditsState, WorkbenchIpc, WorkbenchOffice } from '../src/shared/dshEngine/workbench';
+import { workbenchDocumentLinks } from '../src/shared/dshEngine/workbenchDocuments';
 import { HOME_SHOWCASE_PRIMARY_ORDER } from '../src/shared/homeShowcase/constants';
 
 const client = readFileSync('dsh-bundles/lobsterai-host/plugins/product-shell/client.js', 'utf8');
 const origin = 'http://127.0.0.1:8011';
+const SessionOpenState = { Loading: 'loading', Open: 'open', Error: 'error' } as const;
+type SessionOpenState = typeof SessionOpenState[keyof typeof SessionOpenState];
 
-function fixture(preview = true) {
+function fixture(preview = true, observeQuestions = false) {
   const state = { allowed: true, ready: false, session: '', composer: true, sessions: { a: { id: 'a' }, b: { id: 'b' } } as Record<string, { id: string }> };
+  const history: { openState: SessionOpenState; loadingOlder: boolean } = {
+    openState: SessionOpenState.Open, loadingOlder: false,
+  };
   let catalogChanged = () => {};
   let refreshing = false;
   const post = vi.fn();
@@ -117,8 +123,16 @@ function fixture(preview = true) {
   const textRule = vi.fn();
   const registerFileViewer = vi.fn();
   const pager = vi.fn(() => null);
+  const questions = new Map<string, unknown>();
+  let syncQuestion = () => {};
   const ctx = {
     inject: (names: string[], apply: (scope: unknown) => void) => {
+      if (observeQuestions && names.includes('uiSession')) {
+        apply({ uiSession: { pendingInteractions: {
+          getSnapshot: () => questions,
+          subscribe: (listener: () => void) => { syncQuestion = listener; return () => {}; },
+        } } });
+      }
       if (names.includes('betterSidebar')) {
         apply({ betterSidebar: { registerFileViewer, getFileViewers: () => [{ id: 'code', component: pager }] } });
       }
@@ -132,6 +146,7 @@ function fixture(preview = true) {
     },
     sidebarRight: { mounted: { getSnapshot: () => state.session }, isExpanded: () => expanded, toggleExpanded },
     sessions: {
+      binding: (id: string) => id === state.session ? { session: { getSnapshot: () => history } } : undefined,
       refresh,
       list: {
         getSnapshot: () => ({
@@ -163,13 +178,15 @@ function fixture(preview = true) {
     },
   };
   const window = {
-    lobsterWorkbenchPreview: preview ? { canOpen: async () => state.allowed, userAttachmentBlock } : undefined,
+    innerWidth: 1020, innerHeight: 671,
+    lobsterWorkbenchPreview: preview ? { canOpen: async () => state.allowed, userAttachmentBlock, documentLinks: workbenchDocumentLinks } : undefined,
     __ModuleLoader__: { load: (spec: { factory(load: () => object): { apply(value: unknown): void } }) =>
       spec.factory(() => react).apply(ctx) },
     addEventListener: (name: string, fn: typeof receive) => {
       if (name === 'message') receive = fn;
       if (name === 'dragenter') dragenter = fn;
     },
+    requestAnimationFrame: (fn: () => void) => setTimeout(fn, 16),
     removeEventListener: vi.fn(), setTimeout, clearTimeout, location: { origin }, postMessage: post,
   };
   runInNewContext(client, { window, document, location: window.location, MutationObserver: PanelObserver });
@@ -191,6 +208,12 @@ function fixture(preview = true) {
     source: window, origin, data: { type: WorkbenchIpc.PreviewSidebar, collapsed: true, artifactsOpen },
   });
   return {
+    history, window,
+    setQuestion: (item?: unknown) => {
+      if (item) questions.set(state.session, item);
+      else questions.delete(state.session);
+      syncQuestion();
+    },
     post, register, releaseSlot, render, collapse, openSession, startSession, refresh, styles, state, send, sendTurnMeta, flushSync, textRule,
     dispose, command, editor, hookStates, registerFileViewer, pager, resetHooks,
     drag: (types: string[], isTrusted = true, transcript = true) =>
@@ -228,6 +251,26 @@ describe('DSH product shell client', () => {
     expect(f.pager).toHaveBeenCalledWith(expect.objectContaining({ viewerId: 'code', largeFile }));
   });
 
+  test('retains the closing reply document card across panel changes without using other turns', () => {
+    const f = fixture();
+    const render = (text: string) => {
+      const blocks = [{ kind: 'reasoning', text: '[hidden](private.docx)' }, { kind: 'text', text }];
+      const turn = { data: new Map([['turn-tail', { closing: { blocks } }]]) };
+      return f.render('conversation.chat.turnTail', 'lobster-documents', { turn });
+    };
+    const reply = '[PPT](file:///work/My%20Files/老人与海.pptx)';
+    const card = { type: 'button', props: { title: '/work/My Files/老人与海.pptx', 'data-lob-document': WorkbenchOffice.Slides } };
+    expect(render(reply)?.children).toMatchObject([card]);
+    f.collapse(true);
+    expect(render(reply)?.children).toMatchObject([card]);
+    expect(render('no documents')).toBeNull();
+    const css = f.styles[0]?.textContent ?? '';
+    expect(css).toContain('.lob-file-list:not(.lob-documents) button.lob-file:is(:hover,:focus-visible)');
+    expect(css).toContain('.lob-documents button.lob-file:hover {');
+    expect(css).not.toContain('.lob-file-list button.lob-file:is(:hover,:focus-visible)');
+    f.dispose();
+  });
+
   test('renders only trailing attachment lines as local cards for the active product user message', async () => {
     const f = fixture();
     f.state.ready = true;
@@ -248,6 +291,28 @@ describe('DSH product shell client', () => {
     f.send('other', 'b');
     expect(render()?.children[0]).toMatchObject({ type: 'span' });
     f.dispose();
+  });
+
+  test('repeats only the live blocking card identity and stops on withdrawal or a session switch', async () => {
+    const f = fixture(true, true);
+    f.state.ready = true;
+    f.send('product', 'a');
+    await vi.advanceTimersByTimeAsync(180);
+    f.collapse();
+    f.post.mockClear();
+    const announce = () => f.setQuestion({ kind: 'question', questions: [{ id: 'blocking', question: 'private' }] });
+    const cards = () => f.post.mock.calls.flatMap(([value]) => value.question ? [value.question] : []);
+    announce();
+    expect(cards()).toEqual([{ ids: ['blocking'] }]);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(cards()).toHaveLength(2);
+    f.setQuestion();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cards()).toHaveLength(2);
+    announce();
+    f.state.session = 'b';
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cards()).toHaveLength(3);
   });
 
   test('hands off the right pane only for the visible session and preserves native tabs on return', async () => {
@@ -463,19 +528,74 @@ describe('DSH product shell client', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(f.refresh).toHaveBeenCalledOnce();
     expect(f.openSession).toHaveBeenCalledExactlyOnceWith('c');
+    await vi.advanceTimersByTimeAsync(32);
     expect(f.post).toHaveBeenLastCalledWith({ type: WorkbenchIpc.Reply, id: 'requested', matched: true }, origin);
     f.dispose();
   });
 
-  test('replies immediately on warm session switches and refreshes unlisted sessions once', async () => {
+  test('keeps replay and short-page fill hidden until the target has completed layout', async () => {
+    const f = fixture();
+    f.state.ready = true;
+    f.history.openState = SessionOpenState.Loading;
+    f.post.mockClear();
+    f.send('first', 'a');
+    await vi.advanceTimersByTimeAsync(4_096);
+    expect(f.openSession).toHaveBeenCalledExactlyOnceWith('a');
+    expect(f.post).not.toHaveBeenCalled();
+    f.history.openState = SessionOpenState.Open;
+    await vi.advanceTimersByTimeAsync(16);
+    f.history.loadingOlder = true;
+    await vi.advanceTimersByTimeAsync(64);
+    expect(f.post).not.toHaveBeenCalled();
+    f.history.loadingOlder = false;
+    await vi.advanceTimersByTimeAsync(32);
+    expect(f.post).toHaveBeenCalledExactlyOnceWith({ type: WorkbenchIpc.Reply, id: 'first', matched: true }, origin);
+    f.dispose();
+  });
+
+  test('drops a superseded layout and rejects a failed replay so the desktop can recover', async () => {
+    const f = fixture();
+    f.state.ready = true;
+    f.post.mockClear();
+    f.send('first', 'a');
+    await vi.advanceTimersByTimeAsync(16);
+    f.send('second', 'b');
+    f.history.openState = SessionOpenState.Error;
+    await vi.advanceTimersByTimeAsync(64);
+    expect(f.post).toHaveBeenCalledExactlyOnceWith({ type: WorkbenchIpc.Reply, id: 'second', matched: false }, origin);
+    f.dispose();
+  });
+
+  test('waiting again for the same history requires a measured viewport and a completed replay', async () => {
+    const f = fixture();
+    f.state.ready = true;
+    f.send('home');
+    f.post.mockClear();
+    f.history.openState = SessionOpenState.Loading;
+    f.send('first', 'a');
+    await vi.advanceTimersByTimeAsync(32);
+    f.send('reopen', 'a');
+    await vi.advanceTimersByTimeAsync(32);
+    f.window.innerHeight = 0;
+    f.history.openState = SessionOpenState.Open;
+    await vi.advanceTimersByTimeAsync(32);
+    expect(f.post).not.toHaveBeenCalled();
+    f.window.innerHeight = 671;
+    await vi.advanceTimersByTimeAsync(32);
+    expect(f.openSession).toHaveBeenCalledOnce();
+    expect(f.post).toHaveBeenCalledExactlyOnceWith({ type: WorkbenchIpc.Reply, id: 'reopen', matched: true }, origin);
+    f.dispose();
+  });
+
+  test('replies after the first layout on warm switches and refreshes unlisted sessions once', async () => {
     const f = fixture();
     f.state.ready = true;
     f.send('warm-a', 'a');
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(32);
     expect(f.post).toHaveBeenLastCalledWith({ type: WorkbenchIpc.Reply, id: 'warm-a', matched: true }, origin);
     expect(f.flushSync).not.toHaveBeenCalled();
     f.send('warm-b', 'b');
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(32);
     expect(f.post).toHaveBeenLastCalledWith({ type: WorkbenchIpc.Reply, id: 'warm-b', matched: true }, origin);
     expect(f.flushSync).toHaveBeenCalledOnce();
     f.collapse();

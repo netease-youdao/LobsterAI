@@ -4,7 +4,11 @@ import { pathToFileURL } from 'node:url';
 import { describe, expect, test, vi } from 'vitest';
 
 vi.mock('@deepseek-ai/dsh-tools', () => ({ defineTool: (definition: unknown) => definition }));
-vi.mock('@deepseek-ai/dsh-subagent', () => ({ delegationDepthOf: () => 0, ROOT_AGENT_NAME: 'lead' }));
+vi.mock('@deepseek-ai/dsh-subagent', () => ({
+  delegationDepthOf: (agent: { session: { header?: { delegationDepth?: number } } }) =>
+    agent.session.header?.delegationDepth ?? 0,
+  ROOT_AGENT_NAME: 'lead',
+}));
 vi.mock('@deepseek-ai/dsh-tools/pipeline', () => ({
   AgentToolRegistry: class {
     register = vi.fn();
@@ -16,6 +20,7 @@ vi.mock('../dsh-bundles/lobsterai-host/plugins/plugin-tool-disclosure.mjs', () =
 }));
 
 const pluginUrl = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/tool-disclosure.mjs')).href;
+const delegationUrl = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/agent-delegation.mjs')).href;
 const FiberState = { Active: 2, Unloading: 5 } as const;
 const word = 'mcp__lobster-word__read';
 const excel = 'mcp__lobster-excel__read';
@@ -64,7 +69,6 @@ async function setup(options?: { origin?: string; children?: string[]; error?: b
 
 describe('delegation tool disclosure', () => {
   test('refreshes the registered root identity at request time without replacing child routing', async () => {
-    const delegationUrl = pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/agent-delegation.mjs')).href;
     const { apply } = await import(delegationUrl);
     const context = vi.fn();
     const agent = { id: 'root', session: { id: 'root', header: {} }, ctx: { systemPrompt: { context } } };
@@ -73,7 +77,7 @@ describe('delegation tool disclosure', () => {
     let canMessage = false;
     apply({
       on, effect: vi.fn(), get: vi.fn(),
-      subagents: { getProvider: () => true },
+      subagents: { getProvider: () => true, resolveMaxDepth: () => 1 },
       systemPrompt: { context: vi.fn(), section: vi.fn(), getContextOrder: () => 1, getSectionOrder: () => 1 },
       tools: {
         include,
@@ -93,6 +97,56 @@ describe('delegation tool disclosure', () => {
     expect(provider.text({ scope: agent })).not.toContain(Tool.Message);
     canMessage = true;
     expect(provider.text({ scope: agent })).toContain(Tool.Message);
+  });
+
+  test('keeps authorized specialists at zero generic depth and rechecks permissions on resumed calls', async () => {
+    const { apply } = await import(delegationUrl);
+    const { getHostState } = await import(new URL('./shared-state.mjs', delegationUrl).href);
+    const { DELEGATE_AGENT_TOOL_NAME, DELEGATE_MAX_DEPTH, SELF_AGENT_ID } =
+      await import(new URL('./agent-delegation-helpers.mjs', delegationUrl).href);
+    let limit = 0;
+    const ctx = {
+      on: vi.fn(), effect: vi.fn(), get: vi.fn(),
+      subagents: { getProvider: () => true, resolveMaxDepth: () => limit },
+      systemPrompt: { context: vi.fn(), section: vi.fn(), getContextOrder: () => 1, getSectionOrder: () => 1 },
+      tools: { include: vi.fn(), get: vi.fn() },
+    };
+    apply(ctx);
+    const state = getHostState(ctx);
+    const caller = 'main';
+    const expert = 'reviewer';
+    const binding = { agentId: caller };
+    const header = { delegationDepth: 0 };
+    const agent = { id: 'root', session: { id: 'root', header } };
+    state.sessionContexts.set(agent.id, binding);
+    state.agents.set(caller, { id: caller, collaborationMode: 'allowlist', allowAgentIds: [expert] });
+    state.agents.set(expert, { id: expert, name: 'Reviewer', enabled: true });
+    state.agentOrder = [caller, expert];
+    const registry = ctx.tools.include.mock.calls[0][0];
+    const context = ctx.systemPrompt.context.mock.calls[0][0];
+    const spawn = registry.get(Tool.Spawn, agent);
+    expect(spawn).toBeDefined();
+    expect(context.text({ agent })).toContain(expert);
+    expect(context.text({ agent })).toContain('Only listed specialists');
+    await expect(spawn.execute({ agent_id: SELF_AGENT_ID }, { agent })).rejects.toThrow(/depth/);
+
+    const named = { agent_id: expert };
+    state.sessionContexts.set(agent.id, { ...binding, remoteAllowedAgentIds: [] });
+    expect(registry.get(Tool.Spawn, agent)).toBeUndefined();
+    await expect(spawn.execute(named, { agent })).rejects.toThrow(/no collaborator/);
+    limit = DELEGATE_MAX_DEPTH;
+    state.sessionContexts.set(agent.id, { ...binding, sideChat: true });
+    expect(registry.get(Tool.Spawn, agent)).toBeUndefined();
+    await expect(spawn.execute({}, { agent })).rejects.toThrow(/side conversations/);
+
+    state.sessionContexts.set(agent.id, binding);
+    header.delegationDepth = DELEGATE_MAX_DEPTH;
+    expect(registry.get(Tool.Spawn, agent)).toBeUndefined();
+    const requestHeader = () => ({ tools: [{ name: DELEGATE_AGENT_TOOL_NAME }] });
+    Object.assign(agent.session, { requestHeader });
+    expect(context.text({ agent })).not.toContain(expert);
+    const legacy = registry.get(DELEGATE_AGENT_TOOL_NAME, agent);
+    await expect(legacy.execute(named, { agent })).rejects.toThrow(/depth/);
   });
 
   test('hides messaging until a root publishes a child, then restores it for follow-ups', async () => {

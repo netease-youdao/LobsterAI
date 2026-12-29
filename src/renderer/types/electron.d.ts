@@ -2766,6 +2766,7 @@ interface IElectronAPI {
     closeEcosystemView: () => Promise<{ ok: boolean }>;
     pluginRecovery: (action: import('../../shared/dshEngine/pluginRecovery').RecoveryAction) =>
       Promise<import('../../shared/dshEngine/pluginRecovery').PluginRecoveryStatus>;
+    computerUse: (enabled?: boolean) => Promise<import('../../shared/computerUse/constants').BuiltinComputerUse | null>;
     listDesktopPlugins: () => Promise<import('../../shared/dshEngine/desktopPlugins').DesktopPluginList>;
     listPlugins: (options?: { extensionsOnly?: boolean }) => Promise<{
       ok: boolean;
