@@ -123,7 +123,10 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
     `);
     const calls = await run(title, [
       { tool: 'skill', args: { name: 'pptx' } },
-      { tool: 'bash', args: { command: 'node slides.cjs', description: '生成本地季度经营汇报' } },
+      {
+        tool: process.platform === 'win32' ? 'pwsh' : 'bash',
+        args: { command: 'node slides.cjs', description: '生成本地季度经营汇报' },
+      },
     ], '已生成 [' + name + '](' + href + ')，可[查看原稿](' + localPath + ')。');
     const [skill, generation] = calls.slice(1).map(call => JSON.stringify(call.messages.at(-1)));
     assert(skill.includes('pptx') && !skill.includes('unknown or no longer available') && skill.length > 500, skill.slice(0, 270));
