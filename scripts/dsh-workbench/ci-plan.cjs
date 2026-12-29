@@ -7,6 +7,7 @@ const { isDeepStrictEqual } = require('node:util');
 
 const Tier = Object.freeze({ None: 'none', Linux: 'linux', Windows: 'windows', Regression: 'regression', Full: 'full' });
 const WorkflowEvent = Object.freeze({ PullRequest: 'pull_request', Push: 'push', Manual: 'workflow_dispatch' });
+const WindowsSmoke = Object.freeze({ Sessions: 'windows_sessions', Recovery: 'windows_recovery' });
 
 const runtime = [
   'package*.json', '.npmrc', 'dsh-bundles/**', 'scripts/*dsh*', 'tests/dsh*.test.ts',
@@ -92,6 +93,7 @@ function changedTier(env, readGit = git) {
 
 function shards(tier) {
   if (tier === Tier.None) return [];
+  if (tier === Tier.Windows) return [Tier.Linux, ...Object.values(WindowsSmoke)];
   return tier === Tier.Linux ? [Tier.Linux] : [Tier.Linux, Tier.Windows];
 }
 
@@ -112,4 +114,4 @@ if (require.main === module) {
   appendFileSync(env.GITHUB_OUTPUT, 'tier=' + tier + '\nshards=' + JSON.stringify(matrix) + '\n');
 }
 
-module.exports = { WorkflowEvent, Tier, changedTier, classify, shards };
+module.exports = { WorkflowEvent, Tier, WindowsSmoke, changedTier, classify, shards };

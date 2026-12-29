@@ -73,11 +73,12 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.changes.outputs.shards) }}
     outputs:
-      windows_smoke: ${{ steps.windows.outputs.shard_smoke }}
+      windows_sessions: ${{ steps.windows.outputs.shard_windows_sessions }}
+      windows_recovery: ${{ steps.windows.outputs.shard_windows_recovery }}
       windows_all: ${{ steps.windows.outputs.shard_all }}
       linux: ${{ steps.linux.outputs.signature }}
-    runs-on: ${{ matrix.shard == 'windows' && 'windows-2025' || 'ubuntu-24.04' }}
-    timeout-minutes: ${{ matrix.shard == 'windows' && needs.changes.outputs.tier != 'windows' && 90 || 55 }}
+    runs-on: ${{ matrix.shard == 'linux' && 'ubuntu-24.04' || 'windows-2025' }}
+    timeout-minutes: ${{ matrix.shard == 'windows' && 90 || 55 }}
     defaults:
       run:
         # Use Git Bash on Windows so npm gets the same arguments on all hosts.
@@ -135,21 +136,24 @@ jobs:
           fi
       - run: npm run setup:mingit -- --required
         if: runner.os == 'Windows'
+      # Run each native check once. The sessions VM runs the foundation E2E.
       - run: npm run dsh:runtime:verify
+        if: matrix.shard != 'windows_sessions'
       - run: npm run dsh:upgrade-check
+        if: matrix.shard != 'windows_sessions'
       # Only trusted pushes publish the validated platform directory.
       - uses: actions/cache/save@v4
-        if: github.event_name == 'push' && steps.restore.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && matrix.shard != 'windows_sessions' && steps.restore.outputs.cache-hit != 'true'
         with:
           path: vendor/dsh-runtime/${{ steps.runtime.outputs.target }}
           key: ${{ steps.restore.outputs.cache-primary-key }}
       - name: Check native Windows process, console, cancellation and sandbox behavior
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.shard != 'windows_sessions'
         run: |
           test -s vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-sandbox-windows-acl/lib/runner.js
           npm test -- --maxWorkers=2 tests/dshWin
-      # Foundation E2E compiles desktop modules internally.
       - run: npm run dsh:e2e
+        if: runner.os == 'Linux'
       - name: Check Linux child recovery and workspace isolation on the actual runtime
         if: runner.os == 'Linux'
         id: linux
@@ -174,18 +178,21 @@ jobs:
           previewDrop.test pageFileDrop attachmentIntake workbenchHandlers.test
           workbenchAttachment userMessageFileAttachments dshProductShell
           dshTypertClient.test dshStartupAndLegacySeeding
-      - run: npm run build:previews
-        if: runner.os == 'Windows'
+      # npm run dev builds the preview pages before serving Vite. In parallel,
+      # tsc writes the main/shared modules used by the fixtures. The foundation
+      # E2E already runs tsc. Wait for both paths before launching the desktop.
       - name: Exercise the Windows workbench
         if: runner.os == 'Windows'
         id: windows
         env:
           WORKBENCH_BUILD_READY: ${{ runner.temp }}/dsh-workbench.ready
-          WORKBENCH_CI_SHARD: ${{ needs.changes.outputs.tier == 'windows' && 'smoke' || 'all' }}
+          WORKBENCH_CI_SHARD: ${{ matrix.shard == 'windows' && 'all' || matrix.shard }}
+          PREPARE: ${{ matrix.shard == 'windows_recovery' && 'compile:electron' || 'dsh:e2e' }}
+          LOBSTERAI_CI_VERIFY: ${{ needs.changes.outputs.tier == 'windows' && '1' || '0' }}
         run: >-
           npx concurrently --kill-others --success first --names Vite,Electron
-          "cross-env NODE_OPTIONS=--max-old-space-size=4096 vite --host 127.0.0.1 --port 5196 --strictPort"
-          "npm run dsh:workbench:e2e -- ci"
+          "cross-env NODE_OPTIONS=--max-old-space-size=4096 npm run dev -- --host 127.0.0.1 --port 5196 --strictPort"
+          "npm run $PREPARE && npm run dsh:workbench:e2e -- ci"
       - name: Save isolated test reports and screenshots
         if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
@@ -271,12 +278,15 @@ jobs:
             process.exit(0);
           }
           assert.equal(suites.result, 'success', 'Workbench matrix did not pass');
-          const { windows_smoke, windows_all, linux } = suites.outputs;
+          const { windows_sessions, windows_recovery, windows_all, linux } = suites.outputs;
           assert.match(linux, /^linux-x64-.+-[a-f0-9]{64}$/, 'Missing Linux runtime result');
           const revision = linux.slice('linux-x64-'.length);
-          if (tier !== 'linux') {
-            assert.equal(tier === 'windows' ? windows_smoke : windows_all, 'win-x64-' + revision,
-              'Missing Windows result or different DSH version/patches');
+          const expected = 'win-x64-' + revision;
+          if (tier === 'windows') {
+            assert.equal(windows_sessions, expected, 'Missing or incompatible Windows session checks');
+            assert.equal(windows_recovery, expected, 'Missing or incompatible Windows recovery checks');
+          } else if (tier !== 'linux') {
+            assert.equal(windows_all, expected, 'Missing or incompatible full Windows result');
           }
           NODE
       - name: Report platform queue and execution times

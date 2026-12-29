@@ -10,8 +10,9 @@ import { parse } from 'yaml';
 
 import { withWorkbenchReady } from '../vite.build-options';
 
-const { WorkflowEvent, Tier, changedTier, classify, shards } =
+const { WorkflowEvent, Tier, WindowsSmoke, changedTier, classify, shards } =
   createRequire(import.meta.url)('../scripts/dsh-workbench/ci-plan.cjs');
+const { planGroups } = createRequire(import.meta.url)('../scripts/dsh-workbench/full.cjs');
 const workflow = parse(readFileSync('.github/workflows/dsh-workbench.yml', 'utf8'));
 const release = parse(readFileSync('.github/workflows/build-platforms.yml', 'utf8'));
 const { changes, suites, desktop } = workflow.jobs;
@@ -19,7 +20,7 @@ const Result = { Passed: 'success', Skipped: 'skipped', Failed: 'failure', Cance
 const revision = '0.4.0-rc.1-' + 'a'.repeat(64);
 const win = 'win-x64-' + revision;
 const linux = 'linux-x64-' + revision;
-const smoke = { windows_smoke: win, linux };
+const smoke = { windows_sessions: win, windows_recovery: win, linux };
 const regression = { windows_all: win, linux };
 
 function gate(outputs: Record<string, unknown>, options: {
@@ -66,7 +67,7 @@ describe('DSH desktop CI', () => {
       expect(readFileSync(ready, 'utf8')).toBe('ready\n');
       const step = suites.steps.find((item: { id?: string }) => item.id === Tier.Windows);
       expect(step.env.WORKBENCH_BUILD_READY).toContain('runner.temp');
-      expect(step.env.WORKBENCH_CI_SHARD).toContain("tier == 'windows' && 'smoke' || 'all'");
+      expect(step.env.WORKBENCH_CI_SHARD).toContain("matrix.shard == 'windows' && 'all' || matrix.shard");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -213,7 +214,8 @@ describe('DSH desktop CI', () => {
     expect(suites.strategy.matrix.shard).toContain('needs.changes.outputs.shards');
     expect(shards(Tier.None)).toEqual([]);
     expect(shards(Tier.Linux)).toEqual(['linux']);
-    for (const tier of [Tier.Windows, Tier.Regression, Tier.Full]) {
+    expect(shards(Tier.Windows)).toEqual(['linux', WindowsSmoke.Sessions, WindowsSmoke.Recovery]);
+    for (const tier of [Tier.Regression, Tier.Full]) {
       expect(shards(tier)).toEqual(['linux', 'windows']);
     }
     expect(JSON.stringify(workflow)).not.toMatch(/macos|DSH_WORKBENCH_MAC_JOBS|ci-display/i);
@@ -224,14 +226,39 @@ describe('DSH desktop CI', () => {
     expect(desktop.needs).toEqual(['changes', 'suites', 'windows-install']);
     expect(desktop.if).toContain('always()');
     const steps = suites.steps as { run?: string; if?: string }[];
-    for (const cmd of ['dsh:runtime:host', 'dsh:runtime:verify', 'dsh:upgrade-check']) {
-      expect(steps).toContainEqual({ run: 'npm run ' + cmd });
+    expect(steps).toContainEqual({ run: 'npm run dsh:runtime:host' });
+    for (const cmd of ['dsh:runtime:verify', 'dsh:upgrade-check']) {
+      expect(steps).toContainEqual({ run: 'npm run ' + cmd, if: "matrix.shard != 'windows_sessions'" });
     }
-    expect(steps).toContainEqual({ run: 'npm run dsh:e2e' });
+    expect(steps).toContainEqual({ run: 'npm run dsh:e2e', if: "runner.os == 'Linux'" });
     expect(steps.find(step => step.run?.includes('imApprovalRelay'))?.if).toBe("runner.os == 'Linux'");
     expect(steps).toContainEqual({ run: 'npm run setup:mingit -- --required', if: "runner.os == 'Windows'" });
     expect(changes.env.EXTENDED).toContain('schedule');
     expect(changes.env.EXTENDED).toContain('release/');
+  });
+
+  test('splits all four smoke groups exactly once and requires both Windows results', () => {
+    const names = (shard: string) => planGroups({ shard }).map(({ name }: { name: string }) => name);
+    expect(names(WindowsSmoke.Sessions)).toEqual(['sessions', 'boundaries']);
+    expect(names(WindowsSmoke.Recovery)).toEqual(['recovery', 'office-recovery']);
+    const windows = shards(Tier.Windows).filter((name: string) => name !== Tier.Linux);
+    expect(windows.flatMap(names).sort()).toEqual(names('smoke').sort());
+    for (const shard of windows) {
+      expect(suites.outputs[shard]).toContain('steps.windows.outputs.shard_' + shard);
+      expect(gate({ ...smoke, [shard]: undefined })).toBe(1);
+      expect(gate({ ...smoke, [shard]: win + 'other' })).toBe(1);
+    }
+  });
+
+  test('builds previews alongside Windows preparation and starts tests only after it succeeds', () => {
+    const step = suites.steps.find((item: { id?: string }) => item.id === Tier.Windows);
+    expect(step.env.PREPARE).toContain("matrix.shard == 'windows_recovery' && 'compile:electron' || 'dsh:e2e'");
+    expect(step.env.LOBSTERAI_CI_VERIFY).toContain("tier == 'windows' && '1' || '0'");
+    expect(step.run).toContain('npm run dev -- --host 127.0.0.1');
+    expect(JSON.parse(readFileSync('package.json', 'utf8')).scripts.dev).toContain('npm run build:previews && vite');
+    expect(step.run).toContain('npm run $PREPARE && npm run dsh:workbench:e2e -- ci');
+    const native = suites.steps.find((item: { run?: string }) => item.run?.includes('tests/dshWin'));
+    expect(native.if).toBe("runner.os == 'Windows' && matrix.shard != 'windows_sessions'");
   });
 
   test('checks Linux and never ignores missing Windows smoke results', () => {
@@ -240,7 +267,6 @@ describe('DSH desktop CI', () => {
     expect(gate({}, { tier: Tier.Linux })).toBe(1);
     expect(gate(smoke, { tier: Tier.Windows })).toBe(0);
     expect(gate({ linux }, { tier: Tier.Windows })).toBe(1);
-    expect(gate({ linux, windows_smoke: win + 'other' }, { tier: Tier.Windows })).toBe(1);
     expect(gate(regression, { tier: Tier.Windows })).toBe(1);
     expect(gate({ linux }, { tier: Tier.Linux, extended: true })).toBe(1);
     expect(gate({ linux }, { tier: '' })).toBe(1);
