@@ -4,6 +4,7 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
 import { buildSessionTitleFromInput, buildSessionTitleInput } from '../../../common/sessionTitle';
+import { PromptAnalyticsSurface } from '../../../shared/analytics/constants';
 import { BlankDocumentKind } from '../../../shared/artifactPreview/blankDocument';
 import { StagedAttachmentKind } from '../../../shared/attachments/constants';
 import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
@@ -116,6 +117,7 @@ import {
 import DelegatedRunDetailView from './DelegatedRunDetailView';
 import { resolveEffectiveNewSessionDshAgentPresetId } from './dshAgentPresetViewModel';
 import HomeArtifactPanelHeader from './HomeArtifactPanelHeader';
+import LowCreditComposerFloat from './LowCreditComposerFloat';
 import {
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
@@ -1298,6 +1300,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                       : 'z-30 pb-6 pt-2'
                   } ${homePanel.isArtifactPanelExpanded && homePanel.isExpandedPromptInputHidden ? 'hidden' : ''}`}
                 >
+                  <LowCreditComposerFloat
+                    deferred={isStreaming || !isEngineReady}
+                    blocked={homePanel.isArtifactPanelExpanded && homePanel.isExpandedPromptInputHidden}
+                    surface={PromptAnalyticsSurface.Home}
+                  />
                   {homePanel.isArtifactPanelExpanded && !homePanel.isExpandedPromptInputHidden && (
                     <button
                       type="button"

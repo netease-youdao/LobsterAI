@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
+import { PromptAnalyticsSurface } from '../../../shared/analytics/constants';
 import { BlankDocumentKind } from '../../../shared/artifactPreview/blankDocument';
 import {
   BrowserDisplayMode,
@@ -191,6 +192,7 @@ import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery';
 import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import { DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
+import { isEngineBlockingError } from '../dsh/engineRecoveryViewModel';
 import { ExternalAgentChoice } from '../dsh/ExternalAgentChoice';
 import { useTranscriptView } from '../dsh/useTranscriptView';
 import { useWorkbenchDocument } from '../dsh/useWorkbenchDocument';
@@ -307,6 +309,7 @@ import {
 } from './interactions/approvalDockModel';
 import QuestionDock from './interactions/QuestionDock';
 import LazyRenderTurn from './LazyRenderTurn';
+import LowCreditComposerFloat from './LowCreditComposerFloat';
 import { buildMediaTaskPresentations } from './mediaTaskPresentation';
 import {
   buildConversationTurns,
@@ -2429,6 +2432,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [selectedSubagent, setSelectedSubagent] = useState<SubagentSessionSummary | null>(null);
   const [contentRowWidth, setContentRowWidth] = useState(0);
   const [promptInputAreaHeight, setPromptInputAreaHeight] = useState(0);
+  const [isLowCreditFloatVisible, setIsLowCreditFloatVisible] = useState(false);
   const [isArtifactPanelExpanded, setIsArtifactPanelExpanded] = useState(false);
   const [renamingArtifactTabId, setRenamingArtifactTabId] = useState<string | null>(null);
   const [renamingSideChatTabId, setRenamingSideChatTabId] = useState<string | null>(null);
@@ -7193,6 +7197,19 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     legacyContinuationToken: currentSession.legacyContinuationToken,
     historyRecoveryToken: currentSession.historyRecoveryToken,
   });
+  // The low-credit float sits above the whole input area, so nothing inside it
+  // can overlap. It still waits for a running turn to finish and for prompts
+  // that already own the user's attention, and it never shows where the user
+  // cannot act on it.
+  const lowCreditFloatDeferred = isSessionBusy
+    || Boolean(recoveryPresentation.primaryNoticeKey)
+    || Boolean(minimizedPermission)
+    || hasDockedInteraction
+    || isEngineBlockingError(engineStatus ?? null);
+  const lowCreditFloatBlocked = remoteManaged
+    || Boolean(exportImageProgress)
+    || effectiveSessionViewMode !== CoworkSessionViewMode.Chat
+    || (isArtifactPanelExpanded && isExpandedPromptInputHidden);
   const recoveryActions = recoveryPresentation.hasAnyRecovery
     ? {
       onContinueLegacy: recoveryPresentation.hasLegacyContinuation
@@ -8082,6 +8099,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             scrollContainerRef={scrollContainerRef}
             onClick={handleScrollToBottom}
             onWheel={handleScrollToBottomWheel}
+            raised={isLowCreditFloatVisible}
           />
         )}
       </div>
@@ -8096,6 +8114,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           isArtifactPanelExpanded ? 'z-50 bg-background pb-2 pt-1' : 'pb-1 pt-0'
         } ${isArtifactPanelExpanded && isExpandedPromptInputHidden ? 'hidden' : ''}`}
       >
+        <LowCreditComposerFloat
+          deferred={lowCreditFloatDeferred}
+          blocked={lowCreditFloatBlocked}
+          surface={PromptAnalyticsSurface.Conversation}
+          onVisibleChange={setIsLowCreditFloatVisible}
+        />
         {isArtifactPanelExpanded && !isExpandedPromptInputHidden && (
           <button
             type="button"
