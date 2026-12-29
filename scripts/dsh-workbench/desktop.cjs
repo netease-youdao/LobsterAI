@@ -40,6 +40,7 @@ function createProfile(model, pluginSource, requested = plugins) {
       privacy_agreed: true, auth_access_policy: 'legacy_optional', auto_launch_initialized: true, auto_launch_enabled: false,
       app_window_state: { x: 60, y: 30, width: 1280, height: 800, isMaximized: false },
       app_config: {
+        app: { testMode: true },
         language: 'zh', language_initialized: true, usageAnalyticsEnabled: false, useSystemProxy: false, theme: 'light',
         model: { defaultModel: modelId, defaultModelProvider: 'openai',
           availableModels: [{ ...option, provider: 'openai', providerId: 'openai' }] },
@@ -138,16 +139,22 @@ async function launch(profile, model, options = {}) {
   const port = Number(process.env.WORKBENCH_VITE_PORT || 5175);
   const origin = 'http://127.0.0.1:' + port;
   const started = performance.now();
+  const fixtures = require('./catalogs.cjs').prepareCatalogs(model);
   const env = {
     ...process.env, NODE_ENV: 'development', ELECTRON_START_URL: origin,
     LOBSTERAI_DEV_USER_DATA_DIR: profile.dir, LOBSTER_SERVER_BASE_URL: model.url,
+    LOBSTERAI_WORKBENCH_E2E: '1', KEYFROM: 'dsh_e2e',
+    WORKBENCH_LOCAL_ROUTES: JSON.stringify(fixtures.routes),
     LOBSTERAI_DSH_CUA: '0',
     LOBSTERAI_WORKBENCH_DISABLE: options.disabled ? '1' : '0',
   };
   if (options.cua) delete env.LOBSTERAI_DSH_CUA;
   delete env.WORKBENCH_HISTORY;
+  delete env.WORKBENCH_ISOLATION_READY;
   const app = await _electron.launch({
-    executablePath: require('electron'), args: [root, '--lang=zh-CN'], env, timeout: 60_000,
+    executablePath: require('electron'), env, timeout: 60_000,
+    args: ['-r', require.resolve('./isolate.cjs'), root, '--lang=zh-CN',
+      '--host-resolver-rules=MAP api-overmind.youdao.com ~NOTFOUND'],
   });
   const errors = [];
   const pages = () => app.context().pages();
@@ -164,6 +171,8 @@ async function launch(profile, model, options = {}) {
       }, 'Electron shutdown', 12_000).catch(() => false);
       if (!closed) await app.close();
     }
+    const blocked = path.join(profile.dir, 'blocked-overmind');
+    if (fs.existsSync(blocked)) throw new Error('Blocked Overmind request: ' + fs.readFileSync(blocked, 'utf8'));
   };
   try {
     app.context().on('page', p => {
@@ -172,7 +181,9 @@ async function launch(profile, model, options = {}) {
     });
     const actual = await app.evaluate(({ app }) => app.getPath('userData'));
     assert.equal(fs.realpathSync(actual), fs.realpathSync(profile.dir));
-    const catalogs = options.catalogs ? await require('./catalogs.cjs').serveCatalogs(app, model) : null;
+    assert.equal(await app.evaluate(() => process.env.WORKBENCH_ISOLATION_READY), '1');
+    const verifyCatalogs = await fixtures.attach(app);
+    const catalogs = options.catalogs ? verifyCatalogs : null;
     const page = await until(() => pages().find(p => p.url().startsWith(origin + '/')), 'main window');
     page.setDefaultTimeout(10_000);
     const input = () => page.locator('[contenteditable=true]:visible,textarea:visible').last();
