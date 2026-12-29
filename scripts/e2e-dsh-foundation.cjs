@@ -8,14 +8,12 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { once } = require('node:events');
-const { setTimeout: delay } = require('node:timers/promises');
-const { removeTree } = require('./dsh-remove-tree.cjs');
+const { removeTree, removeStoppedTestHome } = require('./dsh-remove-tree.cjs');
+const { verifyWindowsPicker } = require('./verify-dsh-windows-picker.cjs');
 const { verifySessionImages } = require('./verify-dsh-session-images.cjs');
 
 const LOG_TAG = '[e2e-dsh]';
 const rootDir = path.resolve(__dirname, '..');
-// Match the pinned native picker's Win32 DIALOG_TITLE, including in packaged builds.
-const PICKER_DIALOG_TITLE = 'Select folder';
 
 function log(message) {
   console.log(`${LOG_TAG} ${message}`);
@@ -69,23 +67,6 @@ async function step(description, command, args, options = {}) {
   if (code !== 0) {
     fail(`${description} exited with ${signal || `code ${code}`}`);
   }
-}
-
-// A native folder chooser is a dialog, and may not be its process's main window.
-function createPickerDialogCounter(runtimeDir) {
-  const koffi = require(path.join(runtimeDir, 'node_modules', 'koffi'));
-  const user32 = koffi.load('user32.dll');
-  const findNext = user32.func('__stdcall', 'FindWindowExW', 'void *', ['void *', 'void *', 'str16', 'str16']);
-  const isVisible = user32.func('__stdcall', 'IsWindowVisible', 'int', ['void *']);
-  return () => {
-    let count = 0;
-    let window = findNext(null, null, '#32770', PICKER_DIALOG_TITLE);
-    while (window) {
-      if (isVisible(window)) count += 1;
-      window = findNext(null, window, '#32770', PICKER_DIALOG_TITLE);
-    }
-    return count;
-  };
 }
 
 function countFiles(dir) {
@@ -323,49 +304,6 @@ function assertExternalPluginMarker(markerPath, launcher) {
   log(`   ${launcher} imported external ESM plugin with Electron Node mode`);
 }
 
-// The failure this covers: the picker spawns a child process that blocks inside
-// the modal `Show`, and any breakage there (a missing worker file, a runtime
-// that cannot load koffi, a child that is not run as Node) surfaces as an
-// instant "worker exited before reporting a result" instead of a dialog.
-async function assertNativeDirectoryPicker(client, runtimeDir) {
-  const countPickerDialogs = createPickerDialogCounter(runtimeDir);
-  const baseline = countPickerDialogs();
-  log('   a folder dialog will appear for a few seconds — the test closes it');
-
-  const controller = new AbortController();
-  let settled = false;
-  void client.call('directoryPicker/pick', {}, controller.signal).then(
-    () => { settled = true; }, () => { settled = true; },
-  );
-
-  try {
-    const deadline = Date.now() + 20_000;
-    let whileOpen = countPickerDialogs();
-    while (!settled && whileOpen === baseline && Date.now() < deadline) {
-      await delay(250);
-      whileOpen = countPickerDialogs();
-    }
-    if (settled) fail('The native directory picker exited before displaying a dialog');
-    if (whileOpen !== baseline + 1) {
-      fail(`expected one "${PICKER_DIALOG_TITLE}" window while the pick is pending, saw ${whileOpen} (baseline ${baseline})`);
-    }
-    log('   native folder dialog is open on the host display');
-  } finally {
-    controller.abort();
-  }
-
-  // Dropping the caller closes the dialog: the driver posts WM_CLOSE until the
-  // worker unwinds. A dialog left behind would strand a modal window on screen.
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    await delay(1_000);
-    if (countPickerDialogs() === baseline) {
-      log('   abort closed the dialog and released the worker');
-      return;
-    }
-  }
-  fail('the folder dialog stayed open 10s after the caller aborted');
-}
-
 async function main() {
   const args = process.argv.slice(2);
   assert(args.length === 0 || (args.length === 2 && args[0] === '--resources'), 'Usage: npm run dsh:e2e -- [--resources <directory>]');
@@ -505,10 +443,13 @@ async function main() {
     if (process.platform === 'win32') {
       await step('bundled Git with no system Git', electron, [path.join(__dirname, 'verify-dsh-git-install.cjs'), layout.runtimeDir], { env: childEnv });
       await step('native picker paths', electron, [path.join(__dirname, 'verify-dsh-picker-path-read.cjs'), layout.runtimeDir], { env: childEnv });
-      await assertNativeDirectoryPicker(hosts[0].getClient(), layout.runtimeDir);
+      await verifyWindowsPicker(first, layout.runtimeDir);
     }
   } finally {
-    try { await Promise.all(hosts.map(host => host.stop())); } finally { removeTree(temp); }
+    const stopped = await Promise.allSettled(hosts.map(host => host.stop()));
+    const failure = stopped.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+    await removeStoppedTestHome(temp);
   }
   assert.equal(countFiles(layout.runtimeDir), before, 'Removing isolated profiles modified the runtime');
   await step('link-safe profile cleanup', electron, [path.join(__dirname, 'verify-dsh-remove-tree.cjs')], { env: childEnv });
