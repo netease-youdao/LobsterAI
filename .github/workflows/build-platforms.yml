@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       build_macos:
-        description: 'Build macOS'
+        description: 'Build a standalone macOS DMG artifact'
         required: true
-        default: true
+        default: false
         type: boolean
       build_windows:
         description: 'Build Windows'
@@ -16,6 +16,9 @@ on:
   push:
     tags:
       - 'v*'
+
+permissions:
+  contents: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -28,9 +31,9 @@ jobs:
       actions: read
     uses: ./.github/workflows/dsh-workbench.yml
 
-  # ========== macOS 构建 ==========
+  # macOS packaging is opt-in and independent of the tag pipeline.
   build-macos:
-    if: ${{ github.event_name == 'push' || inputs.build_macos }}
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -45,17 +48,8 @@ jobs:
       
       - run: npm install
       
-      # 设置 OpenClaw runtime (如果需要)
-      - name: Setup OpenClaw Runtime
-        run: |
-          if [ -d "vendor/openclaw-runtime/current" ]; then
-            echo "✓ OpenClaw runtime found"
-          else
-            echo "⚠ OpenClaw runtime not found, build may fail"
-          fi
-      
       - name: Build macOS
-        run: npm run dist:mac
+        run: npm run dist:mac -- --publish never
         env:
           # 签名环境变量 (如果有证书)
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -95,7 +89,7 @@ jobs:
           LOBSTERAI_PORTABLE_PYTHON_ARCHIVE: ${{ secrets.WINDOWS_PYTHON_ARCHIVE }}
       
       - name: Build Windows
-        run: npm run dist:win
+        run: npm run dist:win -- --publish never
         env:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
@@ -109,27 +103,30 @@ jobs:
 
   # ========== 创建 Release ==========
   create-release:
-    needs: [build-macos, build-windows, dsh-regression]
+    needs: [build-windows, dsh-regression]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.dsh-regression.result == 'success'
+    permissions:
+      contents: write
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.build-windows.result == 'success' && needs.dsh-regression.result == 'success'
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: Download installer artifacts
+      - name: Download Windows installer
         uses: actions/download-artifact@v4
         with:
-          pattern: '*-build'
-          path: artifacts
+          name: windows-build
+          path: artifacts/windows-build
       
-      - name: Create Release
+      - name: Create Windows release draft
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          files: |
-            artifacts/macos-build/*.dmg
-            artifacts/windows-build/*.exe
+          files: artifacts/windows-build/*.exe
           fail_on_unmatched_files: true
           draft: true
           prerelease: ${{ contains(github.ref, '-beta') || contains(github.ref, '-alpha') || contains(github.ref, '-rc') }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Record draft contents
+        run: |
+          echo "This draft contains the Windows installer only. For a cross-platform release, attach verified macOS DMGs built from $GITHUB_SHA before publishing." >> "$GITHUB_STEP_SUMMARY"
