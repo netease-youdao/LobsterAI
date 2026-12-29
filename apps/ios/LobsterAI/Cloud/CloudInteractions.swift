@@ -35,6 +35,15 @@ struct CloudControl: Codable {
 }
 
 extension CloudTaskSnapshot {
+    func toolPrecedesAnsweredQuestion(at index: Int, in entries: [ConversationEntry]) -> Bool {
+        guard index > 0, entries.indices.contains(index),
+              case .question(let question) = entries[index], question.item.isAnsweredQuestion,
+              case .response(_, let runID?, let sections, _) = entries[index - 1],
+              runID == question.item.runId, case .activity(_, let steps) = sections.last,
+              case .tool = steps.last else { return false }
+        return true
+    }
+
     func canAnswer(_ question: Item) -> Bool {
         guard let run, run.status == "waiting_user", run.id == question.runId,
               let id = question.questionId, let version = question.version else { return false }
@@ -45,6 +54,25 @@ extension CloudTaskSnapshot {
 }
 
 extension CloudTaskSnapshot.Item {
+    // Cloud questions carry the image quote as prose. Only shorten the known quote format.
+    private static let imageQuote = try? NSRegularExpression(
+        pattern: #"^是否使用\s*(.+?)\s*生成一张\s*[^？?\n]+图片[？?]\s*本次最多使用\s*(\d+(?:\.\d+)?)\s*积分。?[ \t]*(?:$|[\r\n])"#
+    )
+
+    var isAnsweredQuestion: Bool { status == "answered" }
+
+    var answeredQuestionSummary: String? {
+        guard isAnsweredQuestion else { return nil }
+        let header = (prompt ?? "").prefix(256).trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "**", with: "")
+        if let match = Self.imageQuote?.firstMatch(in: header, range: NSRange(header.startIndex..., in: header)),
+           let model = Range(match.range(at: 1), in: header),
+           let credits = Range(match.range(at: 2), in: header) {
+            return L10n.text("cloud.answer.imageQuote", String(header[model]), String(header[credits]))
+        }
+        return header.isEmpty ? L10n.text("cloud.history.questions") : String(header.prefix { !$0.isNewline })
+    }
+
     func makeAnswer(text: String, selected: Set<String>) -> CloudControl.Answer? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !selected.isEmpty,

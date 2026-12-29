@@ -22,6 +22,17 @@ export function questionStatus(q:CloudQuestion,now:number):string {
   if (q.status==='expired' || q.status==='pending' && Date.parse(q.expiresAt || '')<=now) return '问题已过期';
   return '';
 }
+
+// The quote is sent as prose. Keep unfamiliar formats and decisions neutral.
+const imageQuoteHeader = /^是否使用\s*(.+?)\s*生成一张\s*[^？?\n]+图片[？?]\s*本次最多使用\s*(\d+(?:\.\d+)?)\s*积分。?[ \t]*(?:$|[\r\n])/;
+export function answeredQuestionSummary(q:CloudQuestion,translate:(text:string)=>string):string {
+  const header = (q.prompt || '').slice(0,256).trim().replace(/\*\*/g,'');
+  const match = imageQuoteHeader.exec(header);
+  if (match) {
+    return translate('生成图片 · %s · 最多 %s 积分').replace('%s',match[1]).replace('%s',match[2]);
+  }
+  return header.split(/[\r\n]/,1)[0] || translate('任务提问');
+}
 export interface CloudAnswer { text?:string; optionIds?:string[] }
 export interface CloudPromptLayout { reserve:number; available:number; body:number }
 

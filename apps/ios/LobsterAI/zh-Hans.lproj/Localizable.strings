@@ -2409,6 +2409,7 @@
 "cloud.tool.process" = "执行过程 · %lld 步";
 "cloud.tool.processFailures" = "执行过程 · %lld 步，%lld 步失败";
 "cloud.answer.answered" = "已回答";
+"cloud.answer.imageQuote" = "生成图片 · %@ · 最多 %@ 积分";
 "正在思考" = "正在思考";
 "正在分析" = "正在分析";
 "正在梳理要点" = "正在梳理要点";
