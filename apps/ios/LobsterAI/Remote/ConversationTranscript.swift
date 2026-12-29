@@ -174,6 +174,7 @@ struct ConversationTranscript<Rows: View>: View {
     var initialEntryID: String?
     var onHistoryInteraction: (() -> Void)?
     var onReturnToLatest: (() -> Void)?
+    let returnToLatestRequest: Int
     @State private var resolvedEntry = false
     @ViewBuilder let rows: () -> Rows
 
@@ -207,6 +208,7 @@ struct ConversationTranscript<Rows: View>: View {
         initialEntryID: String? = nil,
         onHistoryInteraction: (() -> Void)? = nil,
         onReturnToLatest: (() -> Void)? = nil,
+        returnToLatestRequest: Int = 0,
         @ViewBuilder rows: @escaping () -> Rows
     ) {
         self.snapshotToken = snapshotToken
@@ -228,6 +230,7 @@ struct ConversationTranscript<Rows: View>: View {
         self.initialEntryID = initialEntryID
         self.onHistoryInteraction = onHistoryInteraction
         self.onReturnToLatest = onReturnToLatest
+        self.returnToLatestRequest = returnToLatestRequest
         self.rows = rows
         _isRevealed = State(initialValue: !waitsForInitialReveal)
     }
@@ -299,6 +302,7 @@ struct ConversationTranscript<Rows: View>: View {
                 .onChange(of: startsInHistory) { searching in
                     if !searching { returnToLatest() }
                 }
+                .onChange(of: returnToLatestRequest) { _ in returnToLatest() }
                 .onChange(of: snapshotToken) { _ in scheduleBottomLayout() }
                 .onChange(of: layoutRevision) { _ in scheduleBottomLayout() }
                 .onChange(of: firstEntryID) { _ in

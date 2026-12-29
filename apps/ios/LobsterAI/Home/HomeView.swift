@@ -2609,9 +2609,9 @@ private struct ScheduleAgentTag: View {
                     Text(L10n.text("cloud.schedule.title")).lobsterFont(size: 14, weight: .medium)
                     LobsterIcon(.close, size: 14)
                 }
-                .foregroundColor(LobsterTheme.Colors.accent)
+                .foregroundColor(LobsterTheme.Colors.primaryText)
                 .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(Capsule().fill(LobsterTheme.Colors.accent.opacity(0.1)))
+                .background(Capsule().fill(LobsterTheme.Colors.primaryText.opacity(0.1)))
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
@@ -4871,30 +4871,13 @@ struct AttachmentMenu: View {
             } else {
                 VStack(alignment: .leading, spacing: 4) {
                     if showsFiles {
-                        attachmentRow(
-                            title: L10n.text("profile.permission.camera"),
-                            symbol: "camera",
-                            picker: .camera
-                        )
-                        attachmentRow(
-                            title: L10n.text("attachment.album"),
-                            symbol: "photo",
-                            picker: .photo
-                        )
-                        attachmentRow(
-                            title: L10n.source("文件"),
-                            symbol: "paperclip",
-                            picker: .file
-                        )
+                        attachmentRow(title: L10n.text("profile.permission.camera"), symbol: "camera") { selection(.camera) }
+                        attachmentRow(title: L10n.text("attachment.album"), symbol: "photo") { selection(.photo) }
+                        attachmentRow(title: L10n.source("文件"), symbol: "paperclip") { selection(.file) }
                     }
                     if let schedule {
-                        Button(action: schedule) {
-                            HStack(spacing: 12) {
-                                LobsterIcon(.activitySchedule, size: 18)
-                                Text(L10n.text("cloud.schedule.title")).lobsterFont(size: 16)
-                                Spacer()
-                            }.padding(.horizontal, 14).frame(minHeight: 48).contentShape(Rectangle())
-                        }.buttonStyle(AttachmentMenuButtonStyle()).accessibilityIdentifier("composer.schedule")
+                        attachmentRow(title: L10n.text("cloud.schedule.title"), symbol: "clock", action: schedule)
+                            .accessibilityIdentifier("composer.schedule")
                     }
                     if let selection = skillSelection {
                         skillEntryRow(selection)
@@ -5082,11 +5065,11 @@ struct AttachmentMenu: View {
     private func attachmentRow(
         title: String,
         symbol: String,
-        picker: HomeAttachmentPicker
+        action: @escaping () -> Void
     ) -> some View {
         Button {
             LobsterHaptics.play(.selectionChanged)
-            self.selection(picker)
+            action()
         } label: {
             HStack(spacing: 14) {
                 ZStack {

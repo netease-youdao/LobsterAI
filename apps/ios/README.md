@@ -39,6 +39,23 @@ xcodebuild test \
   -destination 'platform=iOS Simulator,id=SIMULATOR_UDID'
 ```
 
+### Keep the screen awake during UI automation
+
+Launch a Debug build with `--automation-keep-awake`. The scheduled task UI tests already pass this argument. For a dedicated Release test build, add `OTHER_SWIFT_FLAGS='$(inherited) -DLOBSTER_UI_TESTING'` to that build only. Standard Release builds ignore the argument.
+
+For Appium, merge these capabilities into the iOS session and delete the session when done. A fresh process receives the launch argument. Ending the session terminates that process and preserves app data.
+
+```json
+{
+  "appium:noReset": true,
+  "appium:forceAppLaunch": true,
+  "appium:shouldTerminateApp": true,
+  "appium:processArguments": { "args": ["--automation-keep-awake"] }
+}
+```
+
+The app restores the previous idle timer setting when the scene becomes inactive and reapplies the override when it returns. This does not change system Auto-Lock or unlock a locked phone.
+
 ## Development and contributions
 
 For an iOS-only checkout, run the following once from the repository root to enable the staged-file audit. If you use desktop Husky or custom Git hooks, keep that setup and call `apps/ios/.githooks/pre-commit` from your existing pre-commit hook if needed.

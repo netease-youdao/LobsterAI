@@ -286,7 +286,7 @@ internal data class ScheduleOccurrence(
                 val stamp = ScheduleClock.display(recovery.retryAt, timeZone)
                 scheduleText("等待第 $count 次重试 · 最早 $stamp", "Retry $count · No earlier than $stamp")
             }
-            RunState.FAILED -> if (needsReview) review else reasonMessage(runReason) ?: scheduleText("执行失败", "Failed")
+            RunState.FAILED -> if (needsReview) review else reasonMessage(runReason, canOpen) ?: scheduleText("执行失败", "Failed")
             RunState.CANCELLED -> scheduleText("已停止", "Stopped")
             RunState.SUCCEEDED -> when {
                 previewPending -> scheduleText("摘要整理中", "Preparing preview")
@@ -325,10 +325,13 @@ internal data class ScheduleOccurrence(
         }
 
         private val review get() = scheduleText("需检查上次结果", "Review the previous result")
-        fun reasonMessage(reason: String?): String? = when (reason) {
+        fun reasonMessage(reason: String?, canOpen: Boolean = false): String? = when (reason) {
             "MISSED" -> scheduleText("已错过", "Missed")
             "OVERLAP" -> scheduleText("上一次还在运行，本次已跳过", "Skipped while the previous run was in progress")
             "QUEUE_TIMEOUT" -> scheduleText("排队超时", "Queue timeout")
+            "UPSTREAM_TIMEOUT" -> if (canOpen) scheduleText("模型响应超时，可打开会话查看进度。",
+                "The model timed out. Open the conversation to check progress.")
+            else scheduleText("模型响应超时", "The model timed out.")
             "RUN_BUDGET_EXCEEDED" -> scheduleText("已达到执行时长上限", "Run time limit reached")
             "RECOVERY_DISABLED", "RECOVERY_DEADLINE_EXCEEDED", "RECOVERY_EXHAUSTED", "RECOVERY_WINDOW_EXPIRED", "RECOVERY_LIMIT_EXCEEDED" ->
                 scheduleText("未能恢复本次执行", "Run could not be recovered")

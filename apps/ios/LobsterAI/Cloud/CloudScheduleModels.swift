@@ -381,11 +381,12 @@ struct ScheduleJournal {
 }
 
 extension ScheduleOccurrence {
-    static func reasonMessage(_ reason: String?) -> String? {
+    static func reasonMessage(_ reason: String?, canOpen: Bool = false) -> String? {
         switch reason {
         case "MISSED": return L10n.text("cloud.schedule.missed")
         case "OVERLAP": return L10n.text("cloud.schedule.overlap")
         case "QUEUE_TIMEOUT": return L10n.text("cloud.schedule.queueTimeout")
+        case "UPSTREAM_TIMEOUT": return L10n.text(canOpen ? "cloud.schedule.modelTimeoutDetails" : "cloud.schedule.modelTimeout")
         case "RUN_BUDGET_EXCEEDED": return L10n.text("cloud.schedule.runTimeout")
         case "RECOVERY_EXHAUSTED","RECOVERY_WINDOW_EXPIRED","RECOVERY_LIMIT_EXCEEDED": return L10n.text("cloud.schedule.recoveryFailed")
         case "QUEUE_FULL", "RESOURCE_BUDGET_EXCEEDED": return L10n.text("cloud.schedule.queueFull")
@@ -421,7 +422,7 @@ extension ScheduleOccurrence {
                 return L10n.text("cloud.schedule.retryAt", count, ScheduleClock.display(retry, zone: timeZone))
             }
             return L10n.text("cloud.schedule.checkingEffects")
-        case "failed": return needsReview == true ? L10n.text("cloud.schedule.review") : (Self.reasonMessage(runReason) ?? L10n.text("cloud.schedule.runFailed"))
+        case "failed": return needsReview == true ? L10n.text("cloud.schedule.review") : (Self.reasonMessage(runReason, canOpen: canOpen) ?? L10n.text("cloud.schedule.runFailed"))
         case "cancelled": return L10n.text("cloud.schedule.cancelled")
         case "succeeded":
             if previewPending == true { return L10n.text("cloud.schedule.preparingPreview") }
