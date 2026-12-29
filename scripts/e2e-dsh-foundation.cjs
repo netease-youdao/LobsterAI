@@ -366,91 +366,119 @@ async function assertNativeDirectoryPicker(client, runtimeDir) {
   fail('the folder dialog stayed open 10s after the caller aborted');
 }
 
-async function probe(host, runtimeDir) {
-  const koffi = require(path.join(runtimeDir, 'node_modules', 'koffi'));
-  const ui = koffi.load('user32.dll');
-  const kernel = koffi.load('kernel32.dll');
-  const exitCode = kernel.func('__stdcall','GetExitCodeProcess','int',['void *','_Out_ uint32 *']);
-  const getExit = (handle)=>{const out=[0]; assert(exitCode(handle,out)); return out[0];};
-  const named = 'int __stdcall DshEnumThreadWndProc(void *hwnd, intptr lparam)';
-  for(let i=0;i<2;i++){
-    try { koffi.proto(named); log('PICKER_BINDING named ok'); }
-    catch(e) { log('PICKER_BINDING '+e.message); }
-  }
-  const test = koffi.proto('__stdcall', 'int', ['void *','intptr']);
-  for(let i=0;i<2;i++) {
-    const callback = koffi.register(()=>1,koffi.pointer(test));
-    koffi.unregister(callback);
-    log('PICKER_BINDING cached ok');
-  }
-  const find = ui.func('__stdcall','FindWindowExW','void *',['void *','void *','str16','str16']);
-  const visible = ui.func('__stdcall','IsWindowVisible','int',['void *']);
-  const identify = ui.func('__stdcall','GetWindowThreadProcessId','uint32',['void *','_Out_ uint32 *']);
-  const open = kernel.func('__stdcall','OpenProcess','void *',['uint32','int','uint32']);
-  const close = kernel.func('__stdcall','CloseHandle','int',['void *']);
-  const wait = kernel.func('__stdcall','WaitForSingleObject','uint32',['void *','uint32']);
-  const postClose = ui.func('__stdcall','PostMessageW','int',['void *','uint32','uintptr','intptr']);
-  function windows() {
-    const out = new Map();
-    let win = null;
-    while ((win = find(null,win,'#32770',PICKER_DIALOG_TITLE))) {
-      const row = [0];
-      if (visible(win) && identify(win,row)) out.set(row[0],win);
-    }
-    return out;
-  }
-  for (const mode of ['abort','abort','abort','abort','abort','abort','abort+1000','abort+100','stop']) {
-    if (!host.isReady()) await host.start();
-    const before = windows();
-    const controller = new AbortController();
-    const owner = host.getStatus().pid;
-    const home = host.getStatus().dshHomeDir;
-    let settled = false;
-    host.getClient().call('directoryPicker/pick', {}, controller.signal).then(() => {settled=true},() => {settled=true});
-    const deadline = Date.now()+20000;
-    let pid;
-    while (Date.now()<deadline && !settled && !pid) {
-      await delay(60);
-      pid = [...windows().keys()].find(id=>!before.has(id));
-    }
-    assert(pid,'No dialog in test VM');
-    const handle = open(0x00101000,0,pid);
-    assert(handle,'OpenProcess failed');
+// This is a disposable manual diagnostic on a dedicated Windows runner.
+async function heldDirectoryTest(persistent) {
+  const { removeStoppedTestHome } = require('./dsh-remove-tree.cjs');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'picker-lock-'));
+  const home = path.join(tmp, 'first', 'dsh-profile');
+  fs.mkdirSync(home, { recursive: true });
+  const hold = spawn(process.execPath, ['-e', "process.stdin.once('data',()=>process.exit(0));setTimeout(()=>process.exit(2),15000);process.stdout.write('ready')"], {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, windowsHide: true, cwd: home, stdio: ['pipe','pipe','inherit'],
+  });
+  const gone = once(hold, 'exit');
+  const release = () => { if (!hold.stdin.writableEnded) hold.stdin.end('release'); };
+  try {
+    await Promise.race([once(hold.stdout, 'data'), gone.then(()=>{throw Error('holder exited early')})]);
+    const attempts = [];
+    let err = null;
+    const start = Date.now();
     try {
-      const isDead=()=>{const state=wait(handle,0);assert([0,258].includes(state));return state===0};
-      const parent = Number(execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',"(Get-CimInstance Win32_Process -Filter 'ProcessId="+pid+"').ParentProcessId"],{encoding:'utf8'}).trim());
-      assert(parent===owner,'Not owned by the DSH host');
-      const start = Date.now();
-      const elapsed=()=>Date.now()-start;
-      if (mode!=='stop') controller.abort();
-      if (mode.startsWith('abort+')) await delay(Number(mode.slice(6)));
-      if (mode!=='abort') await host.stop();
-      const atStop=elapsed();
-      const liveAtStop=!isDead();
-      const visibleAtStop=windows().has(pid);
-      let invisibleAt=visibleAtStop?null:atStop;
-      while (!isDead() && elapsed()<5000) {
-        if(invisibleAt===null && !windows().has(pid)) invisibleAt=elapsed();
-        await delay(20);
-      }
-      let locked=null;
-      if(mode==='stop' && !isDead()) {
-        try { removeTree(home); locked=false; } catch(error) {locked=error.code;}
-      }
-      log('PICKER_PROBE '+JSON.stringify({mode,owner,pid,atStop,liveAtStop,visibleAtStop,invisibleAt,dead:isDead(),exitCode:getExit(handle),checkedAt:elapsed(),locked}));
-      if(!isDead()) {
-        const win = windows().get(pid);
-        if(win) postClose(win,16,0,0);
-        while (!isDead() && elapsed()<12000) await delay(50);
-        log('PICKER_PROBE test cleanup '+JSON.stringify({mode,pid,dead:isDead(),elapsed:elapsed()}));
-        assert(isDead());
-      }
-    } finally {
-      controller.abort();
-      close(handle);
-    }
+      await removeStoppedTestHome(tmp, {remove(dir) {
+        try { removeTree(dir); attempts.push(['removed',Date.now()-start]); }
+        catch(e) {
+          attempts.push([e.code,e.syscall,Date.now()-start]);
+          if (!persistent && attempts.length===1) release();
+          throw e;
+        }
+      }});
+    } catch(e) { err = e.code; }
+    log('LOCK_TEST '+JSON.stringify({ persistent, attempts, err, exists:fs.existsSync(tmp) }));
+    assert.equal(attempts[0][0], 'EBUSY');
+    assert.equal(err, persistent ? 'EBUSY' : null);
+    assert.equal(fs.existsSync(tmp), persistent);
+    if (persistent) assert.equal(attempts.length,6);
+  } finally {
+    release();
+    const [code]=await gone;
+    assert.equal(code,0);
+    await removeStoppedTestHome(tmp);
   }
 }
+async function probe(host, runtimeDir) {
+  await heldDirectoryTest(false);
+  await heldDirectoryTest(true);
+  const { pickerObserver } = require('./verify-dsh-windows-picker.cjs');
+  const observer = pickerObserver(runtimeDir);
+  const file = path.join(runtimeDir, 'node_modules/@deepseek-ai/dsh-host-directory-picker-native/lib/index.js');
+  const original = fs.readFileSync(file, 'utf8');
+  assert(original.includes('koffi.proto("int __stdcall DshEnumThreadWndProc'));
+  const results=[];
+  async function trial(variant, poll, fresh) {
+    if(!host.isReady()) await host.start();
+    const before = observer.visiblePids();
+    const controller = new AbortController();
+    const owner=host.getStatus().pid;
+    let settled=false;
+    host.getClient().call('directoryPicker/pick', {}, controller.signal).then(()=>{settled=true},()=>{settled=true});
+    let worker;
+    try {
+      const startOpen=Date.now();
+      let pid;
+      while(!pid && !settled && Date.now()-startOpen<20000) {
+        await delay(poll);
+        const added=[...observer.visiblePids()].filter(id=>!before.has(id));
+        assert(added.length<=1);
+        pid=added[0];
+      }
+      assert(pid&&!settled, 'No dialog');
+      worker=observer.watch(pid);
+      const start=Date.now();
+      controller.abort();
+      let hidden, exit, code;
+      const check = () => {
+        if(hidden==null && !observer.visiblePids().has(pid)) hidden=Date.now()-start;
+        if(exit==null && (code=worker.exitCode())!==null) exit=Date.now()-start;
+      };
+      const budget=fresh?1000:5000;
+      while (Date.now()-start<budget) {
+        check();
+        if(exit!=null && hidden!=null)break;
+        await delay(10);
+      }
+      if(fresh)await delay(Math.max(0, budget-(Date.now()-start)));
+      check();
+      const liveAt1s=fresh ? exit==null : null;
+      if(fresh)await host.stop();
+      while((exit==null||hidden==null)&&Date.now()-start<8000){check(); await delay(10);}
+      const row={variant,poll,fresh,owner,pid,open:start-startOpen,hidden,exit,code,liveAt1s};
+      results.push(row);
+      log('EARLY_PICKER '+JSON.stringify(row));
+      assert(exit!=null && hidden!=null,'Orphaned window or process');
+    } finally {
+      controller.abort();
+      worker?.close();
+    }
+  }
+  try {
+    for(const variant of ['baseline','fixed']) {
+      if (variant==='fixed') {
+        assert(!host.isReady());
+        require('./probe-only-picker-patch.cjs').apply(runtimeDir);
+        assert(fs.readFileSync(file,'utf8').includes('lobsterPickerEnumProc ??='));
+      }
+      for(const poll of [250,5,25,250,5,25,250,5]) await trial(variant,poll,true);
+      for(const poll of [5,5,25,250,5]) await trial(variant,poll,false);
+      await host.stop();
+    }
+    const fixed=results.filter(r=>r.variant==='fixed');
+    log('EARLY_SUMMARY '+JSON.stringify({trials:results.length,maxFixed:Math.max(...fixed.map(r=>r.exit)),badFixed:fixed.filter(r=>r.code!==0||r.liveAt1s).length}));
+    assert(fixed.every(r=>r.code===0 && !r.liveAt1s));
+  } finally {
+    await host.stop();
+    fs.writeFileSync(file, original);
+  }
+}
+
 
 async function main() {
   const args = process.argv.slice(2);
