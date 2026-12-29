@@ -2461,6 +2461,7 @@ import Combine
             ("-95700.000000000000", -11542, 12458), ("9", 1, 24001), ("-200000", -24000, 0)
         ] {
             let quote = try XCTUnwrap(preview(delta))
+            XCTAssertEqual(quote.planCredits, 24000)
             XCTAssertEqual(quote.adjustment, Decimal(adjustment))
             XCTAssertEqual(quote.available, Decimal(available))
             // The standalone test runner has no app localization bundle. Check the

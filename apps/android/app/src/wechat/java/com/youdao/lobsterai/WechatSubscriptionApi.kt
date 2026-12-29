@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.math.BigDecimal
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -21,6 +22,37 @@ internal fun JSONObject.amountFen(key: String): Long? =
 internal fun JSONObject.rows(key: String): List<JSONObject> {
     val array = getJSONArray(key)
     return (0 until array.length()).map(array::getJSONObject)
+}
+
+internal data class WechatUpgradeCredits(
+    val plan: BigDecimal,
+    val used: BigDecimal,
+    val waived: BigDecimal,
+    val available: BigDecimal,
+) {
+    companion object {
+        fun read(settlement: JSONObject, credits: JSONObject?): WechatUpgradeCredits? {
+            fun JSONObject.amount(key: String) = optString(key).toBigDecimalOrNull()?.takeIf { it.signum() >= 0 }
+            val available = settlement.amount("availableCredits") ?: return null
+            val baseUsed = settlement.amount("baseCreditsUsed") ?: return null
+            val bonusUsed = settlement.amount("bonusCreditsUsed") ?: return null
+            val waived = settlement.amount("waivedBonusCredits")?.takeIf { it <= bonusUsed } ?: return null
+            val used = baseUsed + bonusUsed
+            val carried = used - waived
+            val plan = if (credits != null) {
+                val base = credits.amount("base") ?: return null
+                val bonus = credits.amount("bonus") ?: return null
+                base + bonus
+            } else {
+                // An existing order may only include settlement. A zero balance is capped,
+                // so it cannot tell us the original plan total.
+                if (available.signum() == 0 || settlement.amount("carriedCredits")?.compareTo(carried) != 0) return null
+                available + carried
+            }
+            if ((plan - carried).max(BigDecimal.ZERO).compareTo(available) != 0) return null
+            return WechatUpgradeCredits(plan, used, waived, available)
+        }
+    }
 }
 
 internal data class WechatPlanCatalog(val plans: List<JSONObject>, val pendingPurchase: JSONObject?) {
