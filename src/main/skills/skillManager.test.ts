@@ -30,6 +30,7 @@ const {
   resolveInstallTarget,
   deriveNpmPackageBaseName,
   deriveZipUrlBaseName,
+  isRemoteZipUrl,
 } = __skillManagerTestUtils;
 
 afterEach(() => {
@@ -624,5 +625,17 @@ describe('install source names', () => {
     ['not a url', ''],
   ])('deriveZipUrlBaseName(%s) → %s', (url, expected) => {
     expect(deriveZipUrlBaseName(url)).toBe(expected);
+  });
+});
+
+// ==================== remote zip source ====================
+
+describe('isRemoteZipUrl', () => {
+  test('accepts only https zip URLs and rejects plain-http sources', () => {
+    expect(isRemoteZipUrl('https://github.com/owner/repo/archive/refs/heads/main.zip')).toBe(true);
+    expect(isRemoteZipUrl('https://example.com/skill.zip?token=abc')).toBe(true);
+    expect(isRemoteZipUrl('http://example.com/skill.zip')).toBe(false);
+    expect(isRemoteZipUrl('https://example.com/skill.tar.gz')).toBe(false);
+    expect(isRemoteZipUrl('not a url')).toBe(false);
   });
 });
