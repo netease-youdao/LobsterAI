@@ -21,7 +21,7 @@ const revision = '0.4.0-rc.1-' + 'a'.repeat(64);
 const win = 'win-x64-' + revision;
 const linux = 'linux-x64-' + revision;
 const smoke = { windows_sessions: win, windows_recovery: win, linux };
-const regression = { windows_all: win, linux };
+const regression = { linux, windows_ui: win, windows_history: win, windows_office: win, windows_services: win };
 
 function gate(outputs: Record<string, unknown>, options: {
   extended?: boolean;
@@ -67,7 +67,7 @@ describe('DSH desktop CI', () => {
       expect(readFileSync(ready, 'utf8')).toBe('ready\n');
       const step = suites.steps.find((item: { id?: string }) => item.id === Tier.Windows);
       expect(step.env.WORKBENCH_BUILD_READY).toContain('runner.temp');
-      expect(step.env.WORKBENCH_CI_SHARD).toContain("matrix.shard == 'windows' && 'all' || matrix.shard");
+      expect(step.env.WORKBENCH_CI_SHARD).toBe('${{ matrix.shard }}');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -155,7 +155,7 @@ describe('DSH desktop CI', () => {
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.stderr.includes('::warning::')).toBe(!extended && event !== WorkflowEvent.Manual);
-      expect(readFileSync(output, 'utf8')).toBe('tier=' + expected + '\nshards=["linux","windows"]\n');
+      expect(readFileSync(output, 'utf8')).toBe('tier=' + expected + '\nshards=' + JSON.stringify(Object.keys(regression)) + '\n');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -216,7 +216,7 @@ describe('DSH desktop CI', () => {
     expect(shards(Tier.Linux)).toEqual(['linux']);
     expect(shards(Tier.Windows)).toEqual(['linux', WindowsSmoke.Sessions, WindowsSmoke.Recovery]);
     for (const tier of [Tier.Regression, Tier.Full]) {
-      expect(shards(tier)).toEqual(['linux', 'windows']);
+      expect(shards(tier)).toEqual(Object.keys(regression));
     }
     expect(JSON.stringify(workflow)).not.toMatch(/macos|DSH_WORKBENCH_MAC_JOBS|ci-display/i);
     for (const runner of ['ubuntu-24.04', 'windows-2025']) {
@@ -250,14 +250,34 @@ describe('DSH desktop CI', () => {
     }
   });
 
+  test('runs each regression group once and compares both pairs on their original runner', () => {
+    const groups = (shard: string): string[] => planGroups({ shard }).map(({ name }: { name: string }) => name);
+    const all = groups('all');
+    const windows: string[] = shards(Tier.Regression).filter((name: string) => name !== Tier.Linux);
+    expect(windows).toHaveLength(4);
+    expect(windows.flatMap(groups).sort()).toEqual([...all].sort());
+    for (const shard of windows) {
+      const selected = groups(shard);
+      expect(selected.length).toBeGreaterThan(0);
+      expect(selected).toEqual(all.filter(name => selected.includes(name)));
+      expect(suites.outputs[shard]).toContain('steps.windows.outputs.shard_' + shard);
+    }
+    for (const suite of ['conversation', 'panels']) {
+      const pair = [suite + '-original', suite];
+      expect(windows.some(shard => pair.every(name => groups(shard).includes(name)))).toBe(true);
+    }
+    expect(() => groups('windows_unknown')).toThrow();
+  });
+
   test('builds previews alongside Windows preparation and starts tests only after it succeeds', () => {
     const step = suites.steps.find((item: { id?: string }) => item.id === Tier.Windows);
     expect(step.env.LOBSTERAI_CI_VERIFY).toContain("tier == 'windows' && '1' || '0'");
     expect(step.run).toContain('server="npm run dev --"');
     expect(step.run).toContain('prepare="npm run dsh:e2e"');
-    expect(step.run).toContain('== "' + WindowsSmoke.Recovery + '"');
+    expect(step.run).toContain(WindowsSmoke.Sessions + '|windows_ui)');
     expect(step.run).toContain('prepare="npm run compile:electron"');
-    expect(step.run).toContain('!= "' + WindowsSmoke.Sessions + '"');
+    expect(step.run).toContain(WindowsSmoke.Recovery + '|windows_history)');
+    expect(step.run).toContain('windows_office|windows_services)');
     expect(step.run).toContain('npm run dsh:runtime:verify && npm run dsh:upgrade-check && npm test -- --maxWorkers=2 tests/dshWin && $prepare');
     expect(step.run).toContain('$server --host 127.0.0.1');
     expect(JSON.parse(readFileSync('package.json', 'utf8')).scripts.dev).toContain('npm run build:previews && vite');
@@ -283,13 +303,17 @@ describe('DSH desktop CI', () => {
       expect(gate({ ...regression, [name]: undefined }, options)).toBe(1);
       expect(gate({ ...regression, [name]: 'different-runtime' }, options)).toBe(1);
     }
-    expect(gate({ ...regression, windows_all: linux, linux: win }, options)).toBe(1);
+    expect(gate({ windows_all: win, linux }, options)).toBe(1);
+    expect(gate({ ...regression, windows_ui: linux, linux: win }, options)).toBe(1);
     expect(gate({ ...regression, linux: linux.replace('0.4.0', '0.3.0') }, options)).toBe(1);
   });
 
   test('extended runs require both the full Windows plan and installer validation', () => {
     expect(gate(regression, { extended: true })).toBe(0);
     expect(gate(smoke, { extended: true })).toBe(1);
+    for (const name of Object.keys(regression)) {
+      expect(gate({ ...regression, [name]: undefined }, { extended: true })).toBe(1);
+    }
     for (const installer of [Result.Skipped, Result.Cancelled, Result.Failed]) {
       expect(gate(regression, { extended: true, installer })).toBe(1);
     }

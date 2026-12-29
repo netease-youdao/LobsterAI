@@ -44,7 +44,7 @@
 | 普通 PR，未涉及 DSH 或原生平台 | 只在 Linux 上判定范围，`desktop` 确认按计划跳过工作台矩阵 |
 | DSH 通用逻辑、Host 和通道插件 | Linux 运行时检查、`dsh:e2e`、子任务恢复、工作区隔离，以及账号、审批、用量和导出等专项测试 |
 | 工作台、桌面交互、平台专属代码或核心改动的普通 PR | Linux 和两台 Windows 并行。一台运行 `dsh:e2e` 和会话，另一台验证运行时、升级、进程、控制台、取消和 ACL，再测会话恢复、隔离边界与 Office 恢复 |
-| 核心改动推送到 `release/**` 或 `main`、手动 `regression`、无法确认完整变更范围 | Linux 专项和运行时检查，Windows 跑全部 27 组桌面回归 |
+| 核心改动推送到 `release/**` 或 `main`、手动 `regression`、无法确认完整变更范围 | Linux 专项和运行时检查，4 台 Windows 并行跑完 27 组桌面回归 |
 | `release/**` 到 `main` 的 PR、`v*` 标签、夜间回归、手动 `full` | Linux 和 Windows 完整回归，另起独立 Windows 机器并行验证安装与覆盖升级 |
 
 核心改动包括 DSH 运行时构建、补丁、启动入口、适配器、Host 管理器、Electron 构建配置、工作台工作流及其分级脚本，以及 DSH 配置、Electron 或 electron-builder 版本变化。单独修改 `package.json` 的构建命令只跑 Linux。各平台都构建或恢复本机 DSH 运行时，验证固定版本、补丁和升级兼容性。只有 push 能保存已校验的运行时缓存。
@@ -53,11 +53,20 @@
 
 [Build Platforms](../../.github/workflows/build-platforms.yml) 在 `v*` 标签的 Windows 构建和完整回归都成功后，创建只带 Windows 安装包的 GitHub 发布草稿，不自动发布。所有自动流程都无需 Mac。涉及 macOS 原生功能或权限的改动应在开发时用真机验证。双端发布时，提前从同一提交在本机打包，或手动运行 Build Platforms，勾选 `build_macos` 并取消 `build_windows`，从 `macos-build` 下载 DMG。核对提交、架构、签名和公证结果后，再将所需 DMG 附到草稿中。
 
-Windows 会话分片和完整回归在运行 `dsh:e2e` 时并行构建独立预览页并启动 Vite。`dsh:e2e` 已包含桌面模块编译。恢复分片在 Vite 构建期间验证运行时和 Windows 原生行为并编译桌面模块。桌面测试等两边准备完成后再启动，同一台机器上各组串行运行，避免窗口争抢焦点。设置 `WORKBENCH_CI_SHARD=windows_sessions` 或 `windows_recovery` 可单独复现两台机器上的桌面用例。
+完整回归按 [#3620 合并前](https://github.com/netease-youdao/LobsterAI/actions/runs/52469060685)和[合并后](https://github.com/netease-youdao/LobsterAI/actions/runs/52480112826)的逐组实测时间分配。下表按原始报告加总桌面用例耗时，未计入排队、安装和准备工作。承担基础 E2E 的机器少分配一些用例。每台机器依次启动 Electron，避免多个窗口争抢焦点。
 
-`desktop` 汇总检查要求所有计划任务成功。普通桌面 PR 的两个 Windows 分片必须分别返回结果，完整回归仍在一台 Windows 上跑完 27 组。各平台的运行时目标必须匹配，DSH 版本与补丁哈希必须跨平台一致。Actions 摘要列出各任务从创建到开工的等待时间及实际运行时间。
+| `WORKBENCH_CI_SHARD` | 组数 | 合并前 / 后（秒） | 任务 |
+| --- | ---: | ---: | --- |
+| `windows_ui` | 7 | 194 / 222 | 会话、业务、外观和对话、面板的两组原版对照。基础 E2E 与独立预览页构建并行 |
+| `windows_history` | 5 | 242 / 272 | 长历史、稳定性、恢复和性能冒烟。另做运行时、升级、ACL 和 Windows 原生检查 |
+| `windows_office` | 8 | 244 / 286 | Office、文档交付、媒体、停用与恢复 |
+| `windows_services` | 7 | 225 / 270 | 插件、账号、套餐、权限和桌面伴侣 |
 
-本地复现时先执行 `npm run dsh:runtime:host`。Windows 另需 `npm run setup:mingit -- --required`。然后运行 `npm run dsh:runtime:verify`、`npm run dsh:upgrade-check` 和 `npm run dsh:e2e`。启动 Vite 后运行 `npm run dsh:workbench:e2e -- ci`。脚本等桌面入口的全部构建文件就绪。本机默认串行运行全部 27 组，设置 `WORKBENCH_CI_SHARD=1` 或 `2` 可复现对应分片，设为 `smoke` 可复现 4 组 Windows 冒烟检查。`full` 不受该变量影响。
+普通 PR 仍使用 `windows_sessions` 和 `windows_recovery` 两个冒烟分片。各分片等待桌面模块和 Vite 构建就绪后再开始，分别上传报告和截图。`desktop` 要求每个计划分片通过且 DSH 版本、补丁哈希与 Linux 一致。Actions 摘要列出排队时间与执行时间。
+
+增减用例组时，同步更新 [组清单](full.cjs)和[分片分配](ci-plan.cjs)中的 `windowsRegression`。按各分片 `summary.json` 的 `groups[].ms` 复核耗时。对话和面板各自的原版与工作台必须留在同一分片，先跑原版。漏分或重复分配都会导致回归失败。
+
+本地复现时先执行 `npm run dsh:runtime:host`。Windows 另需 `npm run setup:mingit -- --required`。然后运行 `npm run dsh:runtime:verify`、`npm run dsh:upgrade-check` 和 `npm run dsh:e2e`。启动 Vite 后运行 `npm run dsh:workbench:e2e -- ci`。脚本等桌面入口的全部构建文件就绪。本机默认串行运行全部 27 组，将 `WORKBENCH_CI_SHARD` 设为上表中的分片名可单独复现，设为 `smoke` 可复现 4 组 Windows 冒烟检查，`1` 和 `2` 仍可复现旧版两分片。`full` 不受该变量影响。
 
 `ci` 和 `full` 均使用独立 DSH 客户端核对 `session/list` 按任务筛选的返回条数。在现版和工作台之间对比 11 个控件的位置和大小，并对无插件的 Artifact 右栏截图解码后比较 RGBA 摘要，差异会使对应组失败。汇总在 `output/playwright/workbench-ci-<时间戳>/summary.json`。工作流归档各组 JSON 和截图 7 天。
 
