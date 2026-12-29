@@ -192,6 +192,7 @@ import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery
 import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import { DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
 import { ExternalAgentChoice } from '../dsh/ExternalAgentChoice';
+import { useTranscriptView } from '../dsh/useTranscriptView';
 import { useWorkbenchDocument } from '../dsh/useWorkbenchDocument';
 import { useWorkbenchQuestions } from '../dsh/useWorkbenchQuestions';
 import { useMountedWorkbench } from '../dsh/WorkbenchCommandContext';
@@ -2569,6 +2570,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     && !currentSession.legacyContinuationToken
     && questions.compatible,
   );
+  const transcriptView = useTranscriptView();
+  const desktopView = workbenchEligible && !readOnlyHistory && !currentSession?.imPlatform
+    && !currentSession?.scheduledTaskId && (!currentSession?.source || currentSession.source === CoworkSessionSource.Desktop)
+    ? transcriptView : undefined;
   const canOpenWorkbench = workbenchEligible && !pendingPermissions.some(item => item.sessionId === currentSession?.id)
     && Boolean(extractDshSessionId(currentSession?.claudeSessionId));
   const sessionExtensions = useSessionExtensions({
@@ -7221,6 +7226,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             }}
             resolveLocalFilePath={resolveLocalFilePath}
             localServiceDirectory={currentSession?.cwd}
+            transcriptView={desktopView}
+            awaitingRunStart={isAwaitingRunStart}
             showActivityIndicator={!recovery && !stoppingTurn}
             activityStatusOverride={activityStatusOverride}
             activityStartedAt={manualCompactionStartedAt}
@@ -7285,6 +7292,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           && getToolGroupSubagents(item.group).some(subagent => subagent.status === 'running'),
       );
 
+      const turnCompleted = isMessageSpeechTurnCompleted(turn, {
+        isLastTurn: index === lastMessageSpeechTurnIndex,
+        sessionStatus: currentSession.status,
+        isStreaming,
+        hasRunningSubagents: turnHasRunningSubagents,
+      });
       const presentationId = turn.presentationId ?? turn.id;
       const turnKey = resolveTurnKey(entryAnimation, presentationId);
       return (
@@ -7367,18 +7380,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                     />
                   );
                 }}
+                transcriptView={desktopView}
                 showActivityIndicator={showActivityIndicator}
                 activityStatusOverride={activityStatusOverride}
                 activityStartedAt={manualCompactionStartedAt}
                 awaitingRunStart={isAwaitingRunStart}
                 showCopyButtons={!isStreaming || !isLastTurn}
                 compactMeta={isArtifactPanelVisible && !isExportingImage}
-                enableMessageSpeech={!remoteManaged && !isExportingImage && isMessageSpeechTurnCompleted(turn, {
-                  isLastTurn: index === lastMessageSpeechTurnIndex,
-                  sessionStatus: currentSession.status,
-                  isStreaming,
-                  hasRunningSubagents: turnHasRunningSubagents,
-                })}
+                turnCompleted={turnCompleted}
+                sessionCreatedAt={index === 0 && !currentSession.parentSessionId ? currentSession.createdAt : undefined}
+                enableMessageSpeech={!remoteManaged && !isExportingImage && turnCompleted}
                 hiddenSystemMessageId={enterpriseQuotaPromptMessageId}
                 completedGoal={
                   isLastTurn && currentSession.goal?.status === CoworkGoalStatus.Complete

@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import * as vm from 'vm';
 
 import { buildDshSessionViewHash, buildDshSessionViewTargetKey } from '../src/renderer/components/cowork/sessionObservability';
+import { buildDshEmbeddedPluginHash, getAdvancedPluginPanels } from '../src/renderer/components/dsh/pluginViewModel';
+import { DshPluginPanelKind } from '../src/shared/dshEngine/hostConstants';
 import { BuiltinSessionViewId } from '../src/shared/dshEngine/sessionExtensions';
 import { WorkbenchIpc } from '../src/shared/dshEngine/workbench';
 
@@ -180,6 +182,7 @@ function createEmbedShellHarness(initialHash: string) {
     },
     slots: {
       _stores: stores,
+      inject: vi.fn(),
       entriesOfSlot: (name: string) => slotEntries.get(name) ?? [],
       entries: (name: string) => slotEntries.get(name) ?? [],
       subscribe: (name: string, fn: () => void) => {
@@ -401,6 +404,37 @@ describe('lobster-embed-shell client.js', () => {
     expect(settingsShell.instance.getSnapshot()).toEqual({ open: true, activeId: 'pocket' });
     expect(harness.dataset.lobsterEmbedReady).toBe('true');
 
+    harness.cleanup();
+  });
+
+  test('navigates only the three official settings forms inside the DSH plugin manager', () => {
+    const panels = getAdvancedPluginPanels('', key => key);
+    const hash = (panel: typeof panels[number]) =>
+      '#' + buildDshEmbeddedPluginHash({ ...panel, theme: 'light', language: 'zh' });
+    const harness = createEmbedShellHarness(hash(panels[0]));
+    const nav = createMockPluginsNavigationStore();
+    const manager = { options: { key: 'plugins' }, store: nav.handle, module: '@deepseek-ai/dsh-client-ui-plugin-manager' };
+    const forms = panels.map(panel => ({ options: { id: panel.panelId }, module: panel.panelModule }));
+    harness.apply();
+    harness.setSlotEntries('main', [{ ...manager, module: 'other' }]);
+    harness.setSlotEntries('plugins.item', forms);
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    harness.setSlotEntries('plugins.item', [{ ...forms[0], module: 'other' }]);
+    harness.setSlotEntries('main', [manager]);
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    harness.setSlotEntries('plugins.item', forms);
+    for (const panel of panels) {
+      harness.setHash(hash(panel));
+      expect(harness.dataset.lobsterEmbedMode).toBe(DshPluginPanelKind.PluginsItem);
+      expect(harness.dataset.lobsterEmbedReady).toBe('true');
+      expect(nav.instance.getSnapshot().view).toEqual({ kind: 'item', id: panel.panelId });
+    }
+    expect(harness.selectPanel).toHaveBeenCalledTimes(1);
+    expect(nav.instance.actions.setView).toHaveBeenCalledTimes(3);
+    harness.setSlotEntries('plugins.item', [{ options: { id: 'extra' }, module: '@deepseek-ai/dsh-client-ui-settings-extra' }]);
+    harness.setHash('#lobster-embed=1&panel=extra&panelKind=plugins-item&panelModule=@deepseek-ai/dsh-client-ui-settings-extra');
+    expect(harness.dataset.lobsterEmbedReady).toBe('false');
+    expect(nav.instance.actions.setView).toHaveBeenCalledTimes(3);
     harness.cleanup();
   });
 

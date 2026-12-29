@@ -1,9 +1,10 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const JSZip = require('jszip');
 const { until } = require('./desktop.cjs');
-const { button, currentTask, waitMounted } = require('./sessions.cjs');
+const { button, currentTask, session, waitMounted } = require('./sessions.cjs');
 const { readPart } = require('./office.cjs');
 const { waitForArtifact } = require('./panels.cjs');
 const { expertName } = require('./catalogs.cjs');
@@ -87,7 +88,12 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
     await page.getByText('制作幻灯片', { exact: true }).first().click();
     await page.getByText(/季度经营汇报/).first().waitFor();
     const title = 'WB 生成季度经营汇报';
-    const file = path.join(profile.cwd, 'review.pptx');
+    const name = '季度经营汇报.pptx';
+    const file = path.join(profile.cwd, 'Office files', name);
+    fs.mkdirSync(path.dirname(file));
+    // Models often escape spaces but leave the filename in the original script.
+    const href = pathToFileURL(file).href.replace(encodeURIComponent(name), name);
+    const localPath = file.replaceAll('\\', '/').replaceAll(' ', '%20');
     const seal = await page.evaluate(() => {
       const canvas = document.createElement('canvas');
       canvas.width = 320;
@@ -113,12 +119,12 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
         slide.addChart(deck.ChartType.bar, [{ name: '交付数', labels: ['Q1', 'Q2'], values: [42, 56] }], { x: 7, y: 2, w: 5, h: 3 });
         slide.addNotes('核对工作表中的数据和页码 ' + n);
       }
-      deck.writeFile({ fileName: 'review.pptx' }).then(() => console.log('WB-DECK-OK'));
+      deck.writeFile({ fileName: ${JSON.stringify(file)} }).then(() => console.log('WB-DECK-OK'));
     `);
     const calls = await run(title, [
       { tool: 'skill', args: { name: 'pptx' } },
       { tool: 'bash', args: { command: 'node slides.cjs', description: '生成本地季度经营汇报' } },
-    ], '已生成 [季度经营汇报.pptx](' + file + ')');
+    ], '已生成 [' + name + '](' + href + ')，可[查看原稿](' + localPath + ')。');
     const [skill, generation] = calls.slice(1).map(call => JSON.stringify(call.messages.at(-1)));
     assert(skill.includes('pptx') && !skill.includes('unknown or no longer available') && skill.length > 500, skill.slice(0, 270));
     assert(generation.includes('WB-DECK-OK'), generation.slice(0, 390));
@@ -131,11 +137,16 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
     assert(assets.some(part => part.startsWith('ppt/media/')));
     assert(assets.some(part => part.startsWith('ppt/embeddings/')));
     assert.deepEqual(JSON.parse(rows('select active_skill_ids from cowork_sessions where id=?', currentTask(desktop, title).id)[0].active_skill_ids), ['pptx']);
-    await native().getByText('季度经营汇报.pptx', { exact: true }).first().waitFor();
+    const link = native().locator('[data-chat-flow] a[href^="file:"]').filter({ hasText: name });
+    const fileButton = native().locator('[data-chat-flow] button[title]').filter({ hasText: '查看原稿' });
+    const card = () => native().locator('[data-turn-tail] button[data-lob-document="pptx"]');
+    await link.waitFor();
+    await card().waitFor();
+    assert.equal(await card().count(), 1);
+    assert((await card().innerText()).includes(name));
     await capture(native(), 'slides');
-    const link = native().getByText('季度经营汇报.pptx', { exact: true }).first();
     const list = page.getByRole('listbox', { name: '幻灯片列表' });
-    const synthetic = await link.evaluate(async el => {
+    const simulateClick = target => target.evaluate(async el => {
       // Neither the product editor nor DSH's fallback panel may open. The
       // latter can start resizing the conversation one frame after the click.
       let reachedLink = false;
@@ -146,11 +157,15 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
       await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       return { reachedLink, openedPane: !!document.querySelector('[data-sidebar-right-panel][data-sidebar-right-open]') };
     });
+    const synthetic = await simulateClick(link);
     assert.deepEqual(synthetic, { reachedLink: false, openedPane: false });
+    assert.deepEqual(await simulateClick(fileButton), synthetic);
+    assert.deepEqual(await simulateClick(card()), synthetic);
     assert.equal(await list.isVisible(), false);
     await link.click();
     await list.waitFor({ timeout: 20_000 });
     await waitForArtifact(page, native(), list);
+    await card().waitFor();
     const previewWidth = await native().evaluate(() => innerWidth);
     await capture(native(), 'slides-preview');
     const heading = page.getByText('季度经营汇报 1', { exact: true }).last();
@@ -179,21 +194,33 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
       assert(slideXml.includes('报告期') && slideXml.includes('一季度') && slideXml.includes('PingFang SC'));
       assert(slideXml.includes(slide === 1 ? updated : '季度经营汇报 ' + slide));
     }
-    await button(page, 'review.pptx').first().hover();
+    await button(page, name).first().hover();
     await button(page, '关闭标签页').first().click();
     await list.waitFor({ state: 'hidden' });
     await waitMounted(desktop, title);
-    const reopen = native().locator('[data-chat-flow] button[title]').filter({ hasText: '季度经营汇报.pptx' });
-    await reopen.press('Enter');
+    await fileButton.press('Enter');
     await list.waitFor();
     await page.getByText(updated, { exact: true }).last().waitFor();
     await waitForArtifact(page, native(), list);
     const restoredWidth = await native().evaluate(() => innerWidth);
     assert.equal(restoredWidth, previewWidth, 'Slide panel width changed after reopening');
     await capture(native(), 'slides-saved');
+    await button(page, name).first().hover();
+    await button(page, '关闭标签页').first().click();
+    await list.waitFor({ state: 'hidden' });
+    await home();
+    await session(page, title).click();
+    await waitMounted(desktop, title);
+    assert.equal(await list.isVisible(), false);
+    await card().click();
+    await list.waitFor({ timeout: 20_000 });
+    await waitForArtifact(page, native(), list);
+    await page.getByText(updated, { exact: true }).last().waitFor();
+    assert.equal(await card().count(), 1);
+    await capture(native(), 'slides-history');
     await button(page, '收起预览面板').first().click();
     return { slides: 12, preservedParts: assets.length, previewWidth, restoredWidth, size: fs.statSync(file).size,
-      synthetic, keyboardReopen: true };
+      synthetic, keyboardReopen: true, historyCard: true };
   });
   await step('A3 · 安装本地套件并在当前会话调用技能', async () => {
     const zip = new JSZip();

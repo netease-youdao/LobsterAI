@@ -279,6 +279,18 @@ beforeEach(() => {
   setupDb();
 });
 
+test('matches partially escaped Office links only in the active conversation', () => {
+  insertSession('slides');
+  insertSession('other');
+  const path = '/work/My Files/老人与海.pptx';
+  const content = '下载 [演示](file:///work/My%20Files/老人与海.pptx)';
+  insertMessage('link', 'slides', 'assistant', content, null, 1);
+  insertMessage('tool', 'other', 'tool_result', content, null, 1);
+  expect(store.hasDocumentMention('slides', path)).toBe(true);
+  expect(store.hasDocumentMention('slides', '/work/Other Files/老人与海.pptx')).toBe(false);
+  expect(store.hasDocumentMention('other', path)).toBe(false);
+});
+
 test('getSession returns all messages when one has corrupt metadata', () => {
   const sid = 'sess-1';
   insertSession(sid);

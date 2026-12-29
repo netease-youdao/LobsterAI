@@ -1,3 +1,4 @@
+import { TranscriptView } from '@shared/dshEngine/transcriptView';
 import { ProviderName } from '@shared/providers';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
@@ -283,6 +284,31 @@ describe('configService theme persistence', () => {
       theme: 'dark',
       themeId: 'ocean',
     });
+  });
+});
+
+describe('desktop work details', () => {
+  test('uses standard on old or invalid profiles and retains the selection across restart', async () => {
+    for (const transcriptView of [undefined, 'unknown']) {
+      const { configService, storeData } = await loadConfigServiceWithStoredConfig({
+        ...defaultConfig, transcriptView,
+      } as AppConfig);
+      await configService.init();
+      expect(configService.getConfig().transcriptView).toBe(TranscriptView.Standard);
+      await configService.updateConfig({ transcriptView: TranscriptView.Verbose });
+      await configService.updateConfig({ useSystemProxy: true });
+      const restarted = await loadConfigServiceWithStoredConfig(storeData[CONFIG_KEYS.APP_CONFIG] as AppConfig);
+      await restarted.configService.init();
+      expect(restarted.configService.getConfig().transcriptView).toBe(TranscriptView.Verbose);
+    }
+  });
+
+  test('a failed save leaves the previously applied presentation in place', async () => {
+    const { configService, setItem } = await loadConfigServiceWithStoredConfig(defaultConfig);
+    await configService.init();
+    setItem.mockRejectedValueOnce(new Error('save failed'));
+    await expect(configService.updateConfig({ transcriptView: TranscriptView.Compact })).rejects.toThrow('save failed');
+    expect(configService.getConfig().transcriptView).toBe(TranscriptView.Standard);
   });
 });
 

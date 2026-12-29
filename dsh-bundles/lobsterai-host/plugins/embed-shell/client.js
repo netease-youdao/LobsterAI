@@ -17,6 +17,9 @@ window.__ModuleLoader__.load({
     const PANEL_KIND_SETTINGS_SECTION = 'settings-section';
     const PANEL_KIND_PLUGINS_TAB = 'plugins-tab';
     const PANEL_KIND_SESSION_VIEW = 'session-view';
+    const PANEL_KIND_PLUGINS_ITEM = 'plugins-item';
+    const SETTINGS_ITEMS = new Set(['subagent', 'agent-loop', 'shell']);
+    const PLUGIN_ITEM = 'plugins.item';
     const CONVERSATION_STORE_KEY = 'dsh.conversation';
     const SESSION_VIEW_ID_PATTERN = /^[\w@][\w@./-]{0,159}$/;
     const RUNTIME_CATALOG_CHANNEL = 'dshHost:sessionExtensions:runtimeCatalog';
@@ -31,6 +34,7 @@ window.__ModuleLoader__.load({
     function normalizePanelKind(value) {
       const normalized = String(value || '').trim().toLowerCase();
       if (normalized === PANEL_KIND_SETTINGS_SECTION) return PANEL_KIND_SETTINGS_SECTION;
+      if (normalized === PANEL_KIND_PLUGINS_ITEM) return PANEL_KIND_PLUGINS_ITEM;
       if (normalized === PANEL_KIND_PLUGINS_TAB) return PANEL_KIND_PLUGINS_TAB;
       if (normalized === PANEL_KIND_SESSION_VIEW) return PANEL_KIND_SESSION_VIEW;
       return PANEL_KIND_MAIN;
@@ -252,6 +256,16 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="settings"] [data-shortc
   overflow-y: auto !important;
 }
 
+/* Keep the official item form, without the second sidebar, header or back button. */
+html[data-lobster-embed-mode="plugins-item"] [data-plugin-body] {
+  display: block !important;
+  overflow-y: auto !important;
+  padding: 16px 20px !important;
+}
+html[data-lobster-embed-mode="plugins-item"] [data-plugin-body] :has([data-plugin-config]) {
+  display: contents !important;
+}
+html[data-lobster-embed-mode="plugins-item"] [data-plugin-body] :not(:has([data-plugin-config]), [data-plugin-config], [data-plugin-config] *),
 html[data-lobster-embed="true"][data-lobster-embed-mode="plugins-tab"] [data-plugin-bar] {
   display: none !important;
   pointer-events: none !important;
@@ -303,6 +317,10 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         document.documentElement.dataset.lobsterEmbedMode = 'settings';
         return;
       }
+      if (currentState && currentState.panelKind === PANEL_KIND_PLUGINS_ITEM) {
+        document.documentElement.dataset.lobsterEmbedMode = PANEL_KIND_PLUGINS_ITEM;
+        return;
+      }
       if (currentState && currentState.panelKind === PANEL_KIND_PLUGINS_TAB) {
         document.documentElement.dataset.lobsterEmbedMode = 'plugins-tab';
         return;
@@ -329,10 +347,10 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         && (name === 'main' ? entry.options.key : entry.options.id) === id);
     }
 
-    function resolvePluginsNavigationStore(ctx) {
+    function resolvePluginsNavigationStore(ctx, owner) {
       const entries = readSlotEntries(ctx, 'main');
       for (const entry of entries) {
-        if (!entry || !entry.options || entry.options.key !== 'plugins') continue;
+        if (!entry || !entry.options || entry.options.key !== 'plugins' || (owner && entry.module !== owner)) continue;
         const handle = entry.store;
         if (!handle || typeof handle.create !== 'function') continue;
         try {
@@ -495,13 +513,17 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
     };
 
     function mountEmbed(ctx, state) {
-      if (state.panel === 'lobster-cua' && state.panelKind === PANEL_KIND_MAIN && !state.panelModule) {
-        // Render the official permission slot directly. The product owns the
-        // outer page, including the switch and first-run onboarding.
-        const { createElement } = require('react');
+      const cua = state.panel === 'lobster-cua' && state.panelKind === PANEL_KIND_MAIN && !state.panelModule;
+      const advanced = state.panelKind === PANEL_KIND_PLUGINS_ITEM;
+      if (cua || advanced) {
         ctx.slots.inject('settings.onboarding', () => ctx.slots.register({
           name: 'settings.onboarding', id: 'welcome-notice', priority: -100,
         }, () => null));
+      }
+      if (cua) {
+        // Render the official permission slot directly. The product owns the
+        // outer page, including the switch and first-run onboarding.
+        const { createElement } = require('react');
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main', key: state.panel,
           children: { 'plugins.item': { kind: 'list', scope: 'root' } },
@@ -863,6 +885,27 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         }
       };
 
+      // Let DSH own the form, its validation and saving. Do not register a
+      // second plugins.item slot, which would displace the plugin manager.
+      const activatePluginItem = (item) => {
+        if (!SETTINGS_ITEMS.has(item) || state.panelModule !== '@deepseek-ai/dsh-client-ui-settings-' + item
+          || !matchesPanel(ctx, PLUGIN_ITEM, item, state.panelModule)) return false;
+        const nav = resolvePluginsNavigationStore(ctx, '@deepseek-ai/dsh-client-ui-plugin-manager');
+        if (!nav) return false;
+        closeSettingsShellIfOpen();
+        try {
+          if (nav.getSnapshot().tab !== 'installed') nav.actions.setTab('installed');
+          const { view } = nav.getSnapshot();
+          if (view.kind !== 'item' || view.id !== item) nav.actions.setView({ kind: 'item', id: item });
+          if (ctx.layout.panelInfo.getSnapshot().activePanelId !== 'plugins') ctx.layout.selectPanel('plugins');
+          if (ctx.layout.panelInfo.getSnapshot().activePanelId !== 'plugins' || nav.getSnapshot().view.id !== item) return false;
+          markReady();
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
       const activateMainPanel = (targetPanelId) => {
         closeSettingsShellIfOpen();
         if (!matchesPanel(ctx, 'main', targetPanelId, state.panelModule)) return false;
@@ -903,6 +946,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         if (state.panelKind === PANEL_KIND_SETTINGS_SECTION) {
           return activateSettingsSection(state.panel);
         }
+        if (state.panelKind === PANEL_KIND_PLUGINS_ITEM) return activatePluginItem(state.panel);
         if (state.panelKind === PANEL_KIND_PLUGINS_TAB) return activatePluginsTab(state.panel, forceResetView);
         return activateMainPanel(state.panel);
       };
@@ -1076,6 +1120,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
         const offSidebarSettings = ctx.slots.subscribe('sidebar.settings', syncPluginPanel);
         const offSettingsSection = ctx.slots.subscribe('settings.section', syncPluginPanel);
         const offPluginsTab = ctx.slots.subscribe('plugins.tab', syncPluginPanel);
+        const offSettingsItems = advanced && ctx.slots.subscribe(PLUGIN_ITEM, syncPluginPanel);
         const offConversationView = ctx.slots.subscribe('conversation.view', () => {
           trySelectTargetPanel();
           scheduleRuntimeCatalog();
@@ -1110,6 +1155,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           offHeaderActions();
           offConversationView();
           offPluginsTab();
+          if (offSettingsItems) offSettingsItems();
           offSettingsSection();
           offSidebarSettings();
           offSidebar();

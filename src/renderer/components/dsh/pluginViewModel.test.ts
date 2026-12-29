@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vitest';
 import {
   DSH_BASE_BUNDLE_NAME,
   DSH_HOST_BUNDLE_NAME,
+  DshAdvancedPluginPanel,
   DshHostPhase,
   DshPluginHealth,
   DshPluginPanelKind,
@@ -19,7 +20,9 @@ import {
   currentEmbeddedPanel,
   formatPluginVersion,
   formatRegistryDisplayName,
+  getAdvancedPluginPanels,
   getDshPluginPanelKey,
+  getSettingsPlugins,
   getSidebarOrderablePlugins,
   getSidebarPluginPanels,
   hasEmbeddablePluginPanel,
@@ -30,7 +33,6 @@ import {
   MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
   NPMMIRROR_REGISTRY,
   OFFICIAL_NPM_REGISTRY,
-  partitionPlugins,
   partitionSidebarPluginPanels,
   pinPluginToSidebarOrder,
   PluginCardStatusTone,
@@ -53,7 +55,26 @@ import {
 const identityT = (key: string) => key;
 
 describe('pluginViewModel', () => {
-  test('partitions user plugins and managed core components cleanly', () => {
+  test('advanced settings offer only the three built-in configuration pages and match localized searches', () => {
+    const labels: Record<string, string> = {
+      advancedSettings: '高级设置', subagentPanelTitle: '子智能体', dshAgentLoopTitle: 'Agent 循环', terminalLabel: '终端',
+    };
+    const panels = (query: string) => getAdvancedPluginPanels(query, key => labels[key]);
+    const all = panels('');
+    expect(all.map(item => item.panelId)).toEqual([
+      DshAdvancedPluginPanel.Subagent, DshAdvancedPluginPanel.AgentLoop, DshAdvancedPluginPanel.Shell,
+    ]);
+    expect(all.every(item => item.panelKind === DshPluginPanelKind.PluginsItem
+      && item.panelModule === `@deepseek-ai/dsh-client-ui-settings-${item.panelId}`)).toBe(true);
+    expect(panels('高级')).toEqual(all);
+    expect(panels(' 子智能体 ')).toEqual([all[0]]);
+    expect(panels('AGENT LOOP')).toEqual([all[1]]);
+    expect(panels('终端')).toEqual([all[2]]);
+    expect(panels('web-search')).toEqual([]);
+    expect(panels('会话标题')).toEqual([]);
+  });
+
+  test('settings exclude managed bundles even when pinned and keep disabled user plugins', () => {
     const plugins: DshPluginEntry[] = [
       { name: DSH_BASE_BUNDLE_NAME, specifier: 'bundled', managed: true, enabled: true },
       { name: '@acme/tools', specifier: '^1.0.0', managed: false, enabled: true },
@@ -61,9 +82,9 @@ describe('pluginViewModel', () => {
       { name: '@acme/disabled', specifier: '^2.0.0', managed: false, enabled: false },
     ];
 
-    const { userPlugins, coreComponents } = partitionPlugins(plugins);
-    expect(userPlugins.map((p) => p.name)).toEqual(['@acme/tools', '@acme/disabled']);
-    expect(coreComponents.map((p) => p.name)).toEqual([DSH_BASE_BUNDLE_NAME, DSH_HOST_BUNDLE_NAME]);
+    const ordered = getSettingsPlugins(plugins, [DSH_HOST_BUNDLE_NAME, '@acme/disabled']);
+    expect(ordered.map(plugin => plugin.name)).toEqual(['@acme/disabled', '@acme/tools']);
+    expect(getSettingsPlugins(plugins.filter(plugin => plugin.managed), [])).toEqual([]);
   });
 
   test('resolves localized titles, descriptions, and core component friendly names', () => {

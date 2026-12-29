@@ -5,6 +5,7 @@ import {
   type BrowserWebAccessConfig,
   defaultBrowserWebAccessConfig,
 } from '../shared/browserWebAccess/constants';
+import { TranscriptView } from '../shared/dshEngine/transcriptView';
 import {
   defaultNotificationSettings,
   type NotificationSettings,
@@ -156,6 +157,7 @@ export interface AppConfig {
   useSystemProxy: boolean;
   // 是否在生成可预览内容后自动打开 Artifact 预览面板
   artifactAutoPreviewEnabled?: boolean;
+  transcriptView?: TranscriptView;
   // 已应用的自动打开文件预览默认值迁移版本(见 ARTIFACT_AUTO_PREVIEW_MIGRATION_VERSION)
   artifactAutoPreviewMigrationVersion?: number;
   // @deprecated 已迁移至 dsh.plugins.sessionExtensionSettings，仅保留只读兼容以完成一次性迁移
@@ -221,6 +223,7 @@ export const defaultConfig: AppConfig = {
   language: 'zh',
   useSystemProxy: false,
   artifactAutoPreviewEnabled: false,
+  transcriptView: TranscriptView.Standard,
   artifactAutoPreviewMigrationVersion: ARTIFACT_AUTO_PREVIEW_MIGRATION_VERSION,
   developerModeEnabled: false,
   usageAnalyticsEnabled: true,

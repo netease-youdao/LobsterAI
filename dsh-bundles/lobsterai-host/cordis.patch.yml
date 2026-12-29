@@ -116,6 +116,11 @@
   config:
     default: lobsterai
 
+# Match LobsterAI's existing delegation budget when the user has no override.
+- id: subagent
+  config:
+    maxDepth: 4
+
 # ── Context compaction policy ────────────────────────────────────────────────
 # Reserve 8K for pressure checks on small windows. DSH otherwise derives the
 # summary output cap from that reserve. Set it separately on both service rows.

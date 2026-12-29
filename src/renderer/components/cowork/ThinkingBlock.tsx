@@ -64,7 +64,8 @@ const ThinkingBlock: React.FC<{
   variant?: 'default' | ActivityEntryVariant;
   /** Whether the row reads as the step running right now; defaults to the thought still streaming. */
   isLive?: boolean;
-}> = ({ message, mapDisplayText, variant = 'default', isLive }) => {
+  showPreview?: boolean;
+}> = ({ message, mapDisplayText, variant = 'default', isLive, showPreview = true }) => {
   const isCurrentlyStreaming = Boolean(message.metadata?.isStreaming);
   const isRowVariant = variant === ActivityEntryVariant.Row;
   const [isExpanded, setIsExpanded] = useState(
@@ -107,7 +108,7 @@ const ThinkingBlock: React.FC<{
 
   if (isRowVariant) {
     const isRowLive = isLive ?? isCurrentlyStreaming;
-    const liveDetail = isRowLive && !isExpanded
+    const liveDetail = showPreview && isRowLive && !isExpanded
       ? getActivityLiveDetail({ type: 'assistant', message: { ...message, content: displayContent } })
       : null;
     const settledSummary = !isRowLive && !isExpanded
@@ -120,7 +121,7 @@ const ThinkingBlock: React.FC<{
         <ActivityStepLine
           kind={ActivityStepKind.Thinking}
           label={i18nService.t('coworkActivityThoughtProcess')}
-          summary={settledSummary}
+          summary={showPreview ? settledSummary : null}
           isLive={isRowLive}
           isExpanded={isExpanded}
           onToggle={handleToggleExpanded}

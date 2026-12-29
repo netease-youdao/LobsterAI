@@ -17,10 +17,12 @@ afterEach(() => {
 
 test('the preview owns Office activation but only trusted clicks in the active session reach main', async () => {
   class Target {
-    constructor(readonly title: string, readonly disabled = false) {}
+    constructor(readonly title: string, readonly disabled = false, readonly href?: string) {}
     closest(selector: string) {
+      if (this.href) return selector === '[data-chat-flow] a[href^="file:" i]' && /^file:/i.test(this.href) ? this : null;
       return selector === '[data-chat-flow] button[title]' ? this : null;
     }
+    getAttribute(name: string) { return name === 'href' ? this.href : null; }
   }
   const listen = vi.fn();
   vi.stubGlobal('Element', Target);
@@ -43,16 +45,27 @@ test('the preview owns Office activation but only trusted clicks in the active s
     expect(event.stopImmediatePropagation).toHaveBeenCalledTimes(Number(consumed));
   }
   const slide = new Target('report.pptx');
+  const anchor = new Target('wrong.pptx', false, new URL('file:///work/My%20Files/老人与海.pptx').href);
   activate(slide, true);
+  activate(anchor, true);
   navigate({}, { sessionId: 'active' });
   activate(slide, false);
+  activate(anchor, false);
+  activate(new Target('', false, 'https://example.org/web.pptx'), true, false);
+  activate(new Target('', false, 'file://server/share/deck.pptx'), true, false);
+  activate(new Target('', false, 'file:///work/notes.md'), true, false);
   activate(new Target('notes.docx', true), true);
   activate(new Target('notes.md'), true, false);
   expect(ipc.send).not.toHaveBeenCalled();
   activate(slide, true);
+  activate(anchor, true);
   navigate({}, null);
   activate(slide, true);
-  expect(ipc.send).toHaveBeenCalledExactlyOnceWith(WorkbenchIpc.PreviewDocument, 'active', slide.title);
+  activate(anchor, true);
+  expect(ipc.send.mock.calls).toEqual([
+    [WorkbenchIpc.PreviewDocument, 'active', slide.title],
+    [WorkbenchIpc.PreviewDocument, 'active', '/work/My Files/老人与海.pptx'],
+  ]);
 });
 
 
