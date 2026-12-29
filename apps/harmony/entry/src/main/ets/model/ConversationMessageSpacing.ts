@@ -25,6 +25,8 @@ export interface CloudSpacingRow {
   section: string;
   role?: string;
   runId?: string;
+  endsWithTool?: boolean;
+  questionStatus?: string;
 }
 
 export function conversationRowSpacing(role?: string): ConversationRowInsets {
@@ -46,16 +48,27 @@ function sharesResponse(row: CloudSpacingRow, neighbor?: CloudSpacingRow): boole
     (neighbor.runId === undefined || row.runId === undefined || neighbor.runId === row.runId);
 }
 
-export function cloudRowSpacing(entries: CloudSpacingRow[], index: number): ConversationRowInsets {
+function toolBeforeAnswer(tool?: CloudSpacingRow, question?: CloudSpacingRow): boolean {
+  return tool?.section === 'activity' && !!tool.endsWithTool && question?.section === 'questions' &&
+    question.questionStatus === 'answered' && !!tool.runId && tool.runId === question.runId;
+}
+
+export function cloudRowSpacing(entries: CloudSpacingRow[], index: number, activeRunId?: string): ConversationRowInsets {
   const row = entries[index];
   if (row.section === 'messages' && row.role === 'user') return conversationRowSpacing('user');
-  if (!isResponse(row)) return conversationRowSpacing();
-
   const spacing = ConversationMessageSpacing;
   const previous = entries[index - 1];
+  const next = entries[index + 1];
+  if (row.section === 'questions' && row.questionStatus === 'answered') {
+    return {
+      top: toolBeforeAnswer(previous, row) ? 0 : spacing.defaultTop,
+      bottom: !next && !!activeRunId && activeRunId === row.runId ? 0 : spacing.defaultBottom
+    };
+  }
+  if (!isResponse(row)) return conversationRowSpacing();
   let top = spacing.assistantTop;
   if (sharesResponse(row, previous)) {
     top = previous.section === 'process' ? spacing.responseSectionGap : spacing.cloudResponseSectionGap;
   }
-  return { top, bottom: sharesResponse(row, entries[index + 1]) ? 0 : spacing.assistantBottom };
+  return { top, bottom: toolBeforeAnswer(row, next) ? 4 : sharesResponse(row, next) ? 0 : spacing.assistantBottom };
 }

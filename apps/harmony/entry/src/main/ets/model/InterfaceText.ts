@@ -1140,6 +1140,7 @@ const english:Record<string,string> = {
   "你还有 1 个任务排在前面": "1 of your tasks is ahead in the queue",
   "已取消": "Cancelled",
   "已回答": "Answered",
+  "生成图片 · %s · 最多 %s 积分": "Image generation · %s · Up to %s credits",
   "上次操作已确认，请刷新后重试": "Your previous action was confirmed. Refresh and try again",
   "问题已过期": "Question expired",
   "正在提交回答": "Submitting answer",

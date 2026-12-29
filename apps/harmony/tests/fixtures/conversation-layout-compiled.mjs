@@ -1,5 +1,6 @@
 // Validate ArkUI builder output after assembleHap without depending on device pixels.
 import {sessionActionLayout} from '../../entry/src/main/ets/model/SessionActionLayout.ts';
+import {questionDraftKey} from '../../entry/src/main/ets/model/CloudQuestions.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
@@ -13,6 +14,38 @@ const source = name => readFileSync(join(root,name+'.ts'),'utf8');
 const compile = code => stripTypeScriptTypes(code.replace(/^import .*?;$/gm,'').replace(/^export /gm,''),{mode:'transform'});
 const render = {observeComponentCreation2:draw=>draw(1,true),ifElseBranchUpdateFunction:(_,draw)=>draw()};
 const noop=()=>{};
+
+test('answered details toggle independently and a new question version starts collapsed',()=>{
+  const code=source('CloudDetailContent');
+  const method=code.slice(code.indexOf('    answeredQuestion('),code.indexOf('    toolRow('));
+  const widget=methods=>new Proxy(methods,{get:(target,key)=>target[key]??noop});
+  const node=widget({});
+  let click,details;
+  const draw=runInNewContext(compile('class RowView {\n'+method+'\n}\nRowView.prototype.answeredQuestion'),{
+    Column:node,Row:node,Text:node,Image:node,If:node,Circle:node,Scroll:node,ViewPU:node,
+    Button:widget({onClick:fn=>click=fn}),ButtonType:{},Color:{},HorizontalAlign:{},TextOverflow:{},
+    Alignment:{},NestedScrollMode:{},BarState:{},playTapFeedback:noop,iconTint:noop,
+    QuestionMarkdown:class {constructor(_,props){details=props.source;}}
+  });
+  const view={...render,expandedAnswers:[],tr:s=>s};
+  const first={runId:'r',questionId:'q',version:'1',prompt:'First line\nFull details'};
+  const second={...first,questionId:'q2',prompt:'Another question'};
+  function check(question,expected) {
+    details=undefined;
+    draw.call(view,question,questionDraftKey('task',question),'Summary');
+    assert.equal(details,expected);
+  }
+  check(first,undefined);
+  click();
+  check({...first},first.prompt);
+  check({...first,version:'2'},undefined);
+  check(second,undefined);
+  click();
+  check(first,first.prompt);
+  click();
+  check(first,undefined);
+  check(second,second.prompt);
+});
 
 test('expanded table measures the safe viewport and rotates only in portrait',()=>{
   const code=source('ReplyMarkdown');

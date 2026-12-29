@@ -2407,6 +2407,7 @@
 "cloud.tool.process" = "Execution · %lld steps";
 "cloud.tool.processFailures" = "Execution · %lld steps, %lld failed";
 "cloud.answer.answered" = "Answered";
+"cloud.answer.imageQuote" = "Image generation · %@ · Up to %@ credits";
 "正在思考" = "Thinking";
 "正在分析" = "Analyzing";
 "正在梳理要点" = "Sorting out the details";

@@ -1391,9 +1391,21 @@ struct CloudTaskDetailView: View {
                     .remoteConversationRow(top: ConversationMessageSpacing.top(role: row.item.role),
                                            bottom: ConversationMessageSpacing.bottom(role: row.item.role))
                 case .question(let row):
-                    questionCard(row, snapshot: snapshot)
-                        .remoteConversationRow(top: ConversationMessageSpacing.top(role: nil),
-                                               bottom: ConversationMessageSpacing.bottom(role: nil))
+                    if let summary = row.item.answeredQuestionSummary {
+                        let beforeStatus = entryIndex == entries.count - 1 && row.item.runId == snapshot.run?.id
+                            && snapshot.run?.isTerminal == false
+                        CloudAnsweredQuestionRow(summary: summary, prompt: row.item.prompt)
+                            .id(row.item.questionKey)
+                            .remoteConversationRow(
+                                top: snapshot.toolPrecedesAnsweredQuestion(at: entryIndex, in: entries)
+                                    ? 0 : ConversationMessageSpacing.top(role: nil),
+                                bottom: beforeStatus ? 0 : ConversationMessageSpacing.bottom(role: nil)
+                            )
+                    } else {
+                        questionCard(row, snapshot: snapshot)
+                            .remoteConversationRow(top: ConversationMessageSpacing.top(role: nil),
+                                                   bottom: ConversationMessageSpacing.bottom(role: nil))
+                    }
                 case .response(let id, let runId, let sections, _):
                     let isRunInProgress = snapshot.run?.isTerminal == false
                         && ((runId != nil && runId == snapshot.run?.id) || (runId == nil && id == lastResponseID))
@@ -1459,8 +1471,11 @@ struct CloudTaskDetailView: View {
                             runStatus(snapshot)
                         }
                     }
-                    .remoteConversationRow(top: ConversationMessageSpacing.top(role: "assistant"),
-                                           bottom: ConversationMessageSpacing.bottom(role: "assistant"))
+                    .remoteConversationRow(
+                        top: ConversationMessageSpacing.top(role: "assistant"),
+                        bottom: snapshot.toolPrecedesAnsweredQuestion(at: entryIndex + 1, in: entries)
+                            ? 4 : ConversationMessageSpacing.bottom(role: "assistant")
+                    )
                 }
             }
             .id(entry.id)
@@ -1982,6 +1997,41 @@ private struct CloudInputAttachment: View {
     }
 }
 
+private struct CloudAnsweredQuestionRow: View {
+    let summary: String
+    let prompt: String?
+    @State private var isExpanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                LobsterHaptics.play(.selectionChanged)
+                isExpanded.toggle()
+            } label: {
+                RemoteProcessRowLabel(title: L10n.text("cloud.answer.answered"), summary: summary,
+                                      icon: .check, isExpanded: isExpanded)
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(Text(L10n.text(isExpanded ? "remote.error.expanded" : "remote.error.collapsed")))
+
+            if isExpanded {
+                // Keep the toggle in reach when the transcript follows the latest message.
+                ConversationAdaptiveQuestionBody(maxHeight: 300) {
+                    RemoteReadableText(
+                        source: prompt ?? L10n.text("cloud.history.questions"),
+                        markdown: true,
+                        foregroundColor: LobsterTheme.Colors.titleText,
+                        typography: .body
+                    )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(14)
+                .background(LobsterTheme.Colors.elevatedSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            }
+        }
+    }
+}
+
 private struct CloudToolRowView: View {
     let cloud: CloudWorkspace
     let taskID: String
@@ -2198,7 +2248,6 @@ private extension CloudTaskSnapshot.Item {
     var questionKey: String { [runId, questionId, version].compactMap { $0 }.joined(separator: "/") }
     var questionStatus: String? {
         switch status {
-        case "answered": return L10n.text("cloud.answer.answered")
         case "cancelled": return L10n.source("已取消")
         case "expired": return L10n.source("问题已过期")
         case "pending" where expiresAt.flatMap(RemoteISO8601.date(from:)).map({ $0 <= Date() }) == true:
