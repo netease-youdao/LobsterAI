@@ -1,4 +1,5 @@
 import { HOME_SHOWCASE_EXPLORE_MORE_ID, HomeShowcaseCategoryId } from '../homeShowcase/constants';
+import type { TranscriptView } from './transcriptView';
 import type { WorkbenchCommand, WorkbenchCommandFiles, WorkbenchCommandResult, WorkbenchCommandTarget } from './workbenchCommands';
 
 // Only the native shell can request a navigation. The DSH page can report UI state.
@@ -112,6 +113,7 @@ export type PreviewRequest = Pick<WorkbenchRequest, 'viewId' | 'top'> & {
   shortcuts?: PreviewShortcut[];
   nativeInput: boolean;
   language: string;
+  transcriptView?: TranscriptView;
   palette?: WorkbenchPalette;
   dark: boolean;
   currentSessionId?: string;
@@ -121,6 +123,7 @@ export type PreviewRequest = Pick<WorkbenchRequest, 'viewId' | 'top'> & {
 // Display metadata only. No account credentials, local file paths, prompts or model keys.
 export interface PreviewCatalog {
   language: string;
+  transcriptView?: TranscriptView;
   palette?: WorkbenchPalette;
   dark: boolean;
   collapsed: boolean;

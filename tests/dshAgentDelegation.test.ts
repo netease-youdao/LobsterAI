@@ -11,6 +11,36 @@ const sharedStateUrl = pathToFileURL(
 ).href;
 
 describe('dsh agent-delegation helpers', () => {
+  test('reads live DSH depth on each turn, including zero, within the desktop traversal limit', async () => {
+    const { selfSubagentDepthLimit, DELEGATE_MAX_DEPTH } = await import(helpersUrl);
+    let depth = 0;
+    const service = { resolveMaxDepth: () => depth };
+    expect(selfSubagentDepthLimit(service)).toBe(0);
+    depth = 2;
+    expect(selfSubagentDepthLimit(service)).toBe(2);
+    depth = DELEGATE_MAX_DEPTH + 1;
+    expect(selfSubagentDepthLimit(service)).toBe(DELEGATE_MAX_DEPTH);
+  });
+
+  test('resolves the generic child default separately from explicit model permissions', async () => {
+    const { selfSubagentModelOptions, subagentModelChoices } = await import(helpersUrl);
+    const route = { provider: 'workbench', model: 'local' };
+    const settings = { defaultRoute: () => route, allowedRoutes: () => undefined };
+    expect(selfSubagentModelOptions(undefined, {})).toBeUndefined();
+    expect(selfSubagentModelOptions(settings, {})).toEqual(route);
+    expect(() => selfSubagentModelOptions(settings, route)).toThrow();
+    const enabled = { ...settings, allowedRoutes: () => [route] };
+    expect(subagentModelChoices(settings)).toBe('');
+    expect(subagentModelChoices(enabled)).toContain(JSON.stringify(route));
+    const invalid = { allowedRoutes() { throw Object.assign(new Error(), { code: 'INVALID_MODEL_SELECTION_SETTINGS' }); } };
+    expect(subagentModelChoices(invalid)).toBe('');
+    expect(() => selfSubagentModelOptions(invalid, route)).toThrow();
+    expect(() => selfSubagentModelOptions(enabled, { provider: route.provider })).toThrow();
+    expect(() => selfSubagentModelOptions(enabled, { ...route, provider: 'other' })).toThrow();
+    expect(selfSubagentModelOptions(enabled, { ...route, reasoning_effort: 'high' }))
+      .toEqual({ ...route, reasoningEffort: 'high' });
+  });
+
   test('resolveCollaborators enforces all, allowlist, disabled, enabled state, and anti-cycle ancestry', async () => {
     const { resolveCollaborators } = await import(helpersUrl);
     const agents = new Map([
@@ -199,6 +229,10 @@ describe('dsh agent-delegation helpers', () => {
     const withSpecialists = buildUnifiedSubagentSectionPrompt({ hasCollaborators: true });
     expect(withSpecialists).toContain('Specialist-first collaboration');
     expect(withSpecialists).toContain('`agent_id`');
+
+    const specialistsOnly = buildUnifiedSubagentSectionPrompt({ hasCollaborators: true, specialistsOnly: true });
+    expect(specialistsOnly).toContain('explicit specialist `agent_id` is required');
+    expect(specialistsOnly).not.toContain('agent_id: "self"');
 
     const withoutSpecialists = buildUnifiedSubagentSectionPrompt({ hasCollaborators: false });
     expect(withoutSpecialists).not.toContain('Specialist-first collaboration');

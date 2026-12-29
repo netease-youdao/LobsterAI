@@ -6,6 +6,7 @@ import {
   DSH_CHANNELS_BUNDLE_NAME,
   DSH_HOST_BUNDLE_NAME,
   DSH_WEB_APP_BUNDLE_NAME,
+  DshAdvancedPluginPanel,
   DshHostPhase,
   DshPluginHealth,
   DshPluginPanelKind,
@@ -32,22 +33,27 @@ export const RegistryPreset = {
 } as const;
 export type RegistryPreset = typeof RegistryPreset[keyof typeof RegistryPreset];
 
-export interface PartitionedPlugins {
-  userPlugins: DshPluginEntry[];
-  coreComponents: DshPluginEntry[];
+export function getSettingsPlugins(
+  plugins: readonly DshPluginEntry[],
+  displayOrder: readonly string[],
+): DshPluginEntry[] {
+  return sortPluginsByDisplayOrder(plugins.filter(plugin => !plugin.managed), displayOrder);
 }
 
-export function partitionPlugins(plugins: readonly DshPluginEntry[]): PartitionedPlugins {
-  const userPlugins: DshPluginEntry[] = [];
-  const coreComponents: DshPluginEntry[] = [];
-  for (const plugin of plugins) {
-    if (plugin.managed) {
-      coreComponents.push(plugin);
-    } else {
-      userPlugins.push(plugin);
-    }
-  }
-  return { userPlugins, coreComponents };
+export function getAdvancedPluginPanels(query: string, t: (key: string) => string) {
+  const panels = [
+    { panelId: DshAdvancedPluginPanel.Subagent, title: t('subagentPanelTitle') },
+    { panelId: DshAdvancedPluginPanel.AgentLoop, title: t('dshAgentLoopTitle') },
+    { panelId: DshAdvancedPluginPanel.Shell, title: t('terminalLabel') },
+  ];
+  const needle = query.trim().toLowerCase();
+  return panels.map(panel => ({
+    ...panel,
+    name: panel.panelId,
+    panelKind: DshPluginPanelKind.PluginsItem,
+    panelModule: `@deepseek-ai/dsh-client-ui-settings-${panel.panelId}`,
+  })).filter(panel => t('advancedSettings').toLowerCase().includes(needle)
+    || matchesPluginSearch(panel, needle, panel.title, panel.name.replace('-', ' ')));
 }
 
 export function pickLocalizedText(
@@ -190,8 +196,6 @@ export interface PluginCardStatusBadge {
   labelKey: string;
   tooltipKey?: string;
 }
-
-export const SIDEBAR_SEARCH_THRESHOLD = 6;
 
 function collectSidebarEligiblePlugins(
   orderedPlugins: readonly DshPluginEntry[],

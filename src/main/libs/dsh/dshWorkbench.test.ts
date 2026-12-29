@@ -23,6 +23,7 @@ const { createView, createWindow, openExternal } = vi.hoisted(() => ({
 }));
 vi.mock('electron', () => ({
   WebContentsView: class { constructor(options: unknown) { return createView(options); } },
+  ImageView: class { setImage = vi.fn(); setBounds = vi.fn(); },
   BaseWindow: class { constructor() { return createWindow(); } },
   session: { fromPartition: (name: string, options: { cache: boolean }) => ({ name, options }) },
   shell: { openExternal },
@@ -58,7 +59,10 @@ function fixture() {
     setWindowOpenHandler: vi.fn(), isDestroyed: () => false, focus: vi.fn(), send: vi.fn(),
     loadURL: vi.fn(async () => undefined), close: vi.fn(),
   });
-  const view = { webContents: wc, setVisible: vi.fn(), setBounds: vi.fn(), getVisible: vi.fn(() => true) };
+  const view = Object.assign(new EventEmitter(), {
+    webContents: wc, setVisible: vi.fn(), setBounds: vi.fn(), getVisible: vi.fn(() => true),
+    getBounds: vi.fn(() => ({ x: 390, y: 0, width: 810, height: 608 })),
+  });
   createView.mockReturnValue(view);
   createWindow.mockReturnValue(detached);
   const bench = new DshWorkbench('Test');
@@ -178,6 +182,25 @@ describe('DSH view lifecycle', () => {
     follow();
     expect(f.owner.webContents.send).not.toHaveBeenCalled();
     expect(f.wc.send).not.toHaveBeenCalled();
+  });
+
+  test('sizes a staged history page before attaching it to the window for the first time', async () => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: true, mac: true };
+    const first = f.bench.open(owner, url, { ...target, top: 0 }, 'a', () => true,
+      { staged: true, preview, canOpen: id => id === 'a' });
+    f.ready();
+    expect(f.view.setBounds).not.toHaveBeenCalled();
+    expect(f.owner.contentView.addChildView).not.toHaveBeenCalled();
+    f.bench.resize(target.viewId, 0, 260, 128);
+    expect(f.view.setBounds).toHaveBeenCalledExactlyOnceWith({ x: 390, y: 0, width: 810, height: 608 });
+    expect(f.view.setBounds).toHaveBeenCalledBefore(f.owner.contentView.addChildView);
+    f.reply();
+    expect(f.view.setVisible).not.toHaveBeenCalledWith(true);
+    f.bench.commitPreview(owner, target.viewId);
+    expect((await first).ok).toBe(true);
+    f.bench.dispose();
   });
 
   test.each([true, false])('reveals a staged switch after layout and selection (layout first %s)', async layoutFirst => {
@@ -445,6 +468,79 @@ describe('DSH view lifecycle', () => {
     expect(f.bench.commandSession('view-b')).toBe('b');
     f.bench.dispose();
     expect(f.owner.listenerCount('resize')).toBe(0);
+  });
+
+  async function stageHistorySwitch() {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const open = (id: string, staged = false) => f.bench.open(owner, url, { ...target, viewId: id, top: 0 },
+      id, () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: session => session === id, staged });
+    const first = open('a');
+    f.ready();
+    f.reply();
+    expect((await first).ok).toBe(true);
+    const capture = Promise.withResolvers<{ isEmpty: () => boolean }>();
+    f.wc.capturePage.mockReturnValue(capture.promise);
+    f.wc.send.mockClear();
+    const next = open('b', true);
+    f.bench.commitPreview(owner, 'b');
+    return { ...f, next, capture };
+  }
+
+  test('holds only a non-interactive last frame through an authorized history switch', async () => {
+    const f = await stageHistorySwitch();
+    expect(f.wc.capturePage).toHaveBeenCalledOnce();
+    f.ready();
+    expect(f.wc.send).not.toHaveBeenCalled();
+    expect(f.bench.commandSession('a')).toBeNull();
+    expect(f.bench.commandSession('b')).toBeNull();
+    const event = { preventDefault: vi.fn() };
+    f.wc.emit('before-mouse-event', event, { type: 'mouseDown' });
+    expect(event.preventDefault).toHaveBeenCalledOnce();
+    const image = { isEmpty: () => false };
+    f.capture.resolve(image);
+    await vi.advanceTimersByTimeAsync(1);
+    const still = f.owner.contentView.addChildView.mock.lastCall?.[0];
+    expect(still.setImage).toHaveBeenCalledExactlyOnceWith(image);
+    expect(still.setBounds).toHaveBeenCalledExactlyOnceWith(f.view.getBounds());
+    expect(f.view.setVisible).toHaveBeenLastCalledWith(false);
+    expect(f.wc.send).toHaveBeenCalledOnce();
+    f.reply();
+    expect((await f.next).ok).toBe(true);
+    expect(f.owner.contentView.removeChildView).toHaveBeenCalledExactlyOnceWith(still);
+    expect(f.bench.commandSession('b')).toBe('b');
+    f.bench.dispose();
+  });
+
+  test.each([WorkbenchOutcome.Dismissed, WorkbenchOutcome.Timeout, WorkbenchOutcome.AccessChanged])(
+    'ignores an obsolete switch frame after %s', async reason => {
+      const f = await stageHistorySwitch();
+      if (reason === WorkbenchOutcome.Dismissed) f.bench.hide('b');
+      if (reason === WorkbenchOutcome.Timeout) await vi.advanceTimersByTimeAsync(80);
+      if (reason === WorkbenchOutcome.AccessChanged) f.state.valid = false;
+      f.capture.resolve({ isEmpty: () => false });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.owner.contentView.addChildView).toHaveBeenCalledOnce();
+      if (reason === WorkbenchOutcome.Dismissed) expect(f.wc.send).not.toHaveBeenCalled();
+      else if (reason === WorkbenchOutcome.Timeout) f.reply();
+      expect((await f.next).ok).toBe(reason === WorkbenchOutcome.Timeout);
+      f.bench.dispose();
+    },
+  );
+
+  test.each([true, false])('returns to the desktop transcript on resize or slow history (resize %s)', async resize => {
+    const f = await stageHistorySwitch();
+    f.capture.resolve({ isEmpty: () => false });
+    await vi.advanceTimersByTimeAsync(1);
+    if (resize) f.view.emit('bounds-changed');
+    else await vi.advanceTimersByTimeAsync(300);
+    expect(f.view.listenerCount('bounds-changed')).toBe(0);
+    expect(f.owner.contentView.removeChildView).toHaveBeenCalledExactlyOnceWith(f.owner.contentView.addChildView.mock.lastCall?.[0]);
+    f.reply();
+    expect((await f.next).ok).toBe(true);
+    expect(f.owner.contentView.removeChildView).toHaveBeenCalledOnce();
+    f.bench.dispose();
   });
 
   test('requests uncompressed startup batches only on the active loopback Host', () => {

@@ -7,6 +7,7 @@ import { expect, test, vi } from 'vitest';
 import { CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
 import { CoworkErrorModelSource } from '../../../shared/cowork/errorDetail';
 import { buildCoworkTurnUsage, CoworkTurnUsageStatus } from '../../../shared/cowork/llmTurnUsage';
+import { TranscriptView } from '../../../shared/dshEngine/transcriptView';
 import { ModelPresetId } from '../../../shared/modelPresets/constants';
 import { ProviderName } from '../../../shared/providers/constants';
 import { collectSessionArtifacts } from '../../services/artifactDetection';
@@ -23,6 +24,10 @@ const renderTurn = (
   isStreamingTurn: boolean,
   showActivityIndicator = false,
   options: {
+    transcriptView?: TranscriptView;
+    turnCompleted?: boolean;
+    sessionCreatedAt?: number;
+    awaitingRunStart?: boolean;
     activityStartedAt?: number;
     artifacts?: Artifact[];
     enableMessageSpeech?: boolean;
@@ -46,6 +51,10 @@ const renderTurn = (
       turn,
       isStreamingTurn,
       showActivityIndicator,
+      transcriptView: options.transcriptView,
+      turnCompleted: options.turnCompleted,
+      sessionCreatedAt: options.sessionCreatedAt,
+      awaitingRunStart: options.awaitingRunStart,
       activityStartedAt: options.activityStartedAt,
       artifacts: options.artifacts,
       enableMessageSpeech: options.enableMessageSpeech,
@@ -108,6 +117,61 @@ const process: CoworkMessage[] = [
   ...toolMessages('tool-1', 3_000),
   ...toolMessages('tool-2', 5_000),
 ];
+
+test('desktop startup status distinguishes an unaccepted request from a running turn', () => {
+  const messages = [process[0]];
+  const transcriptView = TranscriptView.Standard;
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(10_000);
+    const waiting = renderTurn(messages, true, true, { transcriptView, awaitingRunStart: true });
+    expect(waiting).toContain('正在准备 AI 引擎，用时 9秒');
+    expect(waiting).not.toContain('深度求索中');
+    expect(waiting).not.toContain('activity-indicator-dot');
+    const accepted = renderTurn(messages, true, true, { transcriptView, sessionCreatedAt: 9_000 });
+    expect(accepted).toContain('正在分析请求');
+    expect(accepted).toContain('深度求索中，用时 1秒');
+    expect(accepted).not.toContain('正在准备 AI 引擎');
+    expect(renderTurn(messages, false, false, { transcriptView })).not.toContain('data-work-step-status');
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test('compact hides live targets, standard shows them, and incomplete turns never claim completion', () => {
+  const read: CoworkMessage = {
+    id: 'read', type: 'tool_use', content: '', timestamp: 2500,
+    metadata: { toolName: 'read', toolInput: { file_path: '/tmp/README.md' }, toolUseId: 'read' },
+  };
+  const brief = renderTurn([process[0], read], true, false, { transcriptView: TranscriptView.Compact });
+  const standard = renderTurn([process[0], read], true, false, { transcriptView: TranscriptView.Standard });
+  expect(brief).not.toContain('README.md');
+  expect(standard).toContain('README.md');
+  const interrupted = renderTurn([
+    ...process,
+    { id: 'part', type: 'assistant', content: 'Partial', timestamp: 8000, metadata: { isIncomplete: true } },
+  ], false, false, { transcriptView: TranscriptView.Standard });
+  expect(interrupted).not.toContain('已完成，用时');
+  expect(interrupted).toContain('Partial');
+});
+
+test('desktop work details group live steps and completed processes like DSH', () => {
+  const running = process.slice(0, -1);
+  for (const transcriptView of Object.values(TranscriptView)) {
+    const live = renderTurn(running, true, true, { transcriptView });
+    const grouped = transcriptView === TranscriptView.Standard || transcriptView === TranscriptView.Compact;
+    expect(live.includes('data-activity-run-summary')).toBe(grouped);
+    expect(live).toContain('data-activity-label="live"');
+    const complete = renderTurn([
+      ...process,
+      { id: 'answer', type: 'assistant', content: 'deck ready', timestamp: 8_000 },
+    ], false, false, { transcriptView, turnCompleted: true });
+    expect(complete).toContain('deck ready');
+    expect(complete).toContain('已完成，用时 7秒');
+    expect(complete.includes('data-activity-run=')).toBe(transcriptView === TranscriptView.Verbose);
+    expect(complete).not.toContain('data-work-step-status');
+  }
+});
 
 const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
 const usage = buildCoworkTurnUsage({ traceId, requestCount: 3, creditsUsed: 12.5 }, { traceId, now: 60_000 })!;

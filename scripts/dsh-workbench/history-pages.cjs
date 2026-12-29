@@ -204,19 +204,43 @@ async function verifyPages({ desktop, step, capture, model }) {
       // Observe the chosen task from the first native commit, including pages
       // that finish between Playwright's polling ticks.
       const client = desktop.native();
-      const probe = await client.evaluateHandle(prefix => {
+      const { WorkbenchIpc } = require('../../dist-electron/shared/dshEngine/workbench.js');
+      const probe = await client.evaluateHandle(({ prefix, reply }) => {
         const groups = [];
         const note = () => {
           const rows = Array.from(document.querySelectorAll('[data-chat-flow] h2'), el => el.textContent)
             .filter(value => value.startsWith(prefix));
           if (rows.length > (groups.at(-1)?.length ?? 0)) groups.push(rows);
         };
+        // Record the handoff itself. A later text assertion alone misses a
+        // visible loading frame and a second scroll when short replies fill.
+        const handoffs = [];
+        const onReply = event => {
+          if (event.source !== window || event.data?.type !== reply || !event.data.matched) return;
+          const viewport = document.querySelector('[data-slot="main.conversation"] [data-conversation-scroll]');
+          const titles = Array.from(viewport?.querySelectorAll('[data-chat-flow] h2') ?? [], el => el.textContent)
+            .filter(value => value.startsWith(prefix));
+          handoffs.push({
+            turns: titles.length, last: titles.at(-1), height: viewport?.clientHeight,
+            gap: viewport && viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop,
+          });
+        };
+        window.addEventListener('message', onReply);
         const observer = new MutationObserver(note);
         observer.observe(document.body, { childList: true, subtree: true });
         note();
-        return { groups, observer };
-      }, title + ' 第 ');
+        return { groups, observer, handoffs, onReply };
+      }, { prefix: title + ' 第 ', reply: WorkbenchIpc.Reply });
       assert.equal(await open(desktop, title), client);
+      const handoffs = await probe.evaluate(({ handoffs, onReply }) => {
+        window.removeEventListener('message', onReply);
+        return handoffs;
+      });
+      assert.equal(handoffs.length, 1, 'Expected one history handoff for ' + title);
+      const [handoff] = handoffs;
+      assert.equal(handoff.last, title + ' 第 ' + n + ' 轮');
+      assert.equal(handoff.turns, title === short ? 8 : 2);
+      assert(handoff.height > 0 && Math.abs(handoff.gap) < 3, 'Initial reading position: ' + JSON.stringify(handoff));
       if (title === short) {
         // No click or wheel event. Two small replies leave no scroll range.
         await until(async () => (await headings(client).count()) === 8, 'fill the first short history page');
@@ -267,7 +291,7 @@ async function verifyPages({ desktop, step, capture, model }) {
       // release the anchor and scroll the same document in both directions.
       const { wheel, moved } = await scrollFrames(client, true);
       assert(moved > 500);
-      result.push({ initial: pages[0], beforeManual, recovered: n, pages, wheel });
+      result.push({ initial: pages[0], handoff, beforeManual, recovered: n, pages, wheel });
     }
     await home(desktop.page);
     assert.equal(await desktop.page.evaluate(() => window.electron.dshHost.workbench.releaseIdlePreview()), false,
