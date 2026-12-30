@@ -40,6 +40,26 @@ describe('renderer synchronization retry diagnostics', () => {
     expect(JSON.stringify(f.log.mock.calls)).not.toContain(secret);
   });
 
+  it('logs the requested and returned control flags without exposing settings or account data', async () => {
+    const f = await fixture();
+    const privateValue = 'private device /Users/test';
+    f.result.remoteControlEnabled = false;
+    const changes = { remoteControlEnabled: true, name: privateValue, expectedAccountEpoch: privateValue };
+    expect(await f.configure(f.api, changes)).toBe(f.result);
+    expect(f.api.configure).toHaveBeenCalledExactlyOnceWith(changes);
+    const error = new Error(privateValue);
+    f.api.configure.mockRejectedValueOnce(error);
+    await expect(f.configure(f.api, { remoteControlEnabled: false })).rejects.toBe(error);
+    expect(f.log.mock.calls.map(call => JSON.parse(call[2]))).toEqual([
+      { request: 1, scope: 'control', stage: 'requested', requested: true },
+      { request: 1, scope: 'control', stage: 'response', requested: true, applied: false,
+        accountChanged: true, initializationFailed: false },
+      { request: 2, scope: 'control', stage: 'requested', requested: false },
+      { request: 2, scope: 'control', stage: 'failed', requested: false },
+    ]);
+    expect(JSON.stringify(f.log.mock.calls)).not.toContain(privateValue);
+  });
+
   it('does not log ordinary configuration writes and survives unavailable or throwing log bridges', async () => {
     const f = await fixture();
     await f.configure(f.api, { name: 'Desktop' }); expect(f.log).not.toHaveBeenCalled();

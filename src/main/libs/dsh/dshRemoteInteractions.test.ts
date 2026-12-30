@@ -4,9 +4,10 @@ import path from 'node:path';
 
 import { expect, onTestFinished, test, vi } from 'vitest';
 
+import { DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
 import { type RemoteStore } from '../../remote/remoteStore';
 import { type PermissionRequest } from '../agentEngine/types';
-import { DshRemoteInteractions } from './dshRemoteInteractions';
+import { DshRemoteInteractions, NativeFileTool } from './dshRemoteInteractions';
 import { type DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
 import { DshRemoteError, DshWaterfallReceipt } from './dshTypertClient';
 
@@ -43,6 +44,30 @@ test.each([false, true])('command approval registration follows its own capabili
   decisions.configure({ enabled, projectionSupported: true, questionsEnabled: !enabled });
   expect(decisions.register(live, 'approval', 'turn')).toBe(enabled);
   expect(Boolean(decisions.approvals.getState('req'))).toBe(enabled);
+});
+
+test('only a verified alias of the default Bash directory permits a full mobile script review', () => {
+  const root = mkdtempSync(path.join(process.cwd(), 'approval-workdir-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'workspace');
+  const alias = path.join(root, 'alias');
+  mkdirSync(workspace);
+  symlinkSync(workspace, alias, 'junction');
+  const command = [...Array(81).fill('# Bash approval with a verified default working directory'), 'pwd'].join('\n');
+  const review = (effectiveWorkdir: string, bashArgumentsAttested = true) => {
+    const { decisions, live } = setup(alias);
+    const nativeApproval = { ...live.nativeApproval, bashArgumentsAttested, effectiveWorkdir,
+      args: { command, sandbox_permissions: DshPermissionPreset.FullAccess } };
+    decisions.register({ ...live, nativeApproval }, 'approval', 'turn');
+    return live.request.approval!;
+  };
+  const approval = review(workspace);
+  expect(approval.remoteAllowed).toBe(true);
+  expect(approval.summary.endsWith(workspace + '\n\n' + command)).toBe(true);
+  expect(review(workspace, false).remoteAllowed).toBe(false);
+  expect(review(root).remoteAllowed).toBe(false);
+  rmSync(workspace, { recursive: true });
+  expect(review(workspace).remoteAllowed).toBe(false);
 });
 
 test.each([0, 59])('mobile approval after %i minutes requires the original owner receipt and applies once', async minutes => {
@@ -120,6 +145,7 @@ test.each(['allow', 'deny'] as const)('an attested PowerShell script can be sett
 
 test.each([
   [false, 'Get-Location'], [true, 'Write-Output $env:API_KEY'], [true, 'x'.repeat(24 * 1024 + 1)],
+  [true, '\tWrite-Output "tab"'], [true, 'Write-Output "🧑‍💻"'],
 ] as const)('PowerShell requires evidence and a complete publishable script', (pwshArgumentsAttested, command) => {
   const { decisions, live } = setup();
   live.request.toolName = 'pwsh';
@@ -735,6 +761,59 @@ test('attested write, edit, and apply_patch sandbox escalations are reviewable a
     expect(patchReq.approval?.summary).toContain('/Users/demo/Documents/notes.md');
     expect(patchReq.approval?.summary).toContain('*** Begin Patch');
   }
+});
+
+test.each([
+  ['tab indentation', '\t<section>专注计时</section>'],
+  ['emoji sequence', '<button>🧑‍💻 开始专注</button>'],
+  ['mixed indentation and adjacent emoji', ' \t \t<p>👨‍👩‍👧‍👦🧑🏽‍💻</p>'],
+])('a long HTML write with %s remains reviewable outside the workspace', (_, line) => {
+  const { decisions, live } = setup();
+  live.request.toolName = NativeFileTool.Write;
+  const filePath = path.resolve('/Users/demo/Documents/timer.html');
+  const content = '<!doctype html>\r\n' + (line + '\r\n').repeat(250);
+  const nativeApproval = {
+    ...live.nativeApproval, toolName: live.request.toolName, fsArgumentsAttested: true,
+    args: { file_path: filePath, content, sandbox_permissions: DshPermissionPreset.FullAccess },
+  };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  const approval = live.request.approval!;
+  expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  expect(approval.summary).toContain(filePath);
+  expect(approval.summary).toContain(line);
+  expect(Buffer.byteLength(approval.summary)).toBeLessThanOrEqual(4096);
+  expect(nativeApproval.args.content).toBe(content);
+});
+
+test('a shortened write preview never splits a joined emoji at the byte limit', () => {
+  const emoji = '🧑‍💻';
+  for (let offset = 0; offset < Buffer.byteLength(emoji); offset++) {
+    const { decisions, live } = setup();
+    live.request.toolName = NativeFileTool.Write;
+    const content = 'x'.repeat(offset) + emoji.repeat(500);
+    const nativeApproval = { ...live.nativeApproval, toolName: live.request.toolName, fsArgumentsAttested: true,
+      args: { file_path: 'timer.html', content, sandbox_permissions: DshPermissionPreset.WorkspaceWrite } };
+    decisions.register({ ...live, nativeApproval }, 'approval', 'turn');
+    const approval = live.request.approval!;
+    expect(approval.remoteAllowed).toBe(true);
+    expect(Buffer.byteLength(approval.summary)).toBeLessThanOrEqual(4096);
+    expect(approval.summary.split('\n\n')[1].split('\n')[0].endsWith(emoji)).toBe(true);
+  }
+});
+
+test.each([
+  'api_key=private-value', 'pa\u200dssword', 'a\tb', 'a   \tb', '🧑‍💻\u200d', '\u202e', '\u200b', '\u001b',
+])('checks the entire write for sensitive or unsafe text beyond the visible preview (%#)', suffix => {
+  const { decisions, live } = setup();
+  live.request.toolName = NativeFileTool.Write;
+  const content = '\t<p>🧑‍💻</p>\n'.repeat(500) + suffix;
+  const nativeApproval = {
+    ...live.nativeApproval, toolName: live.request.toolName, fsArgumentsAttested: true,
+    args: { file_path: 'timer.html', content, sandbox_permissions: DshPermissionPreset.WorkspaceWrite },
+  };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  expect(live.request.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+  expect(live.request.approval?.summary).not.toContain('timer.html');
 });
 
 test.each(['allow', 'deny'] as const)('mobile can %s a long workspace temp script once', async behavior => {
