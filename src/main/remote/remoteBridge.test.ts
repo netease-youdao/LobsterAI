@@ -459,6 +459,21 @@ describe('device synchronization health', () => {
       expect(bridge.state().settingsSyncStatus).toBe(RemoteSyncStatus.Pending);
     } finally { bridge.stop(); vi.useRealTimers(); vi.restoreAllMocks(); }
   });
+  it('keeps incomplete counts separate from confirmed sync failures', () => {
+    const { bridge, setDisplay } = fixture(); bridge.lastPong = Date.now();
+    const availability = { sessions: 129, pendingSessions: 0, degraded: false, oldest: null, lastSuccess: null,
+      lanes: { live: RemoteSyncLaneStatus.Idle }, countsTruncated: true };
+    const taskHealth = { failedSessions: 0, isolatedSessions: 0, retryingSessions: 0, taskIssues: [], taskIssuesTruncated: false, countsTruncated: true };
+    setDisplay(knownDisplay({ availability, taskHealth }));
+    expect(bridge.state()).toMatchObject({ sessionSyncStatus: RemoteSyncStatus.Synced,
+      syncHealth: { status: RemoteSyncHealthStatus.Idle, countsTruncated: true } });
+    setDisplay(knownDisplay({ availability: { ...availability, pendingSessions: 1 }, taskHealth }));
+    expect(bridge.state().syncHealth.status).toBe(RemoteSyncHealthStatus.Syncing);
+    setDisplay(knownDisplay({ availability, taskHealth: { ...taskHealth, failedSessions: 1, isolatedSessions: 1 } }));
+    expect(bridge.state()).toMatchObject({ sessionSyncStatus: RemoteSyncStatus.Error,
+      syncHealth: { status: RemoteSyncHealthStatus.Degraded, failedSessions: 1 } });
+    bridge.stop();
+  });
   it('keeps acknowledged desktop-only content separate from failed object health in the cached state', () => {
     const { bridge, setDisplay } = fixture(); bridge.lastPong = Date.now();
     const availability = { sessions: 1, pendingSessions: 0, degraded: false, oldest: null, lastSuccess: null,

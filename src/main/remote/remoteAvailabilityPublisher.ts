@@ -23,6 +23,7 @@ import { historyRepairPaused, RemoteHistoryCoverage, supportsHistory } from './r
 import { inventoryHealth } from './remoteHistoryInventory';
 import { HistoryProtocol, HistoryStatus } from './remoteHistoryProtocol';
 import { type HistoryContext, type HistoryOperation,HistoryPreparation } from './remoteHistoryStore';
+import { type InputExpiry, inputExpiryKey, prepareInputExpiry, readyInputIds } from './remoteInputExpiry';
 import { recentLiveCandidates } from './remoteLiveCandidates';
 import { LiveFinalizations } from './remoteLiveFinalization';
 import { RemoteLiveEncoderVersion, RemoteLiveEncodingError } from './remoteLiveMetadata';
@@ -366,7 +367,6 @@ export class RemoteAvailabilityPublisher {
       }
     }
     const countsTruncated = rows.length > 128;
-    if (countsTruncated) { lanes.recovery = RemoteSyncLaneStatus.Unknown; degraded = true; }
     const progress = this.ledger.db.prepare('SELECT MAX(ack_at) AS at FROM availability_progress WHERE scope=?').get(context.scope) as { at: number | null };
     return { sessions: totals.sessions, pendingSessions: Math.max(pendingSessions, totals.pendingSessions), degraded,
       oldest, lastSuccess: progress.at, lanes, countsTruncated };
@@ -2321,7 +2321,10 @@ export class RemoteAvailabilityPublisher {
     if (hasBacklog || waitingForEncoder || sent || encoded) budget.busy = true;
     if (hasBacklog && !waitingForEncoder && current()) this.rescheduleSoon(LIVE_BACKLOG_RESCHEDULE_MS);
   }
-  private async resolveLive(context: AvailabilityContext, state: AvailabilitySession, publicationId: string, rebuildRequest?: AvailabilityRequest): Promise<void> {
+  private async resolveLive(
+    context: AvailabilityContext, state: AvailabilitySession, publicationId: string, rebuildRequest?: AvailabilityRequest,
+    onResolved?: (receipt: Record<string, any>, complete: () => void) => void,
+  ): Promise<void> {
     context = this.capture(context);
     const epoch = this.timerEpoch;
     const guard = (): void => {
@@ -2360,10 +2363,10 @@ export class RemoteAvailabilityPublisher {
     if (current?.writerGeneration !== state.writerGeneration || current.sessionId !== state.sessionId) throw new Error('REMOTE_LIVE_RESOLUTION_CONTEXT_INVALID');
     guard();
     const complete = (): void => this.ledger.completeResolution(context.scope, state.localId, publicationId, body, receipt);
-    if (rebuildRequest) {
-      if (!this.recoveryCurrent(context, state.localId, state)) throw new Error(CONTEXT_CHANGED);
-      this.queueLiveReplacement(context, state, rebuildRequest, complete);
-    } else complete();
+    if ((onResolved || rebuildRequest) && !this.recoveryCurrent(context, state.localId, state)) throw new Error(CONTEXT_CHANGED);
+    if (onResolved) onResolved(receipt, complete);
+    else if (rebuildRequest) this.queueLiveReplacement(context, state, rebuildRequest, complete);
+    else complete();
   }
   private queueLiveReplacement(context: AvailabilityContext, state: AvailabilitySession, original: AvailabilityRequest, retire: () => void): void {
     // The old head may already be committed. A crash before the sidecar commit
@@ -2545,8 +2548,113 @@ export class RemoteAvailabilityPublisher {
     }
   }
 
+  private async resolveExpiredInput(context: AvailabilityContext, request: AvailabilityRequest): Promise<void> {
+    const state = this.ledger.session(context.scope, request.localId);
+    const current = () => !!state && state.sessionId === request.body.sessionId && state.writerGeneration === request.body.writerGeneration
+      && this.activeWriter(context, state) && this.recoveryCurrent(context, request.localId, state);
+    if (!state || !current()) throw new Error(CONTEXT_CHANGED);
+    const store = this.deps.store;
+    const key = inputExpiryKey(state.sessionId, context.deviceId, request.body.objectId);
+    const previous = store.get<InputExpiry>(key);
+    // Restart at resolution, even if the server sealed the original ID and the response was lost.
+    if (previous?.resolving !== request.key) store.put(key, { resolving: request.key, handles: previous?.handles ?? [] });
+    if (!context.publicationResolutionSupported) return;
+    let terminal: Record<string, unknown> | undefined;
+    let seal: (() => void) | undefined;
+    await this.resolveLive(context, state, request.key, request, (receipt, complete) => {
+      if (receipt.state === 'original_terminal') terminal = receipt.receipt;
+      else seal = complete;
+    });
+    if (terminal) {
+      assertLiveReceipt(request.body, terminal, true);
+      await this.publishLive(context, request, terminal);
+    } else if (seal) {
+      const apply = await prepareInputExpiry(store, context, request,
+        id => this.deps.request(`/input-assets/${id}`, 'GET', undefined, 1), current);
+      if (!current()) throw new Error(CONTEXT_CHANGED);
+      if (this.sourceMatches(request)) apply();
+      this.queueLiveReplacement(context, state, request, seal);
+    }
+    if (current()) {
+      const expiry = store.get<InputExpiry>(key);
+      if (expiry?.resolving === request.key) store.put(key, { handles: expiry.handles });
+    }
+  }
+
+  private async resolveToolConflict(context: AvailabilityContext, request: AvailabilityRequest): Promise<void> {
+    const state = this.ledger.session(context.scope, request.localId);
+    const { body } = request;
+    if (!state || !this.activeWriter(context, state) || body.sessionId !== state.sessionId
+      || body.writerGeneration !== state.writerGeneration || body.localSessionId !== state.localId
+      || body.deviceId !== context.deviceId || !sameOwner(body.owner ?? null, context.owner)
+      || request.scope !== context.scope || request.key !== body.publicationId || !body.payload
+      || body.payload.toolCallId !== body.objectId || serverPayloadHash(body.payload) !== body.payloadHash)
+      throw new Error(CONTEXT_CHANGED);
+
+    // A GET receipt has no request digest. Resolve the ID without imposing the
+    // current hash, then distinguish an exact replay from a different publication.
+    let terminal: Record<string, unknown> | undefined;
+    await this.resolveLive(context, state, request.key, undefined, (proof, complete) => {
+      if (!this.activeWriter(context, state)) throw new Error(CONTEXT_CHANGED);
+      if (proof.state === 'original_terminal') {
+        assertLiveReceipt(body, proof.receipt, true);
+        if ((proof.objectKind !== undefined && proof.objectKind !== body.objectKind)
+          || (proof.objectId !== undefined && proof.objectId !== body.objectId))
+          throw new Error('REMOTE_LIVE_RESOLUTION_RECEIPT_INVALID');
+      }
+      if (!this.sourceMatches(request)) return complete();
+      const prior = this.ledger.object(context.scope, request.localId, `tool:${body.objectId}`);
+      let base = prior && prior.sourceRevision === body.sourceObjectRevision ? prior.result : undefined;
+      if (proof.state === 'original_terminal') {
+        const { mode: _mode, connectionGeneration: _generation, ...business } = body;
+        if (proof.originalRequestHash === serverPayloadHash(business)) {
+          terminal = proof.receipt;
+          return;
+        }
+        base = proof.receipt;
+      }
+      // A seal alone proves only non-publication. Use the bound receipt's
+      // projection revision, never the source clock or an assumed cloud version.
+      this.ledger.db.transaction(() => {
+        complete();
+        if (!base || receivedRepresentation(body, base) !== HistoryItem.Complete) {
+          if (supportsHistory(context)) this.backfill.finish(state, 'tool', body.objectId,
+            body.sourceObjectRevision, HistoryItem.Complete, body.payloadHash);
+          else this.liveRecovery.fault(context.scope, request.localId, `tool:${body.objectId}`,
+            payloadHash({ kind: 'tool', objectId: body.objectId, revision: body.sourceObjectRevision }));
+          return;
+        }
+        assertLiveReceipt({ ...body, publicationId: base.publicationId }, base, true);
+        const publicationId = randomUUID();
+        this.save(context, state, publicationId, 'live', '/sync/live-projections', {
+          publicationId, objectKind: 'tool', objectId: body.objectId, sourceObjectRevision: body.sourceObjectRevision,
+          policyVersion: body.policyVersion, representation: 'repair', expectedProjectionRevision: base.projectionRevision,
+          historyGuard: true, payload: body.payload, payloadHash: body.payloadHash,
+        }, 3, `/sync/live-projections/${publicationId}?sessionId=${encodeURIComponent(state.sessionId)}&writerGeneration=${encodeURIComponent(state.writerGeneration)}`,
+        3, 'POST', RemoteLiveEncoderVersion);
+      })();
+    });
+    if (terminal) await this.publishLive(context, request, terminal);
+  }
+
   private async publishLive(context: AvailabilityContext, request: AvailabilityRequest, receipt?: Record<string, unknown>): Promise<void> {
     context = this.capture(context); this.assertCurrent(context);
+    const unguardedTool = !receipt && request.body.objectKind === 'tool' && request.body.representation === HistoryItem.Complete
+      && request.body.expectedProjectionRevision === undefined && !request.body.historyRepair && !request.historyRepair;
+    const verifyingRetry = unguardedTool && request.attempted && context.publicationResolutionSupported;
+    if (verifyingRetry) {
+      // Resume an interrupted resolution or an older client's stored conflict before any hashless GET.
+      const state = this.ledger.session(context.scope, request.localId);
+      const resolving = this.ledger.db.prepare(`SELECT 1 FROM availability_requests
+        WHERE key=? AND resolution_body IS NOT NULL AND resolution_receipt IS NULL`).get(request.key);
+      if (resolving || state && this.autoRecovery.hasPublicationConflict(
+        this.recoveryIdentity(context, request.localId, request.lane, request.key,
+          payloadHash([request.pathname, request.method, request.body]), state)))
+        return this.resolveToolConflict(context, request);
+    }
+    const inputs = receipt ? [] : readyInputIds(request);
+    if (inputs.length && this.deps.store.get<InputExpiry>(inputExpiryKey(request.body.sessionId, context.deviceId, request.body.objectId))
+      ?.resolving === request.key) return this.resolveExpiredInput(context, request);
     const telemetry = captureRemoteTelemetry({ remoteOwnerId: context.owner.userId, ownerScopeId: context.owner.scopeKey,
       deviceId: context.deviceId, localSessionId: request.localId, sessionId: request.body.sessionId, lane: 'live',
       operationId: request.body.publicationId, operationKind: SyncTelemetry.Kind.Live, objectId: request.body.objectId,
@@ -2569,6 +2677,8 @@ export class RemoteAvailabilityPublisher {
     catch (error) {
       this.assertCurrent(context);
       const failure = error as { httpStatus?: number; code?: number; data?: { reasonDetail?: unknown } };
+      if (inputs.length && failure.httpStatus === 410 && failure.code === 47062)
+        return this.resolveExpiredInput(context, request);
       const conflict = liveConflict(error);
       if (conflict) {
         const state = this.ledger.session(context.scope, request.localId);
@@ -2593,6 +2703,8 @@ export class RemoteAvailabilityPublisher {
         this.liveWait.defer(state, request, conflict, retryAfterHint(error));
         return;
       }
+      if (unguardedTool && context.publicationResolutionSupported && failure.httpStatus === 409 && failure.code === 47006)
+        return this.resolveToolConflict(context, request);
       if ((request.body.representation !== 'repair' && request.body.expectedProjectionRevision === undefined)
         || !context.publicationResolutionSupported || failure.httpStatus !== 409 || (failure.code && failure.code !== 47006)) throw error;
       const state = this.ledger.session(context.scope, request.localId);
@@ -2621,6 +2733,9 @@ export class RemoteAvailabilityPublisher {
       this.ledger.markReplyModelDisplayChecked(context.scope, request.localId, `${request.body.objectKind}:${request.body.objectId}`, request.body.sourceObjectRevision, request.replyModelLabelChecked === true);
       return;
     }
+    // A previous POST may have conflicted before its response reached this process.
+    // A hashless GET cannot establish that the stored tool content belongs to this request.
+    if (verifyingRetry) return this.resolveToolConflict(context, request);
     if (request.body.expectedProjectionRevision !== undefined) {
       const state = this.ledger.session(context.scope, request.localId);
       if (!state || !this.activeWriter(context, state) || state.writerGeneration !== request.body.writerGeneration

@@ -45,7 +45,7 @@ export type RemoteDisplayHealthResult = {
   pendingDeletions?: number;
   batchProgress?: RemoteSyncHealth['batchProgress'];
 } | { status: typeof RemoteDisplayHealthStatus.Unknown; observedAt: number; reason: typeof RemoteDisplayHealthFailure[keyof typeof RemoteDisplayHealthFailure]; detail?: RemoteDisplayHealthDetail };
-const Limit = { Sessions: 128, DeletedRows: 4096, LegacyRows: 10000, JsonBytes: 1024 * 1024, DurationMs: 4500 } as const;
+const Limit = { DeletedRows: 4096, LegacyRows: 10000, JsonBytes: 1024 * 1024, DurationMs: 4500 } as const;
 class DisplayHealthError extends Error {
   constructor(
     readonly reason: typeof RemoteDisplayHealthFailure[keyof typeof RemoteDisplayHealthFailure],
@@ -60,7 +60,17 @@ const sequence = (value: unknown): value is string => typeof value === 'string' 
 const count = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.StateInvalid);
 const timestamp = (value: unknown): number | null => value === null || value === undefined ? null : count(value);
 const minTime = (values: Array<number | null>): number | null => values.reduce<number | null>((result, value) => value !== null && (result === null || value < result) ? value : result, null);
-const scalar = <T>(db: Database.Database, sql: string, ...args: unknown[]): T | undefined => db.prepare(sql).get(...args) as T | undefined;
+// Each readonly handle lives for one worker snapshot. Reuse the indexed lookups
+// across sessions without keeping a database open between snapshots.
+const reads = new WeakMap<Database.Database, Map<string, Database.Statement>>();
+function statement(db: Database.Database, sql: string): Database.Statement {
+  let cache = reads.get(db);
+  if (!cache) { cache = new Map(); reads.set(db, cache); }
+  let query = cache.get(sql);
+  if (!query) { query = db.prepare(sql); cache.set(sql, query); }
+  return query;
+}
+const scalar = <T>(db: Database.Database, sql: string, ...args: unknown[]): T | undefined => statement(db, sql).get(...args) as T | undefined;
 function state(db: Database.Database, key: string): unknown {
   const row = scalar<{ value: string | null }>(db, 'SELECT CASE WHEN octet_length(value)<=65536 THEN value END AS value FROM remote_state WHERE key=?', key);
   if (!row) return null;
@@ -181,20 +191,25 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
       return !!row && (!row.device_id || row.device_id === input.deviceId) && (!row.sync_environment || row.sync_environment === input.target
         || !!scalar(core, 'SELECT 1 FROM remote_sync_target_aliases WHERE target_id=? AND environment=?', input.target, row.sync_environment));
     };
-    const visible = (id: string): boolean => !!control && currentBinding(id) && !hasAvailability(id);
+    const visible = (id: string): boolean => !!control && !hasAvailability(id) && currentBinding(id);
     const batch = control && input.deviceId ? recentBatch(core, input.owner) : undefined;
     const legacyRows = core.prepare(`SELECT s.local_id,r.dirty_at AS oldest FROM remote_sync s
       LEFT JOIN remote_session_revisions r ON r.session_id=s.local_id JOIN cowork_session_ownership o ON o.session_id=s.local_id
       WHERE o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=?
         AND NOT EXISTS(SELECT 1 FROM remote_state closed WHERE closed.key='deletionClosed:'||s.local_id)
-        AND (s.needs_snapshot=1 OR s.source_seq>s.ack_seq OR EXISTS(SELECT 1 FROM remote_dirty d WHERE d.session_id=s.local_id))
-      LIMIT ?`).all(input.owner.userId, input.owner.scopeKey, Limit.LegacyRows + 1) as Array<{ local_id: string; oldest: number | null }>;
-    if (legacyRows.length > Limit.LegacyRows) unknown(RemoteDisplayHealthFailure.Budget, RemoteDisplayHealthDetail.LegacyRowsBudget);
-    guard();
-    const legacyPending = legacyRows.filter(row => { guard(); return visible(row.local_id); });
+        AND (s.needs_snapshot=1 OR s.source_seq>s.ack_seq OR EXISTS(SELECT 1 FROM remote_dirty d WHERE d.session_id=s.local_id))`)
+      .iterate(input.owner.userId, input.owner.scopeKey) as Iterable<{ local_id: string; oldest: number | null }>;
+    let legacyPending = 0, legacyOldest: number | null = null;
+    for (const row of legacyRows) {
+      guard();
+      // An active v3 session can still have a fenced legacy outbox. It does not
+      // consume the legacy budget and is counted only by the sidecar below.
+      if (!visible(row.local_id)) continue;
+      if (++legacyPending > Limit.LegacyRows) unknown(RemoteDisplayHealthFailure.Budget, RemoteDisplayHealthDetail.LegacyRowsBudget);
+      legacyOldest = minTime([legacyOldest, timestamp(row.oldest)]);
+    }
     if (batch && control) {
-      // Sampled health rows can all precede the new batch. Read only the batch's first
-      // snapshot markers by key, independently of the full per-session health budget.
+      // The latest batch also contains sessions that do not yet have a sidecar row.
       const marker = control.prepare(`SELECT json_extract(body,'$.scope') AS scope,json_extract(body,'$.localId') AS localId,
         json_extract(body,'$.sessionId') AS sessionId,json_extract(body,'$.writerGeneration') AS writer,
         json_extract(body,'$.controlRevision') AS revision,json_extract(body,'$.phase') AS phase
@@ -226,7 +241,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
     }
     const last = state(core, `lastSuccessfulSync:${input.owner.userId}:${input.owner.scopeKey}`);
     if (last !== null && (typeof last !== 'string' || !Number.isFinite(Date.parse(last)))) unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.StateInvalid);
-    const legacy = { pendingSessions: legacyPending.length, oldest: minTime(legacyPending.map(row => timestamp(row.oldest))), lastSuccess: last as string | null };
+    const legacy = { pendingSessions: legacyPending, oldest: legacyOldest, lastSuccess: last as string | null };
     let availability: RemoteDisplayAvailabilityHealth | null = null;
     let availabilityFailedSessions = 0, admissionFailure: unknown = null;
     const availabilityTaskIssues: RemoteSyncTaskIssue[] = [];
@@ -264,11 +279,18 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
       let degraded = !!scalar(control, 'SELECT 1 FROM availability_faults WHERE scope=? LIMIT 1', scope);
       if (scalar(control, 'SELECT 1 FROM availability_sessions WHERE scope=? AND (octet_length(body)>? OR NOT json_valid(body)) LIMIT 1', scope, Limit.JsonBytes))
         unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionBodyInvalid);
+      // Count all sessions in the readonly worker. Stream one bounded row at a time
+      // and keep the deadline and issue limit independent of the session count.
       const rows = control.prepare(`SELECT local_id,CASE WHEN octet_length(body)<=? THEN body END AS body
-        FROM availability_sessions WHERE scope=? ORDER BY local_id LIMIT ?`).all(Limit.JsonBytes, scope, Limit.Sessions + 1) as Array<{ local_id: string; body: string | null }>;
+        FROM availability_sessions WHERE scope=? ORDER BY local_id`).iterate(Limit.JsonBytes, scope) as Iterable<{ local_id: string; body: string | null }>;
+      // Only validate recovery JSON for sessions with recovery evidence.
+      const recoveryFor = (db: Database.Database, id: string) =>
+        scalar(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='availability_auto_recovery'")
+        && scalar(db, 'SELECT 1 FROM availability_auto_recovery WHERE scope=? AND local_id=? LIMIT 1', scope, id)
+          ? readAvailabilityRecoveryDisplay(db, scope, id, observedAt) : undefined;
       let pending = 0, desktopOnlySessions = 0, oldest: number | null = null, skippedOrphans = 0, skippedPending = 0;
       const lanes: RemoteSyncLanes = {}, rank = [Lane.Idle, Lane.Pending, Lane.InFlight, Lane.Backoff, Lane.Degraded, Lane.Unknown];
-      for (const row of rows.slice(0, Limit.Sessions)) {
+      for (const row of rows) {
         guard();
         const saved = jsonRecord(row.body);
         if (saved.scope !== scope || saved.localId !== row.local_id || typeof saved.writerGeneration !== 'string'
@@ -298,7 +320,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
         const deletion = deletionValue === null ? null : object(deletionValue) ? deletionValue : unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.SessionStateInvalid);
         if (!binding.local_exists && !deletion) { skipOrphan(); continue; }
         const deletionPending = !!deletion && (deletions.get(row.local_id)?.pending ?? true);
-        const requests = control.prepare(`SELECT lane,MIN(CASE WHEN octet_length(body)<=? AND json_valid(body) THEN json_extract(body,'$.createdAt') END) AS oldest,
+        const requests = statement(control, `SELECT lane,MIN(CASE WHEN octet_length(body)<=? AND json_valid(body) THEN json_extract(body,'$.createdAt') END) AS oldest,
           SUM(CASE WHEN octet_length(body)>? OR NOT json_valid(body) THEN 1 ELSE 0 END) AS invalid FROM availability_requests
           WHERE scope=? AND local_id=? AND resolution_receipt IS NULL GROUP BY lane`).all(Limit.JsonBytes, Limit.JsonBytes, scope, row.local_id) as Array<{ lane: string; oldest: number | null; invalid: number }>;
         if (requests.some(request => request.invalid || !['live','control'].includes(request.lane))) unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.RequestInvalid);
@@ -330,7 +352,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
             COALESCE(SUM(CASE WHEN substr(object_key,1,8)='message:' OR substr(object_key,1,5)='tool:' THEN 1 ELSE 0 END),0) AS liveObjects
           FROM availability_faults WHERE scope=? AND local_id=?`, scope, row.local_id)!;
         const fault = count(faultRow.total) > 0;
-        let recovery = deletion ? undefined : readAvailabilityRecoveryDisplay(control, scope, row.local_id, observedAt);
+        let recovery = deletion ? undefined : recoveryFor(control, row.local_id);
         let hasHistoryRecovery = false;
         const taskLanes: RemoteSyncLanes = {
           control: !deletion && (saved.phase !== 'active' || saved.controlRevision !== String(revision)) || requests.some(request => request.lane === 'control') ? Lane.Pending : Lane.Idle,
@@ -358,7 +380,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
             || historySession.migrationId !== migration.migration_id || historySession.legacyMetadataHash !== migration.manifest_hash
             || !object(historySession.owner) || historySession.owner.userId !== input.owner.userId || historySession.owner.scopeKey !== input.owner.scopeKey
             || !sequence(historySession.resolvedSourceSeq)) unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.HistorySessionInvalid);
-          const historyRecovery = readAvailabilityRecoveryDisplay(historyDb, scope, row.local_id, observedAt);
+          const historyRecovery = recoveryFor(historyDb, row.local_id);
           hasHistoryRecovery = !!historyRecovery;
           recovery = mergeRecoveryDisplay(recovery, historyRecovery);
           // Unknown request bodies remain untouched: display counts depend only on existing scalar state.
@@ -391,17 +413,15 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
           if (!lanes[lane] || rank.indexOf(status!) > rank.indexOf(lanes[lane]!)) lanes[lane] = status;
         }
       }
-      const countsTruncated = rows.length > Limit.Sessions;
-      if (countsTruncated) { degraded = true; lanes.recovery = Lane.Unknown; }
       const lastSuccess = timestamp(scalar<{ at: number | null }>(control, 'SELECT MAX(ack_at) AS at FROM availability_progress WHERE scope=?', scope)?.at);
       availability = {
         sessions: Math.max(0, total - skippedOrphans),
         pendingSessions: Math.max(pending, Math.max(0, persistedPending - skippedPending)),
-        degraded, oldest, lastSuccess, lanes, countsTruncated, desktopOnlySessions,
+        degraded, oldest, lastSuccess, lanes, countsTruncated: false, desktopOnlySessions,
       };
     }
     guard();
-    const taskHealth = input.deviceId ? readRemoteDisplayTaskHealth(core, { owner: input.owner, target: input.target, deviceId: input.deviceId }, admitted, visible, observedAt) : undefined;
+    const taskHealth = input.deviceId ? readRemoteDisplayTaskHealth(core, { owner: input.owner, target: input.target, deviceId: input.deviceId }, admitted, visible, observedAt, guard) : undefined;
     if (taskHealth) {
       // visible() excludes availability sessions, so these two task sets cannot double-count a session.
       taskHealth.failedSessions += availabilityFailedSessions;

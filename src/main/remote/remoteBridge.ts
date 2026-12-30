@@ -871,7 +871,7 @@ export class RemoteBridge {
       const filesDegraded = filesHealth?.degraded === true;
       const storagePending = current && [...this.taskMemoryBlocks.values()].some(item => sameOwner(item.context.owner, this.owner)
         && item.context.target === this.remoteEnvironment() && item.context.deviceId === this.registration?.deviceId);
-      const syncFailed = Boolean(storagePending || transient.degraded || taskHealth?.failedSessions || taskHealth?.countsTruncated || availabilityHealth?.degraded || current && !availabilityHealth?.sessions && this.sessionSyncFailed);
+      const syncFailed = Boolean(storagePending || transient.degraded || taskHealth?.failedSessions || availabilityHealth?.degraded || current && !availabilityHealth?.sessions && this.sessionSyncFailed);
       const reason = recoveryRequired ? RemoteSyncHealthReason.LocalRecovery : current && this.connectionRemoved ? RemoteSyncHealthReason.Removed : current && this.quotaBlocked ? RemoteSyncHealthReason.Quota
         : storagePending ? RemoteSyncHealthReason.StorageDependency : syncFailed ? RemoteSyncHealthReason.Projection : filesDegraded ? RemoteSyncHealthReason.Files
           : !health && currentOwner && settings.enabled ? RemoteSyncHealthReason.StorageDependency : settings.enabled && !connected ? RemoteSyncHealthReason.Connection : undefined;

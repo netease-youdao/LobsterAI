@@ -2443,6 +2443,51 @@ test('resetRunningSessions batches changed projections, resets stale running sub
   expect(listener).toHaveBeenCalledTimes(1);
 });
 
+test.each([
+  { parentSynced: true, enabled: true, expected: true },
+  { parentSynced: false, enabled: true, expected: false },
+  { parentSynced: true, enabled: false, expected: false },
+])('delegated promotion inherits ownership with parentSynced=$parentSynced and enabled=$enabled', ({
+  parentSynced, enabled, expected,
+}) => {
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
+  const owner = { userId: 'alice', scopeKey: 'enterprise:42' };
+  store.remoteCreationOwner = () => owner;
+  store.remoteCloudSyncEnabled = () => enabled;
+  const agent = store.createAgent({ name: 'Writer' }, owner);
+  const parent = store.createSession('Parent', '/tmp', '', 'local', [], AgentId.Main, '', { owner, syncEnabled: parentSynced });
+  const promoted = store.createSession('Promoted', '/tmp', '', 'local', [], agent.id, '', {
+    inheritOwnershipFromSessionId: parent.id,
+  });
+  expect(store.remote.owner(promoted.id)).toEqual(owner);
+  expect(Boolean(store.remote.sync(promoted.id))).toBe(expected);
+  expect(store.getSession(promoted.id)?.parentSessionId).toBeNull();
+  expect(store.remote.run(promoted.id)).toBeNull();
+});
+
+test('delegated promotion cannot relabel an anonymous parent or borrow a different space or agent', () => {
+  db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
+  const owner = { userId: 'alice', scopeKey: 'personal' };
+  store.remoteCreationOwner = () => owner;
+  const promote = (parent: string, agentId: string = AgentId.Main) => store.createSession(
+    'Promoted', '/tmp', '', 'local', [], agentId, '', { id: 'child', inheritOwnershipFromSessionId: parent },
+  );
+  const parent = store.createSession('Parent', '/tmp', '', 'local', [], AgentId.Main, '', { owner });
+  const foreign = store.createAgent({ name: 'Other' }, { ...owner, userId: 'bob' });
+  expect(() => promote(parent.id, foreign.id)).toThrow();
+  const release = ownershipOperationGate.tryAcquire({ sessionIds: [parent.id], agentIds: [] });
+  expect(release).not.toBeNull();
+  try { expect(() => promote(parent.id)).toThrow(); } finally { release?.(); }
+  store.remoteCreationOwner = () => ({ ...owner, scopeKey: 'enterprise:42' });
+  expect(() => promote(parent.id)).toThrow();
+  expect(() => promote('deleted')).toThrow();
+  expect(store.getSession('child')).toBeNull();
+  insertSession('anonymous');
+  const promoted = promote('anonymous');
+  expect(store.remote.ownershipRecord(promoted.id)).toBeNull();
+  expect(store.remote.sync(promoted.id)).toBeNull();
+});
+
 test('subagent upsert notifies creation and actual repeated running timestamp writes', () => {
   db.prepare("INSERT INTO agents (id,name,created_at,updated_at) VALUES ('main','Main',1,1)").run();
   insertSession('parent-projection');

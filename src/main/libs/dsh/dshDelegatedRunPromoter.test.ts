@@ -217,6 +217,10 @@ describe('DshDelegatedRunPromoter', () => {
     expect(promoted.claudeSessionId).toBe(`${DSH_SESSION_ID_PREFIX}forked-dsh-99`);
     expect(promoted.messages).toHaveLength(2);
     expect(promoted.messages[1].metadata?.isStreaming).toBe(false);
+    expect(h.createSession).toHaveBeenCalledWith(
+      promoted.title, h.blogDir, 'You publish blogs.', 'local', ['blog-deploy'], 'blog-publisher', 'deepseek/reasoner',
+      expect.objectContaining({ inheritOwnershipFromSessionId: 'cw-parent' }),
+    );
 
     expect(h.forkSession).toHaveBeenCalledWith({ sessionId: 'child-uuid-1' });
     expect(h.bindSessionContext).toHaveBeenCalledWith(expect.objectContaining({

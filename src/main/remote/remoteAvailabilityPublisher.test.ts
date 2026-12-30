@@ -659,6 +659,145 @@ describe('live dependency waits', () => {
   });
 });
 
+describe('expired live input handles', () => {
+  async function setup() {
+    const f = fixture();
+    f.context.publicationResolutionSupported = true;
+    const asset = { assetId: 'expired-photo', version: '1', fileName: 'image.png', sizeBytes: '4', mimeType: 'image/png', intent: 'image' };
+    const conn = f.store.sync('local')!;
+    f.store.transaction(() => {
+      f.db.prepare("UPDATE cowork_messages SET type='user', metadata=? WHERE id='message'").run(JSON.stringify({ remoteRunId: 'run' }));
+      f.store.put('desktopInputRun:run', { owner: f.owner, text: 'Keep my text', attachments: [asset] });
+      f.store.put('desktopAsset:message:0', { sessionId: conn.session_id, deviceId: 'desktop', owner: f.owner,
+        localSessionId: 'local', messageId: 'message', uploadRequestId: 'original', assetId: asset.assetId, uploadedAsset: asset, availability: 'ready' });
+    });
+    await f.controls();
+    const normal = f.request.getMockImplementation()!;
+    const resolve = (route: string, body: Record<string, any>) => {
+      const { mode: _mode, connectionGeneration: _connection, ...business } = body;
+      const publicationId = route.split('/')[3];
+      return { publicationId, sessionId: body.sessionId, writerGeneration: body.writerGeneration, state: 'sealed_unpublished',
+        sealId: 'sealed', resolutionRequestHash: payloadHash({ ...business, publicationId }) };
+    };
+    const fail = (code = 47062) => Object.assign(new Error('ASSET_EXPIRED'), { code, httpStatus: 410 });
+    const posts = () => f.request.mock.calls.filter(([p]) => p === '/sync/live-projections').map(c => c[2]);
+    const drain = async () => {
+      for (let i = 0; i < 5; i++) {
+        (f.publisher as any).failures.clear();
+        (f.publisher as any).liveScan.clear();
+        await f.live();
+      }
+    };
+    f.request.mockClear();
+    return { ...f, normal, fail, resolve, posts, drain };
+  }
+
+  it('resumes a lost seal without resending the expired publication, preserves text and never runs a command', async () => {
+    const f = await setup();
+    const resolutions: string[] = [];
+    f.request.mockImplementation(async (...args) => {
+      const [route, , body] = args;
+      if (route.endsWith('/resolve')) {
+        resolutions.push(body.resolutionId);
+        if (resolutions.length === 1) throw new Error('lost seal reply');
+        return f.resolve(route, body);
+      }
+      if (route === '/sync/live-projections' && body.payload.blocks.some((b: any) => b.assetId)) throw f.fail();
+      return f.normal(...args);
+    });
+    await f.drain();
+    expect(resolutions).toHaveLength(2);
+    expect(new Set(resolutions).size).toBe(1);
+    expect(f.posts()).toHaveLength(2);
+    const [first, next] = f.posts();
+    expect(first.publicationId).not.toBe(next.publicationId);
+    expect(BigInt(next.sourceObjectRevision)).toBeGreaterThan(BigInt(first.sourceObjectRevision));
+    expect(next.payload.blocks).toEqual([expect.objectContaining({ text: 'Keep my text' }),
+      expect.objectContaining({ name: 'image.png', type: 'artifact', availability: 'desktop_only' })]);
+    expect(JSON.stringify(next)).not.toContain('expired-photo');
+    expect(f.request.mock.calls.every(([p]) => p.startsWith('/sync/live-projections'))).toBe(true);
+    expect(f.publisher.ledger.pending(f.context.scope, 'live')).toHaveLength(0);
+  });
+
+  it('adopts a proven original terminal receipt without replacing it', async () => {
+    const f = await setup();
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/live-projections') throw f.fail();
+      if (args[0].endsWith('/resolve')) {
+        const original = f.posts()[0];
+        return { ...f.resolve(args[0], args[2]), state: 'original_terminal', originalRequestHash: args[2].expectedOriginalRequestHash,
+          receipt: await f.normal('/sync/live-projections', 'POST', original) };
+      }
+      return f.normal(...args);
+    });
+    await f.drain();
+    expect(f.posts()).toHaveLength(1);
+    expect(f.publisher.ledger.pending(f.context.scope, 'live')).toHaveLength(0);
+    expect(f.request.mock.calls.filter(([p]) => p.endsWith('/resolve'))).toHaveLength(1);
+  });
+
+  it('keeps a valid sibling and rotates only the expired upload with a verified snapshot', async () => {
+    const f = await setup();
+    const files = await import('./remoteFileSnapshots');
+    const hash = 'b'.repeat(64);
+    const verify = vi.spyOn(files, 'verifyRemoteFileSnapshot').mockResolvedValue(hash);
+    const job = f.store.get<any>('desktopAsset:message:0');
+    const fresh = { ...job.uploadedAsset, assetId: 'sibling', fileName: 'other.png' };
+    f.store.put('desktopAsset:message:0', { ...job, uploadedAsset: { ...job.uploadedAsset, sha256: hash },
+      snapshot: { path: 'sealed', sha256: hash, sizeBytes: '4' }, retryAt: 1, retry: { count: 5 } });
+    f.store.put('desktopAsset:message:1', { ...job, uploadedAsset: fresh, assetId: fresh.assetId, uploadRequestId: 'sibling-upload' });
+    f.store.put('desktopInputRun:run', { owner: f.owner, text: 'Keep my text', attachments: [job.uploadedAsset, fresh] });
+    f.request.mockImplementation(async (...args) => {
+      const [route, , body] = args;
+      if (route.endsWith('/resolve')) return f.resolve(route, body);
+      if (route.startsWith('/input-assets/')) return { status: 'ready', version: '1', assetId: route.split('/')[2],
+        expiresAt: route.endsWith('sibling') ? '2030-01-01' : '2020-01-01', serverTime: '2026-01-01' };
+      if (route === '/sync/live-projections' && body.payload.blocks.some((b: any) => b.assetId === 'expired-photo')) throw f.fail();
+      return f.normal(...args);
+    });
+    await f.drain();
+    expect(verify).toHaveBeenCalledTimes(1);
+    const replacement = f.store.get<any>('desktopAsset:message:0');
+    expect(replacement).toMatchObject({ availability: 'desktop_only', expiryRetried: true });
+    expect(replacement.uploadRequestId).not.toBe(job.uploadRequestId);
+    for (const k of ['assetId', 'uploadedAsset', 'retry', 'retryAt']) expect(replacement).not.toHaveProperty(k);
+    expect(f.store.get<any>('desktopAsset:message:1')?.uploadRequestId).toBe('sibling-upload');
+    expect(f.posts()).toHaveLength(2);
+    expect(f.posts()[1].payload.blocks).toContainEqual(expect.objectContaining({ assetId: 'sibling', availability: 'ready' }));
+  });
+
+  it('does not create a replacement before the server offers proof of non-publication', async () => {
+    const f = await setup();
+    f.context.publicationResolutionSupported = false;
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/live-projections') throw f.fail();
+      if (args[0].endsWith('/resolve')) return f.resolve(args[0], args[2]);
+      return f.normal(...args);
+    });
+    await f.drain();
+    expect(f.posts()).toHaveLength(1);
+    expect(f.publisher.ledger.pending(f.context.scope, 'live')).toHaveLength(1);
+    expect(f.request.mock.calls.some(([route]) => route.endsWith('/resolve'))).toBe(false);
+    f.context.publicationResolutionSupported = true;
+    f.request.mockImplementation(async (...args) => args[0].endsWith('/resolve') ? f.resolve(args[0], args[2]) : f.normal(...args));
+    await f.drain();
+    expect(f.posts()).toHaveLength(2);
+    expect(JSON.stringify(f.posts()[1])).not.toContain('expired-photo');
+  });
+
+  it('does not confuse session deletion with attachment expiry', async () => {
+    const f = await setup();
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/live-projections') throw f.fail(47010);
+      return f.normal(...args);
+    });
+    await f.live();
+    expect(f.posts()).toHaveLength(1);
+    expect(f.request.mock.calls.some(([p]) => p.endsWith('/resolve'))).toBe(false);
+    expect(f.publisher.ledger.pending(f.context.scope, 'live')).toHaveLength(1);
+  });
+});
+
 describe('live tool output wire hashing', () => {
   it.each([false, true])('recovers legacy control escapes without replaying an immutable ID (attempted=%s)', async attempted => {
     const f = fixture();
@@ -2191,6 +2330,20 @@ describe('persistent control progress and desktop deletions', () => {
     expect(f.store.get<any>('localGcDeleted:local').ackAt).toBeNull();
     expect(f.publisher.ledger.pending(f.context.scope, 'control', 'local')).toHaveLength(1);
     expect(f.publisher.ledger.stepReceipt(f.publisher.ledger.pending(f.context.scope, 'control', 'local')[0])).toBeNull();
+  });
+  it('limits synchronous detail work without reporting a false failure after 128 healthy sessions', async () => {
+    const f = fixture(); f.context.historySupported = false;
+    await f.controls(); await f.live();
+    const ledger = f.publisher.ledger, original = ledger.session(f.context.scope, 'local')!;
+    for (let i = 0; i < 128; i++) ledger.saveSession({ ...original, localId: `a-${i}`, sessionId: `remote-${i}` });
+    const detail = vi.spyOn(f.publisher, 'sessionHealth');
+    f.request.mockClear();
+    expect(f.publisher.health()).toMatchObject({ sessions: 129, countsTruncated: true, degraded: false,
+      lanes: { recovery: RemoteSyncLaneStatus.Idle } });
+    expect(detail).toHaveBeenCalledTimes(128);
+    ledger.db.prepare("INSERT INTO availability_faults VALUES(?,'local','tool:last','fingerprint',1,0,300000)").run(f.context.scope);
+    expect(f.publisher.health()).toMatchObject({ sessions: 129, countsTruncated: true, degraded: true });
+    expect(f.request).not.toHaveBeenCalled();
   });
   it('reports source changes before a request exists and keeps history health separate from control readiness', async () => {
     const f = fixture(); f.context.historySupported = false;

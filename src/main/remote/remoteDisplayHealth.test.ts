@@ -262,17 +262,22 @@ describe('read-only display health collection', () => {
     })();
     const progress = (firstConfirmed: number, firstPending: number) => {
       const report = collectRemoteDisplayHealth(f.input);
-      expect(report).toMatchObject({ status: Status.Known, availability: { countsTruncated: true },
+      expect(report).toMatchObject({ status: Status.Known, availability: { countsTruncated: false },
         batchProgress: { batchOperationId: 'batch', total: 120, firstConfirmed, firstPending } });
       expect(JSON.stringify(report)).not.toContain('z-batch-');
     };
     progress(47, 73);
     f.control.transaction(() => { for (const id of batch.slice(47)) f.available(id); })();
     progress(120, 0);
-    // Changed owners, bindings and deletion intent stop counting as confirmed independently of the sample.
+    // Stale foreign or rebound rows also fail closed beyond the first 128 entries.
     f.core.prepare("UPDATE cowork_session_ownership SET owner_user_id='other' WHERE session_id=?").run(batch[0]);
     f.core.prepare("UPDATE remote_sync SET session_id='other' WHERE local_id=?").run(batch[1]);
     f.state('localGcDeleted:' + batch[2], { deletedAt: 2000 });
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Unknown, detail: RemoteDisplayHealthDetail.SessionOwnerMismatch });
+    f.control.prepare('DELETE FROM availability_sessions WHERE local_id=?').run(batch[0]);
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Unknown, detail: RemoteDisplayHealthDetail.SessionEnvMismatch });
+    f.control.prepare('DELETE FROM availability_sessions WHERE local_id=?').run(batch[1]);
+    f.core.prepare('UPDATE remote_sync SET needs_snapshot=0 WHERE local_id=?').run(batch[1]);
     progress(117, 0);
   });
   it('reports first-snapshot evidence for only the latest batch without counting unknown or other-owned tasks as delivered', () => {
@@ -493,11 +498,41 @@ describe('read-only display health collection', () => {
     f.state(f.input.settingsKey, { enabled: true, name: 'x'.repeat(257) });
     expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Unknown });
   });
-  it('marks bounded session counts as truncated, never exact idle', () => {
+  it('reports exact healthy, pending and failed states beyond 128 sessions without replaying a task', async () => {
     const f = fixture();
-    f.core.transaction(() => { for (let i = 0; i < 129; i++) f.session(`s${i}`); })();
-    f.control.transaction(() => { for (let i = 0; i < 129; i++) f.available(`s${i}`); })();
-    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Known, availability: { sessions: 129, countsTruncated: true, degraded: true, lanes: { recovery: 'unknown' } } });
+    const ids = Array.from({ length: 128 }, (_, i) => `a-${i}`);
+    f.core.transaction(() => { for (const id of ids) f.session(id); })();
+    f.control.transaction(() => { for (const id of ids) f.available(id); })();
+    const healthy = { countsTruncated: false, pendingSessions: 0, degraded: false, lanes: { recovery: RemoteSyncLaneStatus.Idle } };
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Known, availability: { ...healthy, sessions: 128 } });
+    f.session('z-last'); f.available('z-last');
+    expect(await runWorker(f.input)).toMatchObject({ status: Status.Known, availability: { ...healthy, sessions: 129 },
+      taskHealth: { countsTruncated: false, failedSessions: 0, taskIssues: [] } });
+    f.core.prepare("INSERT INTO cowork_messages VALUES('message','z-last','user',1500)").run();
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Known,
+      availability: { pendingSessions: 1, degraded: false, oldest: 1500, lanes: { live: RemoteSyncLaneStatus.Pending } } });
+    f.core.prepare("INSERT INTO remote_availability_health_acks VALUES(?,'z-last','message:message',1,'complete')").run(f.input.availabilityScope);
+    f.control.prepare("INSERT INTO availability_faults VALUES(?,'z-last','tool:test','fingerprint',1,0,300000)").run(f.input.availabilityScope);
+    const files = [f.core.name, f.control.name], before = files.map(file => fs.readFileSync(file));
+    expect(await runWorker(f.input)).toMatchObject({ status: Status.Known,
+      availability: { pendingSessions: 1, degraded: true, lanes: { live: RemoteSyncLaneStatus.Degraded } },
+      taskHealth: { failedSessions: 1, taskIssues: [{ localSessionId: 'z-last' }] } });
+    expect(files.map(file => fs.readFileSync(file))).toEqual(before);
+    f.control.exec('DELETE FROM availability_faults');
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Known, availability: healthy });
+  });
+  it('does not let hidden stale failures mask a visible legacy fault beyond 64 candidates', () => {
+    const f = fixture(), context = { owner, target: 'target', deviceId: 'device' };
+    const fail = (id: string) => f.tasks.fail(context, id, { phase: TaskSyncPhase.Backoff, scope: 'session', reason: 'NETWORK' });
+    for (let i = 0; i < 65; i++) {
+      const id = `a-${i}`;
+      f.session(id); f.available(id); fail(id);
+    }
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Known,
+      taskHealth: { failedSessions: 0, countsTruncated: false, taskIssuesTruncated: false } });
+    f.session('z-legacy'); fail('z-legacy');
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Known,
+      taskHealth: { failedSessions: 1, taskIssues: [{ localSessionId: 'z-legacy' }] } });
   });
   it('allows the parent to terminate the real worker during a long native SQL query while its event loop stays responsive', async () => {
     const f = fixture(); f.session('slow');

@@ -7,6 +7,7 @@ import type { LanguageType } from '../i18n';
 import { payloadHash, sameOwner, serverPayloadHash, stableJson } from './canonical';
 import { type ArtifactProjectionJob, projectRemoteArtifacts, type RemoteArtifactProjection } from './remoteArtifactProjection';
 import { matchesProjectedArtifact, projectDeliveryOutcomes, readDeliveryOutcome } from './remoteDeliveryOutcome';
+import { type InputExpiry, inputExpiryKey } from './remoteInputExpiry';
 import { liveRunFinished } from './remoteLiveFinalization';
 import { isLiveIdentityValid, liveMetadataToolId, normalizeBoundedScalarMetadata, type NormalizedLiveMetadata, normalizeLiveMetadata, RemoteLiveEncodingError, RemoteLiveEncodingLimits, RemoteLiveMetadataMode } from './remoteLiveMetadata';
 import { replyInputModel, replyMessageModelLabel, replyModelLabel, type ReplyModelPresetNames } from './remoteReplyModel';
@@ -219,6 +220,14 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
           mimeType: asset.mimeType, sizeBytes: asset.sizeBytes, availability: 'ready', intent: asset.intent });
       } else blocks.push({ type: 'artifact', artifactId: job?.uploadRequestId || payloadHash([row.id,index]), name: source.fileName,
         mimeType: source.mimeType, sizeBytes: source.sizeBytes, availability: 'desktop_only' });
+    }
+    if (blocks.some(block => block.type === 'attachment')) {
+      const expiry: InputExpiry | null = readState(inputExpiryKey(input.sessionId, input.deviceId, row.id));
+      if (expiry?.handles.length) for (const [i, block] of blocks.entries()) {
+        if (block.type !== 'attachment' || !expiry.handles.includes(block.assetId)) continue;
+        blocks[i] = { type: 'artifact', artifactId: payloadHash([row.id, block.assetId]), name: block.name,
+          mimeType: block.mimeType, sizeBytes: block.sizeBytes, availability: 'desktop_only' };
+      }
     }
     if (!effectiveContentOversized) blocks.push(...liveArtifactBlocks(db, input, row.id));
     const blockBytes = Buffer.byteLength(stableJson(blocks));

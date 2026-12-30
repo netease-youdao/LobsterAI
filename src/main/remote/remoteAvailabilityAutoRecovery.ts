@@ -150,6 +150,17 @@ export class RemoteAvailabilityAutoRecovery {
   has(identity: AvailabilityRecoveryIdentity): boolean {
     return this.access(db => { initializeAvailabilityRecovery(db); return !!readRow(db, identity); });
   }
+  hasPublicationConflict(identity: AvailabilityRecoveryIdentity): boolean {
+    return this.access(db => {
+      initializeAvailabilityRecovery(db);
+      const row = readRow(db, identity);
+      if (!row) return false;
+      const value = fault(row);
+      if (value.contextKey !== identity.contextKey || value.operationKey !== identity.operationKey) return invalid();
+      return identity.lane === AvailabilityRecoveryLane.Live && value.failure.httpStatus === 409
+        && value.failure.code === 47006 && value.failure.reason === 'IDEMPOTENCY_CONFLICT';
+    });
+  }
   /** Releases blocked live auto-recovery rows so a manual retry can re-submit the exact sealed request. */
   retryBlockedLive(scope: string, allowed: (localId: string) => boolean, localId?: string): Array<{ localId: string; objectKey: string }> {
     return this.access(db => {

@@ -61,7 +61,10 @@ export function displayTaskRecoveryBusy(recovery?: RemoteSyncRecoveryDisplay): b
 /** Pure read path shared by the scheduler display and the isolated health collector. */
 export function readRemoteDisplayTaskHealth(db: Database.Database, context: TaskSyncContext,
   admitted: (sessionId: string) => boolean = () => true, visible: (sessionId: string) => boolean = () => true,
-  now = Date.now()): TaskSyncHealth {
+  now = Date.now(), guard?: () => void): TaskSyncHealth {
+  // The main-process scheduler has a fixed candidate budget. The deadline-bound
+  // worker can skip obsolete v3 rows before applying the visible issue limit.
+  const limit = guard ? '' : 'LIMIT 65';
   const hasProjection = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_projection_failures'").get();
   const hasProbe = (db.prepare('PRAGMA table_info(remote_sync_task_state)').all() as Array<{ name: string }>).some(column => column.name === 'auto_probe_json');
   const recovering = hasProbe ? "t.phase='ready' AND t.reason<>'' AND t.auto_probe_json<>'{}'" : '0';
@@ -72,7 +75,7 @@ export function readRemoteDisplayTaskHealth(db: Database.Database, context: Task
   const projectionIds = hasProjection ? `SELECT f.session_id AS id FROM cowork_session_ownership o
     JOIN remote_projection_failures f ON f.session_id=o.session_id JOIN cowork_sessions s ON s.id=o.session_id
     LEFT JOIN remote_sync_task_state t ON t.local_session_id=f.session_id AND t.owner_user_id=? AND t.owner_scope_key=? AND t.target_key=? AND t.device_id=?
-    WHERE ${ownerFilter} AND ${notDeleted} AND COALESCE(t.phase,'ready')<>'closed' ORDER BY f.session_id LIMIT 65`
+    WHERE ${ownerFilter} AND ${notDeleted} AND COALESCE(t.phase,'ready')<>'closed' ORDER BY f.session_id ${limit}`
     : 'SELECT NULL AS id WHERE 0';
   const projectionJoin = hasProjection ? 'LEFT JOIN remote_projection_failures f ON f.session_id=ids.id' : '';
   const projectionReason = hasProjection ? 'f.reason' : 'NULL';
@@ -84,7 +87,7 @@ export function readRemoteDisplayTaskHealth(db: Database.Database, context: Task
     SELECT t.local_session_id AS id FROM remote_sync_task_state t
     JOIN cowork_session_ownership o ON o.session_id=t.local_session_id JOIN cowork_sessions s ON s.id=o.session_id
     WHERE t.owner_user_id=? AND t.owner_scope_key=? AND t.target_key=? AND t.device_id=?
-      AND ${ownerFilter} AND ${notDeleted} AND ${issue} ORDER BY t.local_session_id LIMIT 65
+      AND ${ownerFilter} AND ${notDeleted} AND ${issue} ORDER BY t.local_session_id ${limit}
   ), projection_ids AS (${projectionIds}), ids(id) AS (SELECT id FROM task_ids UNION SELECT id FROM projection_ids)
   SELECT ids.id AS local_session_id,substr(s.title,1,256) AS title,
     CASE WHEN t.phase NOT IN ('ready','closed') THEN t.phase WHEN ${recovering} THEN 'reconciling'
@@ -101,15 +104,17 @@ export function readRemoteDisplayTaskHealth(db: Database.Database, context: Task
     WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'
       AND (${issue} OR (${projectionVisible}))
       AND NOT EXISTS(SELECT 1 FROM remote_state closed WHERE closed.key='deletionClosed:'||ids.id)
-    ORDER BY CASE WHEN phase='isolated' THEN 0 ELSE 1 END,next_retry_at,ids.id LIMIT 65`)
+    ORDER BY CASE WHEN phase='isolated' THEN 0 ELSE 1 END,next_retry_at,ids.id ${limit}`)
     .iterate(...identity(context), context.owner.userId, context.owner.scopeKey,
       ...(hasProjection ? [...identity(context), context.owner.userId, context.owner.scopeKey] : []),
       ...identity(context), context.owner.userId, context.owner.scopeKey) as Iterable<TaskSyncRecord & { title: string | null }>;
   const result: TaskSyncHealth = { failedSessions: 0, retryingSessions: 0, isolatedSessions: 0, taskIssues: [], taskIssuesTruncated: false };
   let scanned = 0;
   for (const value of rows) {
+    guard?.();
+    if (guard && !visible(value.local_session_id)) continue;
     if (scanned++ >= 64) { result.countsTruncated = true; result.taskIssuesTruncated = true; break; }
-    if (!visible(value.local_session_id)) continue;
+    if (!guard && !visible(value.local_session_id)) continue;
     result.failedSessions++;
     if (value.phase === TaskSyncPhase.Isolated) result.isolatedSessions++; else result.retryingSessions++;
     if (result.taskIssues.length >= 20) { result.taskIssuesTruncated = true; continue; }

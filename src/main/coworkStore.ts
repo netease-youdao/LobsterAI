@@ -956,6 +956,8 @@ const COWORK_SESSION_CONTENT_SEARCH_LIMIT = 50;
 export interface CreateCoworkSessionOptions {
   /** Initial sidebar activity time when importing a historical session. */
   updatedAt?: number;
+  /** A promoted conversation inherits the source's publication scope while remaining a standalone session. */
+  inheritOwnershipFromSessionId?: string;
   /** Only explicit authenticated creation/bound automation may provide an owner. */
   owner?: RemoteOwner | null;
   /** Whether a newly owned session should opt into cloud sync immediately. */
@@ -1254,9 +1256,27 @@ export class CoworkStore {
       if (dshAgentPreset && this.hasCoworkSessionColumn('dsh_agent_preset')) {
         this.db.prepare('UPDATE cowork_sessions SET dsh_agent_preset = ? WHERE id = ?').run(dshAgentPreset, id);
       }
-      const owner = options.owner ?? null;
       const excludedFromCloudSync = Boolean(scheduledTaskId)
         || isCloudSyncExcludedOwnershipSource(options.ownershipSource);
+      if (options.inheritOwnershipFromSessionId !== undefined) {
+        // History retrieval is asynchronous. Resolve permissions and the source owner again in the insert transaction.
+        const parent = this.getSession(options.inheritOwnershipFromSessionId, 0);
+        if (!parent || parent.id === id) throw new AgentAccessError(AgentAccessErrorCode.Unavailable);
+        this.remote.assertActor(parent.id, this.remoteCreationOwner());
+        this.remote.assertNoDeletionEffect(parent.id);
+        const parentOwner = this.remote.owner(parent.id);
+        const parentAgent = parent.agentId || AgentId.Main;
+        this.assertAgentAccess(parentAgent, parentOwner);
+        this.assertAgentAccess(agentId, parentOwner);
+        if (ownershipOperationGate.isAssociating({ agentIds: [parentAgent, agentId], sessionIds: [parent.id] })) {
+          throw new AgentAccessError(AgentAccessErrorCode.Busy);
+        }
+        const enabled = !excludedFromCloudSync && options.syncEnabled !== false
+          && Boolean(parentOwner && this.remoteCloudSyncEnabled(parentOwner));
+        this.remote.inheritNew(id, parent.id, enabled);
+        return;
+      }
+      const owner = options.owner ?? null;
       const syncEnabled = excludedFromCloudSync
         ? false
         : (options.syncEnabled ?? (owner ? this.remoteCloudSyncEnabled(owner) : false));

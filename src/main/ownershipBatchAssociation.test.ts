@@ -221,6 +221,86 @@ describe('OwnershipBatchAssociationService', () => {
     expect(f.agentOwnership.get(AgentId.Main)?.ownerKind).toBe(AgentOwnerKind.Default);
   });
 
+  it('commits an anonymous promoted conversation under a synced root exactly once', async () => {
+    const f = createFixture();
+    f.createSession('parent', { owner: alicePersonal });
+    const parentSync = f.remote.sync('parent');
+    f.createSession('promoted');
+    f.linkSubagent('parent', 'promoted', AgentId.Main);
+    const scope = { scope: OwnershipBatchScope.AgentTasks, agentId: AgentId.Main };
+    const preview = await f.service.previewBatch(scope);
+    expect(preview).toMatchObject({ eligibleSessionCount: 1, eligibleSubtaskCount: 1 });
+    expect(preview.groups?.[0].tasks).toMatchObject([{ id: 'promoted', title: 'promoted' }]);
+    const selected = await f.service.previewBatch({
+      scope: OwnershipBatchScope.Selected, sessionIds: preview.groups?.[0].tasks.map(task => task.id),
+    });
+    expect(selected.eligibleSessionCount).toBe(1);
+    const request = {
+      planId: preview.planId, planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration, requestId: 'repair-promoted',
+    };
+    const result = await f.service.commitBatch(request);
+    expect(result).toMatchObject({ status: OwnershipBatchStatus.Completed, committedSessionIds: ['promoted'] });
+    const promotedSync = f.remote.sync('promoted');
+    expect(promotedSync?.session_id).toBeTruthy();
+    expect(f.remote.owner('promoted')).toEqual(alicePersonal);
+    expect(f.remote.sync('parent')).toEqual(parentSync);
+    expect((await f.service.commitBatch(request)).committedSessionIds).toEqual(['promoted']);
+    expect(f.remote.sync('promoted')).toEqual(promotedSync);
+    const raced = await f.service.commitBatch({
+      planId: selected.planId, planVersion: selected.planVersion,
+      accountGeneration: selected.accountGeneration, requestId: 'already-repaired',
+    });
+    expect(raced).toMatchObject({ status: OwnershipBatchStatus.Completed, committedSessionIds: [] });
+    expect(f.afterChunkCommit).toHaveBeenCalledTimes(1);
+    expect(f.afterChunkCommit).toHaveBeenCalledWith(['promoted']);
+    expect(f.remote.run('promoted')).toBeNull();
+    expect((await f.service.previewBatch(scope)).eligibleSessionCount).toBe(0);
+  });
+
+  it('rechecks all planned children when the root was associated after preview', async () => {
+    const f = createFixture();
+    f.createSession('root');
+    f.createSession('first');
+    f.createSession('second');
+    f.linkSubagent('root', 'first', AgentId.Main);
+    f.linkSubagent('root', 'second', AgentId.Main);
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.Selected, sessionIds: ['root'] });
+    expect(preview.eligibleSessionCount).toBe(3);
+    f.remote.transaction(() => f.remote.associateHistorical('root', alicePersonal, f.getNow()));
+    const result = await f.service.commitBatch({
+      planId: preview.planId, planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration, requestId: 'repair-siblings',
+    });
+    expect(result.committedSessionIds.sort()).toEqual(['first', 'second']);
+  });
+
+  it.each(['busy', 'foreign', 'expanded', 'detached'])('skips the entire promoted tree on %s drift after preview', async drift => {
+    const f = createFixture();
+    f.createSession('parent', { owner: alicePersonal });
+    f.createSession('promoted');
+    f.linkSubagent('parent', 'promoted', AgentId.Main);
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.Selected, sessionIds: ['promoted'] });
+    expect(preview.eligibleSessionCount).toBe(1);
+    if (drift === 'busy') {
+      f.db.prepare("UPDATE cowork_sessions SET status='running' WHERE id='parent'").run();
+    } else if (drift === 'detached') {
+      f.db.prepare("UPDATE subagent_runs SET child_cowork_session_id=NULL WHERE parent_session_id='parent'").run();
+    } else {
+      f.createSession('later', { owner: drift === 'foreign' ? bobPersonal : null });
+      f.linkSubagent('parent', 'later', AgentId.Main);
+    }
+    const result = await f.service.commitBatch({
+      planId: preview.planId, planVersion: preview.planVersion,
+      accountGeneration: preview.accountGeneration, requestId: 'drift',
+    });
+    expect(result.status).toBe(OwnershipBatchStatus.Partial);
+    expect(result.committedSessionIds).toEqual([]);
+    expect(f.remote.owner('promoted')).toBeNull();
+    expect(f.remote.owner('later')).toEqual(drift === 'foreign' ? bobPersonal : null);
+    expect(f.afterChunkCommit).not.toHaveBeenCalled();
+  });
+
   it('supports Recent30Days and Selected scopes cleanly', async () => {
     const f = createFixture();
     const now = f.getNow();

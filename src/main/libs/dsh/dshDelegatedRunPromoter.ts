@@ -130,6 +130,7 @@ export class DshDelegatedRunPromoter {
       effectiveAgentId,
       modelOverride,
       {
+        inheritOwnershipFromSessionId: parentSessionId,
         ...(parentSession?.permissionPreset ? { permissionPreset: parentSession.permissionPreset } : {}),
       },
     );

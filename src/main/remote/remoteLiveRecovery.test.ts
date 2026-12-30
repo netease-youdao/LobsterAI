@@ -1,8 +1,11 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { payloadHash } from './canonical';
+import { payloadHash, serverPayloadHash } from './canonical';
 import { type AvailabilityContext,RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
+import { RemoteHistoryBackfill } from './remoteHistoryBackfill';
+import { RemoteHistoryCoverage } from './remoteHistoryCoverage';
+import { HistoryProtocol, HistoryStatus } from './remoteHistoryProtocol';
 import { RemoteLiveEncoderVersion } from './remoteLiveMetadata';
 import { RemoteLiveRecovery } from './remoteLiveRecovery';
 import { RemoteStore } from './remoteStore';
@@ -189,6 +192,225 @@ describe('bounded live metadata recovery', () => {
     expect(() => recovery.recordToolSource(f.db, f.context.scope, 'local', { messageId: 'message', toolId: 'call', sourceRevision: String(f.revision) }))
       .toThrow('REMOTE_LIVE_ENCODER_CONTEXT_CHANGED');
     expect(f.publisher.ledger.db.prepare('SELECT count(*) AS n FROM availability_tool_refresh').get()).toEqual({ n: 0 });
+  });
+});
+
+describe('unguarded tool publication conflicts', () => {
+  async function setup() {
+    const f = metadataFixture(); await f.controls();
+    const { db, context, request, publisher } = f, { ledger } = publisher;
+    const state = ledger.session(context.scope, 'local')!;
+    const { revision } = db.prepare("SELECT revision FROM remote_live_tools WHERE tool_id='call'").get() as { revision: number };
+    const payload = { toolCallId: 'call', status: 'succeeded', name: 'Edit', runId: null, summary: '' };
+    const identity = { sessionId: state.sessionId, writerGeneration: state.writerGeneration, objectKind: 'tool', objectId: 'call',
+      publicationId: 'conflict-id', sourceObjectRevision: String(revision) };
+    const body = { ...identity, representation: 'complete', deviceId: context.deviceId, localSessionId: state.localId, owner: context.owner,
+      policyVersion: '1', payload, payloadHash: payloadHash(payload) };
+    const queued = ledger.saveRequest({ scope: context.scope, localId: 'local', lane: 'live', key: body.publicationId, body,
+      attempted: false, version: 3, lookupVersion: 3, lookup: '/sync/live-projections/conflict-id', method: 'POST',
+      pathname: '/sync/live-projections', createdAt: 1 });
+    const receipt = { ...identity, state: 'accepted', projectionRevision: '899', committedSeq: '21' };
+    const resolution = { ...identity, state: 'original_terminal', originalRequestHash: 'a'.repeat(64), receipt };
+    const conflict = Object.assign(new Error('Operation ID already has different content'), {
+      httpStatus: 409, code: 47006, data: { reason: 'IDEMPOTENCY_CONFLICT' },
+    });
+    const publish = (req = queued): Promise<void> => (publisher as any).publishLive(context, req);
+    const pending = () => ledger.pending(context.scope, 'live', 'local');
+    const seal = (arg: any) => {
+      const { mode: _mode, connectionGeneration: _generation, ...business } = arg;
+      return { ...identity, state: 'sealed_unpublished', sealId: 'seal',
+        resolutionRequestHash: payloadHash({ ...business, publicationId: identity.publicationId }) };
+    };
+    request.mockClear().mockRejectedValueOnce(conflict);
+    return { ...f, ledger, queued, body, receipt, resolution, conflict, publish, pending, seal };
+  }
+
+  it('resolves a different request under the same ID and publishes one guarded tool repair without rerunning the tool', async () => {
+    const f = await setup();
+    f.request.mockResolvedValueOnce(f.resolution);
+    await f.publish();
+    const [repair] = f.pending();
+    expect(f.pending()).toHaveLength(1);
+    expect(repair.key).not.toBe(f.body.publicationId);
+    expect(repair.body).toMatchObject({ ...f.body, publicationId: repair.key, representation: 'repair', expectedProjectionRevision: '899' });
+    expect(f.ledger.request(f.queued.key)?.body).toEqual(f.body);
+    expect(f.ledger.object(f.context.scope, 'local', 'tool:call')).toBeNull();
+    expect(f.ledger.hasObjectFault(f.context.scope, 'local', 'tool:call')).toBe(false);
+    await f.publish(repair);
+    expect(f.pending()).toHaveLength(0);
+    expect(f.ledger.object(f.context.scope, 'local', 'tool:call')?.result).toMatchObject({
+      representation: 'complete', projectionRevision: '900', payloadHash: f.body.payloadHash,
+    });
+    expect(f.request.mock.calls.map(([path]) => path)).toEqual([
+      '/sync/live-projections', '/sync/live-projections/conflict-id/resolve', '/sync/live-projections',
+    ]);
+    expect(f.db.prepare("SELECT revision FROM remote_live_tools WHERE tool_id='call'").get()).toEqual({ revision: Number(f.body.sourceObjectRevision) });
+  });
+
+  it('retries a lost resolve response using its persisted resolution ID without trusting a hashless GET after reconnect', async () => {
+    const f = await setup();
+    f.request.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce(f.resolution);
+    await expect(f.publish()).rejects.toThrow('timeout');
+    f.publisher.invalidateContext();
+    await f.publish(f.pending()[0]);
+    const calls = f.request.mock.calls;
+    expect(calls[2][0]).toBe('/sync/live-projections/conflict-id/resolve');
+    expect(calls[2][2].resolutionId).toBe(calls[1][2].resolutionId);
+    expect(f.pending().map(r => r.body.expectedProjectionRevision)).toEqual(['899']);
+  });
+
+  it('checks a hashless receipt after a lost first response before acknowledging the current tool content', async () => {
+    const f = await setup();
+    f.ledger.attempted(f.queued);
+    f.request.mockReset().mockResolvedValueOnce(f.receipt).mockResolvedValueOnce(f.resolution);
+    await f.publish(f.pending()[0]);
+    expect(f.request.mock.calls.map(([path]) => path)).toEqual([
+      '/sync/live-projections/conflict-id', '/sync/live-projections/conflict-id/resolve',
+    ]);
+    expect(f.ledger.object(f.context.scope, 'local', 'tool:call')).toBeNull();
+    expect(f.pending().map(r => r.body.expectedProjectionRevision)).toEqual(['899']);
+  });
+
+  it('settles the exact original request without another publication', async () => {
+    const f = await setup();
+    f.request.mockResolvedValueOnce({ ...f.resolution, originalRequestHash: payloadHash(f.body) });
+    await f.publish();
+    expect(f.pending()).toHaveLength(0);
+    expect(f.ledger.object(f.context.scope, 'local', 'tool:call')?.result.payloadHash).toBe(f.body.payloadHash);
+    expect(f.request).toHaveBeenCalledTimes(2);
+  });
+
+  it('uses a matching same-source ACK after an unpublished seal', async () => {
+    const f = await setup();
+    f.ledger.db.prepare('INSERT INTO availability_objects VALUES(?,?,?,?,?)').run(f.context.scope, 'local', 'tool:call', f.body.sourceObjectRevision,
+      JSON.stringify({ ...f.receipt, publicationId: 'previous', representation: 'complete' }));
+    f.request.mockImplementationOnce(async (_, __, arg) => f.seal(arg));
+    await f.publish();
+    expect(f.pending().map(row => row.body.expectedProjectionRevision)).toEqual(['899']);
+  });
+
+  it.each(['upgrade', 'older', 'conflict', 'newer'])('requires a writable history comparison when no ACK exists (%s)', async reason => {
+    const f = await setup();
+    f.context.recoveryCapabilities = [HistoryProtocol.Capability];
+    const state = f.ledger.session(f.context.scope, 'local')!;
+    const inventory = new RemoteHistoryBackfill(f.ledger);
+    for (let i = 0; i < 4; i++) inventory.candidates(f.db, state, true);
+    f.request.mockImplementationOnce(async (_, __, arg) => f.seal(arg));
+    await f.publish();
+    expect(f.pending()).toEqual([]);
+    expect(f.ledger.hasObjectFault(f.context.scope, 'local', 'tool:call')).toBe(false);
+    const probe = new RemoteHistoryCoverage(f.ledger).next(f.db, state, { sessionId: state.sessionId, writerGeneration: state.writerGeneration })!;
+    expect(probe.body.action).toBe(HistoryProtocol.Probe);
+    expect(probe.body.objects).toEqual([expect.objectContaining({ objectKind: 'tool', objectId: 'call',
+      sourceObjectRevision: f.body.sourceObjectRevision, payloadHash: f.body.payloadHash })]);
+    probe.accept({ coverageId: probe.body.coverageId, requestHash: serverPayloadHash(probe.body),
+      sessionId: state.sessionId, writerGeneration: state.writerGeneration, readSeq: '13', snapshotVersion: '4',
+      readerGeneration: '1', state: HistoryStatus.Compared, offset: '1',
+      nextDigest: serverPayloadHash({ previous: '', offset: '0', objects: probe.body.objects }),
+      differences: [{ objectKind: 'tool', objectId: 'call', reason, projectionRevision: '712' }] });
+    const repairs = inventory.candidates(f.db, state, true).filter(candidate => candidate.kind === 'tool');
+    if (reason === 'upgrade' || reason === 'older')
+      expect(repairs).toEqual([expect.objectContaining({ object_id: 'call', historyDigest: f.body.payloadHash,
+        expectedProjectionRevision: '712', expectedSnapshotVersion: '4' })]);
+    else expect(repairs).toEqual([]);
+  });
+
+  it('refuses to use a receipt from another writer for a sealed tool', async () => {
+    const f = await setup();
+    f.ledger.db.prepare('INSERT INTO availability_objects VALUES(?,?,?,?,?)').run(f.context.scope, 'local', 'tool:call', f.body.sourceObjectRevision,
+      JSON.stringify({ ...f.receipt, writerGeneration: 'other-writer', publicationId: 'previous', representation: 'complete' }));
+    f.request.mockImplementationOnce(async (_, __, arg) => f.seal(arg));
+    await expect(f.publish()).rejects.toThrow('RECEIPT_INVALID');
+    expect(f.pending()).toEqual([f.queued]);
+    expect(f.request).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects receipts for a different tool and leaves the original in the ledger', async () => {
+    const f = await setup();
+    f.request.mockResolvedValueOnce({ ...f.resolution, receipt: { ...f.receipt, objectId: 'other' } });
+    await expect(f.publish()).rejects.toThrow('RECEIPT_INVALID');
+    expect(f.pending()).toEqual([f.queued]);
+  });
+
+  it('discards obsolete bytes when a newer source appears during resolution', async () => {
+    const f = await setup();
+    f.request.mockImplementationOnce(async () => {
+      f.db.prepare("UPDATE remote_live_tools SET revision=revision+1 WHERE tool_id='call'").run();
+      return f.resolution;
+    });
+    await f.publish();
+    expect(f.pending()).toEqual([]);
+    expect(f.ledger.object(f.context.scope, 'local', 'tool:call')).toBeNull();
+    expect(f.request).toHaveBeenCalledTimes(2);
+  });
+
+  it('recovers a durable legacy 47006 without passing its hashless receipt through generic recovery', async () => {
+    const f = await setup();
+    f.context.publicationResolutionSupported = false;
+    await expect(f.publish()).rejects.toBe(f.conflict);
+    expect(f.ledger.db.prepare("SELECT 1 FROM availability_auto_recovery WHERE object_key='conflict-id'").get()).toBeDefined();
+    f.context.publicationResolutionSupported = true;
+    f.publisher.invalidateContext();
+    f.request.mockResolvedValueOnce(f.resolution);
+    await f.publish(f.pending()[0]);
+    expect(f.request.mock.calls.map(call => call[0])).toEqual(['/sync/live-projections', '/sync/live-projections/conflict-id/resolve']);
+    expect(f.pending().map(row => row.body.expectedProjectionRevision)).toEqual(['899']);
+    expect(f.ledger.db.prepare("SELECT 1 FROM availability_auto_recovery WHERE object_key='conflict-id'").get()).toBeUndefined();
+  });
+
+  it('rolls back sealing when persisting the repair fails and reuses its resolution ID on retry', async () => {
+    const f = await setup();
+    f.request.mockResolvedValueOnce(f.resolution).mockResolvedValueOnce(f.resolution);
+    const save = vi.spyOn(f.ledger, 'saveRequest').mockImplementationOnce(() => { throw new Error('disk full'); });
+    await expect(f.publish()).rejects.toThrow('disk full');
+    expect(f.pending()).toEqual([f.queued]);
+    save.mockRestore();
+    await f.publish(f.pending()[0]);
+    expect(f.request.mock.calls[2][2].resolutionId).toBe(f.request.mock.calls[1][2].resolutionId);
+    expect(f.pending().map(row => row.body.expectedProjectionRevision)).toEqual(['899']);
+  });
+
+  it('recovers a lost repair ACK only by its own ID and never posts the tool twice', async () => {
+    const f = await setup();
+    f.request.mockResolvedValueOnce(f.resolution);
+    await f.publish();
+    const [repair] = f.pending();
+    f.request.mockRejectedValueOnce(new Error('lost repair ACK'));
+    await expect(f.publish(repair)).rejects.toThrow('lost repair ACK');
+    f.request.mockResolvedValueOnce({ ...f.receipt, publicationId: repair.key, projectionRevision: '900' });
+    await f.publish(f.pending()[0]);
+    expect(f.request.mock.calls[3].slice(0, 2)).toEqual([repair.lookup, 'GET']);
+    expect(f.request.mock.calls).toHaveLength(4);
+    expect(f.pending()).toEqual([]);
+  });
+
+  it('does not infer a CAS revision from a seal without any previous ACK', async () => {
+    const f = await setup();
+    f.request.mockImplementationOnce(async (_, __, arg) => f.seal(arg));
+    await f.publish();
+    expect(f.pending()).toEqual([]);
+    expect(f.ledger.object(f.context.scope, 'local', 'tool:call')).toBeNull();
+    expect(f.ledger.hasObjectFault(f.context.scope, 'local', 'tool:call')).toBe(true);
+    expect(f.request).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores resolution from a lost connection generation', async () => {
+    const f = await setup();
+    f.request.mockImplementationOnce(async () => {
+      f.setContext(null);
+      return f.resolution;
+    });
+    await expect(f.publish()).rejects.toThrow('CONTEXT_CHANGED');
+    expect(f.pending()).toEqual([f.queued]);
+    expect(f.ledger.object(f.context.scope, 'local', 'tool:call')).toBeNull();
+  });
+
+  it('preserves the immutable request on a legacy server without resolution support', async () => {
+    const f = await setup();
+    f.context.publicationResolutionSupported = false;
+    await expect(f.publish()).rejects.toBe(f.conflict);
+    expect(f.request).toHaveBeenCalledTimes(1);
+    expect(f.pending()).toEqual([f.queued]);
   });
 });
 

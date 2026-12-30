@@ -766,21 +766,22 @@ export class OwnershipBatchAssociationService {
         continue;
       }
 
-      const rootSession = resolved.sessions.find(session => session.id === resolved.rootId) ?? associated[0];
+      // The preview's selectable ID must also resolve in Selected scope, which filters out synced roots.
+      const targetSession = associated.find(session => session.id === resolved.rootId) ?? row;
       const subtaskCount = associated.filter(session => resolved.children.has(session.id)).length;
       const associatedIds = associated.map(session => session.id);
       for (const id of associatedIds) plannedSessionIds.add(id);
       units.push({
         kind: OwnershipTargetKind.Task,
-        targetId: rootSession.id,
-        agentId: rootSession.agent_id || AgentId.Main,
+        targetId: targetSession.id,
+        agentId: targetSession.agent_id || AgentId.Main,
         rootId: resolved.rootId,
         resources: resolved.resources,
         associatedSessionIds: associatedIds,
         retainedSessionIds: resolved.retained.map(session => session.id),
         subtaskCount,
-        rootTitle: rootSession.title,
-        rootUpdatedAt: associated.reduce((max, s) => Math.max(max, s.updated_at), rootSession.updated_at),
+        rootTitle: targetSession.title,
+        rootUpdatedAt: associated.reduce((max, s) => Math.max(max, s.updated_at), targetSession.updated_at),
       });
     }
 
@@ -1388,7 +1389,7 @@ export class OwnershipBatchAssociationService {
         group.taskCount += unit.associatedSessionIds.length;
         if (itemCount < MAX_PREVIEW_ITEMS) {
           const item: OwnershipBatchPreviewItem = {
-            id: unit.rootId,
+            id: unit.targetId,
             title: unit.rootTitle,
             agentId: unit.agentId,
             agentName: group.agentName,
@@ -1670,19 +1671,28 @@ export class OwnershipBatchAssociationService {
               owner,
               {
                 snapshot,
+                allowOwnedTask: unit.kind === OwnershipTargetKind.Task,
                 ...(unit.scopedSessionIds ? { scopedSessionIds: unit.scopedSessionIds } : {}),
                 ...(unit.originallyLocalOnlyOwned ? { allowSyncedOwnedAgent: true } : {}),
               },
             );
+            if (unit.kind === OwnershipTargetKind.Task) {
+              // A concurrent same-owner claim can shrink the work, but never expand the confirmed selection.
+              const planned = new Set(unit.associatedSessionIds);
+              if (resolved.rootId !== unit.rootId
+                || resolved.associated.some(session => !planned.has(session.id))
+                || unit.associatedSessionIds.some(id => !resolved.references.has(id) || snapshot.cloudSyncExcludedSessionIds.has(id))) {
+                fail(OwnershipErrorCode.PlanChanged);
+              }
+              if (resolved.associated.length === 0) {
+                processedSessions += unit.associatedSessionIds.length;
+                continue;
+              }
+            }
           } catch (error) {
             processedSessions += unit.associatedSessionIds.length;
             if (error instanceof OwnershipAssociationError && error.code === OwnershipErrorCode.ResourceBusy) {
               markUnitSkippedBusy(unit);
-            } else if (error instanceof OwnershipAssociationError
-              && error.blockReason === OwnershipAssociationBlockReason.TaskAlreadyOwned
-              && sameOwner(this.remote.owner(unit.targetId), owner)
-              && Boolean(this.remote.sync(unit.targetId))) {
-              // Already owned and opted into cloud sync by the same actor; treat cleanly as no-op.
             } else {
               const skippedCount = Math.max(1, unit.associatedSessionIds.length);
               skippedIneligibleCount += skippedCount;
