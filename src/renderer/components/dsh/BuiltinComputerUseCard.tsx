@@ -4,7 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { dshHostService } from '@/services/dshHost';
 import { i18nService } from '@/services/i18n';
 
-import { type BuiltinComputerUse, CUA_PANEL_ID } from '../../../shared/computerUse/constants';
+import { type BuiltinComputerUse, CUA_PANEL_ID, CuaPreviewIssue } from '../../../shared/computerUse/constants';
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
 import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
@@ -12,6 +12,11 @@ import { buildDshEmbeddedPluginUrl } from './pluginViewModel';
 import { useDshEmbedUrl } from './useDshEmbedUrl';
 
 const t = (key: string) => i18nService.t(key);
+const previewIssueText = {
+  [CuaPreviewIssue.Missing]: 'dshCuaPreviewMissing',
+  [CuaPreviewIssue.Invalid]: 'dshCuaPreviewInvalid',
+  [CuaPreviewIssue.Disabled]: 'dshCuaPreviewDisabled',
+};
 
 export function useComputerUse() {
   const [state, setState] = useState<BuiltinComputerUse | null>(null);
@@ -86,6 +91,11 @@ export function BuiltinComputerUseCard({ cua, initiallyOpen }: { cua: ReturnType
             <p className="mt-0.5 text-xs leading-5 text-secondary">
               {t(failed ? 'dshCuaUnavailable' : enabled ? 'dshCuaDescription' : 'dshCuaOff')}
             </p>
+            {enabled && !failed && state?.previewIssue && (
+              <p role="status" data-cua-preview-issue={state.previewIssue} className="mt-1 text-xs leading-5 text-secondary">
+                {t(previewIssueText[state.previewIssue])}
+              </p>
+            )}
           </div>
           {failed ? (
             <button type="button" disabled={busy} className="text-xs text-primary" onClick={() => void refresh()}>

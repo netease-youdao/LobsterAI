@@ -1,10 +1,9 @@
 // Host-side anchor for the chromeless embedded DSH client.
 export const name = 'lobster-embed-shell';
 
-// Runs in the document between DSH's head injections and its boot-ready gate.
-// Keep the official trajectory, attachment renderers, masking and display
-// preferences. Resolve dependencies from the current graph, never from disk.
-export function trajectoryGraph(graph) {
+// Resolve the view's dependencies from the live Host graph. Never activate
+// a disabled plugin or turn a stale Context tab into a full-page boot.
+export function sessionViewGraph(graph, context) {
   if (!Array.isArray(graph?.entries) || !Array.isArray(graph.batches)) return graph;
   const rows = new Map(graph.entries.map(row => [row.id, row]));
   const keep = new Set([
@@ -14,6 +13,12 @@ export function trajectoryGraph(graph) {
     '@deepseek-ai/dsh-client-ui-secret-mask',
     '@deepseek-ai/dsh-client-ui-theme',
   ]);
+  if (context && rows.has('dsh-context')) {
+    keep.add('dsh-context');
+    // Fleet can open a child conversation through the native subagent pane.
+    const subagent = '@deepseek-ai/dsh-client-ui-subagent';
+    if (rows.has(subagent)) keep.add(subagent);
+  }
   for (const batch of graph.batches) {
     if (batch.phase === 'bootstrap') for (const id of batch.entries) keep.add(id);
   }
@@ -44,10 +49,7 @@ export function trajectoryGraph(graph) {
   return { ...graph, entries: graph.entries.filter(row => keep.has(row.id)), batches };
 }
 
-// A static preload link starts the *full* batch before the graph is read.
-// Preserve its position ahead of the bootstrap script for regular pages.
-function preloadBatch(src) {
-  if (window.lobsterTrajectorySessionId) return;
+function preloadScript(src) {
   const link = document.createElement('link');
   link.rel = 'preload';
   link.as = 'script';
@@ -55,19 +57,43 @@ function preloadBatch(src) {
   document.head.append(link);
 }
 
+// Both the browser and the Host use the same graph filter. Start fetching
+// the selected scripts in the head, before the blocking bootstrap script.
+// DSH only serves revision URLs it advertised for the current generation.
+function preloadViews(trajectory, context, preload) {
+  const urls = window.lobsterTrajectorySessionId ? trajectory : window.lobsterContextSessionId ? context : [];
+  for (const url of urls) preload(url);
+}
+
+function scriptUrls(graph, context) {
+  const urls = sessionViewGraph(graph, context).batches
+    .filter(batch => batch.phase === 'application')
+    .map(batch => batch.url);
+  return JSON.stringify(urls).replaceAll('<', '\\u003c');
+}
+
 export function apply(ctx) {
   ctx.inject(['clientModules'], modules => {
     modules.on('webserver/index-inject', table => {
       const graph = table.find(row => row.kind === 'global' && row.name === '__DSH_BOOT__')?.value;
-      const batches = new Set(graph?.batches?.map(batch => batch.url));
+      if (!Array.isArray(graph?.batches)) return;
+      const batches = new Set(graph.batches.map(batch => batch.url));
+      let first = true;
       for (const [index, row] of table.entries()) {
         if (row.kind !== 'script-preload' || !batches.has(row.src)) continue;
         const url = JSON.stringify(row.src).replaceAll('<', '\\u003c');
-        table[index] = { kind: 'script', placement: 'head', text: `(${preloadBatch})(${url});` };
+        const views = first
+          ? `else (${preloadViews})(${scriptUrls(graph, false)},${scriptUrls(graph, true)},${preloadScript});`
+          : '';
+        first = false;
+        table[index] = {
+          kind: 'script', placement: 'head',
+          text: `if (!window.lobsterTrajectorySessionId && !window.lobsterContextSessionId) (${preloadScript})(${url});${views}`,
+        };
       }
       table.push({
         kind: 'script', placement: 'body',
-        text: `if (window.lobsterTrajectorySessionId) globalThis.__DSH_BOOT__ = (${trajectoryGraph})(globalThis.__DSH_BOOT__);`,
+        text: `if (window.lobsterTrajectorySessionId || window.lobsterContextSessionId) globalThis.__DSH_BOOT__ = (${sessionViewGraph})(globalThis.__DSH_BOOT__, !!window.lobsterContextSessionId);`,
       });
     });
   });

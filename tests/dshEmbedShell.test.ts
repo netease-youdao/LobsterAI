@@ -531,8 +531,8 @@ const Phase = { Pending: 'pending', Ready: 'ready', Settling: 'settling', Active
 const sessionHash = (view: string, id = sessionId) =>
   `#${buildDshSessionViewHash({ sessionId: id, view, theme: 'light', language: 'zh' })}`;
 
-function createSessionHarness(view: string = Trajectory) {
-  const shell = createEmbedShellHarness(sessionHash(view));
+function createSessionHarness(view: string = Trajectory, prewarm = false) {
+  const shell = createEmbedShellHarness(sessionHash(view) + (prewarm ? '&prewarm=1' : ''));
   const entry = { id: sessionId, retainedBy: { mainView: 0 } };
   const catalog = { phase: Phase.Ready as string, byId: { [sessionId]: entry } as Record<string, typeof entry> };
   const workspaces = { phase: Phase.Ready as string, archivedSessionIds: [] as string[] };
@@ -589,6 +589,26 @@ function createSessionHarness(view: string = Trajectory) {
 }
 
 describe('session view navigation', () => {
+  test.each([Trajectory, Context, Fleet])('prepares %s without selecting or changing preferences until activated', view => {
+    const h = createSessionHarness(view, true);
+    h.settings.enabled = false;
+    h.apply();
+    h.notify();
+    h.notifySettings();
+    vi.advanceTimersByTime(6000);
+    expect(h.openSession).not.toHaveBeenCalled();
+    expect(h.setEnabled).not.toHaveBeenCalled();
+    expect(h.store.view).toBe(Chat);
+    expect(h.dataset.lobsterEmbedReady).toBe('false');
+    h.settings.enabled = true;
+    h.setHash(sessionHash(view));
+    vi.advanceTimersByTime(200);
+    expect(h.openSession).toHaveBeenCalledExactlyOnceWith(sessionId);
+    expect(h.dataset.lobsterEmbedTarget).toBe(buildDshSessionViewTargetKey(sessionId, view));
+    expect(h.dataset.lobsterEmbedReady).toBe('true');
+    h.cleanup();
+  });
+
   test('waits for both catalogs without charging the registration timeout during cold startup', () => {
     const h = createSessionHarness();
     h.catalog.phase = Phase.Pending;

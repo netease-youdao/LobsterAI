@@ -2612,11 +2612,10 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     dshSessionId,
     canOpenWorkbench,
     guideOpen: isPanelOpen && !isAwaitingRunStart && !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.NewTab,
-    isConversationSearchOpen: false,
     isExportingImage: isExportingImage || Boolean(exportImageProgress),
   });
   const effectiveSessionViewMode = sessionExtensions.effectiveViewId;
-  const { selectView: selectSessionView } = sessionExtensions;
+  const { releaseViews } = sessionExtensions;
 
   const getAutoPreviewHandledTurnIds = useCallback((targetSessionId: string): Set<string> => {
     let handled = autoPreviewHandledTurnIdsRef.current[targetSessionId];
@@ -6405,11 +6404,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     loadMessagePage: loadConversationSearchMessagePage,
   });
   conversationSearchViewportLockedRef.current = isConversationSearchOpen;
-  useEffect(() => {
-    if (isConversationSearchOpen || exportImageProgress) {
-      selectSessionView(CoworkSessionViewMode.Chat);
-    }
-  }, [exportImageProgress, isConversationSearchOpen, selectSessionView]);
+  useLayoutEffect(() => {
+    if (isConversationSearchOpen) releaseViews();
+  }, [isConversationSearchOpen, releaseViews]);
   const activeConversationSearchMatchKey = activeConversationSearchMatch?.key ?? null;
   const activeConversationSearchMessageId = activeConversationSearchMatch?.messageId ?? null;
   const activeConversationSearchAbsoluteIndex = activeConversationSearchMatch?.absoluteMessageIndex ?? -1;
@@ -7608,7 +7605,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                         canOpenWorkbench={showWorkbench}
                         workbenchState={sessionExtensions.workbenchState}
                         onHeaderWidthChange={sessionExtensions.setHeaderWidthPx}
-                        onSelectView={sessionExtensions.selectView}
+                        onSelectView={view => {
+                          if (isConversationSearchOpen) closeConversationSearch();
+                          sessionExtensions.selectView(view);
+                        }}
+                        onPrepareView={isConversationSearchOpen ? undefined : sessionExtensions.prepareView}
                         onTogglePin={sessionExtensions.togglePin}
                         onCloseWorkbench={sessionExtensions.closeWorkbench}
                       />
@@ -8074,15 +8075,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       {!remoteManaged && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken && <WecomRecoveryNotice key={currentSession.id}
         sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
       <div data-workbench-transcript aria-busy={isWorkbenchSwitching} className="relative z-10 flex-1 min-h-0">
-        {dshSessionId && sessionExtensions.hasActivatedView && sessionExtensions.mountedViewId && (
+        {dshSessionId && !isConversationSearchOpen && sessionExtensions.guests.map(guest => (
           <DshSessionViewHost
+            key={`${guest.kind}:${guest.mountedAt}`}
             dshSessionId={dshSessionId}
-            view={sessionExtensions.mountedViewId}
-            visible={effectiveSessionViewMode !== CoworkSessionViewMode.Chat}
+            guest={guest}
+            visible={effectiveSessionViewMode === guest.view}
             onReturnToChat={() => sessionExtensions.selectView(CoworkSessionViewMode.Chat)}
             onOpenWorkbench={showWorkbench ? () => sessionExtensions.openWorkbench() : undefined}
           />
-        )}
+        ))}
         {isLoadingMoreMessages && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
           <div className="pointer-events-none absolute inset-x-0 top-0 z-10 py-2 text-center text-xs text-secondary" role="status">
             <span className="rounded-full bg-background px-3 py-1">{i18nService.t('loading')}</span>

@@ -66,12 +66,16 @@ export function resolveEffectiveSessionViewMode(options: {
   return options.requestedMode;
 }
 
-export function buildDshSessionViewHash(options: {
+interface SessionViewUrlOptions {
   sessionId: string;
   view: DshSessionObservabilityViewId;
   theme: 'light' | 'dark';
   language: 'zh' | 'en';
-}): string {
+  contextPlugin?: boolean;
+  prewarm?: boolean;
+}
+
+export function buildDshSessionViewHash(options: SessionViewUrlOptions): string {
   const params = new URLSearchParams({
     'lobster-embed': '1',
     panelKind: DSH_SESSION_VIEW_PANEL_KIND,
@@ -79,18 +83,15 @@ export function buildDshSessionViewHash(options: {
     view: options.view,
     theme: options.theme,
     lang: options.language,
+    ...(options.contextPlugin ? { contextPlugin: '1' } : {}),
+    ...(options.prewarm ? { prewarm: '1' } : {}),
   });
   return params.toString();
 }
 
 export function buildDshSessionViewUrl(
   baseUrl: string,
-  options: {
-    sessionId: string;
-    view: DshSessionObservabilityViewId;
-    theme: 'light' | 'dark';
-    language: 'zh' | 'en';
-  },
+  options: SessionViewUrlOptions,
 ): string {
   const hash = buildDshSessionViewHash(options);
   try {

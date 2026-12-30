@@ -4,8 +4,10 @@
 import {
   BETTER_SIDEBAR_FILES,
   BuiltinSessionViewId,
+  DSH_CONTEXT_PLUGIN,
   DSH_TRAJECTORY_VIEW,
   type DshSessionExtensionSettings,
+  isDshContextView,
   isPreviewSidebarTab,
   isValidSessionExtensionId,
   MAX_PINNED_SESSION_VIEWS,
@@ -132,6 +134,13 @@ function resolvePluginDisplayName(
   return pickLocalized(item.pluginTitle, language) || item.pluginName || undefined;
 }
 
+export function isRegisteredSessionView(item: SessionExtensionItem): boolean {
+  return item.kind === SessionExtensionKind.ConversationView && !item.builtin && item.verifiedAtRuntime
+    && item.id !== BuiltinSessionViewId.Chat && item.id !== BuiltinSessionViewId.Trajectory
+    && item.id !== RETIRED_STATS_VIEW_ID
+    && (!isDshContextView(item.id) || item.pluginName === DSH_CONTEXT_PLUGIN);
+}
+
 export function computeSessionHeaderExtensionLayout(options: {
   catalog: SessionExtensionCatalogSnapshot;
   settings: DshSessionExtensionSettings;
@@ -172,10 +181,8 @@ export function computeSessionHeaderExtensionLayout(options: {
   const pinnedSet = new Set(settings.pinnedViewIds);
   // Pins affect order only. Neither a former built-in nor a sidebar tab can
   // create a conversation view in the absence of a plugin registration.
-  const rawViews = catalog.items.filter(item => item.kind === SessionExtensionKind.ConversationView
-    && !item.builtin && item.verifiedAtRuntime && !catalog.provisional
-    && item.id !== BuiltinSessionViewId.Chat && item.id !== BuiltinSessionViewId.Trajectory
-    && item.id !== RETIRED_STATS_VIEW_ID);
+  const rawViews = catalog.provisional || !catalog.pluginsFingerprint ? []
+    : catalog.items.filter(isRegisteredSessionView);
   if (settings.builtinViews.trajectory) rawViews.push(DSH_TRAJECTORY_VIEW);
   rawViews.sort((a, b) => (a.order - b.order) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 

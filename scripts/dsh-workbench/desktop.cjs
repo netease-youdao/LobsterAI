@@ -116,6 +116,9 @@ async function setEmergencyDisabled({ app, page, native }, disabled) {
 function findWorkbenchPage(pages, mainOrigin) {
   return pages.find(page => {
     const url = URL.parse(page.url());
+    // Retained session tabs share the Host origin but never own the workbench.
+    const params = new URLSearchParams(url?.hash.slice(1));
+    if (params.get('lobster-embed') === '1' && params.get('panelKind') === 'session-view') return false;
     return url?.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port !== ''
       && !url.username && !url.password && url.origin !== mainOrigin;
   });

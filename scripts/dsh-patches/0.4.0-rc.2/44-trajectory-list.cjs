@@ -3,15 +3,15 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-// The trajectory guest never switches bindings. Send the existing single-row
-// request (patch 34) on every refresh, including after a remote reconnect.
-// The controller still authorizes the row and all subsequent event reads.
+// A session guest never switches bindings. Include the authorized subagent
+// tree only for dsh-context's Context/Fleet views, including after reconnect.
 const before = 'await this.remote.session.list({})';
-const after = 'await this.remote.session.list(typeof window!=="undefined"&&window.lobsterTrajectorySessionId'
-  + '?{lobsterSessionId:window.lobsterTrajectorySessionId}:{})';
+const after = 'await this.remote.session.list(typeof window==="undefined"?{}:window.lobsterTrajectorySessionId'
+  + '?{lobsterSessionId:window.lobsterTrajectorySessionId}:window.lobsterContextSessionId'
+  + '?{lobsterSessionId:window.lobsterContextSessionId,lobsterIncludeSubagents:true}:{})';
 
 module.exports = {
-  description: 'request only the selected session in the native trajectory guest',
+  description: 'scope trajectory and context list requests to their selected task',
   apply(root) {
     const file = path.join(root, 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js');
     const source = fs.readFileSync(file, 'utf8');

@@ -86,7 +86,7 @@ const PATCH_SENTINELS = [
   {
     patch: '44-trajectory-list.cjs',
     file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js',
-    expect: '?{lobsterSessionId:window.lobsterTrajectorySessionId}:{}',
+    expect: '?{lobsterSessionId:window.lobsterContextSessionId,lobsterIncludeSubagents:true}:{}',
     occurrences: 1,
   },
   {
@@ -188,7 +188,7 @@ const PATCH_SENTINELS = [
   {
     patch: '34-workbench-session-list.cjs',
     file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js',
-    expect: 'await this.listState.list(signal, _request?.lobsterSessionId)).filter',
+    expect: ')(this, signal, _request.lobsterSessionId) : this.listState.list(signal, _request?.lobsterSessionId))).filter',
     occurrences: 1,
   },
   {

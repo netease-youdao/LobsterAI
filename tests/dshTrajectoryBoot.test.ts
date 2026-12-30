@@ -3,6 +3,8 @@ import { runInNewContext } from 'node:vm';
 
 import { expect, test } from 'vitest';
 
+import { DSH_CONTEXT_PLUGIN } from '../src/shared/dshEngine/sessionExtensions';
+
 const require = createRequire(import.meta.url);
 const { apply } = require('../dsh-bundles/lobsterai-host/plugins/embed-shell/host.mjs');
 const Core = {
@@ -16,11 +18,14 @@ const Core = {
   React: '@deepseek-ai/dsh-client-ui-react',
   Embed: '@lobsterai/dsh-embed-shell',
   Extra: 'dsh-extra',
+  Context: DSH_CONTEXT_PLUGIN,
+  RightSidebar: '@deepseek-ai/dsh-client-ui-sidebar-right',
+  Subagent: '@deepseek-ai/dsh-client-ui-subagent',
 } as const;
 
 const entries = Object.values(Core).map(id => ({
   id, rev: id, url: 'plugins/??' + id,
-  inject: id === Core.Trajectory ? [Core.Renderer] : [],
+  inject: id === Core.Trajectory ? [Core.Renderer] : id === Core.Context ? [Core.RightSidebar] : [],
   external: id === Core.Renderer ? ['react', Core.React + '/client'] : [],
   immediately: id === Core.Hmr || id === Core.Extra,
 }));
@@ -30,10 +35,12 @@ const batches = [
 ];
 
 const Injection = { Preload: 'script-preload', Inline: 'script', Global: 'global' } as const;
+const trajectory = { lobsterTrajectorySessionId: 'selected' };
+const context = { lobsterContextSessionId: 'selected' };
 
-function boot(trajectory: boolean, graph = { entries, batches }) {
+function boot(window: object, graph = { entries, batches }) {
   const scripts = [
-    { kind: Injection.Preload, src: 'all.js' },
+    ...graph.batches.slice(1).map(batch => ({ kind: Injection.Preload, src: batch.url })),
     { kind: Injection.Preload, src: 'unrelated.js' },
     { kind: Injection.Global, name: '__DSH_BOOT__', value: graph },
   ] as Array<{ kind: string; src?: string; name?: string; text?: string; value?: typeof graph }>;
@@ -46,17 +53,20 @@ function boot(trajectory: boolean, graph = { entries, batches }) {
   apply({ inject: (_keys: string[], mount: (ctx: typeof modules) => void) => mount(modules) });
   const preloaded: string[] = [];
   const document = { createElement: () => ({}), head: { append: (link: HTMLLinkElement) => preloaded.push(link.href) } };
-  const context = { document, window: trajectory ? { lobsterTrajectorySessionId: 'selected' } : {}, __DSH_BOOT__: graph };
+  const guest = { document, window, __DSH_BOOT__: graph };
   for (const script of scripts) {
-    if (script.kind === Injection.Inline && script.text) runInNewContext(script.text, context);
+    if (script.kind === Injection.Inline && script.text) {
+      expect(script.text).not.toContain('</script>');
+      runInNewContext(script.text, guest);
+    }
   }
-  expect(preloaded).toEqual(trajectory ? [] : ['all.js']);
-  expect(scripts[1]).toEqual({ kind: Injection.Preload, src: 'unrelated.js' });
-  return context.__DSH_BOOT__;
+  expect(preloaded).toEqual(guest.__DSH_BOOT__.batches.slice(1).map(batch => batch.url));
+  expect(scripts).toContainEqual({ kind: Injection.Preload, src: 'unrelated.js' });
+  return guest.__DSH_BOOT__;
 }
 
 test('trajectory loads the official UI, display protections and transitive dependencies only', () => {
-  const graph = boot(true);
+  const graph = boot(trajectory);
   const ids = graph.entries.map(row => row.id);
   expect(ids).toEqual([Core.Bootstrap, Core.Trajectory, Core.Attachment, Core.Mask, Core.Theme, Core.Renderer, Core.React, Core.Embed]);
   expect(graph.batches[0]).toEqual(batches[0]);
@@ -64,13 +74,40 @@ test('trajectory loads the official UI, display protections and transitive depen
   for (const batch of graph.batches.slice(1)) {
     expect(batch.url).toBe(entries.find(row => row.id === batch.entries[0])?.url);
   }
-  expect(entries).toHaveLength(10);
+  expect(entries).toHaveLength(Object.keys(Core).length);
   expect(batches).toHaveLength(2);
+});
+
+test('context and fleet preload the active plugin and its dependencies without unrelated bundles', () => {
+  const graph = boot(context);
+  const ids = graph.entries.map(row => row.id);
+  expect(ids).toEqual([
+    ...boot(trajectory).entries.map(row => row.id),
+    Core.Context, Core.RightSidebar, Core.Subagent,
+  ]);
+  expect(graph.batches.flatMap(batch => batch.entries)).toEqual(ids);
+  const disabled = { entries: entries.filter(row => row.id !== Core.Context), batches };
+  expect(boot(context, disabled).entries).toEqual(boot(trajectory).entries);
+});
+
+test('preloads retained batches once and escapes individual revision URLs in the head', () => {
+  const protectedEntries = entries.filter(row => row.id === Core.Mask || row.id === Core.Theme);
+  const grouped = {
+    entries: entries.map(row => row.id === Core.Context ? { ...row, url: 'plugins/??</script>' } : row),
+    batches: [
+      batches[0],
+      { ...batches[1], entries: batches[1].entries.filter(id => !protectedEntries.some(row => row.id === id)) },
+      { ...batches[1], url: 'display.js', entries: protectedEntries.map(row => row.id) },
+    ],
+  };
+  expect(boot(context, grouped).batches.at(-1)).toEqual(grouped.batches.at(-1));
+  expect(boot({}, grouped)).toBe(grouped);
 });
 
 test('ordinary pages and an unrecognized boot graph retain the original injection', () => {
   const graph = { entries, batches };
-  expect(boot(false, graph)).toBe(graph);
+  expect(boot({}, graph)).toBe(graph);
   const incomplete = { entries: entries.filter(row => row.id !== Core.Mask), batches };
-  expect(boot(true, incomplete)).toBe(incomplete);
+  expect(boot(trajectory, incomplete)).toBe(incomplete);
+  expect(boot(context, incomplete)).toBe(incomplete);
 });

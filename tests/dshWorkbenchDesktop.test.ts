@@ -22,6 +22,8 @@ test('skips windows outside the loopback Host and detects release of the workben
   const unrelated = [
     page('about:blank'), page(''), page('file:///tmp/view.html'), page('https://example.org/'),
     page(origin + '/?lang=en'), page('http://127.0.0.1:51750@example.org/'),
+    page(loopback + '53021/#lobster-embed=1&panelKind=session-view&view=context'),
+    page(loopback + '53021/#view=trajectory&lobster-embed=1&panelKind=session-view'),
   ];
   const client = page(loopback + '53021/');
   expect(findWorkbenchPage([...unrelated, client], origin)).toBe(client);

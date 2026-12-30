@@ -30,9 +30,10 @@ import {
 } from './sessionExtensionViewModel';
 import {
   currentSessionView,
+  isSessionViewBinding,
   selectSessionView,
+  type SessionGuest,
   type SessionViewSelection,
-  TRAJECTORY_RETAIN_MS,
 } from './sessionViewRetention';
 
 export interface SessionWorkbenchState {
@@ -45,7 +46,6 @@ export interface UseSessionExtensionsOptions {
   dshSessionId: string | null;
   canOpenWorkbench: boolean;
   guideOpen: boolean;
-  isConversationSearchOpen: boolean;
   isExportingImage: boolean;
 }
 
@@ -53,12 +53,13 @@ export interface UseSessionExtensionsResult {
   settings: DshSessionExtensionSettings;
   layout: SessionHeaderExtensionLayout;
   effectiveViewId: string;
-  mountedViewId: string | null;
-  hasActivatedView: boolean;
+  guests: SessionGuest[];
   workbenchState: SessionWorkbenchState;
   sidebarTabs?: WorkbenchTab[];
   setHeaderWidthPx: (width: number | null) => void;
   selectView: (viewId: string) => void;
+  prepareView: (viewId: string) => void;
+  releaseViews: () => void;
   togglePin: (viewId: string) => void;
   openWorkbench: (tabId?: string) => boolean;
   closeWorkbench: () => void;
@@ -69,7 +70,6 @@ export function useSessionExtensions({
   dshSessionId,
   canOpenWorkbench,
   guideOpen,
-  isConversationSearchOpen,
   isExportingImage,
 }: UseSessionExtensionsOptions): UseSessionExtensionsResult {
   const [settings, setSettings] = useState<DshSessionExtensionSettings>(
@@ -85,32 +85,37 @@ export function useSessionExtensions({
   const nativeChat = dshHostService.nativeChat;
   const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
   const permissionPreset = useSelector((state: RootState) => state.cowork.currentSession?.permissionPreset);
-  // A new binding or access change invalidates the guest during render, even on A → B → A.
-  // External read-only sessions can show trajectory without plugin workbench access.
-  const allowTrajectory = nativeChat && settings.enabled && settings.builtinViews.trajectory
-    && !isConversationSearchOpen && !isExportingImage;
-  const trajectory = useMemo(() => allowTrajectory && sessionId && dshSessionId
+  const owner = useMemo(() => settings.enabled && !isExportingImage && sessionId && dshSessionId
     ? { sessionId, dshSessionId, accountGeneration, permissionPreset } : undefined,
-  [allowTrajectory, sessionId, dshSessionId, accountGeneration, permissionPreset]);
+  [settings.enabled, isExportingImage, sessionId, dshSessionId, accountGeneration, permissionPreset]);
+  const access = useMemo(() => owner && {
+    owner, nativeChat, canOpenWorkbench, trajectory: settings.builtinViews.trajectory, catalog,
+  }, [owner, nativeChat, canOpenWorkbench, settings.builtinViews.trajectory, catalog]);
   const [selection, setSelection] = useState<SessionViewSelection>();
-  const selected = currentSessionView(selection, sessionId, trajectory);
+  const selected = currentSessionView(selection, access, Date.now());
   const requestedViewId = selected?.id ?? BuiltinSessionViewId.Chat;
-  const retained = selected?.id === BuiltinSessionViewId.Chat && selected.trajectory ? selected : undefined;
-  const [lastActiveExtensionViewId, setLastActiveExtensionViewId] = useState<string | null>(null);
-  const [hasActivatedView, setHasActivatedView] = useState(false);
   const [workbench, setWorkbenchState] = useState<SessionWorkbenchState & { owner?: string }>({ open: false });
   const workbenchState = workbench.owner === sessionId ? workbench : { open: false };
 
   useEffect(() => {
-    if (!retained) return;
-    const release = () => setSelection(previous => previous === retained ? undefined : previous);
-    const timer = setTimeout(release, TRAJECTORY_RETAIN_MS);
-    const off = dshHostService.onConnectionChanged(release);
+    // Discard removed plugins even if the inventory later reverts to the same fingerprint.
+    if (selected !== selection) setSelection(previous => previous === selection ? selected : previous);
+  }, [selected, selection]);
+
+  useEffect(() => {
+    if (!selected) return;
+    const expiresAt = Math.min(...selected.guests.map(guest => guest.expiresAt ?? Infinity));
+    if (!Number.isFinite(expiresAt)) return;
+    const release = (now: number) => setSelection(previous => previous === selected
+      ? currentSessionView(previous, access, now) : previous);
+    const timer = setTimeout(() => release(Math.max(expiresAt, Date.now())), Math.max(0, expiresAt - Date.now()));
+    // A live tab has its own reconnect logic. A hidden document must not reconnect.
+    const off = dshHostService.onConnectionChanged(() => release(Infinity));
     return () => {
       clearTimeout(timer);
       off();
     };
-  }, [retained]);
+  }, [access, selected]);
 
   useEffect(() => {
     let active = true;
@@ -198,11 +203,9 @@ export function useSessionExtensions({
     () => computeSessionHeaderExtensionLayout({
       catalog,
       settings,
-      requestedViewId: (isConversationSearchOpen || isExportingImage)
-        ? BuiltinSessionViewId.Chat
-        : requestedViewId,
+      requestedViewId,
       headerWidthPx,
-      hasDshSession: Boolean(dshSessionId),
+      hasDshSession: isSessionViewBinding(dshSessionId),
       ready: isReady,
       language,
       t: (key) => i18nService.t(key),
@@ -211,8 +214,6 @@ export function useSessionExtensions({
       catalog,
       dshSessionId,
       headerWidthPx,
-      isConversationSearchOpen,
-      isExportingImage,
       isReady,
       language,
       requestedViewId,
@@ -223,33 +224,8 @@ export function useSessionExtensions({
   const effectiveViewId = layout.effectiveViewId;
 
   useEffect(() => {
-    if (effectiveViewId !== BuiltinSessionViewId.Chat) {
-      setHasActivatedView(true);
-      setLastActiveExtensionViewId(effectiveViewId);
-    }
-  }, [effectiveViewId]);
-
-  useEffect(() => {
-    if (!isReady) return;
-    // Forget a removed view so re-enabling its plugin cannot steal focus.
-    if (!settings.enabled || !dshSessionId
-      || (lastActiveExtensionViewId && !layout.allViews.some(view => view.id === lastActiveExtensionViewId))) {
-      setSelection(undefined);
-      setHasActivatedView(false);
-      setLastActiveExtensionViewId(null);
-    }
-  }, [dshSessionId, isReady, settings.enabled, lastActiveExtensionViewId, layout.allViews]);
-
-  useEffect(() => {
-    setSelection(undefined);
     setWorkbenchState({ open: false });
   }, [sessionId]);
-
-  useEffect(() => {
-    if (isConversationSearchOpen || isExportingImage) {
-      setSelection(undefined);
-    }
-  }, [isConversationSearchOpen, isExportingImage]);
 
   useEffect(() => {
     if (!canOpenWorkbench && workbenchState.open) {
@@ -263,8 +239,16 @@ export function useSessionExtensions({
   }, []);
 
   const selectView = useCallback((viewId: string) => {
-    setSelection(previous => selectSessionView(previous, sessionId, viewId || BuiltinSessionViewId.Chat, trajectory));
-  }, [sessionId, trajectory]);
+    const now = Date.now();
+    setSelection(previous => selectSessionView(previous, access, viewId, now));
+  }, [access]);
+
+  const prepareView = useCallback((viewId: string) => {
+    const now = Date.now();
+    setSelection(previous => selectSessionView(previous, access, viewId, now, true));
+  }, [access]);
+
+  const releaseViews = useCallback(() => setSelection(undefined), []);
 
   const togglePin = useCallback((viewId: string) => {
     setSettings((prev) => {
@@ -287,20 +271,17 @@ export function useSessionExtensions({
     setWorkbenchState({ open: false });
   }, []);
 
-  const mountedViewId = effectiveViewId !== BuiltinSessionViewId.Chat
-    ? effectiveViewId
-    : retained ? BuiltinSessionViewId.Trajectory : nativeChat ? null : lastActiveExtensionViewId;
-
   return {
     settings,
     layout,
     effectiveViewId,
-    mountedViewId,
-    hasActivatedView: (nativeChat || hasActivatedView) && Boolean(dshSessionId) && settings.enabled && Boolean(mountedViewId),
+    guests: selected?.guests ?? [],
     workbenchState,
     sidebarTabs,
     setHeaderWidthPx: handleHeaderWidthChange,
     selectView,
+    prepareView,
+    releaseViews,
     togglePin,
     openWorkbench,
     closeWorkbench,

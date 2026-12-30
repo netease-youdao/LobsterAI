@@ -1,12 +1,18 @@
 import { afterEach, expect, test, vi } from 'vitest';
 
+import {
+  BuiltinSessionViewId,
+  DSH_SESSION_VIEW_PANEL_KIND,
+  DshContextViewId,
+  SessionExtensionIpc,
+} from '../shared/dshEngine/sessionExtensions';
 import { PREVIEW_ARGUMENT, WorkbenchIpc } from '../shared/dshEngine/workbench';
 import { DshLayout } from './libs/dsh/desktopLayout';
 
-const sendToHost = vi.hoisted(() => vi.fn());
+const { sendToHost, send, expose } = vi.hoisted(() => ({ sendToHost: vi.fn(), send: vi.fn(), expose: vi.fn() }));
 vi.mock('electron', () => ({
-  contextBridge: { exposeInMainWorld: vi.fn() },
-  ipcRenderer: { on: vi.fn(), sendToHost },
+  contextBridge: { exposeInMainWorld: expose },
+  ipcRenderer: { on: vi.fn(), sendToHost, send },
 }));
 
 const base = 'http://127.0.0.1:5178/';
@@ -29,8 +35,35 @@ function setup(href: string, mainFrame = true, preview = false) {
 
 afterEach(() => {
   sendToHost.mockClear();
+  send.mockClear();
+  expose.mockClear();
   vi.unstubAllGlobals();
   vi.resetModules();
+});
+
+const sessionView = base + '#lobster-embed=1&panelKind=' + DSH_SESSION_VIEW_PANEL_KIND + '&sessionId=abc&view=';
+test.each([
+  [BuiltinSessionViewId.Trajectory, 'lobsterTrajectorySessionId'],
+  [DshContextViewId.Context + '&contextPlugin=1', 'lobsterContextSessionId'],
+  [DshContextViewId.Fleet + '&contextPlugin=1&prewarm=1', 'lobsterContextSessionId'],
+  [DshContextViewId.Context, null],
+  [DshContextViewId.Context + '&contextPlugin=1&full=1', null],
+  ['custom&contextPlugin=1', null],
+])('isolates scoped views from full catalog discovery for %s', async (hash, hint) => {
+  setup(sessionView + hash);
+  await import('./dshEmbedCatalogPreload');
+  const message = vi.mocked(window.addEventListener).mock.calls.find(([event]) => event === 'message')?.[1];
+  if (typeof message !== 'function') throw new Error('Expected a catalog listener');
+  message.call(window, Object.assign(new Event('message'), {
+    origin: window.location.origin, source: window, data: { type: SessionExtensionIpc.RuntimeCatalog },
+  }));
+  if (hint) {
+    expect(expose).toHaveBeenCalledExactlyOnceWith(hint, 'abc');
+    expect(send).not.toHaveBeenCalled();
+  } else {
+    expect(expose).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith(SessionExtensionIpc.RuntimeCatalog, expect.any(Object));
+  }
 });
 
 test('plugin panels request desktop layout after auth and preserve the panel and draft target', async () => {
