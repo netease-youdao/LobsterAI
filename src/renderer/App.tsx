@@ -108,6 +108,7 @@ import {
   ShortcutAction,
 } from './config';
 import { selectIsEnterpriseAccount } from './features/enterpriseAccount/selectors';
+import { useTeamSkillSync } from './features/enterpriseAccount/useTeamSkillSync';
 import { SkinProvider } from './providers/SkinProvider';
 import { agentService } from './services/agent';
 import { apiService } from './services/api';
@@ -337,6 +338,7 @@ const App: React.FC = () => {
   const authUser = useSelector((state: RootState) => state.auth.user);
   const authIsLoading = useSelector((state: RootState) => state.auth.isLoading);
   const authIsLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
+  useTeamSkillSync(authIsLoggedIn);
   const authSessionStatus = useSelector((state: RootState) => state.auth.sessionStatus);
   const authAccessState = useSelector((state: RootState) => state.auth.accessState);
   const isEnterpriseAccount = useSelector(selectIsEnterpriseAccount);

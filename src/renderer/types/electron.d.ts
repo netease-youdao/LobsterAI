@@ -823,6 +823,8 @@ interface IElectronAPI {
     remove: (key: string) => Promise<void>;
   };
   skills: {
+    team: (request: import('../../shared/enterpriseAccount/skillPolicy').TeamSkillRequest) =>
+      Promise<import('../../shared/enterpriseAccount/skillPolicy').TeamSkillResult>;
     list: () => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
     setEnabled: (options: SetSkillEnabledRequest) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;
     delete: (id: string) => Promise<{ success: boolean; skills?: Skill[]; error?: string }>;

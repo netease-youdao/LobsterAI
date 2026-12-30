@@ -56,3 +56,40 @@ export function normalizeSkillPolicy(value: unknown): SkillPolicy | undefined {
     teamSkills,
   };
 }
+
+export interface TeamInstall {
+  skill: TeamSkill;
+  enabled: boolean;
+  /** Only present for an enabled, locally verified release in the current policy. */
+  runtimeId?: string;
+}
+
+export const TeamSkillAction = {
+  Install: 'install',
+  Enable: 'enable',
+  Disable: 'disable',
+  Remove: 'remove',
+} as const;
+
+export interface TeamSkillRequest {
+  enterpriseId: number;
+  memberId: number;
+  id: string;
+  version: string;
+  releaseId: string;
+  sha256: string;
+  action: typeof TeamSkillAction[keyof typeof TeamSkillAction];
+  confirmation?: string;
+  installDisabled?: boolean;
+}
+
+export interface TeamSkillResult {
+  success: boolean;
+  blocked?: boolean;
+  confirmation?: string;
+  report?: import('../../main/libs/skillSecurity/skillSecurityTypes').SkillSecurityReport;
+}
+
+export function sameRelease(a: TeamSkill, b?: Pick<TeamSkill, 'id' | 'releaseId' | 'version' | 'sha256'>): boolean {
+  return !!b && a.id === b.id && a.releaseId === b.releaseId && a.version === b.version && a.sha256 === b.sha256;
+}

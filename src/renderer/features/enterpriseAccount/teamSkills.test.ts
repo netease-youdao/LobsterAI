@@ -4,7 +4,7 @@ import { normalizeSkillPolicy } from '../../../shared/enterpriseAccount/skillPol
 import type { EnterpriseAccountContext } from '../../../shared/enterpriseAccount/types';
 import { SkillTab, skillTabsForTeam } from '../../components/skills/skillTabs';
 import type { MarketplaceSkill, Skill } from '../../types/skill';
-import reducer, { changeTeamInstall, setEnterpriseAccountContext } from './enterpriseAccountSlice';
+import reducer, { setEnterpriseAccountContext } from './enterpriseAccountSlice';
 import { allowedMarket, restricted, teamSkillCards } from './teamSkills';
 
 const skill = {
@@ -58,21 +58,14 @@ describe('enterprise skill controls', () => {
     expect(teamSkillCards([skill], [], false, 'FINANCE')).toHaveLength(1);
   });
 
-  it('isolates members and teams and retains disabled status on upgrade and revocation', () => {
-    let state = reducer(undefined, context(1));
-    const install = changeTeamInstall({ id: 'a', upgrade: true });
-    state = reducer(state, install);
+  it('only displays installations supplied by the current account', () => {
+    const state = reducer(undefined, setEnterpriseAccountContext({
+      ...context(1).payload!, teamInstalls: [{ skill, enabled: false }],
+    }));
     expect(reducer(state, context(2)).teamInstalls).toEqual([]);
     expect(reducer(state, context(1, 2)).teamInstalls).toEqual([]);
-    state = reducer(state, changeTeamInstall({ id: 'a', enabled: false }));
-    state = reducer(state, context(1, 1, [{ ...skill, version: '2.0' }]));
-    state = reducer(state, install);
-    expect(state.teamInstalls[0]).toMatchObject({ enabled: false, skill: { version: '2.0' } });
-    state = reducer(state, context(1, 1, []));
     expect(teamSkillCards([], state.teamInstalls, true, '')[0].unavailable).toBe(true);
-    expect(
-      reducer(state, changeTeamInstall({ id: 'a', enabled: true })).teamInstalls[0].enabled,
-    ).toBe(false);
-    expect(reducer(state, changeTeamInstall({ id: 'a' })).teamInstalls).toEqual([]);
+    expect(teamSkillCards([{ ...skill, version: '2' }], state.teamInstalls, false, '')[0])
+      .toMatchObject({ skill: { version: '2' }, installed: { enabled: false, skill } });
   });
 });

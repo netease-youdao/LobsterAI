@@ -154,6 +154,18 @@ describe('skills:delete', () => {
 });
 
 describe('official marketplace security scan bypass & email policy sync', () => {
+  test('stops a stale official download and upgrade after team policy changes', async () => {
+    const url = 'https://ydlunacommon-cdn.nosdn.127.net/skills/weather-1.0.0.zip';
+    marketplaceCatalogJson = JSON.stringify({ data: { value: { marketplace: [{ id: 'weather', url }] } } });
+    manager.team = { disabledOfficialIds: new Set(['weather']), active: [] } as unknown as SkillManager['team'];
+    const download = vi.spyOn(manager, 'downloadSkill').mockResolvedValue({ success: true });
+    const upgrade = vi.spyOn(manager, 'upgradeSkill').mockResolvedValue({ success: true });
+    expect(await invokeHandler('skills:download', url)).toMatchObject({ success: false });
+    expect(await invokeHandler('skills:upgrade', 'weather', url)).toMatchObject({ success: false });
+    expect(download).not.toHaveBeenCalled();
+    expect(upgrade).not.toHaveBeenCalled();
+  });
+
   test('bypasses client security scan for verified Overmind official CDN zip downloads', async () => {
     const officialUrl = 'https://ydlunacommon-cdn.nosdn.127.net/skills/weather-1.0.0.zip';
     const zipBuffer = await buildSkillZipBuffer({ slug: 'weather', version: '1.0.0' }, 'weather');

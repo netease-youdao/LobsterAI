@@ -14,6 +14,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import type { SkillSecurityReport as SkillSecurityReportData } from '../../../main/libs/skillSecurity/skillSecurityTypes';
 import { ENABLE_OPENCLAW_SKILL_SYNC } from '../../../shared/featureFlags';
 import { isHostnameOnDomain } from '../../../shared/url/hostname';
+import { refreshEnterpriseAccountContext } from '../../features/enterpriseAccount/context';
 import { selectEnterpriseAccountContext } from '../../features/enterpriseAccount/selectors';
 import { allowedMarket, restricted, teamSkillCards } from '../../features/enterpriseAccount/teamSkills';
 import {
@@ -106,15 +107,24 @@ interface SkillsManagerProps {
 
 const SkillsManager: React.FC<SkillsManagerProps> = (props) => {
   const context = useSelector(selectEnterpriseAccountContext);
-  // Clear open dialogs when the active membership or its permissions change.
-  const scope = useMemo(() => JSON.stringify([context?.enterpriseId, context?.memberId, context?.skillPolicy]),
-    [context?.enterpriseId, context?.memberId, context?.skillPolicy]);
+  const enterpriseId = context?.enterpriseId;
+  const memberId = context?.memberId;
+  useEffect(() => {
+    if (!enterpriseId || !memberId) return;
+    let active = true;
+    void refreshEnterpriseAccountContext({ shouldApply: () => active });
+    return () => { active = false; };
+  }, [enterpriseId, memberId]);
+  // Clear open dialogs when switching accounts, preserving the tab on policy refresh.
+  const scope = useMemo(() => JSON.stringify([context?.enterpriseId, context?.memberId]),
+    [context?.enterpriseId, context?.memberId]);
   return <SkillsPanel key={scope} {...props} />;
 };
 
 const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, onUseSkill }) => {
   const dispatch = useDispatch();
-  const skills = useSelector((state: RootState) => state.skill.skills);
+  const allSkills = useSelector((state: RootState) => state.skill.skills);
+  const skills = useMemo(() => allSkills.filter(skill => !skill.isTeam), [allSkills]);
 
   const [skillSearchQuery, setSkillSearchQuery] = useState('');
   const [dshPluginSkills, setDshPluginSkills] = useState<DshPluginSkillEntry[]>([]);
@@ -158,6 +168,9 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
   const policy = useSelector(selectEnterpriseAccountContext)?.skillPolicy;
   const installs = useSelector((state: RootState) => state.enterpriseAccount.teamInstalls);
   const teamCount = policy?.teamSkills.length ?? 0;
+  useEffect(() => {
+    if (!teamCount && activeTab === SkillTab.Team) setActiveTab(SKILL_TAB_ORDER[0]);
+  }, [teamCount, activeTab]);
   const canAdd = !readOnly;
   const [catalog, setMarketplaceSkills] = useState<MarketplaceSkill[]>([]);
   const marketplaceSkills = useMemo(() => allowedMarket(catalog, policy), [catalog, policy]);
@@ -169,6 +182,11 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
   const [isLoadingMarketplace, setIsLoadingMarketplace] = useState(false);
   const [installingSkillId, setInstallingSkillId] = useState<string | null>(null);
   const [selectedMarketplaceSkill, setSelectedMarketplaceSkill] = useState<MarketplaceSkill | null>(null);
+  useEffect(() => {
+    if (selectedMarketplaceSkill && policy?.disabledOfficialIds.includes(selectedMarketplaceSkill.id)) {
+      setSelectedMarketplaceSkill(null);
+    }
+  }, [selectedMarketplaceSkill, policy]);
   const [selectedSkill, setSelectedSkill] = useState<Skill | null>(null);
   const [skillPendingDelete, setSkillPendingDelete] = useState<Skill | null>(null);
   const [isDeletingSkill, setIsDeletingSkill] = useState(false);
@@ -201,7 +219,7 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
     const loadSkills = async () => {
       // Refresh plugin skill IDs from OpenClaw before loading skills,
       // so that plugin-provided skills are correctly marked as built-in.
-      await window.electron?.skills.refreshPluginSkillIds().catch(() => {});
+      if (ENABLE_OPENCLAW_SKILL_SYNC) await window.electron?.skills.refreshPluginSkillIds().catch(() => {});
       const loadedSkills = await skillService.loadSkills();
       if (!isActive) return;
       dispatch(setSkills(loadedSkills));
@@ -1490,7 +1508,7 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
       )}
       {(activeTab === SkillTab.Team || activeTab === SkillTab.Mine
         || (activeTab === SkillTab.BuiltIn && isSkillSearchActive)) && (
-        <TeamSkillCards cards={teamCards} readOnly={readOnly} />
+        <TeamSkillCards cards={teamCards} readOnly={readOnly} onUseSkill={onUseSkill} />
       )}
       {installedSkillsLayout.showSearchEmptyState && !teamCards.length && (
         <div className="text-center py-8 text-sm text-secondary">

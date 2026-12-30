@@ -346,6 +346,7 @@ export type SkillRecord = {
   description: string;
   enabled: boolean;
   connectorInstalled?: boolean;
+  isTeam?: boolean;
   isOfficial: boolean;
   isBuiltIn: boolean;
   canDisable: boolean;
@@ -1570,6 +1571,12 @@ const parseGithubTreeOrBlobUrl = (source: string): NormalizedGitSource | null =>
 };
 
 export class SkillManager {
+  team?: import('./teamSkillStore').TeamSkillStore;
+
+  teamChanged() {
+    this.notifySkillsChanged(createSkillChangeBatch(SkillChangeSource.Enabled));
+  }
+
   private watchers: fs.FSWatcher[] = [];
   private notifyTimer: NodeJS.Timeout | null = null;
   private changeListeners: Array<(batch: SkillChangeBatch) => void> = [];
@@ -1808,6 +1815,16 @@ export class SkillManager {
     }
 
     const skills = Array.from(skillMap.values());
+    for (const item of skills) {
+      if (item.isOfficial && !item.isBuiltIn && this.team?.disabledOfficialIds.has(item.id)) item.enabled = false;
+    }
+    for (const { root, runtimeId, skill } of this.team?.active ?? []) {
+      const item = this.parseSkillDir(path.join(root, runtimeId), {}, {}, false, true);
+      if (item && !skillMap.has(runtimeId)) skills.push({
+        ...item, isTeam: true, isOfficial: false, name: skill.name,
+        description: skill.description || item.description, version: skill.version,
+      });
+    }
 
     skills.sort((a, b) => {
       const orderA = defaults[a.id]?.order ?? 999;
@@ -1930,6 +1947,10 @@ export class SkillManager {
   }
 
   isSkillEnabled(id: string): boolean {
+    if (this.team?.disabledOfficialIds.has(id)) {
+      const skill = this.listSkills().find(item => item.id === id);
+      if (skill?.isOfficial && !skill.isBuiltIn) return false;
+    }
     if (this.isAlwaysEnabledSkillId(id)) {
       return true;
     }
@@ -1942,6 +1963,7 @@ export class SkillManager {
   }
 
   setSkillEnabled(id: string, enabled: boolean, disconnectConnector = false): SkillRecord[] {
+    if (this.team?.active.some(item => item.runtimeId === id)) throw new Error('Managed team skill');
     if (!enabled && this.isAlwaysEnabledSkillId(id)) {
       throw new Error('Built-in skills cannot be disabled');
     }
@@ -1954,6 +1976,7 @@ export class SkillManager {
 
   setSkillsEnabledBatch(ids: readonly string[], enabled: boolean): SkillRecord[] {
     const cleanIds = [...new Set(ids.map(id => id.trim()).filter(Boolean))]
+      .filter(id => !this.team?.active.some(item => item.runtimeId === id))
       .filter(id => enabled || !this.isAlwaysEnabledSkillId(id));
     if (cleanIds.length === 0) {
       return this.listSkills();
@@ -1968,6 +1991,7 @@ export class SkillManager {
   }
 
   async deleteSkill(id: string): Promise<SkillRecord[]> {
+    if (this.team?.active.some(item => item.runtimeId === id)) throw new Error('Managed team skill');
     const root = this.ensureSkillsRoot();
     if (id !== path.basename(id)) {
       throw new Error('Invalid skill id');
@@ -2309,7 +2333,7 @@ export class SkillManager {
 
     // Find the installed skill
     const installedSkills = this.listSkills();
-    const installed = installedSkills.find(s => s.id === skillId);
+    const installed = installedSkills.find(s => !s.isTeam && s.id === skillId);
     if (!installed) {
       return { success: false, error: `Skill "${skillId}" is not installed` };
     }
@@ -3406,7 +3430,7 @@ export class SkillManager {
 
   private resolveSkillDir(skillId: string): string {
     const skills = this.listSkills();
-    const skill = skills.find(s => s.id === skillId);
+    const skill = skills.find(s => !s.isTeam && s.id === skillId);
     if (!skill) {
       throw new Error('Skill not found');
     }

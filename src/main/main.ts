@@ -871,6 +871,7 @@ import {
   ScheduledTaskCleanupMode,
 } from './scheduledTask/scheduledTaskStorage';
 import { SkillManager } from './skills/skillManager';
+import { TeamSkillStore } from './skills/teamSkillStore';
 import {
   notifySkinChanged,
   registerSkinElectronIntegration,
@@ -3625,6 +3626,7 @@ const syncOpenClawConfig = async (options: {
         enabledIds,
         disabledIds,
         skillsDir: getSkillManager().getSkillsRoot(),
+        extraDirs: getSkillManager().team?.active.map(item => item.root),
         bundledDir: getSkillManager().getBundledSkillsRoot(),
         bundledIds: [...getSkillManager().listBuiltInSkillIds()],
         modelHiddenIds: getSkillManager().hasEnabledEmailAccount() ? [] : [CoreSkillId.Email],
@@ -6079,6 +6081,7 @@ if (!gotTheLock) {
     authExchangeIntentSequence += 1;
     activeAuthExchangeIntent = null;
     authAccountGeneration += 1;
+    skillManager?.team?.reset();
     const quotaGateChanged = (
       cachedSubscriptionStatus !== AuthSubscriptionStatus.Free
       || cachedMediaGenerationEntitled
@@ -7379,6 +7382,16 @@ if (!gotTheLock) {
     promise: ReturnType<typeof fetchEnterpriseAccountContext>;
   } | null = null;
 
+  const teamSkills = new TeamSkillStore({
+    userData: () => app.getPath('userData'),
+    origin: getServerApiBaseUrl,
+    current: () => getAuthTokens() ? getPersistedEnterpriseAccountContext(getStore()) : null,
+    fetchWithAuth,
+    changed: () => getSkillManager().teamChanged(),
+  });
+  getSkillManager().team = teamSkills;
+  app.once('will-quit', () => teamSkills.reset());
+
   const refreshEnterpriseAccountContext = (): ReturnType<typeof fetchEnterpriseAccountContext> => {
     const generation = authAccountGeneration;
     const requestAccountScope = getCurrentMediaAccountScope();
@@ -7405,7 +7418,9 @@ if (!gotTheLock) {
           requestSession: requestEnterpriseSession,
         });
       },
-    }).finally(() => {
+    }).then(result => generation === authAccountGeneration
+      ? teamSkills.sync(result)
+      : { success: false, context: null as typeof result.context }).finally(() => {
       if (pendingEnterpriseAccountContextRefresh?.promise === promise) {
         pendingEnterpriseAccountContextRefresh = null;
       }
@@ -9124,6 +9139,7 @@ if (!gotTheLock) {
     authExchangeIntentSequence += 1;
     activeAuthExchangeIntent = null;
     authAccountGeneration += 1;
+    skillManager?.team?.reset();
     mediaSelectionBySession.clear();
     mediaTurnAccountScopeBySession.clear();
     clearAllSessionMediaReferences();
@@ -9336,6 +9352,7 @@ if (!gotTheLock) {
       const previousAccountScope = getCurrentMediaAccountScope();
       activeAuthExchangeIntent = null;
       authAccountGeneration += 1;
+      skillManager?.team?.reset();
       messageSpeechController?.stop();
       desktopCompanionManager?.resetLanguageTools();
       const exchangeAccountGeneration = authAccountGeneration;
@@ -9418,6 +9435,7 @@ if (!gotTheLock) {
         && authExchangeIntentSequence === exchangeIntent.intentId
       ) {
         authAccountGeneration += 1;
+        skillManager?.team?.reset();
         getStore().transactionWithChanges(() => {
           if (startingTokens) {
             saveAuthTokens(startingTokens.accessToken, startingTokens.refreshToken);
@@ -10899,6 +10917,11 @@ if (!gotTheLock) {
   // Skills IPC handlers
   registerSkillHandlers({
     getSkillManager,
+    changeTeamSkill: async request => {
+      const result = await refreshEnterpriseAccountContext();
+      if (!result.success || !result.context) return { success: false };
+      return teamSkills.change(request);
+    },
     getSkillStoreUrl,
     isAuthGateBlocked,
     onSkillsPolicyChanged: async () => {
@@ -11512,6 +11535,9 @@ if (!gotTheLock) {
         if (options.modelPresetId !== undefined && !parseModelPresetId(options.modelPresetId)) {
           return { success: false, error: t('modelPresetInvalidSession') };
         }
+        if (!await teamSkills.canRunSelection(options.runtimeSkillIds ?? options.activeSkillIds, refreshEnterpriseAccountContext)) {
+          return { success: false, error: t('teamSkillNoLongerAvailable') };
+        }
         const selectedTaskDirectory = resolveSessionWorkingDirectory({
           cwd: options.cwd,
           agentId: options.agentId,
@@ -11912,6 +11938,9 @@ if (!gotTheLock) {
           `Prompt length ${options.prompt.length}.`,
           `Image attachments ${options.imageAttachments?.length ?? 0}.`,
         );
+        if (!await teamSkills.canRunSelection(options.runtimeSkillIds ?? options.activeSkillIds, refreshEnterpriseAccountContext)) {
+          return { success: false, error: t('teamSkillNoLongerAvailable') };
+        }
         const continueWorkingDirectory = getCoworkStore().getSession(options.sessionId)?.cwd?.trim();
         if (continueWorkingDirectory) {
           const workingDirectoryCheck = checkTaskWorkingDirectory(continueWorkingDirectory);

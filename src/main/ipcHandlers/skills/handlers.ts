@@ -1,11 +1,13 @@
 import { ipcMain } from 'electron';
 
+import type { TeamSkillRequest, TeamSkillResult } from '../../../shared/enterpriseAccount/skillPolicy';
 import { type SetSkillEnabledRequest, SkillIpcChannel } from '../../../shared/skills/constants';
 import { createAuthRequiredIpcError } from '../../libs/authAccessPolicy';
 import { MarketplaceTrustRegistry } from '../../skills/marketplaceTrust';
 import type { SkillManager } from '../../skills/skillManager';
 
 export interface SkillHandlerDeps {
+  changeTeamSkill?: (request: TeamSkillRequest) => Promise<TeamSkillResult>;
   getSkillManager: () => SkillManager;
   getSkillStoreUrl: () => string;
   fetchMarketplaceText?: (url: string) => Promise<string>;
@@ -41,6 +43,24 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
     onSkillsPolicyChanged,
     isAuthGateBlocked,
   } = deps;
+  ipcMain.handle(SkillIpcChannel.Team, async (_, request: TeamSkillRequest) => {
+    if (isAuthGateBlocked?.() || !deps.changeTeamSkill) return { success: false };
+    try {
+      const result = await deps.changeTeamSkill(request);
+      if (result.success) {
+        try {
+          await onSkillsPolicyChanged?.();
+        } catch {
+          // The local change is committed. A failed host refresh must not report a failed install.
+          console.warn('[TeamSkills] Could not refresh DSH after local change');
+        }
+      }
+      return result;
+    } catch (error) {
+      console.warn('[TeamSkills] Operation failed', error instanceof Error ? error.name : 'unknown');
+      return { success: false };
+    }
+  });
   const marketplaceTrust = new MarketplaceTrustRegistry();
   let lastCatalogUrl = '';
 
@@ -110,6 +130,9 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
     const trust = typeof source === 'string'
       ? marketplaceTrust.resolveTrustedDownload(source)
       : { trusted: false };
+    if (trust.entry && getSkillManager().team?.disabledOfficialIds.has(trust.entry.id)) {
+      return { success: false, error: 'Skill disabled by team policy' };
+    }
     return getSkillManager().downloadSkill(
       source,
       undefined,
@@ -127,6 +150,9 @@ export function registerSkillHandlers(deps: SkillHandlerDeps): void {
     const trust = typeof downloadUrl === 'string'
       ? marketplaceTrust.resolveTrustedDownload(downloadUrl, skillId)
       : { trusted: false };
+    if (trust.entry && getSkillManager().team?.disabledOfficialIds.has(trust.entry.id)) {
+      return { success: false, error: 'Skill disabled by team policy' };
+    }
     return getSkillManager().upgradeSkill(
       skillId,
       downloadUrl,

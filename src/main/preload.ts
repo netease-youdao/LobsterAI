@@ -170,6 +170,7 @@ import {
   EnterpriseAccountIpcChannel,
   type EnterpriseQuotaRequestType,
 } from '../shared/enterpriseAccount/constants';
+import type { TeamSkillRequest } from '../shared/enterpriseAccount/skillPolicy';
 import { type FeedbackInput,FeedbackIpc } from '../shared/feedback/constants';
 import {
   type HtmlShareAccessMode,
@@ -426,6 +427,7 @@ contextBridge.exposeInMainWorld('electron', {
     remove: (key: string) => ipcRenderer.invoke('store:remove', key),
   },
   skills: {
+    team: (request: TeamSkillRequest) => ipcRenderer.invoke(SkillIpcChannel.Team, request),
     list: () => ipcRenderer.invoke('skills:list'),
     setEnabled: (options: SetSkillEnabledRequest) =>
       ipcRenderer.invoke(SkillIpcChannel.SetEnabled, options),

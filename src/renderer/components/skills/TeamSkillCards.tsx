@@ -1,22 +1,32 @@
 import { XMarkIcon } from '@heroicons/react/24/outline';
 import { useState } from 'react';
-import { useDispatch } from 'react-redux';
+import { useSelector } from 'react-redux';
 
-import { changeTeamInstall } from '../../features/enterpriseAccount/enterpriseAccountSlice';
+import { sameRelease, TeamSkillAction, type TeamSkillRequest, type TeamSkillResult } from '../../../shared/enterpriseAccount/skillPolicy';
+import { refreshEnterpriseAccountContext } from '../../features/enterpriseAccount/context';
+import { selectEnterpriseAccountContext } from '../../features/enterpriseAccount/selectors';
 import type { TeamCard } from '../../features/enterpriseAccount/teamSkills';
 import { i18nService } from '../../services/i18n';
-import { compareVersions } from '../../services/skill';
+import { skillService } from '../../services/skill';
+import { store } from '../../store';
+import { setSkills } from '../../store/slices/skillSlice';
 import CardToggle from '../common/CardToggle';
 import Modal from '../common/Modal';
 import SkillIconTile from './SkillIconTile';
+import SkillSecurityReport from './SkillSecurityReport';
 
 interface Props {
   cards: TeamCard[];
   readOnly?: boolean;
+  onUseSkill?: (id: string) => void;
 }
 
-export default function TeamSkillCards({ cards, readOnly }: Props) {
-  const dispatch = useDispatch();
+export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
+  const account = useSelector(selectEnterpriseAccountContext);
+  const available = useSelector((state: ReturnType<typeof store.getState>) => state.skill.skills);
+  const [busy, setBusy] = useState<string>();
+  const [error, setError] = useState('');
+  const [review, setReview] = useState<{ request: TeamSkillRequest; result: TeamSkillResult }>();
   const [selected, setSelected] = useState<string>();
   const [confirm, setConfirm] = useState(false);
   const detail = cards.find(card => card.skill.id === selected);
@@ -26,34 +36,102 @@ export default function TeamSkillCards({ cards, readOnly }: Props) {
   };
   const t = (key: string) => i18nService.t(key);
 
-  const actions = ({ skill, installed, unavailable }: TeamCard) => {
+  const submit = async (request: TeamSkillRequest) => {
+    if (busy || readOnly) return;
+    setBusy(request.id);
+    setError('');
+    try {
+      const result = await window.electron.skills.team(request);
+      if (result.report && result.confirmation) {
+        setReview({ request, result });
+        return;
+      }
+      if (!result.success) setError(t(result.blocked ? 'skillTeamBlocked' : 'skillTeamFailed'));
+      else if (request.action === TeamSkillAction.Remove) close();
+      const current = () => {
+        const context = store.getState().enterpriseAccount.context;
+        return context?.enterpriseId === request.enterpriseId && context.memberId === request.memberId;
+      };
+      if (current()) await refreshEnterpriseAccountContext({ shouldApply: current });
+      const skills = await skillService.loadSkills();
+      if (current()) store.dispatch(setSkills(skills));
+    } catch {
+      setError(t('skillTeamFailed'));
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const handleUseInstalled = async (card: TeamCard, runtimeId: string) => {
+    if (busy || !onUseSkill || !account || readOnly) return;
+    const current = () => {
+      const context = store.getState().enterpriseAccount.context;
+      return context?.enterpriseId === account.enterpriseId && context.memberId === account.memberId;
+    };
+    setBusy(card.skill.id);
+    setError('');
+    try {
+      const updated = await refreshEnterpriseAccountContext({ shouldApply: current });
+      if (!current()) return;
+      const installed = updated?.teamInstalls?.find(item => item.runtimeId === runtimeId);
+      if (!installed?.enabled || !sameRelease(card.skill, installed.skill)) {
+        setError(t('skillTeamUnavailable'));
+        return;
+      }
+      close();
+      onUseSkill(runtimeId);
+    } finally {
+      setBusy(undefined);
+    }
+  };
+
+  const change = (card: TeamCard, action: TeamSkillRequest['action']) => {
+    const skill = action === TeamSkillAction.Install ? card.skill : card.installed?.skill;
+    if (!account || !skill?.sha256 || !skill.releaseId) return setError(t('skillTeamFailed'));
+    void submit({
+      enterpriseId: account.enterpriseId, memberId: account.memberId, action,
+      id: skill.id, version: skill.version, releaseId: skill.releaseId, sha256: skill.sha256,
+    });
+  };
+
+  const actions = (card: TeamCard) => {
+    const { skill, installed, unavailable } = card;
+    if (busy === skill.id) return <span className="text-xs text-muted">{t('loading')}</span>;
     if (unavailable)
       return <span className="text-xs text-secondary">{t('skillTeamUnavailable')}</span>;
-    const upgrade =
-      installed &&
-      compareVersions(skill.version.replace(/^v/, ''), installed.skill.version.replace(/^v/, '')) >
-        0;
+    const upgrade = installed && !sameRelease(skill, installed.skill);
+    const repair = installed?.enabled && !installed.runtimeId;
+    const usable = installed?.runtimeId && available.find(item =>
+      item.isTeam && item.id === installed.runtimeId && item.userInvocable !== false && item.enabled);
     if (readOnly)
       return installed ? (
         <span className="text-xs text-secondary">{t('skillAlreadyInstalled')}</span>
       ) : null;
     return (
       <div className="flex shrink-0 items-center gap-2">
-        {(!installed || upgrade) && (
+        {(!installed || upgrade || repair) && (
           <button
             type="button"
             className="rounded-lg bg-action px-3 py-1.5 text-xs font-semibold text-action-foreground hover:bg-action-hover"
-            onClick={() => dispatch(changeTeamInstall({ id: skill.id, upgrade: true }))}
+            disabled={!!busy}
+            onClick={() => change(card, TeamSkillAction.Install)}
           >
             {t(upgrade ? 'skillUpgrade' : 'skillInstall')}
           </button>
         )}
-        {installed && (
+        {usable && onUseSkill && !upgrade && (
+          <button type="button" className="text-xs font-semibold text-action" disabled={!!busy}
+            onClick={() => void handleUseInstalled(card, usable.id)}>
+            {t('skillUse')}
+          </button>
+        )}
+        {installed && !upgrade && !repair && (
           <CardToggle
+            disabled={!!busy}
             isOn={installed.enabled}
             label={t(installed.enabled ? 'disable' : 'enable')}
             onToggle={() =>
-              dispatch(changeTeamInstall({ id: skill.id, enabled: !installed.enabled }))
+              change(card, installed.enabled ? TeamSkillAction.Disable : TeamSkillAction.Enable)
             }
           />
         )}
@@ -95,7 +173,15 @@ export default function TeamSkillCards({ cards, readOnly }: Props) {
           </div>
         ))}
       </div>
-      <p className="text-xs text-muted">{t('skillTeamPreview')}</p>
+      {error && !detail && <p role="alert" className="text-sm text-red-500">{error}</p>}
+      {review?.result.report && (
+        <SkillSecurityReport report={review.result.report} onAction={action => {
+          setReview(undefined);
+          if (action !== 'cancel') void submit({
+            ...review.request, confirmation: review.result.confirmation, installDisabled: action === 'installDisabled',
+          });
+        }} />
+      )}
       {detail && (
         <Modal
           onClose={close}
@@ -107,13 +193,14 @@ export default function TeamSkillCards({ cards, readOnly }: Props) {
             <div className="min-w-0 flex-1">
               <h3 className="break-words font-semibold">{detail.skill.name}</h3>
               <div className="text-xs text-secondary">
-                {detail.skill.department} · {detail.skill.version}
+                {[detail.skill.department, detail.skill.version].filter(Boolean).join(' · ')}
               </div>
             </div>
             <button type="button" onClick={close} aria-label={t('close')}>
               <XMarkIcon className="size-5" />
             </button>
           </div>
+          {error && <p role="alert" className="text-sm text-red-500">{error}</p>}
           {detail.installed && (
             <p className="mt-4 text-xs text-secondary">
               {t('skillAlreadyInstalled')} · {detail.installed.skill.version}
@@ -132,10 +219,8 @@ export default function TeamSkillCards({ cards, readOnly }: Props) {
                 <button
                   type="button"
                   className="text-red-500"
-                  onClick={() => {
-                    dispatch(changeTeamInstall({ id: detail.skill.id }));
-                    close();
-                  }}
+                  disabled={!!busy}
+                  onClick={() => change(detail, TeamSkillAction.Remove)}
                 >
                   {t('skillTeamUninstall')}
                 </button>
@@ -147,6 +232,7 @@ export default function TeamSkillCards({ cards, readOnly }: Props) {
                   <button
                     type="button"
                     className="text-sm text-red-500"
+                    disabled={!!busy}
                     onClick={() => setConfirm(true)}
                   >
                     {t('skillTeamUninstall')}

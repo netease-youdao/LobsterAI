@@ -401,6 +401,19 @@ describe('persona-helpers', () => {
     expect(resolveDshSkillName('周报目录', '周报助手')).toMatch(/^skill-[0-9a-f]{8}$/);
   });
 
+  test('team skills cannot inherit a personal skill allowlist or toggle through a common name', async () => {
+    const { discoverLobsterSkills } = await loadHelpers();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'team-root-'));
+    tempDirs.push(root);
+    const id = 'team-12345678901234567890';
+    fs.mkdirSync(path.join(root, id));
+    fs.writeFileSync(path.join(root, id, 'SKILL.md'), '---\nname: report\ndescription: Team report\n---\nReport');
+    const policy = { extraDirs: [root], disabledIds: new Set<string>(), enabledIds: new Set([id]) };
+    expect(discoverLobsterSkills([root], policy, new Set(['report']))).toHaveLength(0);
+    policy.disabledIds.add('report');
+    expect(discoverLobsterSkills([root], policy, new Set([id])).map(s => s.name)).toEqual([id]);
+  });
+
   test('discovers skills with policy filtering, expert allowlists, Plan Mode suppression, and no project-root shadowing of disabled skills', async () => {
     const { discoverLobsterSkills } = await loadHelpers();
 

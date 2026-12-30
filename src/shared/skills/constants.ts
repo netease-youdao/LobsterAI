@@ -1,4 +1,5 @@
 export const SkillIpcChannel = {
+  Team: 'skills:team',
   SetEnabled: 'skills:setEnabled',
 } as const;
 

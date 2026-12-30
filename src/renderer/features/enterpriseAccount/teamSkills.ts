@@ -1,13 +1,9 @@
 import { createSelector } from '@reduxjs/toolkit';
 
-import type { SkillPolicy, TeamSkill } from '../../../shared/enterpriseAccount/skillPolicy';
+import type { SkillPolicy, TeamInstall, TeamSkill } from '../../../shared/enterpriseAccount/skillPolicy';
 import type { RootState } from '../../store';
 import type { MarketplaceSkill, Skill } from '../../types/skill';
 
-export interface TeamInstall {
-  skill: TeamSkill;
-  enabled: boolean;
-}
 export interface TeamCard {
   skill: TeamSkill;
   installed?: TeamInstall;
@@ -49,8 +45,10 @@ export function restricted(skill: Skill, policy?: SkillPolicy) {
 export const selectAvailableSkills = createSelector(
   [
     (state: RootState) => state.skill.skills,
-    (state: RootState) => state.enterpriseAccount.context?.skillPolicy,
+    (state: RootState) => state.enterpriseAccount.context,
   ],
-  (items, policy) =>
-    policy?.disabledOfficialIds.length ? items.filter(item => !restricted(item, policy)) : items,
+  (items, context) => {
+    const active = new Set(context?.teamInstalls?.map(item => item.runtimeId));
+    return items.filter(item => item.isTeam ? active.has(item.id) : !restricted(item, context?.skillPolicy));
+  },
 );

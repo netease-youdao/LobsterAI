@@ -734,8 +734,12 @@ export function discoverLobsterSkills(rootDirs, policy, allowedSkillIds, options
       if (reservedBuiltInIds.has(rawId) || reservedBuiltInIds.has(skillName)) {
         continue;
       }
-      const identifiers = collectSkillIdentifiers(rawId, skillName, meta.name)
-        .filter((id) => !reservedBuiltInIds.has(id));
+      // Team packages may have the same manifest name as personal skills. Only
+      // their scoped runtime ID should match a toggle, allowlist or selected skill.
+      const teamPackage = policy?.extraDirs?.includes(rootDir) && /^team-[a-f0-9]{20}$/.test(rawId);
+      const identifiers = teamPackage
+        ? [rawId]
+        : collectSkillIdentifiers(rawId, skillName, meta.name).filter((id) => !reservedBuiltInIds.has(id));
 
       // `web-search` is exposed natively through DSH's `web_search` tool via
       // `lobster-web-search-bridge`; omit it from the model-facing skill
