@@ -405,6 +405,30 @@ describe('OwnershipBatchAssociationService', () => {
     });
   });
 
+  it('queues 120 eligible tasks by ID across five chunks without claiming a foreign, busy or orphaned task on replay', async () => {
+    const f = createFixture();
+    const tasks = Array.from({ length: 120 }, (_, i) => 'task-' + i);
+    for (const id of tasks) f.createSession(id, { title: 'same title' });
+    f.createSession('foreign', { owner: bobPersonal });
+    f.createSession('busy', { status: 'running' });
+    f.createSession('orphan');
+    f.db.prepare("INSERT INTO remote_sync(local_id,session_id) VALUES('orphan','srv-orphan')").run();
+    const preview = await f.service.previewBatch({ scope: OwnershipBatchScope.Recent7Days, includeItems: false });
+    expect(preview).toMatchObject({ eligibleSessionCount: 120, skippedBusyCount: 1, skippedIneligibleSessionCount: 1 });
+    const request = { planId: preview.planId, planVersion: preview.planVersion, accountGeneration: preview.accountGeneration,
+      requestId: 'one-click' };
+    const result = await f.service.commitBatch(request);
+    expect(result.committedSessionIds.slice().sort()).toEqual(tasks.sort());
+    expect(result.skippedBusySessionIds).toEqual(['busy']);
+    expect(f.remote.owner('foreign')).toEqual(bobPersonal);
+    expect(f.remote.owner('busy')).toBeNull();
+    expect(f.remote.owner('orphan')).toBeNull();
+    expect(await f.service.commitBatch(request)).toEqual(result);
+    expect(f.afterChunkCommit).toHaveBeenCalledTimes(5);
+    expect(f.progressEvents.at(-1)).toMatchObject({ processedSessions: 120, totalSessions: 120, done: true });
+    expect((await f.service.previewBatch({ scope: OwnershipBatchScope.Recent7Days })).eligibleSessionCount).toBe(0);
+  });
+
   it('commits >25 sessions across multiple chunks, emits progress, replays idempotently, and aborts remaining chunks on account change', async () => {
     const f = createFixture();
     const now = f.getNow();

@@ -29,6 +29,7 @@ interface Binding {
   localSteerIds?: string[];
   localSteerClients?: Record<string, string>;
   transportStarted?: boolean;
+  acceptedCommandId?: string;
 }
 
 interface OverflowRollback {
@@ -265,6 +266,15 @@ export class DshRemoteTurnEvidence {
       const current = this.binding(sessionId, binding.runId);
       if (current?.sessionKey !== binding.sessionKey || current.remoteRunId !== binding.remoteRunId) return null;
       beforeApply?.();
+      // Older bindings can lack the admission receipt. Reuse this session-local
+      // inspection only in guarded recovery, never during read-only queries.
+      if (beforeApply && evidence.accepted === true && this.getClient() === client && !current.acceptedCommandId
+        && binding.runId === 'mobile-' + createHash('sha256').update(binding.remoteRunId).digest('hex')) {
+        const commandId = store?.get<string>(`runCommand:${sessionId}`);
+        if (typeof commandId === 'string' && commandId && store?.run(sessionId)?.runId === binding.remoteRunId) {
+          store.put(`gatewayRun:${sessionId}`, { ...current, acceptedCommandId: commandId });
+        }
+      }
       if (!recovered && recoveryGuard && store && binding.localSteerIds?.length
         && (evidence.stranded?.length || evidence.discardedSteers?.length)
         && store.get(`desktopStop:${sessionId}`) === null && !store.get(`inputFence:${sessionId}`)) {
@@ -355,12 +365,13 @@ export class DshRemoteTurnEvidence {
           || current.remoteRunId !== binding.remoteRunId || current.localSteerIds?.length) throw new Error('Desktop binding changed');
       };
       check();
-      const proof = await client.callOps<Evidence & { idleChildrenConfirmed?: boolean }>(DshOpsAction.InspectDesktopTurn, {
+      const proof = await client.callOps<Evidence & { idleChildrenConfirmed?: boolean; lateSettlementTurn?: number }>(DshOpsAction.InspectDesktopTurn, {
         sessionId: binding.sessionKey, requestId: binding.runId, confirmChildren: { turn: evidence.turn },
       }, AbortSignal.timeout(4_000), check);
       check();
       idleChildrenConfirmed = proof.idleChildrenConfirmed === true && proof.status === DshRemoteTurnStatus.Interrupted
-        && proof.turn === evidence.turn && proof.hasActiveRun === false;
+        && proof.turn === evidence.turn && proof.hasActiveRun === false
+        && proof.lateSettlementTurn === (evidence.hasActiveRun ? evidence.turn! + 1 : undefined);
     }
     const status = evidence.status === DshRemoteTurnStatus.Queued ? DshRemoteTurnStatus.Running : evidence.status;
     // An accepted turn can disappear with a damaged journal tail. Only a previous
@@ -389,8 +400,8 @@ export class DshRemoteTurnEvidence {
       sessionKey: binding.sessionKey, gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: binding.runId,
       // A proven admission failure ends only the desktop dispatch. No native turn exists to replay.
       status: finalStatus,
-      ...(idleChildrenConfirmed ? { idleChildrenConfirmed } : {}),
-      ...(typeof evidence.hasActiveRun === 'boolean' ? { hasActiveRun: evidence.hasActiveRun } : {}),
+      ...(idleChildrenConfirmed ? { idleChildrenConfirmed, hasActiveRun: false }
+        : typeof evidence.hasActiveRun === 'boolean' ? { hasActiveRun: evidence.hasActiveRun } : {}),
       ...(evidence.activity ? { activity: evidence.activity } : {}),
       ...(unknownReason ? { unknownReason } : {}),
       ...(foreignSourceKinds?.length ? { foreignSourceKinds } : {}),

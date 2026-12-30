@@ -34,6 +34,9 @@ export function mirrorAvailabilityDeletionIdentity(store: RemoteStore, context: 
       || !sync.sync_environment || !samePersistedRemoteEnvironment(store, context, sync.sync_environment, context.environment)
       || !sameOwner(store.owner(state.localId), context.owner))
       throw new Error('REMOTE_DELETION_IDENTITY_UNRESOLVED');
+    const previousBinding = store.get(`${AvailabilityDeletion.Binding}${state.localId}`);
+    if (previousBinding !== null && payloadHash(previousBinding) !== payloadHash(binding(context, state)))
+      throw new Error('REMOTE_DELETION_IDENTITY_CONFLICT');
     if (sync.stream_epoch !== null) {
       if (sync.stream_epoch !== state.streamEpoch) throw new Error('REMOTE_DELETION_IDENTITY_CONFLICT');
       return; // An existing identity requires no mutation or new execution admission.
@@ -43,9 +46,6 @@ export function mirrorAvailabilityDeletionIdentity(store: RemoteStore, context: 
       || store.get(`${RemoteDeletion.Fence}${state.localId}`)
       || !store.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(state.localId))
       throw new Error('REMOTE_DELETION_IDENTITY_UNRESOLVED');
-    const previousBinding = store.get(`${AvailabilityDeletion.Binding}${state.localId}`);
-    if (previousBinding && payloadHash(previousBinding) !== payloadHash(binding(context, state)))
-      throw new Error('REMOTE_DELETION_IDENTITY_CONFLICT');
     store.db.prepare('UPDATE remote_sync SET stream_epoch=? WHERE local_id=? AND stream_epoch IS NULL').run(state.streamEpoch, state.localId);
     // A crash must never expose a new epoch without its original control deletion proof.
     rememberAvailabilityDeletionBinding(store, context, state);
@@ -60,9 +60,13 @@ export function rememberAvailabilityDeletionBinding(store: RemoteStore, context:
     || sync.session_id !== state.sessionId || sync.device_id !== context.deviceId || !sync.sync_environment || !context.environment
     || !samePersistedRemoteEnvironment(store, context, sync.sync_environment, context.environment)) return;
   const value = binding(context, state);
+  const key = `${AvailabilityDeletion.Binding}${state.localId}`;
+  const previous = store.get(key);
+  // A reconnect to a node without deletion support cannot resolve a conflicting lifecycle.
+  if (previous !== null && payloadHash(previous) !== payloadHash(value)
+    || !!sync.stream_epoch && !!state.streamEpoch && sync.stream_epoch !== state.streamEpoch) return;
   rememberRemoteDeletionAdoption(store, state.localId, { ...context, targetId: context.environment }, value);
-  if (payloadHash(store.get(`${AvailabilityDeletion.Binding}${state.localId}`)) !== payloadHash(value))
-    store.put(`${AvailabilityDeletion.Binding}${state.localId}`, value);
+  if (payloadHash(previous) !== payloadHash(value)) store.put(key, value);
 }
 
 /** Reconcile only the original lifecycle. Missing rows alone never create a deletion. */

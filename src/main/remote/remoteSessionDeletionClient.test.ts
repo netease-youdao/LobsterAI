@@ -445,3 +445,141 @@ describe('bidirectional session deletion control lane', () => {
     f.store.updateRun('local', 'succeeded'); expect(f.store.deletionGuard('local')).toEqual(current); expect(current.runId).toBe('next');
   });
 });
+
+it('retains the original permit until the same stopped run is proven inactive and never cancels twice', async () => {
+  const f = fixture(); f.active();
+  vi.mocked(f.runtime.cancelSessionConfirmed!).mockResolvedValue(false);
+  await f.client.poll(true, true);
+  const inbox = () => f.store.entries<any>(RemoteDeletion.Inbox)[0].value;
+  expect(inbox().phase).toBe(RemoteDeletion.Reconciling);
+  f.store.put('run:local', { runId: 'run', status: 'cancelled', statusVersion: '2' });
+  await new RemoteSessionDeletionClient(f.deps).poll(true, false);
+  expect(inbox().phase).toBe(RemoteDeletion.Reconciling);
+  f.runtime.isSessionActive = () => false;
+  await new RemoteSessionDeletionClient(f.deps).poll(true, false);
+  expect(inbox()).toMatchObject({ phase: RemoteDeletion.Stopped, stopStatus: 'cancelled', permit: { permitId: 'permit' } });
+  expect(f.exists()).toBe(true);
+  expect(f.request.mock.calls.filter(([path]) => path.endsWith('/reports')).map(([, , body]) => body.result.kind))
+    .toEqual(['stop_unknown', 'stopped_before_delete']);
+  expect(f.runtime.cancelSessionConfirmed).toHaveBeenCalledOnce();
+});
+
+it('never releases a deletion fence when a report has a conflict disposition or the fence has changed', async () => {
+  const f = fixture(); f.active();
+  vi.mocked(f.runtime.cancelSessionConfirmed!).mockResolvedValue(false);
+  const normal = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (...args) => {
+    const result = await normal(...args);
+    return args[0].endsWith('/reports') ? { ...result, reportDisposition: 'conflict' } : result;
+  });
+  await f.client.poll(true, true);
+  const saved = f.store.entries<any>(RemoteDeletion.Inbox)[0].value.report;
+  expect(saved.result.kind).toBe('stop_unknown');
+  f.request.mockImplementation(normal);
+  f.store.put(RemoteDeletion.Fence + 'local', { localFenceId: 'another' });
+  await new RemoteSessionDeletionClient(f.deps).poll(true, false);
+  expect(f.deps.reconcileStop).not.toHaveBeenCalled();
+  expect(f.store.get(RemoteDeletion.Fence + 'local')).toEqual({ localFenceId: 'another' });
+  expect(f.request.mock.calls.filter(([path]) => path.endsWith('/reports')).map(([, , body]) => body.reportId))
+    .toEqual([saved.reportId, saved.reportId]);
+  expect(f.exists()).toBe(true);
+});
+
+it('keeps a non-final local deletion report byte-identical across repeated recovery polls', async () => {
+  const f = fixture();
+  const normal = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (...args) => {
+    if (args[0].endsWith('/reports')) return { ...f.claim.operation, stateVersion: '9', state: RemoteDeletion.Reconciling };
+    return normal(...args);
+  });
+  for (let i = 0; i < 3; i++) await new RemoteSessionDeletionClient(f.deps).poll(true, true);
+  const reports = f.request.mock.calls.filter(([path]) => path.endsWith('/reports')).map(([, , body]) => body);
+  expect(reports).toHaveLength(3);
+  expect(reports[1]).toEqual(reports[0]); expect(reports[2]).toEqual(reports[0]);
+  expect(f.store.get<any>('localGcDeleted:local').ackAt).toBeNull();
+  expect(f.cleanup).toHaveBeenCalledOnce();
+});
+
+it('finds the original stop after a long observation history without dispatching a second stop', async () => {
+  const f = fixture();
+  for (let i = 0; i < 105; i++) f.store.put(RemoteDeletion.Inbox + 'op:1:' + i, { phase: 'settled' });
+  f.store.put(RemoteDeletion.Inbox + 'op:1:z', { ...structuredClone(f.claim), phase: RemoteDeletion.Stopped, stopStatus: 'cancelled',
+    settlementReportId: 'settlement', localFenceId: 'original-fence', permit: { permitId: 'original-permit' } });
+  f.claim.operation.resume = { phase: 'delete_only', previousPermitId: 'original-permit',
+    localFenceId: 'original-fence', settlementReportId: 'settlement' };
+  await f.client.poll(true, true);
+  expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
+  expect(f.request.mock.calls.find(([path]) => path.endsWith('/permit'))?.[2]).toMatchObject({
+    phase: 'delete_only', localFenceId: 'original-fence', previousPermitId: 'original-permit', settlementReportId: 'settlement' });
+  expect(f.exists()).toBe(false);
+});
+
+it('retires adopted stop and settled polls only after the executing claim has confirmed the exact receipt', async () => {
+  const f = fixture();
+  const old = { ...structuredClone(f.claim), claim: { ...f.claim.claim, claimId: 'a-previous' },
+    phase: RemoteDeletion.Stopped, stopStatus: 'cancelled', localFenceId: 'same-fence',
+    settlementReportId: 'settlement', permit: { permitId: 'previous-permit' } };
+  const oldKey = RemoteDeletion.Inbox + 'op:1:a-previous';
+  f.store.put(oldKey, old);
+  f.claim.operation.resume = { phase: 'delete_only', previousPermitId: 'previous-permit',
+    localFenceId: 'same-fence', settlementReportId: 'settlement' };
+  f.lose();
+  await f.client.poll(true, true);
+  expect(f.exists()).toBe(false);
+  expect(f.store.get<any>('localGcDeleted:local').ackAt).toBeNull();
+
+  // Simulate legacy pending markers. The old claim is scanned before the executing one.
+  const settledKey = RemoteDeletion.Inbox + 'op:1:b-observation';
+  f.store.put(settledKey, { ...old, phase: 'settled', claim: { ...old.claim, claimId: 'b-observation' } });
+  for (const key of [oldKey, settledKey]) f.store.put(RemoteDeletion.Pending + key, { key });
+  await new RemoteSessionDeletionClient(f.deps).poll(true, false);
+  expect(f.store.entries(RemoteDeletion.Pending)).toHaveLength(2);
+  const acknowledged = f.store.get<any>('localGcDeleted:local');
+  expect(acknowledged.ackAt).toEqual(expect.any(Number));
+
+  const normal = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (...args) => {
+    const result = await normal(...args);
+    return { ...result, completionReceipt: { ...result.completionReceipt, receiptDigest: 'another-receipt' } };
+  });
+  await new RemoteSessionDeletionClient(f.deps).poll(true, false);
+  expect(f.store.entries(RemoteDeletion.Pending)).toHaveLength(2);
+  f.request.mockImplementation(normal);
+  await new RemoteSessionDeletionClient(f.deps).poll(true, false);
+  expect(f.store.entries(RemoteDeletion.Pending)).toHaveLength(0);
+  expect(f.store.get(oldKey)).toEqual(old);
+  expect(f.store.get('localGcDeleted:local')).toEqual(acknowledged);
+  expect(f.request.mock.calls.filter(([path]) => path.endsWith('/permit'))).toHaveLength(1);
+  expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
+  expect(f.cleanup).toHaveBeenCalledOnce();
+});
+
+it.each([{ claimId: 'other-claim' }, { operationId: 'other-operation' }, { deletionVersion: '2' }])(
+  'does not execute or remove a replaced fence sharing the local id (%j)', async replacement => {
+    const f = fixture(); f.active();
+    const key = RemoteDeletion.Fence + 'local';
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      const result = await normal(...args);
+      if (args[0].endsWith('/permit')) f.store.put(key, { ...f.store.get<any>(key), ...replacement });
+      return result;
+    });
+    await f.client.poll(true, true);
+    expect(f.store.get(key)).toMatchObject(replacement);
+    expect(f.request.mock.calls.find(([path]) => path.endsWith('/reports'))?.[2].result.kind).toBe('not_started');
+    expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
+    expect(f.exists()).toBe(true);
+  });
+
+it('recovers a matching legacy fence without a claim id after a lost completion', async () => {
+  const f = fixture(); f.lose();
+  await f.client.poll(true, true);
+  const key = RemoteDeletion.Fence + 'local';
+  const legacy = f.store.get<any>(key);
+  delete legacy.claimId;
+  f.store.put(key, legacy);
+  await new RemoteSessionDeletionClient(f.deps).poll(true, false);
+  expect(f.store.get(key)).toBeNull();
+  expect(f.store.entries(RemoteDeletion.Pending)).toHaveLength(0);
+  expect(f.cleanup).toHaveBeenCalledOnce();
+});

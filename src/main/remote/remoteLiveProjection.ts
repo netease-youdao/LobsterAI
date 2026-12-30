@@ -7,6 +7,7 @@ import type { LanguageType } from '../i18n';
 import { payloadHash, sameOwner, serverPayloadHash, stableJson } from './canonical';
 import { type ArtifactProjectionJob, projectRemoteArtifacts, type RemoteArtifactProjection } from './remoteArtifactProjection';
 import { matchesProjectedArtifact, projectDeliveryOutcomes, readDeliveryOutcome } from './remoteDeliveryOutcome';
+import { liveRunFinished } from './remoteLiveFinalization';
 import { isLiveIdentityValid, liveMetadataToolId, normalizeBoundedScalarMetadata, type NormalizedLiveMetadata, normalizeLiveMetadata, RemoteLiveEncodingError, RemoteLiveEncodingLimits, RemoteLiveMetadataMode } from './remoteLiveMetadata';
 import { replyInputModel, replyMessageModelLabel, replyModelLabel, type ReplyModelPresetNames } from './remoteReplyModel';
 import { redactReplyText, replyToolState, truncateRedactedBytes, truncateRedactedChars } from './remoteReplyProjection';
@@ -239,7 +240,7 @@ export function projectLiveMessage(db: Database.Database, input: LiveProjectionI
       ...(modelLabel ? { modelLabel } : {}),
       messageId: row.id, ordinal: String(Math.max(1, row.sequence || 1)), runId,
       commandId: runId ? metadata.remoteCommandId || null : null,
-      role: isToolMessage ? 'tool' : row.type === 'system' ? 'notice' : row.type, status: metadata.isStreaming ? 'streaming' : 'complete',
+      role: isToolMessage ? 'tool' : row.type === 'system' ? 'notice' : row.type, status: metadata.isStreaming && !liveRunFinished(db, input.localId, runId) ? 'streaming' : 'complete',
       createdAt: new Date(row.created_at).toISOString(), projectionVersion: 4,
       displayOrdinal: String(Math.max(1, row.sequence || 1)), contentState: omitted ? 'desktop_only' : 'complete',
       // Only structured blocks identify tool activity when clients render a reply.

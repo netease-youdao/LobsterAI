@@ -126,7 +126,7 @@ export function newWebsiteDirectory(baseline: DeliveryBaseline, dir: string): bo
 /** A nested output needs evidence for the named file because the baseline does not scan subdirectories. */
 export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath: string, finishedAt: number,
   current: () => boolean, allowUnchanged = false, diagnostic?: DeliveryRejectionDiagnostic, nested?: 'created' | 'written',
-  proof?: PartialDeliveryProof | { identity: string }): Promise<{
+  proof?: PartialDeliveryProof | { identity: string }, verifiedExclusion?: (identity: string, sizeBytes: number) => void): Promise<{
     filePath: string; identity: string; sizeBytes: string; directories: Array<{ path: string; identity: string }>;
   } | null> {
   const active = (): boolean => permitted(baseline.current) && permitted(current);
@@ -142,8 +142,9 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
   // Only the final-reply collector supplies named-file evidence. Other callers
   // (including website discovery) must still have a complete inventory.
   const directory = inventory ?? (proof && baseline.roots?.find(contains));
-  const limit = isRemotePreviewCandidate(name) ? REMOTE_ARTIFACT_MAX_BYTES : 0;
-  if (!directory || !limit) return reportDeliveryRejection(diagnostic, !limit ? 'FILE_TYPE_NOT_ALLOWED' : 'FILE_OUTSIDE_CAPTURED_BASELINE');
+  const excluded = !isRemotePreviewCandidate(name);
+  if (!directory || excluded && !verifiedExclusion) return reportDeliveryRejection(diagnostic, excluded ? 'FILE_TYPE_NOT_ALLOWED' : 'FILE_OUTSIDE_CAPTURED_BASELINE');
+  const limit = REMOTE_ARTIFACT_MAX_BYTES;
   try {
     // Inspect only the ancestry of this particular delivery.
     const relative = path.relative(directory.path, root);
@@ -194,6 +195,11 @@ export async function changedDeliveredFile(baseline: DeliveryBaseline, filePath:
     }
     if (await fs.promises.realpath(resolved) !== resolved || !active()
       || fileIdentity(await fs.promises.lstat(resolved)) !== identity || !active()) return reportDeliveryRejection(diagnostic, 'FILE_RECHECK_FAILED');
+    if (excluded) {
+      // An explicitly delivered exclusion can explain a rejection, never yield an upload receipt.
+      verifiedExclusion?.(identity, stat.size);
+      return reportDeliveryRejection(diagnostic, 'FILE_TYPE_NOT_ALLOWED');
+    }
     return { filePath: resolved, identity, sizeBytes: String(stat.size), directories };
   } catch (error) {
     if (['EBUSY', 'EAGAIN', 'EMFILE', 'ENFILE'].includes((error as NodeJS.ErrnoException).code || '')) throw error;

@@ -100,6 +100,44 @@ it('publishes only main and the current owner, sanitizes icons, and keeps anonym
   expect(catalog.summary('guest', owner)).toBeNull();
 });
 
+it('rechecks earlier agent versions before sealing the catalog after another asynchronous workspace lookup', async () => {
+  const { store, ownership, directory } = fixture();
+  const resolved: string[] = [];
+  const catalog = new RemoteAgentCatalog(store, ownership, async id => {
+    if (resolved.length === 1) ownership.touch(resolved[0]);
+    resolved.push(id);
+    return { path: directory, name: 'Workspace', available: true };
+  });
+  const api = vi.fn(async (_path: string, method?: string, body?: unknown) => {
+    if (method === 'PUT') return { deviceId: 'device', publicationId: (body as any).publicationId, catalogVersion: '1' };
+    return { deviceId: 'device', catalogVersion: '0', items: [] };
+  });
+  await expect(catalog.publish(owner, 'device', '1', api, () => true)).rejects.toThrow('Agent changed');
+  expect(api).toHaveBeenCalledTimes(1);
+  expect(store.entries('agentCatalog:')).toEqual([]);
+  await catalog.publish(owner, 'device', '1', api, () => true);
+  expect(resolved).toHaveLength(4);
+  expect(catalog.isSynced(owner, 'device', 'mine')).toBe(true);
+  expect(catalog.isSynced(owner, 'device', 'main')).toBe(true);
+});
+
+it('does not accept a catalog from a different device or replay an unconfirmed entry after local sync was disabled', async () => {
+  const { store, catalog, db } = fixture();
+  const snapshot = { deviceId: 'device', catalogVersion: '0', items: [] };
+  const api = vi.fn(async (_path: string, method?: string) => {
+    if (method === 'PUT') throw new Error('Response lost');
+    return snapshot;
+  });
+  await expect(catalog.publish(owner, 'device', '1', api, () => true)).rejects.toThrow('Response lost');
+  const pending = store.entries<any>('agentCatalog:')[0].value.pending;
+  api.mockClear().mockResolvedValueOnce({ ...snapshot, deviceId: 'other', catalogVersion: '8' });
+  await expect(catalog.publish(owner, 'device', '2', api, () => true)).rejects.toThrow('identity mismatch');
+  db.prepare("UPDATE agent_ownership SET cloud_sync_enabled=0 WHERE agent_id='mine'").run();
+  await expect(catalog.publish(owner, 'device', '3', api, () => true)).rejects.toThrow('ownership');
+  expect(api.mock.calls.map(call => call[1])).toEqual([undefined, undefined]);
+  expect(store.entries<any>('agentCatalog:')[0].value.pending).toEqual(pending);
+});
+
 it('keeps main and unrelated agents while delaying a claimed Agent until admission', async () => {
   const { catalog, ownership, paths, directory } = fixture();
   ownership.transaction(() => ownership.associateHistorical('anonymous', owner, Date.now()));

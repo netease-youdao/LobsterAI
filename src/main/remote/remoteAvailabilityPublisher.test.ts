@@ -5,12 +5,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { remoteConnectionFailure, remoteTaskContentSummary } from '../../renderer/components/settings/remoteControlState';
 import { RemoteExpertAvatar } from '../../shared/agent/avatar';
-import { RemoteSyncHealthStatus, RemoteSyncLaneStatus } from '../../shared/remote/constants';
+import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { RemoteCommandKind, RemoteRunStatus, RemoteSyncHealthStatus, RemoteSyncLaneStatus } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { remoteTelemetryHasRequired, sanitizeRemoteTelemetryFields } from '../../shared/remote/telemetry';
 import { AgentOwnerStore } from '../agentOwnership';
+import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 import { payloadHash, stableJson } from './canonical';
+import { RemoteCommandStatus, RemoteInboxState } from './legacyRunEvidence';
 import { RemoteAgentCatalog, type RemoteExpertAvatars } from './remoteAgentCatalog';
 import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { type AvailabilityContext,RemoteAvailabilityPublisher } from './remoteAvailabilityPublisher';
@@ -23,6 +26,7 @@ import { HistoryProtocol } from './remoteHistoryProtocol';
 import { RemoteLiveEncoderVersion } from './remoteLiveMetadata';
 import { acknowledgeRemoteDeletionCompletion, recordRemoteSessionDeletion } from './remoteLocalGc';
 import { RemoteStore } from './remoteStore';
+import { RemoteSyncRepairKind, RemoteSyncRepairReason } from './remoteSyncRepair';
 import { RemoteSyncTargetStore } from './remoteSyncTargetStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
 
@@ -80,7 +84,378 @@ function fixture() {
   return { db, store, owner, context: context!, setContext: (value: AvailabilityContext | null) => { context = value; }, request, publisher, controls, live };
 }
 
+describe('read-only repair candidates', () => {
+  function appliedStart(terminal = true, type: string = RemoteCommandKind.SendMessage, migrated = false) {
+    const f = fixture();
+    const { store, db, owner, context } = f;
+    const targets = new RemoteSyncTargetStore(store);
+    const proof = () => {
+      const row = store.sync('local')!;
+      return { localSessionId: 'local', deviceId: row.device_id, sessionId: row.session_id, syncProtocolVersion: row.sync_protocol_version,
+        streamEpoch: row.stream_epoch, lastSourceSeq: String(row.ack_seq), lastSeq: row.server_seq, sourcePurgeSeq: row.source_purge_seq, eventPurgeSeq: row.event_purge_seq };
+    };
+    context.targetId = migrated ? targets.activateLegacy({ owner, deviceId: 'desktop', legacyStates: [proof()] }).targetId : 'target';
+    if (!migrated) db.exec(`INSERT INTO remote_sync_targets VALUES('target','1','personal','desktop',NULL);
+      INSERT INTO remote_sync_target_active VALUES('1','personal','target',1);
+      UPDATE remote_sync SET sync_environment='target' WHERE local_id='local';`);
+    const sessionId = store.controlBinding('local')!.session_id;
+    const runId = 'original', commandId = 'start', statusVersion = '7';
+    const candidate = { kind: RemoteSyncRepairKind.Starts, sessionId, runId, commandId, statusVersion, reason: RemoteSyncRepairReason.Missing };
+    const request = { commandId, type, payload: { prompt: 'private prompt' } };
+    const operation = { owner, commandId, requestHash: payloadHash(request), sessionId: 'local', runId,
+      phase: RemoteInboxState.Executing, inboxKey: `inbox:${context.targetId}:start` };
+    const journal = { version: 1 as const, sequence: 1, operationId: commandId, operationDigest: payloadHash(operation),
+      previousDigest: '0'.repeat(64), recordDigest: 'a'.repeat(64), identityDigest: 'b'.repeat(64) };
+    const entry = { owner, targetId: context.targetId, localSessionId: 'local', remoteSessionId: sessionId, runId,
+      state: RemoteInboxState.Applied, result: { outcome: 'started' },
+      command: { commandId, runId, sessionId, statusVersion, status: RemoteCommandStatus.Applied, type: request.type, request,
+        requestHash: operation.requestHash, claimId: 'claim', claimToken: 'private token', claimUntil: '2025-01-01T00:00:00Z' } };
+    store.beginRun('local', runId, commandId);
+    store.put(operation.inboxKey, { ...entry, state: RemoteInboxState.Executing, result: null });
+    store.recordCommittedExecution(commandId, operation, journal);
+    store.markExecutionDispatch('local', runId);
+    store.markRunDispatched('local');
+    store.put(operation.inboxKey, entry);
+    store.updateRun('local', terminal ? RemoteRunStatus.Succeeded : RemoteRunStatus.Running);
+    if (migrated) {
+      context.targetId = targets.activate({ owner, deviceId: 'desktop', legacyStates: [proof()],
+        syncTarget: { version: 1, dataSpaceId: 'space', dataGeneration: '1' } }).targetId;
+      context.scope = `${context.targetId}:1:personal:desktop`;
+    }
+    const verify = (record: unknown) => stableJson(record) === stableJson(journal);
+    return { ...f, candidate, verify, entry: { ...entry, targetId: context.targetId }, inboxKey: `inbox:${context.targetId}:start` };
+  }
+
+  it('reports only confirmed missing-start evidence categories, once per minute and without identifiers', async () => {
+    const f = appliedStart();
+    await f.controls();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const now = Date.now(), clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const missing = { ...f.candidate, sessionId: 'private-session', commandId: 'private-command', runId: 'private-run' };
+    f.request.mockClear();
+    const offer = (hint = f.candidate, verify = f.verify) => f.publisher.repairCandidate(hint, verify);
+    for (const reason of [RemoteSyncRepairReason.Pending, RemoteSyncRepairReason.Snapshot])
+      expect(f.publisher.repairCandidate({ ...missing, reason }, f.verify)).toBe(false);
+    expect(f.publisher.repairCandidate({ ...missing, kind: RemoteSyncRepairKind.Initial }, f.verify)).toBe(false);
+    expect(warn).not.toHaveBeenCalled();
+    expect(offer(missing)).toBe(false);
+    expect(offer({ ...missing, sessionId: 'another-missing' })).toBe(false);
+    const verify = vi.fn(() => false);
+    expect(offer(f.candidate, verify)).toBe(false);
+    expect(verify).toHaveBeenCalledOnce();
+    expect(offer({ ...f.candidate, commandId: 'different' })).toBe(false);
+    f.db.prepare("UPDATE remote_sync SET sync_environment='other' WHERE local_id='local'").run();
+    expect(offer()).toBe(false);
+    f.db.prepare("UPDATE remote_sync SET sync_environment='target' WHERE local_id='local'").run();
+    vi.spyOn(f.store, 'isTaskAdmitted').mockReturnValueOnce(false);
+    expect(offer()).toBe(false);
+    clock.mockReturnValue(now + 60001);
+    expect(offer(missing)).toBe(false);
+    const log = (reason: string, extra = {}) => ['[RemoteDiagnostic]', { event: 'remote.sync.task_deferred',
+      timestamp: expect.any(String), component: 'desktop', lane: 'control', reason, ...extra }];
+    expect(warn.mock.calls).toEqual([log('REPAIR_NO_UNIQUE_BINDING'), log('REPAIR_JOURNAL_UNVERIFIED'),
+      log('REPAIR_RUN_UNVERIFIED'), log('REPAIR_BINDING_MISMATCH'), log('REPAIR_ADMISSION_UNCONFIRMED'),
+      log('REPAIR_NO_UNIQUE_BINDING', { suppressedCount: 1 })]);
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it('keeps busy writers, successful repair and duplicate cooldown silent', async () => {
+    const f = appliedStart();
+    await f.controls();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const offer = () => f.publisher.repairCandidate(f.candidate, f.verify);
+    const scan = vi.spyOn(f.publisher.ledger, 'scanPending');
+    scan.mockReturnValueOnce({ rows: [{}] } as any);
+    expect(offer()).toBe(false);
+    expect(offer()).toBe(true);
+    expect(offer()).toBe(false);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it.each([RemoteCommandKind.CreateSession, RemoteCommandKind.SendMessage])('never reconstructs a removed binding from a signed %s receipt', async type => {
+    const f = appliedStart(true, type);
+    if (type === RemoteCommandKind.SendMessage) {
+      await f.controls();
+      f.store.beginRun('local', 'newer');
+      f.store.updateRun('local', RemoteRunStatus.Succeeded);
+      await f.controls();
+    }
+    const current = f.store.run('local'), verify = vi.fn(f.verify);
+    f.request.mockClear();
+    f.db.exec("DELETE FROM remote_sync WHERE local_id='local'");
+    const changes = f.db.prepare('SELECT total_changes()').pluck().get();
+    expect(f.store.isLocalOnlyOwned('local', f.owner)).toBe(true);
+    expect(f.publisher.repairCandidate(f.candidate, verify)).toBe(false);
+    expect(f.store.run('local')).toEqual(current);
+    expect(f.store.get(f.inboxKey)).toEqual(f.entry);
+    expect(f.db.prepare('SELECT total_changes()').pluck().get()).toBe(changes);
+    expect(verify).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it('prioritizes a proven first publication but never constructs a writer or takes over a lost one', async () => {
+    const f = appliedStart(true, RemoteCommandKind.CreateSession);
+    const wake = vi.spyOn(f.publisher, 'wake');
+    const prior = f.store.sync('local');
+    const offer = () => f.publisher.repairCandidate(f.candidate, f.verify);
+    f.store.put('import:local', { importId: 'unresolved' });
+    expect(offer()).toBe(false);
+    f.store.remove('import:local');
+    expect(f.publisher.repairCandidate(f.candidate, () => false)).toBe(false);
+    expect(wake).not.toHaveBeenCalled();
+    expect(offer()).toBe(true);
+    expect(wake).toHaveBeenCalledWith('local');
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.store.sync('local')).toEqual(prior);
+    expect(f.publisher.ledger.hasSession(f.context.scope, 'local')).toBe(false);
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+    f.publisher.ledger.db.prepare('DELETE FROM availability_sessions WHERE scope=? AND local_id=?').run(f.context.scope, 'local');
+    expect(offer()).toBe(false);
+  });
+
+  it.each([false, true])('republishes an ACKed original run once without changing the command, dispatch or control version (migrated=%s)', async migrated => {
+    const f = appliedStart(true, RemoteCommandKind.SendMessage, migrated);
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(state.records['run.updated:original']).toBeTruthy();
+    const version = f.store.controlVersion('local'), run = f.store.run('local');
+    const dispatch = () => f.db.prepare('SELECT * FROM local_execution_dispatch').all();
+    const original = dispatch();
+    f.request.mockClear();
+    expect(f.publisher.repairCandidate(f.candidate, f.verify)).toBe(true);
+    expect(f.publisher.repairCandidate(f.candidate, f.verify)).toBe(false);
+    expect(f.request).not.toHaveBeenCalled();
+    await f.controls();
+    expect(f.request.mock.calls.map(([path]) => path)).toEqual(['/control/facts/batches']);
+    const body = f.request.mock.calls[0][2];
+    expect(body.facts).toMatchObject([{ eventType: 'run.updated', payload: { run, controlVersion: version } }]);
+    expect(JSON.stringify(body)).not.toMatch(/private token|private prompt/u);
+    expect(f.store.get(f.inboxKey)).toEqual(f.entry);
+    expect(dispatch()).toEqual(original);
+    expect(f.store.controlVersion('local')).toBe(version);
+    f.publisher.invalidateContext();
+    expect(f.publisher.repairCandidate(f.candidate, f.verify)).toBe(false);
+  });
+
+  it.each([
+    { historical: false, failure: 'source' },
+    { historical: true, failure: 'source' },
+    { historical: true, failure: 'ledger' },
+  ])('keeps a missing run retryable after a failed $failure commit (historical=$historical)', async ({ historical, failure }) => {
+    const f = appliedStart();
+    const run = f.store.run('local');
+    await f.controls();
+    if (historical) {
+      f.store.beginRun('local', 'newer');
+      await f.controls();
+    }
+    const state = () => f.publisher.ledger.session(f.context.scope, 'local')!;
+    const before = state();
+    const dispatch = () => f.db.prepare('SELECT * FROM local_execution_dispatch').all();
+    const original = dispatch();
+    const offer = () => f.publisher.repairCandidate(f.candidate, f.verify);
+    f.request.mockClear();
+    const db = failure === 'source' ? f.db : f.publisher.ledger.db;
+    const target = failure === 'source' ? "remote_control_pending WHEN NEW.object_key='run.updated:original'" : 'availability_sessions';
+    db.exec(`CREATE TEMP TRIGGER block_repair BEFORE INSERT ON ${target} BEGIN SELECT RAISE(ABORT,'queue unavailable'); END`);
+    expect(offer).toThrow('queue unavailable');
+    expect(state()).toEqual(before);
+    expect(f.request).not.toHaveBeenCalled();
+    db.exec('DROP TRIGGER block_repair');
+    expect(offer()).toBe(true);
+    expect(offer()).toBe(false);
+    await f.controls();
+    const facts = f.request.mock.calls.flatMap(call => call[2].facts);
+    expect(facts.filter(item => item.eventType === 'run.updated')).toMatchObject([{ payload: { run } }]);
+    expect(dispatch()).toEqual(original);
+    expect(f.store.get(f.inboxKey)).toEqual(f.entry);
+  });
+
+  it.each([false, true])('publishes the actual latest summary before a historical completion and preserves the newer run (migrated=%s)', async migrated => {
+    const f = appliedStart(true, RemoteCommandKind.SendMessage, migrated);
+    const run = f.store.run('local');
+    await f.controls();
+    f.store.beginRun('local', 'newer');
+    f.store.updateRun('local', RemoteRunStatus.Running);
+    const current = f.store.run('local'), version = f.store.controlVersion('local');
+    await f.controls();
+    f.request.mockClear();
+    expect(f.publisher.repairCandidate({ ...f.candidate, reason: RemoteSyncRepairReason.Pending }, f.verify)).toBe(true);
+    await f.controls();
+    const facts = f.request.mock.calls.flatMap(call => call[2].facts);
+    expect(facts).toMatchObject([{ eventType: 'session.upsert', payload: { session: { run: current, controlVersion: version } } },
+      { eventType: 'run.updated', payload: { run, controlVersion: version } }]);
+    expect(f.store.run('local')).toEqual(current);
+  });
+
+  it('does not infer a terminal result, and can repair a lost ACK once real completion arrives', async () => {
+    const f = appliedStart(false);
+    await f.controls();
+    const pending = { ...f.candidate, reason: RemoteSyncRepairReason.Pending };
+    f.store.put(f.inboxKey, { ...f.entry, command: { ...f.entry.command, status: RemoteCommandStatus.Received, statusVersion: '6' } });
+    expect(f.publisher.repairCandidate(pending, f.verify)).toBe(false);
+    f.store.updateRun('local', RemoteRunStatus.Cancelled);
+    expect(f.publisher.repairCandidate(pending, f.verify)).toBe(true);
+    expect(f.store.get(f.inboxKey)).toMatchObject({ command: { status: RemoteCommandStatus.Received } });
+  });
+
+  it('requires an exact native receipt if the desktop lost the applied result after admission', async () => {
+    const f = appliedStart();
+    await f.controls();
+    f.db.exec('ALTER TABLE cowork_sessions ADD COLUMN claude_session_id TEXT');
+    f.store.transaction(() => f.db.prepare('UPDATE cowork_sessions SET claude_session_id=?').run(DSH_SESSION_ID_PREFIX + 'native'));
+    const lost = { ...f.entry, state: RemoteInboxState.Unknown, result: null,
+      command: { ...f.entry.command, status: RemoteCommandStatus.Received, statusVersion: '6' } };
+    f.store.put(f.inboxKey, lost);
+    const binding = { sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+      runId: 'mobile-' + createHash('sha256').update(f.candidate.runId).digest('hex'), remoteRunId: f.candidate.runId };
+    f.store.put('gatewayRun:local', binding);
+    expect(f.publisher.repairCandidate(f.candidate, f.verify)).toBe(false);
+    f.store.put('gatewayRun:local', { ...binding, acceptedCommandId: f.candidate.commandId });
+    expect(f.publisher.repairCandidate(f.candidate, f.verify)).toBe(true);
+    expect(f.store.get(f.inboxKey)).toEqual(lost);
+  });
+
+  it('isolates missing or contradictory ownership, writer, identity and dispatch evidence', async () => {
+    const f = appliedStart();
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const offer = () => f.publisher.repairCandidate(f.candidate, f.verify);
+    expect(f.publisher.repairCandidate(f.candidate, () => false)).toBe(false);
+    for (const override of [{ runId: 'other' }, { sessionId: 'other' }, { commandId: 'other' }, { statusVersion: '6' }])
+      expect(f.publisher.repairCandidate({ ...f.candidate, ...override }, f.verify)).toBe(false);
+    for (const [key, value] of [
+      ['runPublished:original', false], ['syncRunTarget:original', 'other'], ['runCommand:local', 'other'],
+      ['syncTargetHistory:local', { targetId: 'target', runIds: ['original'] }], ['runHistory:local:original', null],
+      ['runHistory:local:original', { ...f.store.run('local'), runId: 'other' }],
+      [RemoteDeletion.Fence + 'local', true], [f.inboxKey, null], [f.inboxKey, { ...f.entry, state: RemoteInboxState.Rejected }],
+      [f.inboxKey, { ...f.entry, command: { ...f.entry.command, claimToken: 'different' } }],
+    ] as const) {
+      const prior = f.store.get(key);
+      if (value === null) f.store.remove(key); else f.store.put(key, value);
+      expect(offer(), key).toBe(false);
+      if (prior === null) f.store.remove(key); else f.store.put(key, prior);
+    }
+    f.db.prepare("INSERT INTO remote_sync(local_id,session_id) VALUES ('clone',?)").run(f.candidate.sessionId);
+    expect(offer()).toBe(false);
+    f.db.prepare("DELETE FROM remote_sync WHERE local_id='clone'").run();
+    f.publisher.ledger.saveSession({ ...state, writerGeneration: 'other' });
+    expect(offer()).toBe(false);
+    f.publisher.ledger.saveSession(state);
+    f.db.prepare("DELETE FROM local_execution_origin WHERE session_id='local'").run();
+    expect(offer()).toBe(false);
+    expect(f.publisher.ledger.session(f.context.scope, 'local')).toEqual(state);
+  });
+
+  it('recovers a missing first snapshot through the original active writer, without reactivating or dispatching', async () => {
+    const f = appliedStart(true, RemoteCommandKind.CreateSession);
+    await f.controls();
+    const hint = { ...f.candidate, reason: RemoteSyncRepairReason.Snapshot };
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    f.request.mockClear();
+    expect(f.publisher.repairCandidate(hint, () => false)).toBe(false);
+    expect(f.publisher.repairCandidate(hint, f.verify)).toBe(true);
+    expect(f.publisher.repairCandidate(hint, f.verify)).toBe(false);
+    await f.controls();
+    expect(f.request.mock.calls.map(call => call[0])).toEqual(['/control/facts/batches']);
+    expect(f.request.mock.calls[0][2].facts[0]).toMatchObject({ eventType: 'session.upsert',
+      payload: { session: { sessionId: f.candidate.sessionId, title: 'Task' } } });
+    expect(f.publisher.ledger.session(f.context.scope, 'local')).toMatchObject({
+      operationId: state.operationId, writerGeneration: state.writerGeneration, controlEpoch: state.controlEpoch,
+    });
+    expect(f.store.get(f.inboxKey)).toEqual(f.entry);
+  });
+
+  it('only wakes a sealed first snapshot or in-flight control request, without replacing its operation', async () => {
+    const f = appliedStart();
+    await f.controls();
+    const ledger = f.publisher.ledger, state = ledger.session(f.context.scope, 'local')!;
+    const request = ledger.saveRequest({ key: 'sealed', scope: state.scope, localId: 'local', lane: 'control',
+      pathname: '/control/facts/batches', method: 'POST', version: 1, lookup: null, lookupVersion: 1, createdAt: 1, attempted: true,
+      body: { sessionId: state.sessionId, writerGeneration: state.writerGeneration, facts: [] } });
+    const wake = vi.spyOn(f.publisher, 'wake');
+    f.request.mockClear();
+    expect(f.publisher.repairCandidate(f.candidate, f.verify)).toBe(false);
+    expect(ledger.request(request.key)).toEqual(request);
+    expect(ledger.session(state.scope, 'local')).toEqual(state);
+    const activating = { ...state, phase: 'activating' as const, pendingRunIds: [] };
+    ledger.saveSession(activating);
+    expect(f.publisher.repairCandidate(f.candidate, f.verify)).toBe(true);
+    expect(ledger.session(state.scope, 'local')).toEqual(activating);
+    const original = { ...state, phase: 'bootstrap' as const };
+    ledger.saveSession(original);
+    expect(f.publisher.repairCandidate({ kind: RemoteSyncRepairKind.Initial, sessionId: state.sessionId,
+      runId: null, commandId: null, statusVersion: null, reason: RemoteSyncRepairReason.Snapshot }, () => false)).toBe(true);
+    expect(wake).toHaveBeenCalledWith('local');
+    expect(ledger.session(state.scope, 'local')).toEqual(original);
+    expect(f.request).not.toHaveBeenCalled();
+  });
+});
+
 describe('live dependency waits', () => {
+  it('coalesces repeated scheduler wakes into one original receipt lookup and POST', async () => {
+    const f = fixture();
+    await f.controls();
+    const normal = f.request.getMockImplementation()!;
+    const lost = Object.assign(new Error('reply lost'), { httpStatus: 503 });
+    f.request.mockRejectedValueOnce(lost);
+    await f.live();
+    const original = f.publisher.ledger.pending(f.context.scope, 'live')[0];
+    expect(original.attempted).toBe(true);
+    f.publisher.invalidateContext();
+    f.request.mockClear();
+    const read = Promise.withResolvers<void>(), releaseRead = Promise.withResolvers<void>();
+    const posting = Promise.withResolvers<void>(), releasePost = Promise.withResolvers<void>();
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === original.lookup) { read.resolve(); await releaseRead.promise; }
+      if (args[0] === original.pathname) { posting.resolve(); await releasePost.promise; }
+      return normal(...args);
+    });
+    f.publisher.stop();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      f.publisher.start();
+      const wake = async () => {
+        f.publisher.wake('local');
+        await vi.advanceTimersByTimeAsync(300);
+      };
+      await wake();
+      await read.promise;
+      await wake();
+      releaseRead.resolve();
+      await posting.promise;
+      await wake();
+      releasePost.resolve();
+      await (f.publisher as any).liveWork;
+    } finally {
+      releaseRead.resolve(); releasePost.resolve();
+      f.publisher.stop();
+      vi.useRealTimers();
+    }
+    const routes = f.request.mock.calls.map(call => call[0]);
+    expect(routes.filter(route => route === original.lookup)).toHaveLength(1);
+    expect(routes.filter(route => route === original.pathname)).toHaveLength(1);
+    expect(f.publisher.ledger.request(original.key)).toBeNull();
+  });
+
+  it('shares a missing-run wait across attempted history and live requests even when history repair is paused', async () => {
+    const f = fixture();
+    f.store.beginRun('local', 'owned-run');
+    f.store.updateRun('local', 'succeeded');
+    f.store.transaction(() => f.db.prepare('UPDATE cowork_messages SET metadata=?').run(JSON.stringify({ remoteRunId: 'owned-run' })));
+    await f.controls();
+    f.request.mockRejectedValueOnce(Object.assign(new Error('run missing'),
+      { httpStatus: 409, code: 47003, data: { reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } }));
+    await f.live();
+    const original = f.publisher.ledger.pending(f.context.scope, 'live')[0];
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const wait = (f.publisher as any).liveWait;
+    const history = { ...original, attempted: true, historyRepair: true, key: 'other' };
+    expect(wait.blocked(state, history, true)).toBe(true);
+    expect(wait.blocked(state, { ...history, body: { payload: { runId: 'other-run' } } }, true)).toBe(false);
+  });
+
   it('holds only the missing run, survives clearing the scheduler and retries after its fact is acknowledged', async () => {
     const f = fixture();
     f.store.beginRun('local', 'owned-run');
@@ -111,6 +486,122 @@ describe('live dependency waits', () => {
     await f.live();
     expect(f.publisher.ledger.request(original.key)).toBeNull();
     expect(f.request.mock.calls.at(-1)?.[2].publicationId).toBe(original.key);
+  });
+
+  it('holds a missing-run publication through a new control ACK until the longest server retry floor', async () => {
+    const f = fixture();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    f.store.beginRun('local', 'owned-run');
+    f.store.updateRun('local', 'succeeded');
+    f.store.transaction(() => f.db.prepare('UPDATE cowork_messages SET metadata=?').run(JSON.stringify({ remoteRunId: 'owned-run' })));
+    await f.controls();
+    f.request.mockRejectedValueOnce(Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, retryAfterMs: 20_000,
+      data: { reasonDetail: 'LIVE_RUN_FACT_REQUIRED', retryAfterMs: 25_000, syncDiagnostic: { version: 1, retryAfterMs: 720_000 } } }));
+    await f.live();
+    const original = f.publisher.ledger.pending(f.context.scope, 'live')[0];
+    f.publisher.invalidateContext();
+    for (let turn = 0; turn < 8; turn++) await f.controls();
+    f.request.mockClear();
+    for (const elapsed of [100, 25_000, 600_000, 719_999]) {
+      clock.mockReturnValue(now + elapsed);
+      await f.live();
+      expect(f.request).not.toHaveBeenCalled();
+    }
+    clock.mockReturnValue(now + 720_000);
+    await f.live();
+    expect(f.request.mock.calls.at(-1)?.[2].publicationId).toBe(original.key);
+    expect(f.publisher.ledger.request(original.key)).toBeNull();
+  });
+
+  it.each(['live', 'control', 'history'])('honors diagnostic, body and transport limits independently on %s without shortening an earlier deadline', async lane => {
+    const f = fixture();
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const publisher = f.publisher as any;
+    const key = f.context.scope + ':' + lane + ':local';
+    publisher.fail(key, { httpStatus: 429, code: 47011, retryAfterMs: 2_000,
+      data: { retryAfterMs: 5_000, syncDiagnostic: { version: 1, retryAfterMs: 80_000 } } }, f.context, 'local', lane);
+    expect(publisher.failures.get(key).retryAt).toBe(now + 80_000);
+    clock.mockReturnValue(now + 5_000);
+    publisher.fail(key, { httpStatus: 503, code: 47003, retryAfterMs: 15_000,
+      data: { limitKind: 'database_admission', retryAfterMs: 4_000 } }, f.context, 'local', lane);
+    clock.mockReturnValue(now + 79_999);
+    expect(publisher.eligible(key)).toBe(false);
+    expect(publisher.eligible(key + '-unrelated')).toBe(true);
+    clock.mockReturnValue(now + 80_000);
+    expect(publisher.eligible(key)).toBe(true);
+  });
+
+  it('shares two missing runs across 62 operations during backpressure and wakes their original IDs on ACK', async () => {
+    const f = fixture();
+    const ids = ['local', 'second'];
+    f.store.transaction(() => {
+      f.db.prepare("INSERT INTO cowork_sessions VALUES('second','Other',2,2,'idle',NULL,NULL)").run();
+      f.store.assignNew('second', f.owner, 'local_create');
+      f.db.prepare("DELETE FROM cowork_messages WHERE id='message'").run();
+    });
+    f.store.bindRemote('second', f.store.sync('second')!.session_id, 'desktop');
+    for (const id of ids) {
+      f.store.beginRun(id, 'run-' + id);
+      f.store.updateRun(id, RemoteRunStatus.Succeeded);
+    }
+    await f.controls();
+    const ledger = f.publisher.ledger;
+    const originalIds: string[] = [];
+    for (const id of ids) {
+      const state = ledger.session(f.context.scope, id)!;
+      for (let i = 0; i < 31; i++) {
+        const key = id + '-' + i;
+        originalIds.push(key);
+        const payload = { runId: 'run-' + id, messageId: key, preview: 'test' };
+        ledger.saveRequest({ key, localId: id, scope: state.scope, lane: 'live', method: 'POST',
+          pathname: '/sync/live-projections', version: 3, attempted: true, createdAt: 1,
+          lookup: '/sync/live-projections/' + key, lookupVersion: 3,
+          body: { publicationId: key, sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+            objectId: key, objectKind: 'message', sourceObjectRevision: '1', representation: 'complete',
+            payload, payloadHash: payloadHash(payload) } });
+      }
+    }
+    let missing = true;
+    const conflicting = originalIds[0];
+    const original = ledger.request(conflicting);
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockClear().mockImplementation(async (...args) => {
+      if (!missing && args[0] === '/sync/live-projections' && args[2].publicationId === conflicting)
+        throw Object.assign(new Error('different bytes'), { httpStatus: 409, code: 47006, retryAfterMs: 60_000 });
+      if (missing && args[0] === '/sync/live-projections')
+        throw Object.assign(new Error('run missing'), { httpStatus: 409, code: 47003, data: { reasonDetail: 'LIVE_RUN_FACT_REQUIRED' } });
+      return normal(...args);
+    });
+    await f.live();
+    const routes = () => f.request.mock.calls.map(call => call[0]);
+    expect(routes().filter(route => route === '/sync/live-projections')).toHaveLength(2);
+    f.publisher.invalidateContext();
+    const publisher = f.publisher as any;
+    publisher.deps.backgroundRetryAt = () => Date.now() + 15_000;
+    const count = routes().length;
+    for (let i = 0; i < 5; i++) await f.live();
+    expect(routes()).toHaveLength(count);
+    for (const id of ids)
+      expect(publisher.liveWait.blockedOperations(ledger.session(f.context.scope, id), 'run-' + id)).toBe(31);
+    missing = false;
+    publisher.deps.backgroundRetryAt = () => 0;
+    for (let i = 0; i < 8; i++) await f.controls();
+    f.request.mockClear();
+    for (let i = 0; i < 70 && ledger.pending(f.context.scope, 'live').length > 1; i++) await f.live();
+    expect(ledger.pending(f.context.scope, 'live')).toEqual([original]);
+    expect(f.request.mock.calls.filter(call => call[0] === '/sync/live-projections')
+      .map(call => call[2].publicationId).sort()).toEqual(originalIds.sort());
+    // A conflict never authorizes a new publication ID. A later matching GET settles the original.
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 90_000);
+    f.request.mockClear().mockImplementationOnce(async path => {
+      expect(path).toBe(original!.lookup);
+      return normal(original!.pathname, original!.method, original!.body);
+    });
+    await f.live();
+    expect(f.request).toHaveBeenCalledTimes(1);
+    expect(ledger.pending(f.context.scope, 'live')).toEqual([]);
   });
 
   it('pauses content for one pending deletion but still delivers another session and the original request after cancellation', async () => {
@@ -589,8 +1080,14 @@ describe('September reliability protocols', () => {
     expect(batches.every(call => call[2].facts.length <= 16)).toBe(true);
     expect(f.db.prepare("SELECT COUNT(*) AS count FROM remote_control_pending WHERE session_id='local'").get()).toEqual({ count: 0 });
   });
-  it('freezes a negotiated complete baseline beyond 64 records and validates each original page receipt', async () => {
+  it.each([0, 24])('freezes a negotiated complete baseline beyond 64 records and validates each original page receipt (%i large approvals)', async count => {
     const f = fixture(); f.context.checkpointPagesSupported = true;
+    if (count) {
+      f.store.beginRun('local', 'long-run');
+      for (let index = 0; index < count; index++) f.store.put(`approval:local:a-${index}`, {
+        approvalId: `a-${index}`, runId: 'long-run', approvalVersion: '1', status: 'pending', operationDigest: 'digest', summary: '历史 🦞'.repeat(500),
+      });
+    }
     for (let index = 0; index < 80; index++) f.store.transaction(() => {
       const id = `gone-${index}`;
       f.db.prepare('INSERT INTO cowork_messages VALUES(?,?,?,?,?,2,?)').run(id, 'local', 'assistant', 'gone', '{}', index + 2);
@@ -604,7 +1101,21 @@ describe('September reliability protocols', () => {
     await f.controls();
     expect(f.publisher.controlReady('local')).toBe(true);
     const begin = f.request.mock.calls.find(call => call[0] === '/control/bootstrap/paged')![2];
-    expect(begin.totalRecords).toBe(81); expect(begin.pageManifest).toHaveLength(2);
+    const pages = f.request.mock.calls.filter(call => /\/parts\/\d+$/u.test(call[0])).map(call => call[2]);
+    for (const [partNo, part] of pages.entries()) {
+      const bytes = Buffer.byteLength(stableJson(part.records));
+      expect(bytes).toBeLessThanOrEqual(60 * 1024);
+      if (part.records.length < 64 && pages[partNo + 1]) {
+        expect(Buffer.byteLength(stableJson([...part.records, pages[partNo + 1].records[0]]))).toBeGreaterThan(60 * 1024);
+      }
+      expect(begin.pageManifest[partNo]).toMatchObject({ partNo, bytes, recordCount: part.records.length, payloadHash: payloadHash(part.records) });
+      expect(part.payloadHash).toBe(begin.pageManifest[partNo].payloadHash);
+    }
+    expect(begin.totalBytes).toBe(pages.reduce((total, part) => total + Buffer.byteLength(stableJson(part.records)), 0));
+    expect(begin.totalRecords).toBe(81 + (count ? 1 + count : 0));
+    expect(begin.pageManifest).toHaveLength(pages.length);
+    if (count) expect(pages[0].records.length).toBeLessThan(64);
+    else expect(pages).toHaveLength(2);
     expect(begin).not.toHaveProperty('pendingCommandIds');
     expect(begin.manifestHash).toBe(payloadHash({ checkpointFormat: begin.checkpointFormat, captureControlRevision: begin.captureControlRevision,
       totalRecords: begin.totalRecords, totalBytes: begin.totalBytes, pageManifest: begin.pageManifest, requiredSets: begin.requiredSets }));
@@ -1000,6 +1511,29 @@ describe('explicit historical gaps', () => {
 });
 
 describe('independent fact reconciliation invariants', () => {
+  it('retains source work after a covering checkpoint and rejects mismatched batch identity', async () => {
+    const f = fixture();
+    await f.controls();
+    f.store.beginRun('local', 'pending');
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => args[0] === '/control/facts/batches'
+      ? { state: 'committed', batchId: 'wrong', lastFactSeq: args[2].lastFactSeq } : normal(...args));
+    await f.controls();
+    const pending = f.publisher.ledger.pending(f.context.scope, 'control', 'local')[0];
+    expect(pending).toBeDefined();
+    (f.publisher as any).failures.clear();
+    f.request.mockImplementation(async (...args) => args[0] === pending.lookup
+      ? { state: 'covered_by_checkpoint', lastFactSeq: pending.body.lastFactSeq } : normal(...args));
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(f.publisher.ledger.request(pending.key)).toBeNull();
+    expect(f.publisher.ledger.controlHashes(state, ['run.updated:pending'])).toEqual({});
+    expect(f.db.prepare("SELECT 1 FROM remote_control_pending WHERE object_key='run.updated:pending'").get()).toBeDefined();
+    f.request.mockClear().mockImplementation(normal);
+    await f.controls();
+    expect(f.request.mock.calls[0][2].facts.some((fact: any) => fact.payload.run?.runId === 'pending')).toBe(true);
+  });
+
   it('does not regress a newer checkpoint when an older unknown batch receipt arrives', async () => {
     const f = fixture(); await f.controls();
     const current = f.publisher.ledger.session(f.context.scope,'local')!;
@@ -1103,6 +1637,135 @@ it('reconciles a superseded saved checkpoint by aborting the original recovery b
 
 describe('phone run evidence in the initial control checkpoint', () => {
   const runId = 'reserved-phone-run';
+  const claim = { id: 'phone-command', status: 'received', claimId: 'claim', statusVersion: 2, runId };
+  function pendingActivation(f: ReturnType<typeof fixture>, command: Record<string, unknown>) {
+    const normal = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/mode-activations') return { ...await normal(...args), pendingRunIds: [],
+        pendingCommandIds: [claim.id], pendingCommands: [claim], operationId: args[2].operationId, sessionId: args[2].sessionId };
+      if (args[0] === '/commands/phone-command') return { commandId: claim.id, deviceId: f.context.deviceId,
+        sessionId: f.store.sync('local')!.session_id, type: 'create_session', runId, statusVersion: '3', ...command };
+      return normal(...args);
+    });
+    return normal;
+  }
+
+  it.each([true, false])('keeps the same activation across reconnects and 24h of unchanged evidence (private=%s)', async privateRun => {
+    const f = fixture();
+    if (privateRun) f.store.put(`runPublished:${runId}`, false);
+    pendingActivation(f, { status: 'applied' });
+    const start = Date.now(), clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    await f.controls();
+    const original = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(original.phase).toBe('bootstrap');
+    expect(original.bootstrapObservation?.activationId).toBe(f.request.mock.calls[0][2].operationId);
+    expect(original.bootstrapRunWait?.nextAt).toBeGreaterThanOrEqual(start + 60_000);
+    for (let index = 0; index < 3; index++) {
+      f.publisher.invalidateContext();
+      clock.mockReturnValue(start + 15_000 * (index + 1));
+      await f.controls();
+    }
+    expect(f.request).toHaveBeenCalledTimes(1);
+    for (let hour = 1; hour <= 24; hour++) {
+      clock.mockReturnValue(start + 3_600_000 * hour);
+      f.publisher.invalidateContext();
+      await f.controls();
+    }
+    const probes = f.request.mock.calls.slice(1);
+    expect(probes.length).toBeGreaterThan(0);
+    expect(probes.every(([path, method]) => path === '/commands/phone-command' && method === 'GET')).toBe(true);
+    expect(f.publisher.ledger.session(f.context.scope, 'local')?.operationId).toBe(original.operationId);
+    expect(f.store.run('local')).toBeFalsy();
+    expect(f.publisher.controlReady('local')).toBe(false);
+    if (privateRun) {
+      expect(() => f.store.beginRun('local', runId, claim.id)).toThrow('REMOTE_RUN_EVIDENCE_INVALID');
+      // Simulate late arrival of the original run over its existing private marker.
+      const originalRun = { runId, status: 'succeeded', statusVersion: '2', startedAt: new Date(start).toISOString(),
+        finishedAt: new Date(start + 1000).toISOString(), error: null };
+      f.store.put('run:local', originalRun);
+      f.store.put(`runHistory:local:${runId}`, originalRun);
+      f.store.put('runCommand:local', claim.id);
+    } else f.store.beginRun('local', runId, claim.id);
+    f.store.markRunDispatched('local');
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+    expect(f.request.mock.calls.find(call => call[0] === '/control/bootstrap')![2].operationId).toBe(original.operationId);
+    expect(f.publisher.ledger.session(f.context.scope, 'local')?.bootstrapRunWait).toBeUndefined();
+  });
+
+  it('reconciles a lost activation receipt under its original ID before waiting for the reserved run', async () => {
+    const f = fixture();
+    pendingActivation(f, { status: 'received' });
+    const pending = f.request.getMockImplementation()!;
+    let receipt: any;
+    f.request.mockImplementation(async (...args) => {
+      if (args[0] === '/sync/mode-activations') {
+        receipt = await pending(...args);
+        throw new Error('offline');
+      }
+      if (args[0] === `/sync/mode-activations/${receipt.operationId}`) return receipt;
+      throw new Error('unexpected');
+    });
+    await f.controls();
+    f.publisher.invalidateContext();
+    await f.controls();
+    await f.controls();
+    expect(f.request.mock.calls.map(call => [call[0], call[1]])).toEqual([
+      ['/sync/mode-activations', 'POST'], [`/sync/mode-activations/${receipt.operationId}`, 'GET'],
+    ]);
+    expect(f.publisher.ledger.session(f.context.scope, 'local')).toMatchObject({
+      phase: 'bootstrap', bootstrapObservation: { activationId: receipt.operationId }, bootstrapRunWait: { probes: 0 },
+    });
+  });
+
+  it('re-observes a rejected reservation only once, even if the activation still returns that command', async () => {
+    const f = fixture();
+    pendingActivation(f, { status: 'rejected' });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    await f.controls();
+    const original = f.publisher.ledger.session(f.context.scope, 'local')!;
+    clock.mockReturnValue(original.bootstrapRunWait!.nextAt);
+    await f.controls();
+    const refreshed = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(refreshed.phase).toBe('activating');
+    expect(refreshed.bootstrapRunWait?.replacement).toMatchObject({ activationId: original.bootstrapObservation!.activationId,
+      status: 'rejected', commandId: claim.id });
+    await f.controls();
+    f.publisher.invalidateContext();
+    clock.mockReturnValue(Date.now() + 24 * 3_600_000);
+    await f.controls();
+    expect(f.request.mock.calls.map(call => call[0])).toEqual(['/sync/mode-activations', '/commands/phone-command', '/sync/mode-activations']);
+    expect(f.publisher.controlReady('local')).toBe(false);
+  });
+
+  it('activates after a verified expiry without inventing a run', async () => {
+    const f = fixture();
+    const normal = pendingActivation(f, { status: 'expired' });
+    await f.controls();
+    const original = f.publisher.ledger.session(f.context.scope, 'local')!;
+    vi.spyOn(Date, 'now').mockReturnValue(original.bootstrapRunWait!.nextAt);
+    await f.controls();
+    f.request.mockImplementation(normal);
+    await f.controls();
+    expect(f.publisher.controlReady('local')).toBe(true);
+    expect(f.request.mock.calls.find(call => call[0] === '/control/bootstrap')![2].pendingRunIds).toEqual([]);
+    expect(f.store.run('local')).toBeFalsy();
+  });
+
+  it.each([{ deviceId: 'another' }, { sessionId: 'another' }, { statusVersion: '2' }, { runId: 'another' },
+    { commandId: 'another' }, { type: 'cancel_run' }])('rejects stale or mismatched command proof %o', async overrides => {
+    const f = fixture();
+    pendingActivation(f, { status: 'rejected', ...overrides });
+    await f.controls();
+    const original = f.publisher.ledger.session(f.context.scope, 'local')!;
+    vi.spyOn(Date, 'now').mockReturnValue(original.bootstrapRunWait!.nextAt);
+    await f.controls();
+    f.publisher.invalidateContext();
+    await f.controls();
+    expect(f.publisher.ledger.session(f.context.scope, 'local')).toMatchObject({ operationId: original.operationId, phase: 'bootstrap' });
+    expect(f.request.mock.calls.map(call => call[0])).toEqual(['/sync/mode-activations', '/commands/phone-command']);
+  });
+
   function phoneActivation(f: ReturnType<typeof fixture>) {
     const normal = f.request.getMockImplementation()!;
     return async (...args: Parameters<typeof normal>) => args[0] === '/sync/mode-activations'
@@ -1241,6 +1904,28 @@ it('reconciles an expired initial baseline and activates a new immutable checkpo
   await f.controls(); expect(f.publisher.controlReady('local')).toBe(true);
   const begins=f.request.mock.calls.filter(call=>call[0]==='/control/bootstrap').map(call=>call[2].operationId);
   expect(new Set(begins).size).toBe(2);
+});
+
+it('cools repeated bootstrap expiration across reconnects while retaining committed parts until terminal proof', async () => {
+  const f = fixture();
+  let now = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  const normal = f.request.getMockImplementation()!;
+  f.request.mockImplementation(async (...args) => args[0] === '/control/bootstrap'
+    ? { state: 'expired', operationId: args[2].operationId, sessionId: args[2].sessionId }
+    : normal(...args));
+  await f.controls();
+  await f.controls();
+  const pending = f.publisher.ledger.session(f.context.scope, 'local')!;
+  expect(pending.bootstrapExpiry?.nextAt).toBeGreaterThan(now);
+  f.publisher.invalidateContext();
+  f.request.mockClear().mockImplementation(normal);
+  await f.controls();
+  expect(f.request).not.toHaveBeenCalled();
+  now = pending.bootstrapExpiry!.nextAt;
+  await f.controls();
+  expect(f.publisher.controlReady('local')).toBe(true);
+  expect(f.publisher.ledger.session(f.context.scope, 'local')?.bootstrapExpiry).toBeUndefined();
 });
 
 describe('task and object fault boundaries', () => {
@@ -2544,5 +3229,96 @@ describe('control retry, wire budget, privacy loop breaker, and stale live run r
       .filter(fact => fact.eventType === 'run.updated')
       .map(fact => `${fact.payload.run.runId}:${fact.payload.run.status}`);
     expect(terminalRunIds).toEqual(['fresh-run:succeeded']);
+  });
+});
+
+describe('bounded control and final message catch-up', () => {
+  it('reaches a fixed tail while writes continue and revisits an earlier key after reconnect', async () => {
+    const f = fixture();
+    await f.controls();
+    const publisher = f.publisher as any;
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    const add = (id: string) => f.store.put('runHistory:local:' + id, { runId: id, status: 'succeeded', statusVersion: '1' });
+    for (let i = 0; i < 24; i++) add('run-' + String(i).padStart(2, '0'));
+    const seen = new Set<string>();
+    for (let turn = 0; turn < 14; turn++) {
+      const next = publisher.reconciliation.next(f.store, state, turn < 5 ? 'first' : 'resumed');
+      for (const id of next.runIds) seen.add(id);
+      add(turn === 3 ? 'aaa' : 'zzz-' + turn);
+      expect(publisher.reconciliation.advance(f.store, state, next.page)).toBe(false);
+      if (next.page.nextPhase === 'complete') break;
+    }
+    expect(seen.size).toBe(24);
+    expect(seen.has('run-23')).toBe(true);
+    expect(seen.has('aaa')).toBe(false);
+    f.db.exec('DELETE FROM remote_control_pending');
+    for (let turn = 0; turn < 20; turn++) {
+      const next = publisher.reconciliation.next(f.store, state, 'resumed');
+      for (const id of next.runIds) seen.add(id);
+      if (publisher.reconciliation.advance(f.store, state, next.page)) break;
+    }
+    expect(seen.has('aaa')).toBe(true);
+    expect(publisher.reconciliation.next(f.store, state, 'resumed')).toBeNull();
+  });
+
+  it.each([RemoteRunStatus.Succeeded, RemoteRunStatus.Failed, RemoteRunStatus.Cancelled, RemoteRunStatus.Interrupted])
+    ('finishes old streaming messages after %s without fabricating text or affecting the next run', async status => {
+      const f = fixture();
+      f.store.beginRun('local', 'first');
+      f.store.updateRun('local', 'running');
+      f.store.transaction(() => f.db.prepare("UPDATE cowork_messages SET metadata=? WHERE id='message'")
+        .run(JSON.stringify({ remoteRunId: 'first', isStreaming: true })));
+      await f.controls();
+      await f.live();
+      const messages = () => f.request.mock.calls.filter(call => call[0] === '/sync/live-projections').map(call => call[2]);
+      const pending = () => f.publisher.ledger.db.prepare('SELECT object_id FROM availability_live_streams ORDER BY object_id').pluck().all();
+      expect(messages()[0]?.payload.status).toBe('streaming');
+      expect(pending()).toEqual(['message']);
+      if (status === RemoteRunStatus.Failed) {
+        // Earlier builds had receipts, but no explicit per-run stream queue.
+        f.publisher.ledger.db.exec(`DELETE FROM availability_live_streams; DELETE FROM availability_stream_scan;
+          UPDATE availability_objects SET result=json_remove(result,'$.messageStatus');`);
+      }
+      f.store.updateRun('local', status);
+      f.store.beginRun('local', 'next');
+      const insert = f.db.prepare("INSERT INTO cowork_messages VALUES(?,'local','assistant','More',?,2,?)");
+      f.store.transaction(() => {
+        for (let i = 2; i <= 67; i++) insert.run('m' + i, JSON.stringify({ remoteRunId: 'next', isStreaming: true }), i);
+        if (status === RemoteRunStatus.Cancelled) f.db.prepare("UPDATE cowork_messages SET content='Partial' WHERE id='message'").run();
+      });
+      (f.publisher as any).liveScan.clear();
+      await f.controls();
+      await f.live();
+      expect(messages()[1]).toMatchObject({ objectId: 'message', payload: { runId: 'first', status: 'complete',
+        preview: status === RemoteRunStatus.Cancelled ? 'Partial' : 'Hello' } });
+      expect(Number(messages()[1].sourceObjectRevision)).toBeGreaterThan(Number(messages()[0].sourceObjectRevision));
+      expect(pending()).toEqual([]);
+      await f.live();
+      expect(messages()[2].payload).toMatchObject({ runId: 'next', status: 'streaming' });
+    });
+
+  it('keeps control and receipt lookup available under backpressure but defers new uploads and replay', async () => {
+    const f = fixture();
+    const publisher = f.publisher as any;
+    publisher.deps.backgroundRetryAt = () => Date.now() + 30000;
+    await f.controls();
+    const state = f.publisher.ledger.session(f.context.scope, 'local')!;
+    expect(state.phase).toBe('active');
+    const id = 'uncertain';
+    const request = f.publisher.ledger.saveRequest({ key: id, scope: state.scope, localId: state.localId,
+      lane: 'live', method: 'POST', pathname: '/sync/live-projections', version: 3, attempted: true, createdAt: 1,
+      lookup: '/sync/live-projections/' + id, lookupVersion: 3,
+      body: { publicationId: id, sessionId: state.sessionId, writerGeneration: state.writerGeneration,
+        sourceObjectRevision: '1', objectKind: 'message', objectId: 'message', representation: 'complete' } });
+    f.request.mockClear();
+    await f.live();
+    await publisher.history(f.context);
+    await f.live();
+    expect(f.request.mock.calls.map(([route]) => route)).toEqual([request.lookup]);
+    expect(f.publisher.ledger.request(id)).toEqual(request);
+    publisher.deps.backgroundRetryAt = () => 0;
+    await f.live();
+    expect(f.request.mock.calls.at(-1)![2].publicationId).toBe(id);
+    expect(f.publisher.ledger.request(id)).toBeNull();
   });
 });

@@ -52,7 +52,8 @@ export function checkDeviceAdmission(check: RemoteDeviceCheck, snapshot: RemoteC
     return { action: DeviceCheckAction.Quota, retryAfterMs: Math.max(30_000, retry.retryAfterMs) };
   }
   // An online route may belong to another instance. Do not displace it with a new ticket.
-  if (device.blockReason || (device.admissionState !== RemoteDeviceAdmissionState.Offline
+  if (device.blockReason || (device.admissionState === RemoteDeviceAdmissionState.Offline && device.slotOccupied === true)
+    || (device.admissionState !== RemoteDeviceAdmissionState.Offline
     && device.admissionState !== RemoteDeviceAdmissionState.Reconnecting)) return retry;
   return { action: DeviceCheckAction.Reconnect };
 }

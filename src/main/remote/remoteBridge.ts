@@ -11,7 +11,7 @@ import type { OwnershipTarget, OwnershipTaskSync } from '../../shared/ownership/
 import { RemoteAgentSettings } from '../../shared/remote/agentSettings';
 import { HistoryWire } from '../../shared/remote/automationHistory';
 import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, REMOTE_DEVICE_CONNECTIONS_PATH, RemoteConnectionReasonCode, type RemoteConnectionRemoveRequest, type RemoteConnectionResumeRequest, RemoteDeviceAdmissionState, type RemoteDeviceConnection, RemoteDeviceConnectionState } from '../../shared/remote/connections';
-import { CloudSyncDefaultPolicy, REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, REMOTE_DEVICE_RETIRED_CODE, REMOTE_PROTOCOL_VERSION, REMOTE_TEXT_BYTES, RemoteAdmissionStatus, type RemoteAgentCatalogItem, RemoteAgentIcon, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteConnectionReasonValue, RemoteConnectionStatus, type RemoteOwner, RemoteRead, type RemoteReadEvent, RemoteSettingsError, type RemoteSettingsState, RemoteSyncConflict, type RemoteSyncHealth, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteWorkspace } from '../../shared/remote/constants';
+import { CloudSyncDefaultPolicy, REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, REMOTE_DEVICE_RETIRED_CODE, REMOTE_PROTOCOL_VERSION, REMOTE_TEXT_BYTES, RemoteAdmissionStatus, type RemoteAgentCatalogItem, RemoteAgentIcon, RemoteCapability, RemoteCommandKind, RemoteConnectionFailureStage, RemoteConnectionReason, type RemoteConnectionReasonValue, RemoteConnectionStatus, type RemoteOwner, RemoteRead, type RemoteReadEvent, RemoteSettingsError, type RemoteSettingsState, RemoteSyncConflict, type RemoteSyncHealth, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteWorkspace } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { type DesktopDeliveryRequest, type DesktopDeliveryResult, DesktopDeliveryState } from '../../shared/remote/desktopDelivery';
 import type { RemoteEnvironment } from '../../shared/remote/environment';
@@ -85,15 +85,16 @@ import { isRecoveryDependencyFailure, RemoteRecoveryDependency } from './remoteR
 import type { RegistrationIdentities, RemoteRegistrationIdentity } from './remoteRegistrationIdentity';
 import { RemoteReplyTransport } from './remoteReplyTransport';
 import { RemoteSyncStateError, retentionSequence } from './remoteRetention';
-import { RemoteSecurityJournalError } from './remoteSecurityJournal';
+import { type RemoteSecurityCommit, RemoteSecurityJournalError } from './remoteSecurityJournal';
 import { RemoteSessionDeletionClient, type SessionDeletionDependencies } from './remoteSessionDeletionClient';
 import { RemoteSessionReads } from './remoteSessionReads';
 import { hasExplicitCloudSyncStartupPreference, readCloudSyncStartupPreference, saveCloudSyncStartupPreference } from './remoteStartupPreference';
 import { type ProjectionRecord, RemoteStore, type SyncRow } from './remoteStore';
 import { RemoteSyncAdmissionBudgetError } from './remoteSyncAdmission';
-import { REMOTE_SYNC_REQUEST_ID_HEADER, RemoteConnectionDiagnostic, remoteDiagnosticLog, remoteDiagnosticRoute, RemoteInputDiagnostic, remoteLogMessage, remoteSyncErrorMetadata, remoteSyncRequestId, remoteSyncRequestMetadata, remoteSyncResultMetadata } from './remoteSyncLog';
+import { REMOTE_SYNC_REQUEST_ID_HEADER, remoteBridgeFailureMetadata, RemoteConnectionDiagnostic, remoteDiagnosticLog, remoteDiagnosticRoute, RemoteInputDiagnostic, remoteLogMessage, remoteSyncErrorMetadata, remoteSyncRequestId, remoteSyncRequestMetadata, remoteSyncResultMetadata } from './remoteSyncLog';
 import { recoveryDisplay,RemoteRecoveryLimiter } from './remoteSyncRecoveryLedger';
 import { recoveryFailure } from './remoteSyncRecoveryPolicy';
+import { RemoteSyncRepair, RemoteSyncRepairKind, RemoteSyncRepairProtocol } from './remoteSyncRepair';
 import { RemoteSyncTargetActivationKind, RemoteSyncTargetStore } from './remoteSyncTargetStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
 import { classifyTaskSyncFailure, isSharedSyncFailure } from './remoteTaskSyncPolicy';
@@ -121,7 +122,7 @@ class TaskFailurePersistenceError extends Error {
   }
 }
 interface LocalSettings { createSessionAvailable?: boolean; enabled: boolean; remoteControlEnabled?: boolean; name: string; workspaces: Array<RemoteWorkspace & { path: string; revoked?: boolean }>; settingsVersion: string }
-interface ControlIntent { createSessionAvailable?: boolean; id: string; enabled: boolean; remoteControlEnabled?: boolean; workspaces: RemoteWorkspace[] }
+interface ControlIntent { declarationOnly?: boolean; createSessionAvailable?: boolean; id: string; enabled: boolean; remoteControlEnabled?: boolean; workspaces: RemoteWorkspace[] }
 interface SettingsChanges { reregister?: boolean; retrySessionId?: string; retryFiles?: boolean; enabled?: boolean; cloudSyncEnabled?: boolean; remoteControlEnabled?: boolean; name?: string; workspace?: { name: string; path: string }; removeWorkspaceId?: string; retry?: boolean }
 interface PendingConfiguration { route: string; changes: SettingsChanges[] }
 interface SavedImport extends RetentionImport { partEncodingVersion?: typeof ImportPartEncodingVersion; uploadCursor?: number; confirmedPartCount?: number; expiresAt?: string; absoluteExpiresAt?: string; reason?: string; projectionVersion?: number; replyProjection?: boolean; replyModelLabel?: boolean; importId: string; sessionId: string; baseSourceSeq: string; snapshotEpoch: number; expectedSourceSeq: string; expectedServerSeq: string; beginConfirmed?: boolean; beginAttempted?: boolean; fileSet?: string; manifest: any; parts: Array<ImportPartIndex & { payload?: { records: ProjectionRecord[] } }>; stateVersion?: string }
@@ -147,7 +148,7 @@ export interface BridgeDependencies {
   registrationIdentities?: RegistrationIdentities;
   createSocket?(url: string): RemoteSocket;
   deletion?: Pick<SessionDeletionDependencies, 'service' | 'runtime' | 'reconcileStop'>;
-  security?: { available(): Promise<void>; recover?(): Promise<void>; commit<T>(operationId: string, operation: unknown, apply: () => T): Promise<T> };
+  security?: { available(): Promise<void>; recover?(): Promise<void>; verifyExecutionCommit?(record: RemoteSecurityCommit): boolean; commit<T>(operationId: string, operation: unknown, apply: () => T): Promise<T> };
   input?: { models: RemoteModelCatalog; preparations: InputPreparationService; refreshSessionModel?(sessionId: string): void };
   files?: Pick<RemoteFileSyncDependencies, 'cacheRoot' | 'access' | 'recordArtifact'>;
   getAgentDefaultInput?(owner: RemoteOwner, deviceId: string, agentId: string): RemoteAgentCatalogItem['defaultInput'];
@@ -193,6 +194,10 @@ const CommandCapability = {
   [RemoteCommandKind.QuestionResponse]: RemoteQuestion.Capability,
   [RemoteCommandKind.SetPermissionPreset]: RemoteCapability.SessionPermissionPreset,
 } as const satisfies Record<RemoteCommandKind, string>;
+const knownDeclarations = new Set<string>(['session.read', ...Object.values(CommandCapability), ...Object.values(RemoteCapability),
+  ...Object.values(RemoteInputCapability), ...Object.values(RemoteFileCapability), RemoteReplyCapability, RemoteTaskCredits.Capability,
+  RemoteRetention.Capability, RemoteRetention.Receipts, REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, RemoteDeletion.Capability,
+  RemoteDeletion.ControlCapability, RemoteAgentSettings.Capability]);
 const SocketFailureCode = { Transport: 1006, Protocol: 1002, PayloadTooLarge: 1009, HeartbeatTimeout: 4408 } as const;
 const CONNECTION_REMOVED_CODE = 47121;
 const INITIAL_TRANSPORT_BACKOFF_MS = 5_000;
@@ -281,6 +286,7 @@ export class RemoteBridge {
   private error: string | undefined;
   private errorCode: number | undefined;
   private errorRequestKey: string | undefined;
+  private connectionFailureStage?: RemoteConnectionFailureStage;
   private readonly requestErrorKeys = new WeakMap<object, string>();
   private readonly displayJob = new RemoteDisplayJob();
   private readonly displaySnapshot: RemoteDisplaySnapshot<RemoteDisplayHealthResult>;
@@ -310,7 +316,7 @@ export class RemoteBridge {
   private unresolvedCursor: string | null = null;
   private unresolvedContext = '';
   private commandRecoveryFallbackUntil = 0;
-  private readonly runEvidenceScans = new Map<string, { cursor?: string; changes: number }>();
+  private readonly syncRepair: RemoteSyncRepair;
   private readonly unknownReconcileCooldowns = new Map<string, { statusVersion: string; nextAt: number }>();
   readonly connections: RemoteConnectionClient;
   private connectionReason: RemoteConnectionReasonValue = RemoteConnectionReason.Connecting;
@@ -342,7 +348,9 @@ export class RemoteBridge {
   private agentLimits = { items: REMOTE_AGENT_CATALOG_ITEMS, bytes: REMOTE_AGENT_CATALOG_BYTES };
   private lastCapabilityCheck = 0;
   private capabilitySnapshot: any = null;
+  private capabilityRefresh: Promise<void> | null = null;
   private capabilityReconcileAt = 0;
+  private capabilityRecheckAt = 0;
   private readonly recoveryDependency: RemoteRecoveryDependency;
   private readonly recoveryLimiter = new RemoteRecoveryLimiter();
   private readonly automaticRecovery: RemoteLegacyRecovery;
@@ -359,6 +367,9 @@ export class RemoteBridge {
   private optionalPublishWork: Promise<void> | null = null;
   private commandPollAt = 0;
   private commandRetryAt = 0;
+  private commandBusyUntil = 0;
+  private backgroundBusyUntil = 0;
+  private readonly deferredCommandErrors = new WeakSet<RemoteApiError>();
   private reconcileWork: Promise<void> | null = null;
   private reconcileRetryAt = 0;
   private readonly commandTasks = new Map<string, Promise<void>>();
@@ -467,6 +478,7 @@ export class RemoteBridge {
     this.recoveryDependency = new RemoteRecoveryDependency(deps.store.db);
     this.availability = new RemoteAvailabilityPublisher({
       store: deps.store, recoveryLimiter: this.recoveryLimiter,
+      backgroundRetryAt: () => this.backgroundBusyUntil,
       context: () => Date.now() >= this.transportRetryAt && this.owner && this.targetId && this.registration && this.isCloudSyncEnabled() && !this.stopped
         && !this.admissionDeferred && !this.syncPaused() && !deps.store.needsSecurityRecovery() ? {
         environment: this.remoteEnvironment(), targetId: this.targetId, scope: `${this.targetId}:${this.owner.userId}:${this.owner.scopeKey}:${this.registration.deviceId}`,
@@ -484,6 +496,28 @@ export class RemoteBridge {
       request: (path, method, body, version, timeoutMs) => this.api(path, method, body, true, version, undefined, timeoutMs),
       onLiveObjectAcknowledged: (localId, objectKind) => {
         if (objectKind === 'message' && this.files?.hasPendingForSession(localId)) this.files.wake();
+      },
+    });
+    this.syncRepair = new RemoteSyncRepair({
+      context: () => {
+        const capabilities = this.capabilitySnapshot?.capabilities;
+        if (!Array.isArray(capabilities) || !capabilities.includes(RemoteSyncRepairProtocol.Capability)
+          || !capabilities.includes(RemoteSyncTarget.Capability) || !this.owner || !this.registration?.syncTarget
+          || !this.targetId || !this.generation || this.shuttingDown || this.stopped || this.syncPaused()
+          || Date.now() < Math.max(this.transportRetryAt, this.commandBusyUntil, this.backgroundBusyUntil) || this.admissionDeferred
+          || deps.store.needsSecurityRecovery() || !sameOwner(this.owner, deps.getOwner()) || !sameOwner(this.owner, this.registration)
+          || this.accountRoute !== deps.getApiBaseUrl() || this.accountRouteEpoch !== (deps.getRouteEpoch?.() ?? 0)
+          || !this.isCloudSyncEnabled()) return null;
+        const active = this.targets.active(this.owner);
+        if (active?.targetId !== this.targetId || active.deviceId !== this.registration.deviceId
+          || stableJson(active.syncTarget) !== stableJson(this.registration.syncTarget)) return null;
+        return { deviceId: active.deviceId, scope: stableJson([this.accountGeneration, this.owner, this.accountRoute,
+          this.accountRouteEpoch, active.targetId, active.syncTarget, active.epoch, active.deviceId, this.connectionVersion, this.generation]) };
+      },
+      request: path => this.api(path, 'GET', undefined, true, 4, undefined, 10_000),
+      publish: hint => {
+        if (!this.availability.repairCandidate(hint, record => deps.security?.verifyExecutionCommit?.(record) === true)
+          && hint.kind === RemoteSyncRepairKind.Initial) this.recheckLegacyImport(hint.sessionId);
       },
     });
     deps.store.setIndependentControlReady(sessionId => this.availability.controlReady(sessionId));
@@ -561,6 +595,9 @@ export class RemoteBridge {
         && this.isCloudSyncEnabled() && !this.stopped && !this.syncPaused(),
       isMessageContextSynced: (sessionId, messageId) => this.availability.isMessageContextSynced(sessionId, messageId),
       wakeAvailability: () => this.availability.wake(),
+      backgroundRetryAt: () => this.backgroundBusyUntil,
+      onBusy: (code, status, data, retryAfter) => this.deferBackground(new RemoteApiError(code, 'File request deferred',
+        data, status, null, remoteRetryAfterMs(retryAfter))),
       request: async (connection, pathname, init) => {
         const epoch = this.accountGeneration, route = deps.getApiBaseUrl();
         if (route !== this.accountRoute || !this.registration || connection.deviceId !== this.registration.deviceId || connection.generation !== this.generation
@@ -669,6 +706,7 @@ export class RemoteBridge {
     this.sessionReads.reset();
     this.supervisor.stop();
     this.lifecycle.abort();
+    this.capabilityRefresh = null;
     this.accountGeneration++;
     this.running = false;
     this.tickRequested = false;
@@ -855,6 +893,7 @@ export class RemoteBridge {
         } : {}),
         desktopOnlySessions: availabilityHealth?.desktopOnlySessions,
         pendingDeletions: health?.pendingDeletions,
+        ...(health?.batchProgress ? { batchProgress: health.batchProgress } : {}),
         status: recoveryRequired || !currentOwner || !settings.enabled || current && (this.connectionRemoved || this.quotaBlocked || this.suspended) ? RemoteSyncHealthStatus.Paused
           : current && this.deviceCheck ? RemoteSyncHealthStatus.Recovering
           : syncFailed || filesDegraded || !health ? RemoteSyncHealthStatus.Degraded : (pending ?? 0) > 0 || (filesHealth?.pending || 0) > 0 ? RemoteSyncHealthStatus.Syncing : RemoteSyncHealthStatus.Idle,
@@ -874,6 +913,7 @@ export class RemoteBridge {
         agentCatalogSyncStatus: !health ? RemoteSyncStatus.Pending : health.catalogFailed ? RemoteSyncStatus.Error : RemoteSyncStatus.Synced,
         sessionSyncStatus: syncFailed ? RemoteSyncStatus.Error : !health ? RemoteSyncStatus.Pending : RemoteSyncStatus.Synced,
         workspaces: settings.workspaces.map(({ workspaceId, name, available }) => ({ workspaceId, name, available })), error: current ? this.error : undefined, errorCode: current ? this.errorCode : undefined,
+        ...(current && settings.enabled && !this.generation && this.connectionFailureStage ? { connectionFailureStage: this.connectionFailureStage } : {}),
         accessRequests: current ? this.accesses : [] };
     });
   }
@@ -1148,13 +1188,16 @@ export class RemoteBridge {
       if (previous || this.accountGeneration > 0) this.agentSettings?.fence();
       this.agentSettings?.configure(false); this.agentSettingsCapability = false;
       this.accountRouteEpoch = routeEpoch;
+      this.capabilitySnapshot = null; this.capabilityRefresh = null; this.commandCapabilitySignature = null;
       this.displayJob.reset(); this.contentJob.reset();
       this.availability.invalidateContext();
-      this.accountGeneration++; this.commandTaskRetryAt.clear(); this.reconcileRetryAt = 0; this.runEvidenceScans.clear(); this.unknownReconcileCooldowns.clear(); this.unresolvedCursor = null; this.receiptCursor = undefined; this.activityCursor = undefined; this.activityOffset = 0; this.importSnapshots.cancel(); this.verifiedImports.clear(); this.sessionChecks.clear(); this.taskMemoryBlocks.clear();
+      this.syncRepair.reset();
+      this.accountGeneration++; this.backgroundBusyUntil = this.commandBusyUntil = this.commandRetryAt = 0; this.commandTaskRetryAt.clear(); this.reconcileRetryAt = 0; this.unknownReconcileCooldowns.clear(); this.unresolvedCursor = null; this.receiptCursor = undefined; this.activityCursor = undefined; this.activityOffset = 0; this.importSnapshots.cancel(); this.verifiedImports.clear(); this.sessionChecks.clear(); this.taskMemoryBlocks.clear();
       this.admissionDeferred = false;
       this.admissionStatus = RemoteAdmissionStatus.Idle;
       this.admissionRetryAt = 0;
       this.historyTransportFailures = []; this.historyCircuitProbe = false; this.historyCircuitDelay = 30000; this.historyRetryAt = 0;
+      this.connectionFailureStage = undefined;
       this.accountRoute = route; this.targetId = null; this.discoveredTarget = null;
       this.agentCatalog?.reset(); this.deps.input?.preparations.reset?.();
       this.sessionReads.reset();
@@ -1218,7 +1261,8 @@ export class RemoteBridge {
   }
   agentSettingsProtocol(): RemoteAgentSettingsProtocol | null { return this.agentSettings; }
   private syncAgentSettingsCapability(): void {
-    const available = this.isRemoteControlActive() && this.agentSettings?.available() === true;
+    const available = this.isRemoteControlActive() && this.agentSettings?.available() === true
+      && !!this.discoveredTarget && (!this.registration || !!this.agentSettingsConnection());
     if (available === this.agentSettingsCapability) return;
     this.agentSettingsCapability = available;
     if (this.registration) this.queueControl(this.settings());
@@ -1239,23 +1283,29 @@ export class RemoteBridge {
   }
   private agentSettingsConnection(): RemoteAgentSettingsConnection | null {
     const target = this.registration?.syncTarget;
-    if (!this.owner || !this.registration || !target || !sameOwner(this.owner, this.deps.getOwner())
+    if (!this.owner || !this.registration || !target || !this.targetId || this.admissionDeferred
+      || !this.discoveredTarget || stableJson(this.discoveredTarget) !== stableJson(target)
+      || !sameOwner(this.owner, this.deps.getOwner())
       || this.accountRoute !== this.deps.getApiBaseUrl() || this.accountRouteEpoch !== (this.deps.getRouteEpoch?.() ?? 0)) return null;
+    const active = this.targets.active(this.owner);
+    if (active?.targetId !== this.targetId || active.deviceId !== this.registration.deviceId || stableJson(active.syncTarget) !== stableJson(target)) return null;
     return { owner: { ...this.owner }, dataSpaceId: target.dataSpaceId, dataGeneration: target.dataGeneration,
       deviceId: this.registration.deviceId, route: this.accountRoute, connectionGeneration: this.generation,
       active: !!this.generation && this.isRemoteControlActive() && !this.stopped && !this.shuttingDown && !this.syncPaused()
-        && !this.deps.store.needsSecurityRecovery() };
+        && this.deps.store.areControlsAdmitted() && !this.deps.store.needsSecurityRecovery() };
   }
   queryConnections() { return this.connections.query(); }
   removeConnection(input: RemoteConnectionRemoveRequest) { return this.connections.remove(input); }
   resumeCurrentConnection(input: RemoteConnectionResumeRequest) { return this.connections.resume(input); }
   queryConnectionOperation(requestId: string) { return this.connections.operation(requestId); }
-  private queueControl(settings: LocalSettings): void {
+  private queueControl(settings: LocalSettings, declarationOnly = false): void {
     const pending = this.controls();
     const remoteControlEnabled = this.resolveRemoteControlEnabled(settings);
     const value = { createSessionAvailable: settings.createSessionAvailable !== false, enabled: settings.enabled, remoteControlEnabled, workspaces: settings.workspaces.map(({ workspaceId, name, available }) => ({ workspaceId, name, available })) };
+    if (declarationOnly && pending.length) return;
+    if (!declarationOnly && pending.at(-1)?.declarationOnly) pending.pop();
     if (pending.length && stableJson({ createSessionAvailable: pending.at(-1)!.createSessionAvailable !== false, enabled: pending.at(-1)!.enabled, remoteControlEnabled: pending.at(-1)!.remoteControlEnabled ?? pending.at(-1)!.enabled, workspaces: pending.at(-1)!.workspaces }) === stableJson(value)) return;
-    pending.push({ id: randomUUID(), ...value });
+    pending.push({ id: randomUUID(), ...value, ...(declarationOnly ? { declarationOnly } : {}) });
     this.deps.store.put(this.controlKey(), pending);
     this.displaySnapshot.invalidate();
   }
@@ -1492,6 +1542,7 @@ export class RemoteBridge {
       }
       if (this.connectionManagementKnown && !this.generation) { this.backoff = 5000; return; }
       this.availability.wake();
+      void this.syncRepair.tick();
       void this.publishPermissionDefault();
       if (Date.now() >= Math.max(this.commandPollAt, this.commandRetryAt)) {
         // Set the next deadline before awaiting: a notification during I/O must remain pending.
@@ -1515,8 +1566,11 @@ export class RemoteBridge {
         const generation = this.generation;
         try { if (await remotePerformance.async(RemotePerformanceStage.CommandClaim, () => this.claim())) this.commandPollAt = 0; }
         catch (error) {
-          if (accountGeneration === this.accountGeneration && generation === this.generation) this.commandRetryAt = Date.now() + IDLE_POLL_MS;
-          throw error;
+          if (accountGeneration !== this.accountGeneration || generation !== this.generation) throw error;
+          if (!this.deferBusyCommands(error)) {
+            this.commandRetryAt = Math.max(this.commandRetryAt, Date.now() + IDLE_POLL_MS);
+            throw error;
+          }
         }
       }
       if (signal.aborted) return;
@@ -1525,7 +1579,7 @@ export class RemoteBridge {
       if (this.isRemoteControlActive()) this.agentSettings?.tick();
       this.startDeletionSync();
       remotePerformance.sync(RemotePerformanceStage.BridgeDispatch, () => { this.startHistorySync(); this.syncFiles(); });
-      if (!this.syncPaused() && this.generation && Date.now() >= this.transportRetryAt
+      if (!this.syncPaused() && this.generation && Date.now() >= Math.max(this.transportRetryAt, this.backgroundBusyUntil)
         && this.capabilitySnapshot?.capabilities?.includes(HistoryWire.Read)) this.automationHistory.wake();
       if (this.isRemoteControlActive() && this.generation && this.inputCapabilities.includes(RemoteInputCapability.Schema) && this.deps.input) {
         if (!this.inputWork && Date.now() >= Math.max(this.inputPollAt, this.inputRetryAt)) {
@@ -1567,7 +1621,8 @@ export class RemoteBridge {
       if (accountGeneration !== this.accountGeneration || retryGeneration !== this.retryGeneration
         || !sameOwner(owner, this.deps.getOwner()) || !sameOwner(owner, this.owner)) return;
       remoteLogMessage('warn', '[RemoteSync] Bridge cycle deferred', { deviceId: this.registration?.deviceId ?? null,
-        connectionGeneration: this.generation, ...remoteSyncErrorMetadata(error) });
+        connectionGeneration: this.generation,
+        ...remoteBridgeFailureMetadata(error, error && typeof error === 'object' ? this.requestErrorKeys.get(error) : undefined) });
       this.recordConnectionFailure(error);
       if (this.suspended) this.disconnect();
       const retryMs = error instanceof RemoteApiError ? connectionRetryAfterMs(error) : 0;
@@ -1610,7 +1665,7 @@ export class RemoteBridge {
   }
   /** Optional discovery publication never owns the next command/stop polling deadline. */
   private startOptionalPublications(owner: RemoteOwner, accountGeneration: number): void {
-    if (this.optionalPublishWork || !this.generation || !this.registration) return;
+    if (Date.now() < this.backgroundBusyUntil || this.optionalPublishWork || !this.generation || !this.registration) return;
     const connection = this.generation, targetId = this.targetId;
     const current = (): boolean => targetId === this.targetId && !this.stopped && accountGeneration === this.accountGeneration && connection === this.generation
       && sameOwner(owner, this.owner) && sameOwner(owner, this.deps.getOwner());
@@ -1651,7 +1706,7 @@ export class RemoteBridge {
       if (this.inputCapabilities.includes(RemoteInputCapability.Schema) && this.deps.input) {
         if (Date.now() - this.lastInputPublish > 15000) {
           const catalogConfirmed = await this.deps.input.models.publish(owner, this.registration!.deviceId, this.generation,
-            (pathname, method, body) => this.api(pathname, method, body), () => accountGeneration === this.accountGeneration && sameOwner(owner, this.deps.getOwner()));
+            (pathname, method, body) => this.api(pathname, method, body), current);
           if (!current()) return;
           this.lastInputPublish = Date.now();
           if (catalogConfirmed && this.deps.input.refreshSessionModel) {
@@ -1737,6 +1792,10 @@ export class RemoteBridge {
       return;
     }
     this.errorRequestKey = error !== null && typeof error === 'object' ? this.requestErrorKeys.get(error) : undefined;
+    if (!this.generation && !this.connectionFailureStage) {
+      const { stage } = remoteBridgeFailureMetadata(error, this.errorRequestKey);
+      this.connectionFailureStage = Object.values(RemoteConnectionFailureStage).find(value => value === stage);
+    }
     this.errorCode = error instanceof RemoteApiError ? error.code : undefined;
     this.error = error instanceof RemoteApiError ? `${error.code}: ${error.message}` : 'Remote connection is temporarily unavailable';
     if (error instanceof RemoteApiError && error.code === 47022) {
@@ -1804,6 +1863,9 @@ export class RemoteBridge {
     try {
       return await withRemoteTelemetryRequest(telemetry, () => this.apiRequest(telemetry, pathname, method, body, registrationRequired, version, encodedBody, timeoutMs));
     } catch (error) {
+      if (error && typeof error === 'object' && !this.requestErrorKeys.has(error)) {
+        this.requestErrorKeys.set(error, `${version}:${method}:${pathname.split('?')[0]}`);
+      }
       telemetry.finish(remoteRequestTelemetryOutcome(error, 'prepare'), { ...remoteSyncErrorMetadata(error), failureStage: remoteRequestTelemetryFailureStage(error, 'before_send') });
       throw error;
     }
@@ -1820,6 +1882,8 @@ export class RemoteBridge {
     if (route !== this.accountRoute || routeEpoch !== this.accountRouteEpoch) { this.ensureAccount(); throw new Error('Remote route changed before request'); }
     const dependencyContext = this.taskContext(), dependencyTarget = this.targetId, dependencyDevice = this.registration?.deviceId;
     const historyRequest = pathname === HistoryWire.Path || pathname === HistoryWire.FollowUpPath;
+    const repairRequest = version === 4 && pathname.split('?')[0].endsWith(RemoteSyncRepairProtocol.Path);
+    const repairGeneration = this.generation;
     const dependencyCurrent = (): boolean => !!dependencyContext && !!dependencyTarget && dependencyTarget === this.targetId
       && dependencyDevice === this.registration?.deviceId && accountGeneration === this.accountGeneration
       && routeEpoch === (this.deps.getRouteEpoch?.() ?? 0) && route === this.deps.getApiBaseUrl() && environment === this.remoteEnvironment()
@@ -1852,8 +1916,10 @@ export class RemoteBridge {
         headers[HistoryProtocol.Header] = HistoryProtocol.Capability;
         headers[HistoryWire.Header] = HistoryWire.Capability;
       }
+      if (method === 'POST' && pathname.endsWith('/models/publish')) headers['X-Remote-Model-Conflict'] = '1';
+      if (pathname === '/capabilities' || repairRequest) headers[RemoteSyncRepairProtocol.Header] = RemoteSyncRepairProtocol.Capability;
       if (pathname !== '/capabilities' && this.projectionVersion > 1) headers['X-Remote-Projection-Version'] = String(this.projectionVersion);
-      if ((version === 2 && /\/devices\/[^/]+\/input-preparations(?:\?|$)/u.test(pathname)
+      if ((repairRequest || version === 2 && /\/devices\/[^/]+\/input-preparations(?:\?|$)/u.test(pathname)
         || version === 4 && /\/devices\/[^/]+\/commands\/unresolved(?:\?|$)/u.test(pathname)) && this.generation)
         headers['X-Remote-Connection-Generation'] = this.generation;
       if (registrationRequired) {
@@ -1896,19 +1962,21 @@ export class RemoteBridge {
       }
       telemetry.finish('api_ok', { requestId, httpStatus, businessCode: 0, responseBytes: Buffer.byteLength(text), failureStage: 'none' });
       remoteDiagnosticLog('remote.request.completed', { ...diagnostic, requestId, httpStatus, durationMs: performance.now() - startedAt, result: 'success' });
-      if (pathname !== '/capabilities' && !historyRequest && dependencyCurrent()) this.observeRecoveryDependency(dependencyContext!, true);
+      if (pathname !== '/capabilities' && !historyRequest && !repairRequest && dependencyCurrent()) this.observeRecoveryDependency(dependencyContext!, true);
       if (result.data && typeof result.data === 'object') this.telemetryRequestIds.set(result.data, requestId);
       return result.data;
     } catch (error) {
       const current = (): boolean => accountGeneration === this.accountGeneration && routeEpoch === (this.deps.getRouteEpoch?.() ?? 0)
+        && (!repairRequest || repairGeneration === this.generation && dependencyDevice === this.registration?.deviceId)
         && (pathname !== REMOTE_DEVICE_CONNECTIONS_PATH && pathname !== '/connection-tickets' || retryGeneration === this.retryGeneration && dependencyDevice === this.registration?.deviceId)
         && route === this.deps.getApiBaseUrl() && environment === this.remoteEnvironment()
         && sameOwner(owner, this.owner) && sameOwner(owner, this.deps.getOwner());
+      if (current() && dependencyDevice === this.registration?.deviceId && error instanceof RemoteApiError) this.deferBackground(error);
       if (current() && error instanceof RemoteApiError && error.code === RemoteSyncTarget.ChangedCode) {
         this.accountRoute = '';
         this.ensureAccount();
       }
-      if (!historyRequest && dependencyCurrent() && stage !== 'prepare' && isRecoveryDependencyFailure(error)) this.observeRecoveryDependency(dependencyContext!, false);
+      if (!historyRequest && !repairRequest && dependencyCurrent() && stage !== 'prepare' && isRecoveryDependencyFailure(error)) this.observeRecoveryDependency(dependencyContext!, false);
       const addressedDevice = /^\/devices\/([^/]+)\//u.exec(pathname)?.[1];
       if ((!addressedDevice || addressedDevice === encodeURIComponent(this.registration?.deviceId ?? ''))
         && current()
@@ -1984,16 +2052,40 @@ export class RemoteBridge {
     return stableJson([this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.PermissionDefault) === true, this.agentCapabilities, this.dualApprovalSupported, this.inputCapabilities, this.fileCapabilities, this.replySupported, this.questionsSupported, this.retentionSupported, this.receiptsSupported, this.connectionManagement, this.deletionSupported, this.controlDeletionSupported, this.agentSettingsCapability, this.taskCreditsSupported, this.turnDetailsSupported, this.replyModelLabelSupported]);
   }
   private async refreshCapabilities(confirmedSnapshot?: any): Promise<void> {
+    // Registration re-applies a confirmed snapshot after binding the target. Only share live discovery.
+    if (confirmedSnapshot != null) return this.updateCapabilities(confirmedSnapshot);
+    if (this.capabilityRefresh) return this.capabilityRefresh;
+    const pending = this.updateCapabilities();
+    this.capabilityRefresh = pending;
+    try { await pending; } finally { if (this.capabilityRefresh === pending) this.capabilityRefresh = null; }
+  }
+  private async updateCapabilities(confirmedSnapshot?: any): Promise<void> {
     const { signal } = this.lifecycle;
+    const environment = this.remoteEnvironment(), dependencyGeneration = this.accountGeneration;
+    const previousSnapshot = this.capabilitySnapshot;
+    const checkAccount = (): void => {
+      signal.throwIfAborted();
+      if (environment !== this.remoteEnvironment()) throw new Error('Remote service environment changed');
+      if (dependencyGeneration !== this.accountGeneration || !sameOwner(this.owner, this.deps.getOwner())
+        || this.accountRoute !== this.deps.getApiBaseUrl() || this.accountRouteEpoch !== (this.deps.getRouteEpoch?.() ?? 0)) {
+        throw new Error('Account changed during capability discovery');
+      }
+    };
     await this.agentSettings?.refreshAvailability();
-    signal.throwIfAborted();
-    const environment = this.remoteEnvironment();
-    const dependencyContextKey = this.taskContext() ? stableJson(this.taskContext()) : null, dependencyGeneration = this.accountGeneration;
+    checkAccount();
+    if (confirmedSnapshot != null && previousSnapshot !== this.capabilitySnapshot) return;
+    const dependencyContextKey = this.taskContext() ? stableJson(this.taskContext()) : null;
     const support = confirmedSnapshot ?? await this.api('/capabilities', 'GET', undefined, false);
-    signal.throwIfAborted();
-    if (environment !== this.remoteEnvironment()) throw new Error('Remote service environment changed');
+    checkAccount();
     if (!support.enabled || !support.protocolVersions?.includes(REMOTE_PROTOCOL_VERSION)) throw new RemoteApiError(47000, 'Remote control is unavailable');
-    this.sameAccountAccess = support.capabilities?.includes(RemoteCapability.SameAccountAccess) === true;
+    const supported = Array.isArray(support.capabilities) ? support.capabilities : [];
+    const target = parseRemoteSyncTarget(support.syncTarget);
+    if (supported.includes(RemoteSyncTarget.Capability) && !target) throw new RemoteSyncStateError('Invalid remote data identity');
+    if (this.registration?.syncTarget && stableJson(target) !== stableJson(this.registration.syncTarget)) {
+      this.accountRoute = ''; this.ensureAccount();
+      throw new RemoteSyncStateError('Remote data identity changed');
+    }
+    this.sameAccountAccess = supported.includes(RemoteCapability.SameAccountAccess);
     if (!this.sameAccountAccess) {
       this.connectionReason = RemoteConnectionReason.ServerUpgradeRequired;
       // Legacy servers still receive a saved disable; never announce an unsupported capability to them.
@@ -2003,17 +2095,11 @@ export class RemoteBridge {
     const previouslyKnown = this.capabilitiesKnown;
     const previous = this.projectionCapabilitySignature();
     const previousProjectionVersion = this.projectionVersion;
-    const supported = Array.isArray(support.capabilities) ? support.capabilities : [];
-    const target = parseRemoteSyncTarget(support.syncTarget);
-    if (supported.includes(RemoteSyncTarget.Capability) && !target) throw new RemoteSyncStateError('Invalid remote data identity');
-    if (this.registration?.syncTarget && stableJson(target) !== stableJson(this.registration.syncTarget)) {
-      this.accountRoute = ''; this.ensureAccount();
-      throw new RemoteSyncStateError('Remote data identity changed');
-    }
     this.discoveredTarget = target;
     const readSupportChanged = supported.includes(RemoteRead.Capability)
       !== (this.capabilitySnapshot?.capabilities?.includes(RemoteRead.Capability) === true);
     this.capabilitySnapshot = support;
+    if (!supported.includes(RemoteSyncRepairProtocol.Capability)) this.syncRepair.reset(true);
     if (!supported.includes(RemoteRead.Capability)) this.sessionReads.reset();
     this.agentSettings?.configure(this.isRemoteControlActive() && supported.includes(RemoteAgentSettings.Capability));
     this.syncAgentSettingsCapability();
@@ -2131,7 +2217,7 @@ export class RemoteBridge {
     const target = parseRemoteSyncTarget(result.syncTarget);
     if (stableJson(target) !== stableJson(this.discoveredTarget)) throw new RemoteSyncStateError('Registration data identity does not match discovery');
     if (target) result.syncTarget = target;
-    this.registration = result; this.capabilityReconcileAt = 0; this.permissionRetryAt = 0;
+    this.registration = result; this.capabilityReconcileAt = 0; this.capabilityRecheckAt = 0; this.permissionRetryAt = 0;
     try {
       const active = this.targets.active(this.owner!);
       const sameTarget = target && active?.syncTarget && active.deviceId === result.deviceId && stableJson(target) === stableJson(active.syncTarget);
@@ -2214,9 +2300,11 @@ export class RemoteBridge {
   private async resumeAdmission(): Promise<void> {
     const owner = this.owner, registration = this.registration, epoch = this.accountGeneration;
     const allowed = () => this.settings().enabled || this.revocationOnly();
-    if (!this.admissionDeferred || !owner || !registration || Date.now() < this.admissionRetryAt || !allowed()) return;
+    if (!this.admissionDeferred || !owner || !registration || Date.now() < this.admissionRetryAt) return;
     const current = (): boolean => epoch === this.accountGeneration && this.registration === registration
-      && this.accountRoute === this.deps.getApiBaseUrl() && sameOwner(owner, this.deps.getOwner()) && allowed();
+      && this.accountRoute === this.deps.getApiBaseUrl() && this.accountRouteEpoch === (this.deps.getRouteEpoch?.() ?? 0)
+      && sameOwner(owner, this.deps.getOwner()) && allowed();
+    if (!current()) return;
     try {
       const activated = remotePerformance.sync(RemotePerformanceStage.AdmissionResume, () => this.targets.resumeAdmission({
         owner, deviceId: registration.deviceId, syncTarget: registration.syncTarget || null, registrationScope: this.registrationIdentity().registrationScope,
@@ -2259,6 +2347,7 @@ export class RemoteBridge {
       if (!this.controls().length) this.queueControl(this.settings());
       this.availability.wake(); this.changed();
     } catch (error) {
+      if (!current()) return;
       this.admissionStatus = RemoteAdmissionStatus.Paused;
       this.admissionRetryAt = Date.now() + ADMISSION_ERROR_BACKOFF_MS;
       remoteDiagnosticLog('remote.admission.deferred', { lane: 'history', reason: 'ADMISSION_PENDING', error }, 'warn');
@@ -2311,19 +2400,32 @@ export class RemoteBridge {
   private async reconcileDeclaredCapabilities(path: string, current: () => boolean): Promise<void> {
     // Keep the optional drift check behind a recovering socket. Explicit settings changes still run.
     if (!this.generation && this.transportRetryAt > 0) return;
-    if (this.controls().length || this.revocationOnly() || this.syncPaused() || !this.sameAccountAccess
-      || Date.now() - this.capabilityReconcileAt < CAPABILITY_RECONCILE_INTERVAL_MS) return;
+    const recheck = this.capabilityRecheckAt > 0;
+    const due = recheck ? this.capabilityRecheckAt : this.capabilityReconcileAt + CAPABILITY_RECONCILE_INTERVAL_MS;
+    if (this.controls().length || this.revocationOnly() || this.syncPaused() || !this.sameAccountAccess || Date.now() < due) return;
+    this.capabilityRecheckAt = 0;
     this.capabilityReconcileAt = Date.now();
     try {
       const settings = this.settings();
       const server = await this.api(path);
       if (!current()) return;
+      if (!settings.enabled || server?.remoteEnabled === false || this.controls().length) return;
       if (!capabilityDeclarationDiffers(server?.capabilities, this.advertisedCapabilities(settings.createSessionAvailable !== false))) return;
       remoteLogMessage('info', '[RemoteSync] Stored device capabilities differ from the local declaration; republishing', {
         storedCount: server.capabilities.length, advertisedCount: this.advertisedCapabilities(settings.createSessionAvailable !== false).length });
-      this.queueControl(settings);
+      if (server.capabilities.every((item: string) => knownDeclarations.has(item))) this.queueControl(settings, true);
     } catch (error) {
-      if (current()) remoteLogMessage('debug', '[RemoteSync] Capability declaration check deferred', remoteSyncErrorMetadata(error));
+      if (!current()) return;
+      // Recheck the read once on a later normal tick. Never queue a PATCH from a failed read.
+      if (error instanceof RemoteApiError && [429, 500, 503].includes(error.httpStatus)) {
+        this.capabilityReconcileAt = Date.now();
+        const hint = connectionRetryAfterMs(error);
+        const early = !recheck && error.data?.retryable !== false;
+        if (early || hint > CAPABILITY_RECONCILE_INTERVAL_MS) {
+          this.capabilityRecheckAt = Date.now() + Math.max(early ? 30_000 : CAPABILITY_RECONCILE_INTERVAL_MS, hint);
+        }
+      }
+      remoteLogMessage('debug', '[RemoteSync] Capability declaration check deferred', remoteSyncErrorMetadata(error));
     }
   }
   private async performWriteSettings(): Promise<void> {
@@ -2338,6 +2440,7 @@ export class RemoteBridge {
     const current = () => !this.stopped && retryGeneration === this.retryGeneration && registration === this.registration && targetId === this.targetId && generation === this.accountGeneration
       && route === this.deps.getApiBaseUrl() && sameOwner(owner, this.owner) && sameOwner(owner, this.deps.getOwner());
     await this.reconcileDeclaredCapabilities(path, current);
+    let conflictedIntent: string | undefined;
     while (current()) {
       const next = this.controls()[0];
       if (!next) break;
@@ -2348,12 +2451,42 @@ export class RemoteBridge {
       }
       const server = await this.api(path);
       if (!current()) return;
+      if (this.controls()[0]?.id !== next.id) continue;
       const capabilities = this.advertisedCapabilities(next.createSessionAvailable !== false);
-      const result = await this.api(path, 'PATCH', { expectedSettingsVersion: server.settingsVersion,
-        remoteEnabled: next.enabled, protocolVersion: REMOTE_PROTOCOL_VERSION, capabilities, workspaces: next.workspaces });
+      const readable = Array.isArray(server?.capabilities) && server.capabilities.every((item: unknown) => typeof item === 'string');
+      const extensions: string[] = readable ? server.capabilities.filter((item: string) => !knownDeclarations.has(item)) : [];
+      // An optional drift check may never re-enable a disabled device or rewrite another client's workspaces.
+      if (next.declarationOnly && (!readable || extensions.length || server.remoteEnabled === false
+        || !capabilityDeclarationDiffers(server.capabilities, capabilities))) {
+        this.deps.store.put(key, this.controls().slice(1));
+        continue;
+      }
+      if (next.enabled && server?.capabilities !== undefined && !readable) throw new Error('Unreadable remote device capabilities');
+      const declaration = extensions.length ? [...new Set([...capabilities, ...extensions])] : capabilities;
+      // Settings PATCH rotates authVersion even for equal values. Only consume a
+      // confirmed enabled declaration locally. Disable intents must revoke grants.
+      const unchanged = next.enabled && server?.remoteEnabled === true && server.protocolVersion === REMOTE_PROTOCOL_VERSION
+        && typeof server.settingsVersion === 'string' && /^[1-9]\d{0,18}$/u.test(server.settingsVersion)
+        && readable && !capabilityDeclarationDiffers(server.capabilities, declaration)
+        && Array.isArray(server.workspaces) && stableJson(server.workspaces) === stableJson(next.workspaces);
+      const updates = next.declarationOnly ? { capabilities: declaration }
+        : !next.enabled && (extensions.length || !readable && server.capabilities !== undefined) ? { remoteEnabled: false }
+        : { remoteEnabled: next.enabled, protocolVersion: REMOTE_PROTOCOL_VERSION, capabilities: declaration, workspaces: next.workspaces };
+      let result = server;
+      if (!unchanged) {
+        try {
+          result = await this.api(path, 'PATCH', { expectedSettingsVersion: server.settingsVersion, ...updates });
+        } catch (error) {
+          if (!current()) return;
+          if (!(error instanceof RemoteApiError) || error.code !== 47026 || conflictedIntent === next.id) throw error;
+          conflictedIntent = next.id;
+          remoteLogMessage('debug', '[RemoteSync] Rechecking settings version after conflict', { declarationOnly: !!next.declarationOnly });
+          continue;
+        }
+      }
       if (!current()) return;
       const latest = this.settings(); latest.settingsVersion = result.settingsVersion;
-      this.publishedPermission = undefined;
+      if (!unchanged) this.publishedPermission = undefined;
       this.deps.store.transaction(() => {
         this.deps.store.put(this.settingsKey(), latest);
         this.deps.store.put(key, this.controls().filter(intent => intent.id !== next.id));
@@ -2363,8 +2496,11 @@ export class RemoteBridge {
         }
         if (stableJson(capabilities) !== stableJson(this.advertisedCapabilities(next.createSessionAvailable !== false))) this.queueControl(latest);
       });
-      if (!this.error) this.connectionReason = RemoteConnectionReason.Reconnecting;
-      this.disconnect(); this.changed();
+      if (!unchanged) {
+        if (!this.error) this.connectionReason = RemoteConnectionReason.Reconnecting;
+        this.disconnect();
+      }
+      this.changed();
     }
   }
   private publishedPermission?: { registration: Registration; preset: string };
@@ -2501,8 +2637,9 @@ export class RemoteBridge {
           this.publishedPermission = undefined;
           this.configureSessionReads(frame.hasAuthorizedMobile);
           connectedAt = performance.now(); socketOpened = true;
-          this.commandPollAt = 0; this.commandRetryAt = 0; this.inputPollAt = 0; this.inputRetryAt = 0;
+          this.commandPollAt = 0; this.commandRetryAt = this.commandBusyUntil; this.inputPollAt = 0; this.inputRetryAt = 0;
           this.lastInputPublish = 0; this.agentCatalogRetryAt = 0;
+          this.connectionFailureStage = undefined;
           this.heartbeatTimeout = Math.min(90000, Math.max(20000, (Number(frame.heartbeatTimeoutSeconds) || 75) * 1000));
           this.error = undefined; this.errorCode = undefined; this.errorRequestKey = undefined;
           this.connectionReason = RemoteConnectionReason.Connecting;
@@ -2580,6 +2717,7 @@ export class RemoteBridge {
       const restarting = previousGeneration !== null && (serviceRestart || event.code === 1000 || event.code === 1001);
       const retryLater = serviceRestart || event.code === RemoteSocketCloseCode.TryAgainLater || diagnostic?.httpStatus === 429;
       if (!restarting) {
+        if (!previousGeneration) this.connectionFailureStage ??= RemoteConnectionFailureStage.Socket;
         this.recordConnectionFailure(new RemoteApiError(event.code, `Remote connection closed (${event.code})`));
         this.deferTransport(diagnostic?.retryAfterMs, retryLater || (diagnostic?.httpStatus ?? 0) >= 500);
         if (this.deviceCheck) this.connectionReason = RemoteConnectionReason.VerifyingDevice;
@@ -2645,8 +2783,10 @@ export class RemoteBridge {
     this.sessionReads.connect(payloadHash([this.owner, this.targetId, deviceId]), deviceId, authorized);
   }
   private disconnect(): void {
+    // A reconnect invalidates cursors but cannot shorten a server retry deadline.
+    this.syncRepair.reset(true);
     this.connectionAttempt++;
-    this.commandPollAt = 0; this.commandRetryAt = 0; this.inputPollAt = 0; this.inputRetryAt = 0;
+    this.commandPollAt = 0; this.commandRetryAt = this.commandBusyUntil; this.inputPollAt = 0; this.inputRetryAt = 0;
     this.agentCatalogRetryAt = 0; this.lastInputPublish = 0;
     this.deps.input?.models.resetPublication?.();
     if (this.generation && !this.stopped && !this.shuttingDown && !this.syncPaused()) this.sessionReads.disconnected();
@@ -2677,9 +2817,25 @@ export class RemoteBridge {
       deviceId: row.device_id, reason, retryAt, sourceSeq: row.source_seq, ackSourceSeq: row.ack_seq,
       serverSeq: row.server_seq, needsSnapshot: Boolean(row.needs_snapshot) });
   }
+  /** A hint only invalidates in-memory checks. Original receipt, backoff and writer fences remain authoritative. */
+  private recheckLegacyImport(sessionId: string): void {
+    const context = this.taskContext(), store = this.deps.store;
+    const id = store.uniqueLocalSessionId(sessionId);
+    if (!context || !id || !this.sessionAdmitted(id) || !sameOwner(store.owner(id), context.owner)
+      || !this.availability.legacyHistoryAllowed(id) || store.isSyncClosed(id) || store.get(`${RemoteDeletion.Fence}${id}`)
+      || store.get(`localGcDeleted:${id}`) || !this.taskSync.eligible(context, id)) return;
+    const row = store.sync(id), saved = store.get<SavedImport>(`import:${id}`);
+    if (!row?.needs_snapshot || row.session_id !== sessionId || row.device_id !== context.deviceId
+      || !row.sync_environment || !this.targets.matchesEnvironment(context.target, row.sync_environment)
+      || !saved?.beginConfirmed || saved.sessionId !== sessionId || saved.deviceId !== context.deviceId
+      || !saved.owner || !sameOwner(saved.owner, context.owner) || !saved.environment || !this.targets.matchesEnvironment(context.target, saved.environment)) return;
+    this.sessionChecks.delete(id);
+    this.verifiedImports.delete(saved.importId);
+    this.scheduleHistorySync(this.syncContext());
+  }
   /** History HTTP/import uploads cannot occupy the command claim/reconcile lane. */
   private startHistorySync(): void {
-    if (this.historyWork || Date.now() < this.historyRetryAt || !this.syncContext()()) return;
+    if (this.historyWork || Date.now() < Math.max(this.historyRetryAt, this.backgroundBusyUntil) || !this.syncContext()()) return;
     const current = this.syncContext();
     const work = remotePerformance.async(RemotePerformanceStage.HistorySync, () => this.syncSessions(true)).catch(error => {
       if (!current()) return;
@@ -2710,7 +2866,7 @@ export class RemoteBridge {
         : this.taskSync.nextRetryAt(context, importsFull, legacyAllowed);
       if (deadline === null) return;
       // Keep long server retry bounds intact without overflowing Node's timer range.
-      this.schedule(Math.min(2_147_483_647, Math.max(500, deadline - now, this.historyRetryAt - now)));
+      this.schedule(Math.min(2_147_483_647, Math.max(500, deadline - now, this.historyRetryAt - now, this.backgroundBusyUntil - now)));
     } catch (error) { remoteDiagnosticLog('remote.sync.task_deferred', { lane: 'history', reason: 'STORAGE_UNAVAILABLE', error }, 'warn'); }
   }
   private recordSuccessfulSync(): void {
@@ -3760,9 +3916,9 @@ export class RemoteBridge {
     return !(error instanceof RemoteApiError) || [401, 403, 47000, 47013, 47023].includes(error.code) || error.code >= 500 && error.code < 600;
   }
   private async reportCommandError(entry: InboxEntry, error: unknown): Promise<void> {
-    if (this.isGlobalError(error)) throw error;
+    if (this.isGlobalError(error) || this.commandBusy(error)) throw error;
     const current = (error as RemoteApiError).data?.currentCommand;
-    if (current && BigInt(current.statusVersion) >= BigInt(entry.command.statusVersion)) {
+    if (current && this.startReceiptMatches(entry, current) && BigInt(current.statusVersion) >= BigInt(entry.command.statusVersion)) {
       entry.command = { ...entry.command, ...current };
       if (['applied', 'rejected', 'expired'].includes(current.status)) entry.state = current.status === 'applied' ? 'applied' : 'rejected';
       this.deps.store.put(this.inboxKey(entry), entry);
@@ -3969,10 +4125,15 @@ export class RemoteBridge {
     return !entry.targetId || legacy?.targetId === entry.targetId ? legacyKey : `inbox:${entry.targetId}:${entry.command.commandId}`;
   }
   private readInbox(commandId: string): InboxEntry | null {
-    const current = this.targetId ? this.deps.store.get<InboxEntry>(`inbox:${this.targetId}:${commandId}`) : null;
-    const entry = current ?? this.deps.store.get<InboxEntry>(`inbox:${commandId}`);
-    if (entry && !this.validInbox(entry)) throw new Error('REMOTE_INBOX_RECORD_INVALID');
-    return entry && this.isEntryCurrent(entry) ? entry : null;
+    const legacy = `inbox:${commandId}`, scoped = `inbox:${this.targetId}:${commandId}`;
+    const key = this.targetId && this.deps.store.hasStateKey(scoped) ? scoped : legacy;
+    if (!this.deps.store.hasStateKey(key)) return null;
+    const entry = this.deps.store.get<InboxEntry>(key);
+    if (!this.validInbox(entry) || entry.command.commandId !== commandId) throw new Error('REMOTE_INBOX_RECORD_INVALID');
+    if (this.isEntryCurrent(entry)) return entry;
+    // A different target can use a separate scoped key. Never replace another owner's existing record.
+    if (key === legacy && this.targetId && entry.targetId !== this.targetId) return null;
+    throw new Error('REMOTE_INBOX_IDENTITY_CHANGED');
   }
   private commandCapabilityAvailable(command: RemoteCommand): boolean {
     if (!this.commandAvailable(command.type)) return false;
@@ -4002,7 +4163,8 @@ export class RemoteBridge {
       && target === this.targetId && route === this.deps.getApiBaseUrl();
     const work = this.reconcile().catch(error => {
       if (!current()) return;
-      this.reconcileRetryAt = Date.now() + IDLE_POLL_MS;
+      if (this.deferBusyCommands(error)) return;
+      this.reconcileRetryAt = Math.max(this.reconcileRetryAt, Date.now() + IDLE_POLL_MS);
       if (this.sharedCommandFailure(error)) {
         this.commandRetryAt = this.reconcileRetryAt;
         this.recordConnectionFailure(error); this.disconnect();
@@ -4016,7 +4178,33 @@ export class RemoteBridge {
   }
   private sharedCommandFailure(error: unknown): boolean {
     return isSharedSyncFailure(error) || error instanceof RemoteApiError
-      && [403, 47011, 47022, CONNECTION_REMOVED_CODE].includes(error.code);
+      && [403, 47022, CONNECTION_REMOVED_CODE].includes(error.code);
+  }
+  // Session-specific limits (activation, deletion, quota, etc.) must not starve another session.
+  // Hold only new background work. In-flight settlements, control facts and renewals keep their permits.
+  private deferBackground(error: RemoteApiError): void {
+    if (!this.commandBusy(error) || !['database_admission', 'device_request', 'http'].includes(error.data?.limitKind)) return;
+    const until = Date.now() + Math.max(1000, connectionRetryAfterMs(error)) + Math.floor(Math.random() * 1000);
+    this.backgroundBusyUntil = Math.max(this.backgroundBusyUntil, until);
+  }
+  // Claim and reconciliation share the command budget. A ticket rotation or a WS wake
+  // must not undo Retry-After, and congestion does not invalidate a healthy connection.
+  private commandBusy(error: unknown): error is RemoteApiError {
+    return error instanceof RemoteApiError && !this.sharedCommandFailure(error) && error.httpStatus !== 403
+      && (error.code === 47011 || error.httpStatus === 429 || error.code === 429
+        || (error.code === 47003 && error.httpStatus === 503 && error.data?.limitKind === 'database_admission'));
+  }
+  private deferBusyCommands(error: unknown): boolean {
+    if (!this.commandBusy(error)) return false;
+    if (this.deferredCommandErrors.has(error)) return true;
+    this.deferredCommandErrors.add(error);
+    const until = Date.now() + Math.max(ACTIVE_POLL_MS, connectionRetryAfterMs(error) || IDLE_POLL_MS)
+      + Math.floor(Math.random() * 1000);
+    this.commandBusyUntil = Math.max(this.commandBusyUntil, until);
+    this.commandRetryAt = Math.max(this.commandRetryAt, this.commandBusyUntil);
+    this.reconcileRetryAt = Math.max(this.reconcileRetryAt, this.commandBusyUntil);
+    remoteLogMessage('warn', '[RemoteSync] Command polling deferred', remoteSyncErrorMetadata(error));
+    return true;
   }
   private commandTaskKey(envelope: any): string {
     const command = { ...envelope?.command, ...envelope };
@@ -4046,7 +4234,7 @@ export class RemoteBridge {
         const previous = this.commandTasks.get(key);
         const work = (previous || Promise.resolve()).catch((): void => undefined).then(async () => {
           for (const item of group) {
-            if (failed || !current()) return;
+            if (failed || !current() || recovery && Date.now() < this.commandBusyUntil) return;
             if (recovery && (this.commandTaskRetryAt.get(key) || 0) > Date.now()) continue;
             try { await apply(item); }
             catch (error) {
@@ -4054,6 +4242,13 @@ export class RemoteBridge {
               if (this.sharedCommandFailure(error)) {
                 failed = true; failure = error;
                 this.recordConnectionFailure(error); this.disconnect(); return;
+              }
+              if (this.deferBusyCommands(error)) {
+                // Keep preparing already leased items locally, including approval
+                // and question tokens. Recovery pages can be read again instead.
+                failed = recovery;
+                failure = error;
+                continue;
               }
               this.deferCommandTask({ ...item?.command, ...item });
               remoteDiagnosticLog('desktop.command.unknown', { commandId: item?.commandId ?? item?.command?.commandId,
@@ -4067,14 +4262,14 @@ export class RemoteBridge {
       }
     };
     await Promise.all([worker(), worker()]);
-    if (failed) throw failure;
+    if (failed || failure) throw failure;
   }
   private async claim(): Promise<boolean> {
     const generation = this.generation, epoch = this.accountGeneration, target = this.targetId, registration = this.registration;
     const owner = this.owner, route = this.deps.getApiBaseUrl();
     const current = (): boolean => !this.stopped && !this.shuttingDown && !this.syncPaused() && epoch === this.accountGeneration && target === this.targetId
       && route === this.deps.getApiBaseUrl() && generation === this.generation && registration === this.registration && sameOwner(owner, this.deps.getOwner());
-    if (this.shuttingDown || !generation || this.syncPaused() || !this.deps.store.areControlsAdmitted()
+    if (Date.now() < this.commandBusyUntil || this.shuttingDown || !generation || this.syncPaused() || !this.deps.store.areControlsAdmitted()
       || !Object.keys(CommandCapability).some(type => this.commandAvailable(type))) return false;
     const result = await this.api(`/devices/${this.registration!.deviceId}/commands/claim`, 'POST', { connectionGeneration: generation, limit: 10 });
     const items = (Array.isArray(result) ? result : result.items || []).slice(0, 10);
@@ -4085,6 +4280,15 @@ export class RemoteBridge {
       if (!current()) return;
       const existing = this.readInbox(command.commandId);
       if (existing) { this.commandTelemetry(existing).emit(RemoteBridgeTelemetry.CommandDuplicate, { phase: 'prepared', persistOutcome: 'committed' }); remoteDiagnosticLog('desktop.command.duplicate', { commandId: command.commandId, runId: command.runId }); return; } // Reconciliation alone may authorize another attempt.
+      const starts = ['create_session', 'send_message'].includes(command.type);
+      const freshStart = (): boolean => !starts || (!!command.runId && !!command.sessionId
+        && command.statusVersion === '2' && ['accepted', 'claimed'].includes(command.status)
+        && typeof command.claimId === 'string' && !!command.claimId.trim()
+        && typeof command.claimToken === 'string' && !!command.claimToken.trim()
+        && Date.parse(command.claimUntil || '') > Date.now() && Date.parse(command.expiresAt) > Date.now()
+        && !this.hasStartFootprint(command.sessionId, command.runId, command.commandId));
+      // A retransmitted claim cannot replace lost evidence or act as a renewed permit.
+      if (!freshStart()) return;
       if (!this.commandAdmitted(command)) {
         // The current wire contract creates a command at version 1. Its first claim increments to 2,
         // before a received ACK and execution permit can exist. Later versions require reconciliation.
@@ -4098,7 +4302,7 @@ export class RemoteBridge {
           remoteSessionId: command.sessionId || null, runId: command.runId || null, state: freshUnsupported ? 'rejected' : 'unknown',
           result: freshUnsupported ? remoteError(47019, 'COMMAND_INVALID', 'Operation is unavailable on this desktop') : null };
         this.deps.store.put(this.inboxKey(deferred), deferred);
-        if (freshUnsupported) await this.applyEntry(deferred, generation);
+        if (freshUnsupported && Date.now() >= this.commandBusyUntil) await this.applyEntry(deferred, generation);
         else this.commandTelemetry(deferred).emit(RemoteBridgeTelemetry.CommandUnknown, { phase: 'prepared', persistOutcome: 'committed', businessStatus: 'unknown' });
         return;
       }
@@ -4115,7 +4319,7 @@ export class RemoteBridge {
             || command.claimUntil && Date.parse(command.claimUntil) <= Date.now()) throw new Error('Command preparation is no longer current');
         };
         const verified = this.deps.verifyPreparation ? await this.deps.verifyPreparation(command, this.owner!, workspace, check) : check;
-        if (!current() || this.readInbox(command.commandId)) return;
+        if (!current() || this.readInbox(command.commandId) || !freshStart()) return;
         entry = this.deps.runSessionTransaction(() => {
           verified();
           const prepared = this.deps.prepare(command, this.owner!, workspace);
@@ -4132,6 +4336,7 @@ export class RemoteBridge {
       }
       this.commandTelemetry(entry).emit(RemoteBridgeTelemetry.CommandPrepared, { phase: 'prepared', persistOutcome: 'committed', businessStatus: entry.state });
       remoteDiagnosticLog('desktop.command.prepared', { commandId: command.commandId, localSessionId: entry.localSessionId, runId: entry.runId, status: entry.state }, 'info');
+      if (Date.now() < this.commandBusyUntil) return;
       try { await this.applyEntry(entry, generation); } catch (error) { await this.reportCommandError(entry, error); }
       } catch (error) {
         if (this.syncPaused() || generation !== this.generation) return;
@@ -4160,15 +4365,49 @@ export class RemoteBridge {
       status, sessionId: entry.remoteSessionId, runId: entry.runId,
       result: status === 'applied' ? entry.result : null, error: status === 'rejected' ? entry.result : null });
   }
-  private async applyEntry(entry: InboxEntry, generation: string): Promise<void> {
+  // The signed start proof references this exact inbox. Legacy receipts can omit identity fields,
+  // but a stale response must never redirect the claim or replace evidence written while awaiting I/O.
+  private startReceiptMatches(entry: InboxEntry, receipt?: Partial<RemoteCommand> & { deviceId?: string }): boolean {
+    const saved = entry.command;
+    if (!['create_session', 'send_message'].includes(saved.type)) return true;
+    return !!receipt && this.isEntryCurrent(entry) && sameOwner(entry.owner, this.deps.getOwner())
+      && stableJson(this.readInbox(saved.commandId)) === stableJson(entry)
+      && (receipt.commandId === undefined || receipt.commandId === saved.commandId)
+      && (receipt.type === undefined || receipt.type === saved.type)
+      && (receipt.sessionId === undefined || receipt.sessionId === entry.remoteSessionId)
+      && (receipt.runId === undefined || receipt.runId === entry.runId)
+      && (receipt.deviceId === undefined || receipt.deviceId === this.registration?.deviceId)
+      && (saved.request?.deviceId === undefined || saved.request.deviceId === this.registration?.deviceId)
+      && (receipt.claimId === undefined || receipt.claimId === saved.claimId)
+      && (receipt.claimToken === undefined || receipt.claimToken === saved.claimToken)
+      && (receipt.requestHash === undefined || receipt.requestHash === saved.requestHash)
+      && (receipt.request === undefined || saved.request !== undefined && stableJson(receipt.request) === stableJson(saved.request))
+      && !!receipt.statusVersion && /^[1-9]\d{0,18}$/u.test(receipt.statusVersion)
+      && /^[1-9]\d{0,18}$/u.test(saved.statusVersion) && BigInt(receipt.statusVersion) >= BigInt(saved.statusVersion);
+  }
+  private async acknowledgeOutcome(entry: InboxEntry, telemetry: ReturnType<RemoteBridge['commandTelemetry']>): Promise<void> {
+    const result = await this.ack(entry, entry.state);
+    if (!this.startReceiptMatches(entry, result)) return;
+    entry.command = { ...entry.command, ...result };
+    this.deps.store.put(this.inboxKey(entry), entry);
+    this.commandReceipt(entry, result, result, telemetry);
+  }
+  private async applyEntry(entry: InboxEntry, generation: string, renewed = false): Promise<void> {
     if (!this.isEntryCurrent(entry)) return;
     const telemetry = this.commandTelemetry(entry);
     const accountGeneration = this.accountGeneration;
     const route = this.deps.getApiBaseUrl();
-    if (entry.state === 'rejected') { const result = await this.ack(entry, 'rejected'); entry.command = { ...entry.command, ...result }; this.deps.store.put(this.inboxKey(entry), entry); this.commandReceipt(entry, result, result, telemetry); return; }
+    if (entry.state === 'rejected') return this.acknowledgeOutcome(entry, telemetry);
     if (entry.state !== 'prepared' || this.syncPaused() || generation !== this.generation
       || !entry.localSessionId || !this.commandAdmitted(entry.command, entry.localSessionId)) return;
     const receipt = await this.ack(entry, 'received');
+    const starts = ['create_session', 'send_message'].includes(entry.command.type);
+    if (starts ? !this.startReceiptMatches(entry, receipt) : stableJson(this.readInbox(entry.command.commandId)) !== stableJson(entry)) return;
+    const identified = ['commandId', 'type', 'sessionId', 'runId', 'deviceId'].some(key => receipt?.[key] !== undefined);
+    if ((renewed || identified && starts)
+      && (receipt?.commandId !== entry.command.commandId || receipt.type !== entry.command.type
+        || receipt.sessionId !== entry.command.sessionId || receipt.runId !== entry.command.runId
+        || receipt.deviceId !== undefined && receipt.deviceId !== this.registration?.deviceId)) return;
     entry.command = { ...entry.command, ...receipt };
     if (receipt.status !== 'received') {
       entry.state = receipt.status === 'applied' ? 'applied' : ['rejected', 'expired'].includes(receipt.status) ? 'rejected' : 'unknown';
@@ -4178,7 +4417,9 @@ export class RemoteBridge {
     this.deps.store.put(this.inboxKey(entry), entry);
     this.commandReceipt(entry, receipt, receipt, telemetry);
     if (!this.commandAdmitted(entry.command, entry.localSessionId) || this.syncPaused() || accountGeneration !== this.accountGeneration || this.generation !== generation || !sameOwner(entry.owner, this.deps.getOwner())
-      || Date.now() + 1000 >= Date.parse(entry.command.claimUntil || '') || Date.now() >= Date.parse(entry.command.expiresAt)) return;
+      || !(Date.now() + 1000 < Date.parse(entry.command.claimUntil || '')) || !(Date.now() < Date.parse(entry.command.expiresAt))) return;
+    if (renewed && starts
+      && (!this.deps.store.hasCompleteExecutionHistory() || !this.deps.store.resumePreparedMobileStart(entry, this.registration!.deviceId))) return;
     // COMMIT before invoking any runner. A crash from this point is unknown, never auto-replayed.
     const commitExecuting = (): void => { entry.state = 'executing'; this.deps.store.put(this.inboxKey(entry), entry); };
     if (this.deps.security) await this.deps.security.commit(entry.command.commandId, {
@@ -4188,7 +4429,7 @@ export class RemoteBridge {
     else commitExecuting();
     // Disk finalization may outlive a claim, switch, disable or remove. Never execute on the old permit.
     if (!this.commandAdmitted(entry.command, entry.localSessionId) || this.syncPaused() || accountGeneration !== this.accountGeneration || this.generation !== generation || !sameOwner(entry.owner, this.deps.getOwner())
-      || !this.settings().enabled || Date.now() + 250 >= Date.parse(entry.command.claimUntil || '') || Date.now() >= Date.parse(entry.command.expiresAt)) return;
+      || !this.settings().enabled || !(Date.now() + 250 < Date.parse(entry.command.claimUntil || '')) || !(Date.now() < Date.parse(entry.command.expiresAt))) return;
     try { entry.result = await this.deps.execute(entry, () => accountGeneration === this.accountGeneration && this.generation === generation
       && route === this.deps.getApiBaseUrl() && this.isEntryCurrent(entry)
       && this.commandAdmitted(entry.command, entry.localSessionId)
@@ -4209,7 +4450,7 @@ export class RemoteBridge {
       this.deps.store.put(this.inboxKey(entry), entry);
     });
     if (accountGeneration !== this.accountGeneration || !this.isEntryCurrent(entry)) return;
-    if (entry.state === 'applied' || entry.state === 'rejected') { const result = await this.ack(entry, entry.state); entry.command = { ...entry.command, ...result }; this.deps.store.put(this.inboxKey(entry), entry); this.commandReceipt(entry, result, result, telemetry); }
+    if (entry.state === 'applied' || entry.state === 'rejected') await this.acknowledgeOutcome(entry, telemetry);
   }
   private mergeApprovalOutcome(entry: InboxEntry, outcome: ApprovalDecisionOutcome): void {
     if (outcome.kind === 'confirmed') {
@@ -4250,10 +4491,23 @@ export class RemoteBridge {
       nextAt: Date.now() + UNKNOWN_RECONCILE_COOLDOWN_MS,
     });
   }
+  private recoverAcceptedStart(entry: InboxEntry, command: RemoteCommand): void {
+    if (!this.registration || !this.isEntryCurrent(entry) || !['unknown', 'executing'].includes(entry.state)
+      || command.commandId !== entry.command.commandId || command.type !== entry.command.type
+      || command.sessionId !== entry.remoteSessionId || command.runId !== entry.runId
+      || command.requestHash !== entry.command.requestHash
+      || !this.deps.store.hasAcceptedMobileStart(entry, this.registration.deviceId,
+        record => this.deps.security?.verifyExecutionCommit?.(record) === true)) return;
+    entry.state = 'applied';
+    entry.result = { outcome: 'started' };
+    this.deps.store.put(this.inboxKey(entry), entry);
+  }
   private async reconcilePaused(): Promise<void> {
-    if (!this.registration || !this.owner) return;
+    if (!this.registration || !this.owner || Date.now() < this.commandBusyUntil) return;
     const epoch = this.accountGeneration, targetId = this.targetId, route = this.deps.getApiBaseUrl();
-    const current = (): boolean => epoch === this.accountGeneration && targetId === this.targetId && route === this.deps.getApiBaseUrl();
+    const deviceId = this.registration.deviceId;
+    const current = (): boolean => epoch === this.accountGeneration && targetId === this.targetId && route === this.deps.getApiBaseUrl()
+      && deviceId === this.registration?.deviceId;
     const page = this.deps.store.scanEntries<InboxEntry>('inbox:', { after: this.receiptCursor, limit: 20,
       validate: (value): value is InboxEntry => this.validInbox(value) });
     this.receiptCursor = page.nextCursor ?? undefined;
@@ -4278,6 +4532,8 @@ export class RemoteBridge {
           if (!current() || !this.isEntryCurrent(entry) || !sameOwner(entry.owner, this.deps.getOwner()) || !this.syncPaused()) return;
           if (outcome) { this.mergeQuestionOutcome(entry, outcome); this.deps.store.put(key, entry); }
         }
+        if (Date.now() < this.commandBusyUntil) return;
+        this.recoverAcceptedStart(entry, entry.command);
         const observedExecution = entry.state === 'applied' ? 'applied' : entry.state === 'rejected' ? 'not_applied' : 'unknown';
         if (
           observedExecution === 'unknown'
@@ -4292,6 +4548,7 @@ export class RemoteBridge {
           observedExecution,
           result: entry.state === 'applied' ? entry.result : null, error: entry.state === 'rejected' ? entry.result : null,
           requestExecutionPermit: false });
+        if (!current() || !this.startReceiptMatches(entry, result.command)) continue;
         entry.command = { ...entry.command, ...result.command };
         if (['applied', 'rejected', 'expired'].includes(entry.command.status)) {
           entry.state = entry.command.status === 'applied' ? 'applied' : 'rejected';
@@ -4309,9 +4566,9 @@ export class RemoteBridge {
         this.deps.store.put(key, entry);
         this.commandReceipt(entry, result.command, result, telemetry);
       } catch (error) {
-        if (!current()) return;
+        if (!current() || this.deferBusyCommands(error)) return;
         const command = error instanceof RemoteApiError && error.code === 47024 ? error.data?.currentCommand : null;
-        if (command?.commandId === entry.command.commandId && command.sessionId === entry.remoteSessionId && command.runId === entry.runId
+        if (command?.commandId === entry.command.commandId && this.startReceiptMatches(entry, command) && command.sessionId === entry.remoteSessionId && command.runId === entry.runId
           && typeof command.statusVersion === 'string' && /^[1-9]\d*$/u.test(command.statusVersion)) {
           entry.command = { ...entry.command, ...command };
           this.deps.store.put(key, entry);
@@ -4321,28 +4578,41 @@ export class RemoteBridge {
       }
     }
   }
-  private noMatchingRunEvidence(runId: string | undefined): boolean {
-    if (!runId) return false;
-    // Resume only while the core connection has had no intervening writes. Never infer absence from a partial scan.
-    const changes = (this.deps.store.db.prepare('SELECT total_changes() AS changes').get() as { changes: number }).changes;
-    const previous = this.runEvidenceScans.get(runId);
-    const page = this.deps.store.scanEntries<{ runId: string }>('run:', { limit: 100, after: previous?.changes === changes ? previous.cursor : undefined,
-      validate: (value): value is { runId: string } => !!value && typeof value === 'object' && typeof (value as { runId?: unknown }).runId === 'string' });
-    const clear = page.rows.every(row => row.state === 'valid' && row.value.runId !== runId);
-    if (clear && page.nextCursor) {
-      if (this.runEvidenceScans.size >= 512 && !this.runEvidenceScans.has(runId)) this.runEvidenceScans.delete(this.runEvidenceScans.keys().next().value!);
-      this.runEvidenceScans.set(runId, { cursor: page.nextCursor, changes });
-    } else this.runEvidenceScans.delete(runId);
-    return clear && !page.nextCursor;
+  private hasStartFootprint(sessionId: string, runId: string, commandId: string, requireHistory = false): boolean {
+    const store = this.deps.store, id = store.localSessionId(sessionId);
+    if (store.hasStateKey(`runPublished:${runId}`) || store.hasStateKey(`syncRunTarget:${runId}`)
+      || store.hasExecutionEvidence(runId, requireHistory) || !commandId
+      || store.hasMobileCommandEvidence(commandId, this.owner, id, this.registration?.deviceId || null)) return true;
+    return !!id && (store.uniqueLocalSessionId(sessionId) !== id || store.hasStateKey(`runHistory:${id}:${runId}`)
+      || store.run(id)?.runId === runId || store.get<{ remoteRunId?: string }>(`gatewayRun:${id}`)?.remoteRunId === runId);
+  }
+  private noMatchingRunEvidence(command: RemoteCommand): boolean {
+    const { sessionId, runId } = command;
+    return !!runId && !!sessionId && !(command.type === 'create_session' && this.deps.store.localSessionId(sessionId))
+      && !this.hasStartFootprint(sessionId, runId, command.commandId, true);
+  }
+  private neverStarted(entry: InboxEntry, command: RemoteCommand): boolean {
+    const saved = entry.command;
+    if (entry.state !== 'prepared' || !this.commandAdmitted(saved, entry.localSessionId)
+      || ['approval_response', RemoteQuestion.Command].includes(saved.type) || !this.deps.store.hasCompleteExecutionHistory()) return false;
+    if (!['create_session', 'send_message'].includes(saved.type))
+      return !entry.runId || this.deps.store.get<boolean>(`runPublished:${entry.runId}`) !== true;
+    return saved.commandId === command.commandId && saved.type === command.type && saved.runId === command.runId
+      && saved.sessionId === command.sessionId && saved.requestHash === command.requestHash
+      && saved.request?.commandId === command.commandId && saved.request.type === command.type
+      && payloadHash(saved.request) === saved.requestHash && payloadHash(command.request) === command.requestHash
+      && (entry.preparationError && !entry.localSessionId ? this.noMatchingRunEvidence(command)
+        : this.deps.store.hasPreparedMobileStart(entry, this.registration!.deviceId));
   }
   private async reconcile(): Promise<void> {
     const epoch = this.accountGeneration, targetId = this.targetId, route = this.deps.getApiBaseUrl(), generation = this.generation;
+    const deviceId = this.registration?.deviceId;
     const current = (): boolean => !this.stopped && epoch === this.accountGeneration && targetId === this.targetId
-      && route === this.deps.getApiBaseUrl() && generation === this.generation;
+      && route === this.deps.getApiBaseUrl() && generation === this.generation && deviceId === this.registration?.deviceId;
     await this.deps.store.waitRunRecovery();
     if (!current()) return;
     if (!await this.deps.store.verifyExecutionDatabaseHealth()) throw new Error('REMOTE_EXECUTION_DATABASE_UNHEALTHY');
-    if (!current()) return;
+    if (!current() || Date.now() < this.commandBusyUntil) return;
     const version = this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.IsolatedCommandRecovery)
       && Date.now() >= this.commandRecoveryFallbackUntil ? 4 : 1;
     const context = stableJson([epoch, targetId, route, generation, this.registration!.deviceId, version]);
@@ -4360,11 +4630,14 @@ export class RemoteBridge {
       throw error;
     }
     if (!current()) return;
-    if (version === 4 && (!result || !Array.isArray(result.items) || !Array.isArray(result.unresolvedItems)
-      || result.items.length + result.unresolvedItems.length > 20 || typeof result.scanComplete !== 'boolean'
-      || !(result.nextCursor === null || typeof result.nextCursor === 'string' && result.nextCursor.length > 0 && result.nextCursor.length <= 8192)
-      || result.scanComplete !== (result.nextCursor === null) || result.nextCursor !== null && result.nextCursor === cursor))
+    if (!result || result.nextCursor && result.nextCursor === cursor
+      || version === 4 && (!Array.isArray(result.items) || !Array.isArray(result.unresolvedItems)
+        || result.items.length + result.unresolvedItems.length > 20 || typeof result.scanComplete !== 'boolean'
+        || !(result.nextCursor === null || typeof result.nextCursor === 'string' && result.nextCursor.length > 0 && result.nextCursor.length <= 8192)
+        || result.scanComplete !== (result.nextCursor === null))) {
+      if (context === this.unresolvedContext) this.unresolvedCursor = null;
       throw new Error('REMOTE_COMMAND_RECOVERY_PAGE_INVALID');
+    }
     // Unreadable rows are diagnostics only: never replace inbox evidence, infer completion, or grant a permit.
 
       await this.commandBatch((result.items || []).slice(0, 20), async envelope => {
@@ -4375,7 +4648,7 @@ export class RemoteBridge {
         if (command.detailState === RemoteRetention.Compacted) {
           if (!['applied', 'rejected', 'expired'].includes(command.status)) throw new Error('A nonterminal command cannot be compacted');
           const retained = this.readInbox(command.commandId);
-          if (retained && sameOwner(retained.owner, this.owner)) {
+          if (retained && sameOwner(retained.owner, this.owner) && this.startReceiptMatches(retained, command)) {
             retained.command = { ...retained.command, ...command };
             retained.state = command.status === 'applied' ? 'applied' : 'rejected';
             retained.result = envelope.result || envelope.error || retained.result;
@@ -4387,17 +4660,15 @@ export class RemoteBridge {
         if (entry && !this.isEntryCurrent(entry)) return;
         if (!entry && this.commandAdmitted(command) && !['approval_response', RemoteQuestion.Command].includes(command.type) && envelope.currentClaimId && this.deps.store.hasCompleteExecutionHistory()
           && payloadHash(command.request) === command.requestHash
-          && this.noMatchingRunEvidence(command.runId)) {
+          && this.noMatchingRunEvidence(command)) {
           try {
-            const changes = (): number => (this.deps.store.db.prepare('SELECT total_changes() AS n').get() as { n: number }).n;
-            const beforeVerification = changes();
             const workspace = this.commandWorkspace(command);
             const check = (): void => {
               if (!current() || this.syncPaused() || !this.commandAdmitted(command) || !sameOwner(this.owner, this.deps.getOwner())
                 || this.readInbox(command.commandId) || this.commandWorkspace(command) !== workspace) throw new Error('Command recovery is no longer current');
             };
             const verified = this.deps.verifyPreparation ? await this.deps.verifyPreparation(command, this.owner!, workspace, check) : check;
-            if (!current() || this.readInbox(command.commandId) || changes() !== beforeVerification && !this.noMatchingRunEvidence(command.runId)) return;
+            if (!current() || this.readInbox(command.commandId) || !this.noMatchingRunEvidence(command)) return;
             entry = this.deps.runSessionTransaction(() => {
               verified();
               const prepared = this.deps.prepare(command, this.owner!, workspace);
@@ -4419,6 +4690,7 @@ export class RemoteBridge {
           }
         }
         if (!entry) {
+          if (Date.now() < this.commandBusyUntil) return;
           if (
             command.status === RemoteCommandStatus.Unknown
             && this.isUnknownReconcileCoolingDown(command.commandId, command.statusVersion)
@@ -4453,9 +4725,10 @@ export class RemoteBridge {
           if (!current()) return;
           if (outcome) { this.mergeQuestionOutcome(entry, outcome); this.deps.store.put(this.inboxKey(entry), entry); }
         }
+        if (Date.now() < this.commandBusyUntil) return;
+        this.recoverAcceptedStart(entry, command);
         const observedExecution = entry.state === 'applied' ? 'applied' : entry.state === 'rejected' ? 'not_applied'
-          : this.commandAdmitted(entry.command, entry.localSessionId) && !['approval_response', RemoteQuestion.Command].includes(entry.command.type) && entry.state === 'prepared' && this.deps.store.hasCompleteExecutionHistory()
-            && (!entry.runId || this.deps.store.get<boolean>(`runPublished:${entry.runId}`) !== true) ? 'not_started' : 'unknown';
+          : this.neverStarted(entry, command) ? 'not_started' : 'unknown';
         if (
           observedExecution === 'unknown'
           && command.status === RemoteCommandStatus.Unknown
@@ -4470,8 +4743,21 @@ export class RemoteBridge {
           sessionId: entry.remoteSessionId, runId: entry.runId, observedExecution, result: entry.state === 'applied' ? entry.result : null,
           error: entry.state === 'rejected' ? entry.result : null,
           localEvidence: observedExecution === 'not_started' ? { databaseHealthy: this.deps.store.hasCompleteExecutionHistory(), historyComplete: this.deps.store.hasCompleteExecutionHistory(), inboxPersisted: true, executionNeverStarted: true } : null, requestExecutionPermit: observedExecution === 'not_started' && !!this.generation });
-        if (!current()) return;
-        entry.command = { ...entry.command, ...reconciled.command };
+        const { executionPermit: permit, command: response } = reconciled;
+        if (!current() || (['create_session', 'send_message'].includes(entry.command.type)
+          ? !this.startReceiptMatches(entry, response) : stableJson(this.readInbox(command.commandId)) !== stableJson(entry))) return;
+        if (permit && (observedExecution !== 'not_started' || !this.generation || !this.neverStarted(entry, command)
+          || response?.commandId !== command.commandId || response.type !== command.type
+          || response.sessionId !== command.sessionId || response.runId !== command.runId
+          || !['claimed', 'accepted'].includes(response.status)
+          || !/^[1-9]\d{0,18}$/u.test(response.statusVersion) || !/^[1-9]\d{0,18}$/u.test(command.statusVersion)
+          // Older claimed responses rotate the claim ID without incrementing the command version.
+          || BigInt(response.statusVersion) < BigInt(command.statusVersion)
+          || response.statusVersion === command.statusVersion && !(response.status === 'claimed' && command.status === 'claimed')
+          || typeof permit.claimId !== 'string' || !permit.claimId.trim() || permit.claimId === entry.command.claimId
+          || typeof permit.claimToken !== 'string' || !permit.claimToken.trim()
+          || typeof permit.claimUntil !== 'string' || !(Date.now() + 1000 < Date.parse(permit.claimUntil)))) return;
+        entry.command = { ...entry.command, ...response };
         if (['applied', 'rejected', 'expired'].includes(entry.command.status)) {
           entry.state = entry.command.status === 'applied' ? 'applied' : 'rejected';
           entry.result = reconciled.command.result || reconciled.command.error || entry.result;
@@ -4479,7 +4765,7 @@ export class RemoteBridge {
             && this.deps.store.run(entry.localSessionId)?.runId === entry.runId
             && this.deps.store.get<boolean>(`runPublished:${entry.runId}`) === false) this.deps.store.updateRun(entry.localSessionId, 'failed');
         }
-        if (reconciled.executionPermit) entry.command = { ...entry.command, ...reconciled.executionPermit };
+        if (permit) entry.command = { ...entry.command, claimId: permit.claimId, claimToken: permit.claimToken, claimUntil: permit.claimUntil };
         if (
           observedExecution === 'unknown'
           && reconciled.command.status === RemoteCommandStatus.Unknown
@@ -4493,7 +4779,7 @@ export class RemoteBridge {
         this.commandReceipt(entry, reconciled.command, reconciled, telemetry);
         if (this.commandAdmitted(entry.command, entry.localSessionId) && !['approval_response', RemoteQuestion.Command].includes(entry.command.type) && reconciled.executionPermit && this.generation && !['applied', 'rejected', 'expired'].includes(entry.command.status)) {
           if (entry.preparationError) { entry.state = 'rejected'; entry.result = entry.preparationError; this.deps.store.put(this.inboxKey(entry), entry); }
-          await this.applyEntry(entry, this.generation);
+          await this.applyEntry(entry, this.generation, true);
         }
         } catch (error) { await this.reportCommandError(entry, error); }
         } catch (error) {
@@ -4501,7 +4787,7 @@ export class RemoteBridge {
           throw error;
         }
       }, true);
-    if (!current()) return;
+    if (!current() || Date.now() < this.commandBusyUntil) return;
     this.unresolvedCursor = result.nextCursor || null;
     if (this.unresolvedCursor) this.commandPollAt = 0;
 

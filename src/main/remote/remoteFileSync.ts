@@ -30,7 +30,7 @@ import { type DesktopMessageAssetJob, uploadDesktopMessageAsset } from './remote
 import { captureDocumentPreviewOnly } from './remoteDocumentPreviewOnly';
 import { samePersistedRemoteEnvironment } from './remoteEnvironmentMigration';
 import { remoteFileDiagnostic } from './remoteFileDiagnostics';
-import { fileRetryAllowed, nextFileRetry, RemoteFileContextRequired, RemoteFileRequestError, RemoteFileRetryPhase, type RemoteFileRetryState, RemoteFileWriterStale } from './remoteFileRetry';
+import { fileRequestRejection, fileRetryAllowed, nextFileRetry, RemoteFileContextRequired, RemoteFileRequestError, RemoteFileRetryPhase, type RemoteFileRetryState, RemoteFileWriterStale } from './remoteFileRetry';
 import { captureRemoteFileSnapshot, remoteFileCacheDirectory, type RemoteFileSnapshot, verifyRemoteFileSnapshot } from './remoteFileSnapshots';
 import { captureRemoteFileTelemetry, remoteFileRequestBytes, remoteFileRequestFailure, remoteFileRequestFailureFields, remoteFileRequestOperation, RemoteFileTelemetry as Telemetry,remoteFileTelemetryReason } from './remoteFileTelemetry';
 import { requestRemoteFilePart } from './remoteFileTransferLog';
@@ -44,6 +44,7 @@ import { captureRemoteTelemetry } from './remoteTelemetry';
 import { withRemoteTelemetryRequest } from './remoteTelemetryTransport';
 import { captureWorkbookPreviewOnly } from './remoteWorkbookPreviewOnly';
 
+const fileCapabilityUnsupported = 'CAPABILITY_UNSUPPORTED';
 interface PublicationPreviews { previewBundle?: RemoteFileSnapshot; compatiblePreview?: RemoteFileSnapshot }
 interface Publication extends PublicationPreviews {
   manual?: true;
@@ -52,12 +53,15 @@ interface Publication extends PublicationPreviews {
   snapshot: RemoteFileSnapshot; terminal: boolean; expectedLatestVersion?: string; assetId?: string; artifactVersion?: string;
   generation?: string; previewOnly?: { originalName: string; originalSha256: string }; artifactPreviewVersion?: '1'; explicitDelivery?: true;
   previewRecoveryAttempted?: true;
+  capabilityRejectedAt?: number;
+  capabilityRecoveryAttempted?: true;
   wordPreviewAttempted?: true;
 }
 interface ArtifactJob {
   owner: RemoteOwner; environment: string; deviceId: string; localSessionId: string; sessionId: string; localArtifactId: string;
   artifactId?: string; name: string; revision: string; latest: RemoteArtifactManifest['latest'];
   captureSequence: string; queue: Publication[]; htmlWatch?: HtmlPreviewWatch & { messageId: string; runId: string }; signature?: string; dirtyAt?: number; changedAt?: number; lastCaptureAt?: number;
+  terminalCaptureRetries?: number;
   terminalRuns: string[]; references: Record<string, { runId: string; latest: NonNullable<RemoteArtifactManifest['latest']>; pinned: boolean; explicitDelivery?: true }>;
   completedPublications?: string[]; rejectedMessages?: Record<string, RejectedArtifactMessage>;
   messageId?: string; sizeBytes?: string;
@@ -77,10 +81,13 @@ export interface RemoteFileSyncDependencies {
   recordArtifact?: DeliveredFileDependencies['recordArtifact'];
   isMessageContextSynced?(sessionId: string, messageId: string, runId: string): boolean;
   wakeAvailability?(): void;
+  backgroundRetryAt?(): number;
+  onBusy?(code: number, status: number, data: unknown, retryAfter: string | null): void;
   /** Only an already sealed producer version may be pinned to a completed run. Must not perform file I/O here. */
   terminalSnapshot?(source: Source): { snapshot: RemoteFileSnapshot; runId: string; artifactId: string; producerRevision: string } | null;
   request(connection: Connection, pathname: string, init: RequestInit): Promise<Response>;
 }
+const MAX_TERMINAL_CAPTURE_RETRIES = 3;
 const REMOTE_FILE_CONTEXT_WAIT_FALLBACK_MS = 15_000;
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 const expiredUploadStates = new Set(['deleted', 'expired']);
@@ -121,6 +128,13 @@ interface JobHealthEntry {
   pending: number;
   degraded: boolean;
   issue?: RemoteSyncFileIssue;
+}
+
+function terminalCaptureReason(error: unknown): string {
+  // Only surface policy codes. Filesystem errors may include the private path.
+  if (error instanceof Error && (error.message === RemoteFileReason.Type || error.message === RemoteFileReason.Size
+    || error.message === RemoteSyncFileIssueReason.ContentInvalid)) return error.message;
+  return RemoteFileReason.Final;
 }
 
 function sameObservedSignature(persisted: string | undefined, current: string): boolean {
@@ -188,6 +202,7 @@ export class RemoteFileSync {
   private policy: RemoteFilePolicy | null = null;
   private policyAt = 0;
   private policyRetryAt = 0;
+  private readonly awaitingPolicy = new Map<string, { runId: string; boundary: TerminalBoundary }>();
   private cleanupAt = 0;
   private work: Promise<void> | null = null;
   private rerunRequested = false;
@@ -532,6 +547,7 @@ export class RemoteFileSync {
     this.jobHealth.clear();
     this.staleDirtyChecked.clear();
     this.pendingArtifactKeys.clear();
+    this.awaitingPolicy.clear();
     this.contextWaitStartedAt.clear();
     this.scheduleCursors.clear();
     this.fileHealth = { degraded: false, pending: null };
@@ -586,6 +602,7 @@ export class RemoteFileSync {
       if (!this.connection || !this.sameDeliveryScope(this.connection, next)) this.pause();
       else {
         rebound = true;
+        this.awaitingPolicy.clear();
         // Keep the original pre-run baseline; rebuilding it now would lose provenance.
         // Reload policy and invalidate the old connection before resuming delivery.
         this.policy = null; this.policyAt = 0; this.policyRetryAt = 0;
@@ -599,7 +616,7 @@ export class RemoteFileSync {
     }
     const connection = this.connection;
     this.deps.store.setFileEnvironment(connection.environment);
-    if (this.work) return;
+    if (this.work || this.backgroundPaused()) return;
     const telemetry = captureRemoteFileTelemetry(connection.owner, { device_id: connection.deviceId, operation_kind: 'file_publication' });
     const work = this.cycle(connection).catch(error => {
       if (this.current(connection)) {
@@ -623,6 +640,7 @@ export class RemoteFileSync {
     if (this.work) { this.rerunRequested = true; return; }
     this.tick(connection);
   }
+  private backgroundPaused(): boolean { return Date.now() < (this.deps.backgroundRetryAt?.() ?? 0); }
   async settled(): Promise<void> { await this.work; }
   private async request(connection: Connection, pathname: string, init: RequestInit): Promise<Record<string, any>> {
     const tracker = captureRemoteFileTelemetry(connection.owner, { device_id: connection.deviceId }).request({
@@ -645,7 +663,12 @@ export class RemoteFileSync {
         tracker.finish('response_rejected', { http_status: response.status, business_code: envelope.code, failure_stage: 'api' });
         const reason = envelope.data?.reason || RemoteFileReason.Transfer;
         if (reason === RemoteFileReason.Policy) { this.policy = null; this.policyAt = 0; this.policyRetryAt = 0; }
-        throw new RemoteFileRequestError(String(reason), response.status, response.headers.get('Retry-After'), String(reason));
+        const retryAfter = response.headers.get('Retry-After');
+        this.deps.onBusy?.(envelope.code, response.status, envelope.data, retryAfter);
+        if (reason === fileCapabilityUnsupported && (response.status !== 409 || envelope.code !== 47017)) {
+          throw fileRequestRejection(response.status, retryAfter, envelope.data, RemoteFileReason.Access);
+        }
+        throw fileRequestRejection(response.status, retryAfter, envelope.data);
       }
       tracker.finish('api_ok', { http_status: response.status });
       return envelope.data;
@@ -668,6 +691,15 @@ export class RemoteFileSync {
         telemetry.emit(Telemetry.Stage, { stage: Telemetry.Validate, outcome: Telemetry.Failed, operation_kind: 'file_policy', reason: Telemetry.ResponseInvalid }); return;
       }
       this.policy = policy; this.policyAt = Date.now(); this.policyRetryAt = 0;
+      for (const [sessionId, { runId, boundary }] of this.awaitingPolicy) {
+        this.awaitingPolicy.delete(sessionId);
+        if (!policy.features.artifactPublish || !this.current(connection, sessionId)) continue;
+        const run = this.deps.store.run(sessionId);
+        if (run?.runId !== runId || run.finishedAt !== boundary.finishedAt
+          || this.deps.store.get<string>(`fileRunOrdinal:${sessionId}`) !== boundary.ordinal) continue;
+        // Observe still checks both timestamps and the file identity before accepting bytes.
+        this.deps.store.put(`fileTerminalBoundary:${sessionId}:${runId}`, boundary);
+      }
       remoteFileDiagnostic('policy_received', { artifactPublish: policy.features.artifactPublish, artifactDownload: policy.features.artifactDownload, typeCount: policy.types.length });
     }
     let cycleDegraded = false;
@@ -800,6 +832,13 @@ export class RemoteFileSync {
         if (this.deps.store.get(`${RemoteDeletion.Closed}${job.localSessionId}`)) { this.jobHealth.delete(key); return; }
         if (!this.current(connection)) return;
         if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); return; }
+        if (this.canRecoverRegistration(connection, job)) {
+          job.queue[0].capabilityRecoveryAttempted = true;
+          job.retry = undefined;
+          job.retryAt = undefined;
+          job.reason = undefined;
+          this.save(connection, key, job);
+        }
         // Older clients permanently isolated registration before its message reached the server.
         // Restore only that exact failure; publish still verifies ownership, binding and sealed bytes.
         if (job.queue.length && !job.artifactId && job.reason === RemoteFileContextRequired
@@ -863,6 +902,9 @@ export class RemoteFileSync {
           if (!this.current(connection)) return;
           if (!this.current(connection, job.localSessionId)) { this.jobHealth.delete(key); return; }
           job.reason = error instanceof Error ? error.message : RemoteFileReason.Transfer;
+          if (job.reason === fileCapabilityUnsupported && !job.artifactId && job.queue[0]) {
+            job.queue[0].capabilityRejectedAt = Date.now();
+          }
           job.retry = nextFileRetry(job.retry, error, Date.now(), this.policy?.policyVersion || ''); job.retryAt = job.retry.nextRetryAt;
           this.save(connection, key, job);
           const pending = job.queue.length + (job.rename ? 1 : 0);
@@ -878,7 +920,7 @@ export class RemoteFileSync {
           }
           telemetry.emit(Telemetry.File, { phase: Telemetry.Retry, outcome: Telemetry.Deferred, reason: remoteFileTelemetryReason(error),
             retry_phase: job.retry.phase, failure_count: job.retry.failures });
-          if (job.artifactId) await this.json(connection, `/artifacts/${escapeId(job.artifactId)}/sync-state`, {
+          if (job.artifactId && !this.backgroundPaused() && !(error instanceof RemoteFileRequestError && error.outcomeUnknown)) await this.json(connection, `/artifacts/${escapeId(job.artifactId)}/sync-state`, {
             operationId: randomUUID(), expectedRevision: job.revision, syncState: 'blocked',
             reason: remoteArtifactReasons.has(job.reason) ? job.reason : RemoteFileReason.Transfer,
           }, 'PUT').catch((): void => undefined);
@@ -890,13 +932,13 @@ export class RemoteFileSync {
     const pendingJobs = orderedArtifacts.filter(item => !item.value.queue[0]?.manual).values();
     const publishNext = async (): Promise<void> => {
       for (const item of pendingJobs) {
-        if (!this.current(connection)) return;
+        if (!this.current(connection) || this.backgroundPaused()) return;
         await publishOne(item);
       }
     };
     await Promise.all([publishNext(), publishNext()]);
-    if (manual.length && this.current(connection) && !this.rerunRequested) {
-      const ready = manual.filter(candidate => this.retryAllowed(candidate.value));
+    if (manual.length && this.current(connection) && !this.rerunRequested && !this.backgroundPaused()) {
+      const ready = manual.filter(candidate => this.retryAllowed(candidate.value) || this.canRecoverRegistration(connection, candidate.value));
       if (ready.length) {
         this.publishingManual = true;
         try { await publishOne(ready[this.manualCursor++ % ready.length]); }
@@ -904,6 +946,17 @@ export class RemoteFileSync {
       }
     }
     this.commitHealth(connection, cycleDegraded);
+  }
+  // A desktop may have registered before file_sync_v1 was available. After a fresh
+  // policy, retry this exact pre-registration publication once, including old queues.
+  private canRecoverRegistration(connection: Connection, job: ArtifactJob): boolean {
+    const head = job.queue[0];
+    return !!head && !job.artifactId && !head.assetId && !head.capabilityRecoveryAttempted
+      && job.reason === fileCapabilityUnsupported && job.retry?.phase === RemoteFileRetryPhase.Isolated
+      && this.policyAt > (head.capabilityRejectedAt ?? 0) && (job.retry.serverRetryAt ?? 0) <= Date.now()
+      && job.deviceId === connection.deviceId && job.environment === connection.environment && sameOwner(job.owner, connection.owner)
+      && this.policy?.features.artifactPublish === true && typeof head.fileName === 'string' && !!head.snapshot
+      && !remoteFileRule(this.policy, head.fileName, head.snapshot.sizeBytes, true);
   }
   private retryAllowed(job: { retry?: RemoteFileRetryState; retryAt?: number }): boolean {
     return job.retry ? fileRetryAllowed(job.retry, Date.now(), this.policy?.policyVersion || '') : (job.retryAt || 0) <= Date.now();
@@ -1143,7 +1196,7 @@ export class RemoteFileSync {
     this.enqueueSnapshot(source, job, sealed.snapshot, true);
     return true;
   }
-  private async capture(connection: Connection, source: Source, job: ArtifactJob): Promise<void> {
+  private async capture(connection: Connection, source: Source, job: ArtifactJob, expectedIdentity?: string): Promise<void> {
     if (!this.policy) throw new Error(RemoteFileReason.Final);
     if (job.queue.length) return;
     const lease = this.deps.access(source.file_path);
@@ -1156,6 +1209,7 @@ export class RemoteFileSync {
     };
     assert();
     const before = await fs.promises.stat(source.file_path);
+    if (expectedIdentity && expectedIdentity !== `${before.dev}:${before.ino}:${before.size}:${before.mtimeMs}:${before.ctimeMs}`) throw new Error(RemoteFileReason.Source);
     if (!source.file_identity || `${before.dev}:${before.ino}:${Math.trunc(before.birthtimeMs)}` !== source.file_identity) throw new Error(RemoteFileReason.Source);
     const reason = remoteFileRule(this.policy, source.file_name, String(before.size), true);
     if (reason) throw new Error(reason);
@@ -1253,6 +1307,7 @@ export class RemoteFileSync {
               const signature = `${source.message_id}:${statIdentity}`;
               const signatureMatched = sameObservedSignature(job.signature, signature);
               if (!signatureMatched) {
+                if (alreadyObservedTerminal && job.captureSequence === '0' && !dependencyChange) job.dirtyAt = undefined;
                 job.signature = signature;
                 if (!alreadyObservedTerminal || dependencyChange) {
                   job.changedAt = Date.now();
@@ -1270,30 +1325,37 @@ export class RemoteFileSync {
                 healedStaleDirty = await this.reconcileStaleDirty(connection, key, source, job, stat, statIdentity, signature);
               }
               const latestRun = this.deps.store.run(row.local_id);
-              if (latestRun?.runId === source.run_id && terminal.has(latestRun.status) && !job.terminalRuns.includes(latestRun.runId)) {
+              // A failed first read used to consume the terminal marker forever. Only retry
+              // untouched, never captured originals on the existing cold observation cadence.
+              const retryCapture = alreadyObservedTerminal && signatureMatched && job.reason === RemoteFileReason.Final
+                && job.dirtyAt !== undefined && job.captureSequence === '0' && !job.queue.length && !job.artifactId
+                && !job.retry && !job.rejectedMessages?.[source.message_id] && (job.terminalCaptureRetries ?? 0) < MAX_TERMINAL_CAPTURE_RETRIES;
+              if (latestRun?.runId === source.run_id && terminal.has(latestRun.status) && (!alreadyObservedTerminal || retryCapture)) {
                 const boundary = this.deps.store.get<TerminalBoundary>(`fileTerminalBoundary:${row.local_id}:${latestRun.runId}`);
                 const ordinal = this.deps.store.get<string>(`fileRunOrdinal:${row.local_id}`);
                 // Renderer indexing can follow complete. Admission must have been durably recorded at the real live boundary.
                 const admitted = boundary && sameOwner(boundary.owner, connection.owner) && boundary.environment === connection.environment
                   && boundary.deviceId === connection.deviceId && boundary.finishedAt === latestRun.finishedAt && boundary.ordinal === ordinal
                   && ordinal === this.deps.store.get<string>(`fileRunOrdinal:${row.local_id}:${latestRun.runId}`)
-                  && stat.mtimeMs <= Date.parse(boundary.finishedAt) + 1 && stat.birthtimeMs <= Date.parse(boundary.finishedAt) + 1;
+                  && stat.mtimeMs <= Date.parse(boundary.finishedAt) + 1 && stat.birthtimeMs <= Date.parse(boundary.finishedAt) + 1
+                  && (!retryCapture || stat.ctimeMs <= Date.parse(boundary.finishedAt) + 1);
                 // A library relation can point to unfinished bytes. For a manual stop
                 // only the verified delivery collector may seal a new file.
                 if (admitted && !boundary.userStopped) {
+                  if (retryCapture) job.terminalCaptureRetries = (job.terminalCaptureRetries ?? 0) + 1;
                   try {
                     if (!this.captureProducerVersion(connection, source, job)) {
                       if (!job.queue.length) {
                         job.reason = RemoteFileReason.Final;
-                        await this.capture(connection, source, job);
+                        await this.capture(connection, source, job, statIdentity);
                       } else if (!job.reason) {
                         job.reason = RemoteFileReason.Final;
                       }
                     }
-                  } catch { if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final; }
+                  } catch (error) { if (!job.queue.length || !job.reason) job.reason = terminalCaptureReason(error); }
                 }
                 else if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final;
-                job.terminalRuns.push(latestRun.runId);
+                if (!alreadyObservedTerminal) job.terminalRuns.push(latestRun.runId);
               } else if (latestRun?.runId !== source.run_id && !job.terminalRuns.includes(source.run_id)) {
                 if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final;
                 job.terminalRuns.push(source.run_id);
@@ -1307,6 +1369,8 @@ export class RemoteFileSync {
                 // Local file was moved/deleted after this run's artifact was already published.
               } else {
                 job.reason = error instanceof Error ? error.message : RemoteFileReason.Source;
+                // Do not re-read identical invalid bytes on every tick. A new signature marks the file dirty again.
+                if (job.reason === RemoteSyncFileIssueReason.ContentInvalid) job.dirtyAt = undefined;
               }
             }
             this.save(connection, key, job);
@@ -1327,14 +1391,26 @@ export class RemoteFileSync {
   private captureTerminal(sessionId: string, runId: string, userStopped?: boolean): void {
     const connection = this.connection;
     this.coldObservationAt.delete(sessionId);
-    if (!connection || !this.current(connection, sessionId) || !this.policy?.features.artifactPublish) return;
+    if (!connection || !this.current(connection, sessionId) || (this.policy && !this.policy.features.artifactPublish)) return;
     const run = this.deps.store.run(sessionId), ordinal = this.deps.store.get<string>(`fileRunOrdinal:${sessionId}:${runId}`);
     if (!ordinal || run?.runId !== runId || !run.finishedAt || !terminal.has(run.status)) return;
     const key = `fileTerminalBoundary:${sessionId}:${runId}`;
     // Asynchronous baseline preparation can call this again after the stop intent has been cleared.
-    const stopped = run.status === RemoteRunStatus.Cancelled && (userStopped ?? this.deps.store.get<TerminalBoundary>(key)?.userStopped) === true;
-    this.deps.store.put(key, { owner: connection.owner, environment: connection.environment,
-      deviceId: connection.deviceId, ordinal, finishedAt: run.finishedAt, ...(stopped ? { userStopped: true } : {}) } satisfies TerminalBoundary);
+    const waiting = this.awaitingPolicy.get(sessionId);
+    const stopped = run.status === RemoteRunStatus.Cancelled && (userStopped
+      ?? (waiting?.runId === runId ? waiting.boundary.userStopped : undefined)
+      ?? this.deps.store.get<TerminalBoundary>(key)?.userStopped) === true;
+    const boundary: TerminalBoundary = { owner: connection.owner, environment: connection.environment,
+      deviceId: connection.deviceId, ordinal, finishedAt: run.finishedAt, ...(stopped ? { userStopped: true } : {}) };
+    if (!this.policy) {
+      // A fast run can finish before the first policy response. Retain only its original
+      // completion metadata in this connection. Never capture or publish without a policy.
+      this.awaitingPolicy.delete(sessionId);
+      if (this.awaitingPolicy.size >= 64) this.awaitingPolicy.delete(this.awaitingPolicy.keys().next().value!);
+      this.awaitingPolicy.set(sessionId, { runId, boundary });
+      return;
+    }
+    this.deps.store.put(key, boundary);
     if (this.delivered.checkpoint(sessionId, runId, connection, stopped) || stopped) {
       queueMicrotask(() => { if (this.connection === connection) this.wake(); });
     }
@@ -1347,7 +1423,7 @@ export class RemoteFileSync {
       try {
         if (this.captureProducerVersion(connection, source, job)) job.terminalRuns.push(runId);
         else if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final;
-      } catch { if (!job.queue.length || !job.reason) job.reason = RemoteFileReason.Final; job.terminalRuns.push(runId); }
+      } catch (error) { if (!job.queue.length || !job.reason) job.reason = terminalCaptureReason(error); job.terminalRuns.push(runId); }
       this.save(connection, key, job);
     }
   }
@@ -1357,6 +1433,7 @@ export class RemoteFileSync {
     const page = this.fileEntriesPage<InputJob>('desktopAsset:', true, false, onDegraded);
     if (page.complete) this.pruneJobHealth('desktopAsset:', page.keys);
     for (const { key, value: job } of page.entries) {
+      if (this.backgroundPaused()) return;
       const telemetry = captureRemoteFileTelemetry(connection.owner, { device_id: connection.deviceId, direction: Telemetry.DesktopInput,
         local_session_id: job.localSessionId, session_id: job.sessionId, operation_id: job.uploadRequestId, operation_kind: 'file_asset' });
       try {
@@ -1393,6 +1470,7 @@ export class RemoteFileSync {
             ? job.captureReason : RemoteFileReason.Source);
           job.deviceId = connection.deviceId; job.sessionId = session.session_id; job.environment = connection.environment;
           const uploadedAsset = await uploadDesktopMessageAsset({ ...job, path: job.snapshot.path, sha256: job.snapshot.sha256, fileIdentity: undefined }, {
+            onBusy: this.deps.onBusy,
             current: () => this.current(connection, job.localSessionId) && !!this.deps.store.db.prepare("SELECT id FROM cowork_messages WHERE id=? AND session_id=? AND type='user'").get(job.messageId, job.localSessionId),
             request: (pathname, init) => {
               this.assert(connection, job.localSessionId);
@@ -1787,11 +1865,13 @@ export class RemoteFileSync {
             run_id: record.runId, session_id: record.localSessionId,
           });
           if (!job.references[record.messageId] && !job.queue.some(queued => queued.messageId === record.messageId)) {
+            // A late catalog row can carry a stale label or size. Keep the explicit rejection's sanitized metadata.
+            const supplied = item.explicitDelivery && item.reason === RemoteFileReason.Type;
             job.rejectedMessages = {
               ...job.rejectedMessages,
               [record.messageId]: {
-                name: matched.file_name,
-                sizeBytes: String(matched.size_bytes),
+                name: supplied ? item.name : matched.file_name,
+                sizeBytes: supplied && item.sizeBytes ? item.sizeBytes : String(matched.size_bytes),
                 reason: item.reason,
                 ...(item.explicitDelivery ? { explicitDelivery: true as const } : {}),
               },

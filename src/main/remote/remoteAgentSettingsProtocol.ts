@@ -69,8 +69,9 @@ export class RemoteAgentSettingsProtocol {
   private poisoned = false;
   private accessBusy = false;
   private availabilityWork: Promise<boolean> | null = null;
+  private availabilityConfirmed = false;
   private readonly inFlight = new Set<string>();
-  private recoveryCursor: string | null = null;
+  private recoveryCursor: { epoch: string; value: string } | null = null;
   private automaticAccessCursor = 0;
   private pendingAccessCursor = 0;
   private readonly accessSnapshots = new Map<string, { identity: string; generation: string | null; epoch: string; items: unknown[]; cursor: string | null; cursors: Set<string> }>();
@@ -79,11 +80,21 @@ export class RemoteAgentSettingsProtocol {
   async refreshAvailability(): Promise<boolean> {
     if (!this.deps.refreshAvailability) return this.deps.available();
     if (this.availabilityWork) return this.availabilityWork;
-    const work = this.deps.refreshAvailability().catch(() => false).finally(() => { if (this.availabilityWork === work) this.availabilityWork = null; });
+    const work: Promise<boolean> = Promise.resolve().then(() => this.deps.refreshAvailability!()).catch(() => false).then(ready => {
+      if (this.availabilityWork !== work) return false;
+      this.availabilityConfirmed = ready === true;
+      return this.availabilityConfirmed;
+    }).finally(() => { if (this.availabilityWork === work) this.availabilityWork = null; });
     this.availabilityWork = work; return work;
   }
-  available(): boolean { return this.supported && !this.poisoned && this.deps.available(); }
-  fence(): void { this.pollAfter = 0; this.access.fence(); }
+  available(): boolean {
+    return this.supported && !this.poisoned && (!this.deps.refreshAvailability || this.availabilityConfirmed) && this.deps.available();
+  }
+  fence(): void {
+    this.availabilityConfirmed = false; this.availabilityWork = null;
+    this.recoveryCursor = null; this.accessSnapshots.clear();
+    this.pollAfter = 0; this.access.fence();
+  }
   private connection(active = true): RemoteAgentSettingsConnection {
     const connection = this.deps.connection();
     if (!connection || active && (!this.available() || !connection.active || !connection.connectionGeneration)) throw new Error('SETTINGS_UNAVAILABLE');
@@ -151,9 +162,25 @@ export class RemoteAgentSettingsProtocol {
     // Continue large snapshots over later ticks instead of starving claims or exceeding HTTP limits.
     for (let page = 0; page < 5; page++) {
       this.assertConnection(current);
-      const result = await this.deps.request(`/devices/${encode(current.deviceId)}/${endpoint}${snapshot.cursor ? `?cursor=${encode(snapshot.cursor)}` : ''}`, 'GET') as { items: T[]; nextCursor?: string | null };
+      let result: { items: T[]; nextCursor?: string | null };
+      try {
+        result = await this.deps.request(`/devices/${encode(current.deviceId)}/${endpoint}${snapshot.cursor ? `?cursor=${encode(snapshot.cursor)}` : ''}`, 'GET') as typeof result;
+      } catch (error) {
+        // Resume a busy page after backoff. A rejected cursor invalidates its
+        // entire partial snapshot, never a replacement started after a fence.
+        const failure = error as { httpStatus?: number; code?: number } | null;
+        const busy = failure?.httpStatus === 429 || (failure?.httpStatus ?? 0) >= 500
+          || failure?.code === 47011 || failure?.code === 47229;
+        if (!busy && this.accessSnapshots.get(endpoint) === snapshot) this.accessSnapshots.delete(endpoint);
+        throw error;
+      }
       this.assertConnection(current);
-      if (!Array.isArray(result?.items) || result.items.length > limit) throw new Error('SETTINGS_INVALID_RESPONSE');
+      if (this.accessSnapshots.get(endpoint) !== snapshot || snapshot.epoch !== this.access.epoch()
+        || snapshot.identity !== settingsIdentity(current) || snapshot.generation !== current.connectionGeneration)
+        throw new Error('SETTINGS_ACCESS_STALE');
+      if (!Array.isArray(result?.items) || result.items.length > limit) {
+        this.accessSnapshots.delete(endpoint); throw new Error('SETTINGS_INVALID_RESPONSE');
+      }
       snapshot.items.push(...result.items);
       if (snapshot.items.length > 20000 || snapshot.cursors.size >= 200) {
         this.accessSnapshots.delete(endpoint); throw new Error('SETTINGS_INVALID_RESPONSE');
@@ -472,7 +499,11 @@ export class RemoteAgentSettingsProtocol {
   }
   private async poll(): Promise<void> {
     await this.refreshAvailability();
-    const current = this.connection(false);
+    const current = this.connection(false), epoch = this.access.epoch();
+    const assertCurrent = () => {
+      this.assertConnection(current);
+      if (this.access.epoch() !== epoch) throw new Error('SETTINGS_ACCESS_STALE');
+    };
     // Always reconcile local evidence before new work, including when remote access is disabled.
     for (const id of this.index()) {
       const journal = this.load(id);
@@ -481,19 +512,23 @@ export class RemoteAgentSettingsProtocol {
       await this.recover(journal);
     }
     if (!this.available() || !current.active || !current.connectionGeneration) return;
-    // Server recovery pages are metadata only. Missing local secrets can never become new permission.
-    const recovery = await this.deps.request(`/devices/${encode(current.deviceId)}/agent-settings-operations?unresolved=true&limit=20${this.recoveryCursor ? `&cursor=${encode(this.recoveryCursor)}` : ''}`, 'GET') as { items: Array<{ operationId: string; recoveryMode?: string }>; nextCursor?: string | null };
-    this.assertConnection(current);
+    assertCurrent();
+    // Consume the cursor before I/O. A rejected cursor must not block the next poll indefinitely.
+    const cursor = this.recoveryCursor?.epoch === epoch ? this.recoveryCursor.value : null;
+    this.recoveryCursor = null;
+    const recovery = await this.deps.request(`/devices/${encode(current.deviceId)}/agent-settings-operations?unresolved=true&limit=20${cursor ? `&cursor=${encode(cursor)}` : ''}`, 'GET') as { items: Array<{ operationId: string; recoveryMode?: string }>; nextCursor?: string | null };
+    assertCurrent();
     if (!Array.isArray(recovery?.items) || recovery.items.length > 20) throw new Error('SETTINGS_INVALID_RESPONSE');
-    this.recoveryCursor = typeof recovery.nextCursor === 'string' ? recovery.nextCursor : null;
+    if (typeof recovery.nextCursor === 'string') this.recoveryCursor = { epoch, value: recovery.nextCursor };
     if (recovery.items.some(item => item.recoveryMode === 'receipt_only' && !this.load(item.operationId))) throw new Error('LOCAL_CLEANUP_REQUIRED');
     await this.reconcileAccess(current);
+    assertCurrent();
     const response = await this.deps.request(`/devices/${encode(current.deviceId)}/agent-settings-operations/claim`, 'POST',
       { connectionGeneration: current.connectionGeneration, limit: 5 }) as { items: ClaimResponse[] };
-    this.assertConnection(current);
+    assertCurrent();
     if (!response || !Array.isArray(response.items) || response.items.length > 5 || Buffer.byteLength(stableJson(response)) > RemoteAgentSettings.MaxBatchBytes) throw new Error('SETTINGS_INVALID_RESPONSE');
     for (const item of response.items) {
-      this.assertConnection(current);
+      assertCurrent();
       const journal = this.accept(item, current), existing = this.load(journal.operationId);
       if (existing) { if (existing.requestHash !== journal.requestHash) throw new Error('SETTINGS_OPERATION_ID_CONFLICT'); await this.recover(existing); continue; }
       this.save(journal); await this.execute(journal);

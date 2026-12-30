@@ -634,6 +634,18 @@ describe('CloudSyncSettingsCard', () => {
     expect(harness.submit).toHaveBeenCalledWith({ retry: true });
   });
 
+  test('distinguishes first upload from queueing without treating unverified tasks as complete', () => {
+    harness.remoteSnapshot.state = connectedState({ syncHealth: {
+      status: RemoteSyncHealthStatus.Syncing, pendingSessions: 2, oldestPendingAt: null, lastSuccessfulSyncAt: null,
+      observedAt: '2026-12-01T10:00:00.000Z',
+      batchProgress: { batchOperationId: 'receipt', total: 60, firstConfirmed: 48, firstPending: 2, failed: 1 },
+    } });
+    const html = renderCard();
+    expect(html).toContain(i18nService.t('cloudSyncBatchSnapshotProgress').replace('{total}', '60')
+      .replace('{confirmed}', '48').replace('{pending}', '2').replace('{unknown}', '10'));
+    expect(html).toContain(i18nService.t('cloudSyncBatchSnapshotIssues').replace('{count}', '1'));
+  });
+
   test('renders local state error with retry button and triggers refresh', () => {
     harness.remoteSnapshot.error = 'remoteSettingsUnconfirmed';
     harness.summarySnapshot.summary = legacySummary({

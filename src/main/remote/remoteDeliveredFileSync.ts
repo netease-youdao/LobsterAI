@@ -16,7 +16,7 @@ import { deliveredToolOutputs, type DeliveryMessage } from './remoteDeliveredToo
 import { cleanupEmptyRunArtifactsDir, DeliveryReceiptSource, DeliverySyncEligibility, normalizeDeliveryPathKey, RemoteDeliveryLedger } from './remoteDeliveryLedger';
 import { DeliveryOutcomeState } from './remoteDeliveryOutcome';
 import { remoteFileDiagnostic, remoteFileDiagnosticKey } from './remoteFileDiagnostics';
-import { captureRemoteFileSnapshot, type RemoteFileSnapshot } from './remoteFileSnapshots';
+import { captureRemoteFileSnapshot, type RemoteFileSnapshot, verifyRemoteFileSnapshot } from './remoteFileSnapshots';
 import { captureRemoteFileTelemetry, RemoteFileTelemetry as Telemetry, remoteFileTelemetryReason } from './remoteFileTelemetry';
 import { replyToolState } from './remoteReplyProjection';
 import { LocalDispatchOrigin, type RemoteRun, type RemoteStore } from './remoteStore';
@@ -679,6 +679,28 @@ export class RemoteDeliveredFileSync {
           const assert = (): void => { if (!valid()) throw new Error(RemoteFileReason.Access); lease.assertAllowed(); };
           assert();
           let receipt: Awaited<ReturnType<typeof changedDeliveredFile>> = null;
+          if (ledgerEligible && ledgerReceipt && isDeliverTool && /\.(zip|doc|ppt)$/iu.test(filePath)) {
+            // For a verified delivery show only the policy rejection. Never enqueue or index the excluded bytes.
+            const name = path.basename(filePath);
+            if (name.startsWith('.') || name !== name.trim() || name.length > 128 || /[\\\p{Cc}\p{Cf}]/u.test(name)
+              || ledgerReceipt.filePath !== filePath || ledgerReceipt.origin !== this.desktopOrigin(entry)) continue;
+            usedLedger = true;
+            let matched = false;
+            await changedDeliveredFile(entry.baseline, filePath, finishedAt + 1, valid, false, undefined, 'written',
+              PartialDeliveryProof.Written, (identity, size) => {
+                matched = identity === ledgerReceipt.fileIdentity && size === ledgerReceipt.sizeBytes;
+              });
+            if (!matched) continue;
+            const { fileIdentity, sizeBytes, sha256 } = ledgerReceipt;
+            const digest = await verifyRemoteFileSnapshot({ path: filePath, identity: fileIdentity, cacheIdentity: fileIdentity,
+              sizeBytes: String(sizeBytes), sha256 }, () => { assert(); return true; }).catch((): null => null);
+            if (digest !== sha256 || ledgerReceipt.origin !== this.desktopOrigin(entry)
+              || payloadHash(this.ledger.getByPath(sessionId, run.runId, payloadHash(owner), filePath)) !== payloadHash(ledgerReceipt)) continue;
+            assert();
+            recordOutcome?.({ sessionId, messageId: final.id, runId: run.runId, filePath, sizeBytes: String(sizeBytes),
+              state: DeliveryOutcomeState.Blocked, reason: RemoteFileReason.Type, explicitDelivery: true });
+            continue;
+          }
           if (ledgerEligible && ledgerReceipt) {
             const ledgerProof = ledgerReceipt.sourceKind === DeliveryReceiptSource.HookCreate
               ? PartialDeliveryProof.Produced

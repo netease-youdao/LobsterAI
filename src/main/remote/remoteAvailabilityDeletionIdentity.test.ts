@@ -254,6 +254,59 @@ describe('availability deletion identity', () => {
     expect(f.store.sync('local')!.stream_epoch).toBe(change === 'conflict' ? 'other' : null);
   });
 
+  it.each([null, 'server-stream'])('does not overwrite a conflicting control binding before identity repair (epoch=%s)', async epoch => {
+    const f = fixture(); await f.controls();
+    f.db.prepare('UPDATE remote_sync SET stream_epoch=? WHERE local_id=?').run(epoch, 'local');
+    const key = 'availabilityDeletionBinding:local';
+    const original = { ...f.store.get<Record<string, string>>(key), writerGeneration: 'previous-writer' };
+    f.store.put(key, original);
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_sessions SET title='New title' WHERE id='local'").run());
+    await f.controls();
+    expect(f.store.get(key)).toEqual(original);
+    expect(f.store.sync('local')!.stream_epoch).toBe(epoch);
+    expect(() => mirrorAvailabilityDeletionIdentity(f.store, f.context, f.state())).toThrow('REMOTE_DELETION_IDENTITY_CONFLICT');
+    expect(f.request.mock.calls.filter(call => call[0] === '/control/facts/batches')).toHaveLength(1);
+    expect(f.publisher.legacyHistoryAllowed('local')).toBe(false);
+  });
+
+  it('preserves 201 conflicting deletion identities during capability changes and still publishes a healthy session', async () => {
+    const f = fixture();
+    await f.controls();
+    const existing = f.state();
+    const ids = Array.from({ length: 201 }, (_, i) => 'legacy-' + i);
+    f.store.transaction(() => {
+      for (const id of ids) {
+        f.db.prepare("INSERT INTO cowork_sessions VALUES(?,?,2,2,'idle',NULL,NULL)").run(id, id);
+        f.store.assignNew(id, f.owner, 'local_create');
+      }
+    });
+    for (const id of ids) {
+      const sessionId = f.store.sync(id)!.session_id;
+      f.store.bindRemote(id, sessionId, 'desktop');
+      f.db.prepare("UPDATE remote_sync SET stream_epoch='server-stream' WHERE local_id=?").run(id);
+      f.publisher.ledger.saveSession({ ...existing, sessionId, localId: id, operationId: 'checkpoint-' + id, records: {} });
+      f.store.put('availabilityDeletionBinding:' + id, { sessionId, deviceId: 'desktop', scope: f.context.scope,
+        controlEpoch: existing.controlEpoch, writerGeneration: 'original-' + id });
+    }
+    const bindings = () => ids.map(id => f.store.get('availabilityDeletionBinding:' + id));
+    const before = bindings();
+    const run = async (supported: boolean) => {
+      f.setContext({ ...f.context, controlDeletionSupported: supported });
+      f.publisher.invalidateContext();
+      for (let i = 0; i < 8; i++) await f.controls();
+    };
+    await run(true);
+    expect(bindings()).toEqual(before);
+    f.store.transaction(() => f.db.prepare("UPDATE cowork_sessions SET title='Still available' WHERE id='local'").run());
+    f.request.mockClear();
+    await run(false);
+    expect(f.request.mock.calls.some(([route, , body]) => route === '/control/facts/batches' && body.sessionId === f.sessionId)).toBe(true);
+    expect(bindings()).toEqual(before);
+    await run(true);
+    expect(bindings()).toEqual(before);
+    expect(f.publisher.controlReady('local')).toBe(true);
+  }, 30_000);
+
   it('leaves an old server on the original control behavior without identity reads or mutations', async () => {
     const f = fixture(); f.setContext({ ...f.context, controlDeletionSupported: false });
     const ordinary = f.request.getMockImplementation()!;

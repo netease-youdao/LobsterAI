@@ -232,3 +232,32 @@ test('negotiation refreshes idle control snapshots once and defaults only affect
   expect(revision()).toBeGreaterThan(stable);
   expect(availabilityControlSnapshot(restarted, 'task').records[0].payload.session.permissionPreset).toBeUndefined();
 });
+
+test('moves messages with the old tombstone and versions both sides of a tool reassignment', () => {
+  const { db } = fixture();
+  db.exec(`INSERT INTO cowork_messages VALUES('old','task','tool_use','Text','{"toolUseId":"a"}',1,1);
+    UPDATE cowork_messages SET id='new',session_id='another',metadata='{"toolUseId":"b"}';`);
+  expect(db.prepare('SELECT * FROM remote_live_tools ORDER BY tool_id').all()).toEqual([
+    { session_id: 'task', tool_id: 'a', revision: 2 }, { session_id: 'another', tool_id: 'b', revision: 1 },
+  ]);
+  expect(db.prepare("SELECT deleted,revision FROM remote_live_revisions WHERE object_id='old'").get()).toEqual({ deleted: 1, revision: 2 });
+  expect(db.prepare("SELECT object_key FROM remote_control_pending WHERE session_id='task'").pluck().get()).toBe('message.deleted:old');
+  db.exec(`UPDATE cowork_messages SET type='assistant',metadata=NULL;`);
+  expect(db.prepare("SELECT revision FROM remote_live_tools WHERE tool_id='b'").pluck().get()).toBe(2);
+});
+
+test('versions run and command dependents while retaining broad fallback for unknown attribution', () => {
+  const { db, store } = fixture();
+  db.exec(`INSERT INTO cowork_messages VALUES('a','task','assistant','Text','{"remoteRunId":"one"}',1,1),
+    ('b','task','assistant','Text','{"remoteRunId":"two"}',1,2),
+    ('c','task','user','Text','{"remoteCommandId":"cmd"}',1,3),('d','task','assistant','Text','{',1,4);`);
+  const versions = () => db.prepare('SELECT revision FROM remote_live_revisions ORDER BY object_id').pluck().all();
+  db.exec("INSERT INTO local_execution_origin VALUES('task','one','desktop','owner','{}')");
+  expect(versions()).toEqual([2, 1, 1, 2]);
+  store.put('runPublished:one', true);
+  expect(versions()).toEqual([3, 1, 1, 3]);
+  store.put('inbox:target:cmd', { targetId: 'target', localSessionId: 'task', command: { commandId: 'cmd' } });
+  expect(versions()).toEqual([3, 1, 2, 4]);
+  store.put('syncTargetHistory:task', { targetId: 'target', runIds: ['two'] });
+  expect(versions()).toEqual([4, 2, 3, 5]);
+});

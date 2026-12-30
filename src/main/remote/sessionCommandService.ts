@@ -168,7 +168,8 @@ export class SessionCommandService {
   }
 
   /** A bounded local-Gateway reconciliation, never an HTTP/WS remote-control prerequisite. */
-  reconcileSession(sessionId: string): Promise<boolean> {
+  reconcileSession(sessionId: string, deletion?: { runId: string; current(): boolean }): Promise<boolean> {
+    if (deletion && (!deletion.current() || this.store.remote.run(sessionId)?.runId !== deletion.runId)) return Promise.resolve(false);
     const observed = this.observedRuns.get(sessionId);
     if (observed) {
       if (this.store.remote.run(sessionId)?.runId === observed.runId) this.observeRun(sessionId, observed.status, observed.error, observed.gatewayRunId);
@@ -176,7 +177,7 @@ export class SessionCommandService {
     }
     const existing = this.recovering.get(sessionId);
     if (existing) return existing;
-    const operation = this.reconcileSessionOnce(sessionId)
+    const operation = this.reconcileSessionOnce(sessionId, deletion)
       .then((settled) => {
         if (settled) this.lastRecoveryDiagnostics.delete(sessionId);
         return settled;
@@ -188,12 +189,13 @@ export class SessionCommandService {
     return operation;
   }
 
-  private async reconcileSessionOnce(sessionId: string): Promise<boolean> {
+  private async reconcileSessionOnce(sessionId: string, deletion?: { runId: string; current(): boolean }): Promise<boolean> {
     const actor = this.getOwner();
     const generation = this.ownershipOptions.getGeneration?.();
     this.store.remote.assertActor(sessionId, actor);
     const fence = this.store.remote.get<InputFence>(`inputFence:${sessionId}`);
     const run = this.store.remote.run(sessionId);
+    if (deletion && (fence || !run || run.runId !== deletion.runId || terminal.has(run.status) || !deletion.current())) return false;
     if (fence && !this.submitting.has(sessionId) && !this.configurationLane.has(sessionId) && this.clearPreparedInput(sessionId, fence.operationId)) {
       return !run || terminal.has(run.status);
     }
@@ -206,8 +208,8 @@ export class SessionCommandService {
       && this.store.remote.get<{ runId: string }>(`desktopStop:${sessionId}`)?.runId === run.runId;
     // After the live stream is lost, resolving a local question removes its blocker
     // but cannot establish that the original DSH request has finished.
-    const recoveringDetached = !confirmingStop && !!session && (session.status === CoworkSessionStatusValue.Error || run?.status === RemoteRunStatus.WaitingLocal);
-    if (!fence && run?.status !== RemoteRunStatus.Reconciling && !confirmingCompletion && !confirmingStop && !recoveringDetached) {
+    const recoveringDetached = !deletion && !confirmingStop && !!session && (session.status === CoworkSessionStatusValue.Error || run?.status === RemoteRunStatus.WaitingLocal);
+    if (!deletion && !fence && run?.status !== RemoteRunStatus.Reconciling && !confirmingCompletion && !confirmingStop && !recoveringDetached) {
       return !run || terminal.has(run.status);
     }
     if (this.submitting.has(sessionId) || this.configurationLane.has(sessionId)) return false;
@@ -218,6 +220,13 @@ export class SessionCommandService {
     const gatewayRunId = mapping?.remoteRunId === run?.runId ? mapping?.runId : undefined;
     const isDsh = mapping?.gatewayBootId === DSH_REMOTE_BINDING_VERSION;
     if ((confirmingCompletion || confirmingStop) && (!isDsh || !gatewayRunId)) return false;
+    // A deletion fence is permission to inspect only its original DSH turn. Local idleness,
+    // an old process, or a missing native record never proves a successful stop.
+    const deletionCurrent = (): boolean => !deletion || (deletion.current() && !!run && !!gatewayRunId && isDsh
+      && this.runtime.isSessionActive?.(sessionId) === false
+      && classifyPersistedRunBinding(mapping, run.runId, this.store.getSession(sessionId, 0)?.claudeSessionId, true)
+        === LegacyRunClassification.ActiveDshBinding);
+    if (!deletionCurrent()) return false;
     const inactiveDesktop = () => !!run && !!gatewayRunId && isDsh
       && this.runtime.isSessionActive?.(sessionId) === false
       && !this.runtime.getPendingQuestions?.().some(item => item.sessionId === sessionId)
@@ -241,6 +250,7 @@ export class SessionCommandService {
     };
     const assertQueryCurrent = (): void => {
       assertCurrent();
+      if (!deletionCurrent()) throw new Error('Deletion stop authority changed');
       if (recoveringDetached && (!canRecoverDetached() || this.store.remote.run(sessionId)?.statusVersion !== run?.statusVersion)) {
         throw new Error('Detached turn changed during recovery');
       }
@@ -328,7 +338,7 @@ export class SessionCommandService {
       let timedOut = false;
       const snapshot = this.runtime.querySessionRecovery
         ? await Promise.race([
-          (isDsh && !confirmingCompletion
+          (isDsh && (deletion || !confirmingCompletion)
             ? this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid, assertQueryCurrent)
             : this.runtime.querySessionRecovery(sessionId, gatewayRunId, fence?.gatewayProcessPid)).catch((): null => {
             queryFailed = true;
@@ -346,6 +356,8 @@ export class SessionCommandService {
         clearTimeout(timeout);
         timeout = undefined;
       }
+      if (deletion && (!snapshot || !deletionCurrent() || snapshot.hasActiveRun !== false || snapshot.idleChildrenConfirmed
+        || !terminal.has(snapshot.status))) return false;
       if (!snapshot) {
         // A joined desktop stop settles the original run in its own transaction.
         if (!fence && isDsh && run && gatewayRunId) {
@@ -529,7 +541,7 @@ export class SessionCommandService {
         }
       }
       const confirmedCompletion = (terminal.has(snapshot.status) || snapshot.idleChildrenConfirmed === true)
-        && (confirmingCompletion || recoveringDetached);
+        && (confirmingCompletion || recoveringDetached || !!deletion);
       if (run && gatewayRunId && snapshot.runId === gatewayRunId
         && (!isDsh || snapshot.gatewayBootId === DSH_REMOTE_BINDING_VERSION && snapshot.sessionKey === mapping?.sessionKey)
         && (run.status === RemoteRunStatus.Reconciling || confirmedCompletion)) {

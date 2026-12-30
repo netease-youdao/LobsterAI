@@ -188,13 +188,15 @@ export class RemoteSecurityCoordinator {
         const proof = this.store.get<{ operationId: string; signature: string }>(`ownershipProof:${sessionId}`);
         return !!proof && this.journal.verifyOwnership({ sessionId, ownerUserId: owner.userId, scopeKey: owner.scopeKey,
           ownershipRevision: 1, operationId: proof.operationId }, proof.signature);
-      }, cursor, record => {
-        const head = this.evidence().head;
-        return !!head && record.sequence <= head.sequence && (record.sequence !== head.sequence || record.recordDigest === head.recordDigest)
-          && this.journal.verifyCommit(record);
-      });
+      }, cursor, record => this.verifyExecutionCommit(record));
       if (cursor) await new Promise<void>(resolve => setImmediate(resolve));
     } while (cursor);
+  }
+  verifyExecutionCommit(record: RemoteSecurityCommit): boolean {
+    const { head, hasConflict } = this.evidence();
+    return !this.closed && !hasConflict && !!head && !!record && record.sequence <= head.sequence
+      && (record.sequence !== head.sequence || record.recordDigest === head.recordDigest)
+      && this.journal.verifyCommit(record);
   }
   async available(): Promise<void> {
     await this.ready;

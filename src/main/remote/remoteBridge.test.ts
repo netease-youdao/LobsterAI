@@ -1,8 +1,9 @@
 import Database from 'better-sqlite3';
+import { createHash } from 'crypto';
 import { EventEmitter } from 'events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
 import {
   RemoteAgentIcon,
@@ -21,9 +22,12 @@ import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteInputCapability } from '../../shared/remote/input';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
+import { RemoteSyncTarget } from '../../shared/remote/syncTarget';
 import { RemoteTaskCredits } from '../../shared/remote/taskCredits';
 import type { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence } from '../libs/dsh/dshRemoteTurnEvidence';
+import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import { OwnershipAssociationStore } from '../ownershipAssociationStore';
 import { payloadHash, stableJson } from './canonical';
 import { RemoteAgentError } from './remoteAgentCatalog';
@@ -33,6 +37,7 @@ import { RemoteDisplayHealthFailure, type RemoteDisplayHealthResult, RemoteDispl
 import { OwnershipClaimCapabilityState } from './remoteOwnershipClaimProbe';
 import { RemoteQuestionError } from './remoteQuestionService';
 import { RemoteStore } from './remoteStore';
+import { RemoteSyncRepairKind, RemoteSyncRepairProtocol, RemoteSyncRepairReason } from './remoteSyncRepair';
 import { SessionCommandService } from './sessionCommandService';
 
 vi.mock('./remoteLogSink', () => ({ enqueueRemoteLog: (level: 'debug' | 'warn' | 'error' | 'info', message: string, fields: Record<string, unknown>) => console[level](message, fields) }));
@@ -116,6 +121,52 @@ it('discards a delayed filesystem verification if the account epoch changed befo
   expect(store.get('inbox:command-1')).toBeNull();
   expect(store.db.prepare('SELECT id FROM cowork_sessions').all()).toEqual([]);
   expect(execute).not.toHaveBeenCalled();
+  bridge.stop();
+});
+
+it('recovers a proven native admission after a lost ACK without replaying the executor', async () => {
+  const f = fixture();
+  const { store, bridge } = f;
+  store.db.exec('ALTER TABLE cowork_sessions ADD COLUMN claude_session_id TEXT');
+  const local = 'local', run = 'server-run', commandId = 'command-1', key = 'inbox:command-1';
+  const native = DSH_SESSION_ID_PREFIX + 'native';
+  store.transaction(() => {
+    store.db.prepare("INSERT INTO cowork_sessions VALUES ('local','hello',1,1,'idle',?)").run(native);
+    store.assignNew(local, owner, 'remote_command');
+    store.bindRemote(local, 'remote', 'desktop');
+    store.beginRun(local, run, commandId);
+  });
+  const { command, ...envelope } = f.envelope;
+  const entry: InboxEntry = { owner, localSessionId: local, runId: run, remoteSessionId: 'remote',
+    state: 'executing', result: null, command: { ...command, ...envelope } };
+  const operation = { owner, commandId, sessionId: local, runId: run, phase: 'executing', inboxKey: key, requestHash: envelope.requestHash };
+  const journal = { version: 1 as const, sequence: 1, operationId: commandId, operationDigest: payloadHash(operation),
+    previousDigest: '0'.repeat(64), recordDigest: 'a'.repeat(64), identityDigest: 'b'.repeat(64) };
+  store.put(key, entry);
+  store.recordCommittedExecution(commandId, operation, journal);
+  store.markExecutionDispatch(local, run);
+  store.markRunDispatched(local);
+  const requestId = 'mobile-' + createHash('sha256').update(run).digest('hex');
+  const binding = { sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION, runId: requestId, remoteRunId: run };
+  store.put('gatewayRun:local', binding);
+  const client = { callOps: vi.fn().mockResolvedValue({ accepted: true, status: 'succeeded', records: [] }) } as unknown as DshTypertClient;
+  const reader = new DshRemoteTurnEvidence(() => ({ remote: store, getSession: () => ({ claudeSessionId: native }),
+    runSessionTransaction: operation => operation() }), () => client);
+  await reader.query(local, requestId);
+  expect(store.hasAcceptedMobileStart(entry, 'desktop', () => true)).toBe(false);
+  await reader.query(local, requestId, () => {});
+  expect(store.hasAcceptedMobileStart(entry, 'other', () => true)).toBe(false);
+  expect(store.hasAcceptedMobileStart(entry, 'desktop', () => false)).toBe(false);
+  expect(store.hasAcceptedMobileStart(entry, 'desktop', () => true)).toBe(true);
+  store.put(`runPublished:${run}`, false);
+  expect(store.hasAcceptedMobileStart(entry, 'desktop', () => true)).toBe(false);
+  store.put(`runPublished:${run}`, true);
+  bridge.deps.security = { verifyExecutionCommit: (record: typeof journal) => record.recordDigest === journal.recordDigest };
+  await bridge.reconcile();
+  const post = f.requestApi.mock.calls.find(([, path]) => path.endsWith('/reconcile'))!;
+  expect(JSON.parse(String(post[2].body))).toMatchObject({ observedExecution: 'applied', result: { outcome: 'started' },
+    runId: run, sessionId: 'remote', requestExecutionPermit: false, localEvidence: null });
+  expect(f.execute).not.toHaveBeenCalled();
   bridge.stop();
 });
 
@@ -1105,6 +1156,264 @@ describe('command execution safety', () => {
     const { bridge, envelope, execute, store } = fixture(); envelope.request.payload.text = 'changed';
     await bridge.claim(); expect(execute).not.toHaveBeenCalled(); expect(store.get<InboxEntry>('inbox:command-1')?.state).toBe('rejected'); bridge.stop();
   });
+  it.each(['published-run', 'reserved-run', 'foreign-owner', 'wrong-identity', 'null-record', 'no-token', 'no-claim', 'old-version', 'terminal'])
+  ('does not treat replayed or unverifiable start claims as fresh work (%s)', async scenario => {
+    const { bridge, store, envelope, execute, requestApi } = fixture();
+    const prepare = vi.spyOn(bridge.deps, 'prepare');
+    if (scenario === 'published-run' || scenario === 'reserved-run') store.put('runPublished:server-run', scenario === 'published-run');
+    if (scenario === 'foreign-owner' || scenario === 'wrong-identity') {
+      store.put('inbox:command-1', { owner: scenario === 'foreign-owner' ? { ...owner, userId: 'another' } : owner,
+        command: { ...envelope.command, commandId: scenario === 'wrong-identity' ? 'other' : envelope.command.commandId }, state: 'unknown' });
+    }
+    if (scenario === 'null-record') store.put('inbox:command-1', null);
+    if (scenario === 'no-token') envelope.claimToken = '';
+    if (scenario === 'no-claim') envelope.claimId = '';
+    if (scenario === 'old-version') envelope.statusVersion = '4';
+    if (scenario === 'terminal') envelope.command.status = 'applied';
+    const before = store.get('inbox:command-1');
+    await bridge.claim();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(requestApi.mock.calls.some(([, route]) => route.endsWith('/ack'))).toBe(false);
+    expect(store.get('inbox:command-1')).toEqual(before);
+    bridge.stop();
+  });
+
+  it.each(['inbox-removed', 'inbox-changed', 'response-wrong-run', 'response-wrong-command', 'response-foreign-device',
+    'response-old-version', 'response-claim-replaced', 'response-hash-changed'])
+  ('retains durable evidence and stops when a first received ACK no longer matches the reservation (%s)', async scenario => {
+    const { bridge, store, envelope, requestApi, execute } = fixture();
+    const regular = requestApi.getMockImplementation()!;
+    requestApi.mockImplementation(async (...args) => {
+      if (!args[1].endsWith('/ack')) return regular(...args);
+      if (scenario === 'inbox-removed') store.remove('inbox:command-1');
+      if (scenario === 'inbox-changed') store.put('inbox:command-1', { ...store.get<InboxEntry>('inbox:command-1')!, state: 'unknown' });
+      const response = { ...envelope.command, status: 'received', statusVersion: scenario === 'response-old-version' ? '1' : '3',
+        ...(scenario === 'response-claim-replaced' ? { claimId: 'replacement' } : {}),
+        ...(scenario === 'response-hash-changed' ? { requestHash: 'other-body' } : {}),
+        runId: scenario === 'response-wrong-run' ? 'another-run' : envelope.command.runId,
+        commandId: scenario === 'response-wrong-command' ? 'another-id' : envelope.command.commandId,
+        deviceId: scenario === 'response-foreign-device' ? 'other' : envelope.request.deviceId };
+      return Response.json({ code: 0, data: response });
+    });
+    await bridge.claim();
+    expect(execute).not.toHaveBeenCalled();
+    expect(store.get<InboxEntry>('inbox:command-1')?.state).toBe(scenario === 'inbox-removed' ? undefined
+      : scenario === 'inbox-changed' ? 'unknown' : 'prepared');
+    expect(store.hasStateKey('inbox:another-id')).toBe(false);
+    bridge.stop();
+  });
+
+  it.each(['wrong-run', 'wrong-command', 'wrong-claim', 'wrong-request', 'stale-version', 'inbox-changed', 'legacy', 'conflict'])
+  ('preserves the original start proof across a mismatched final ACK (%s)', async scenario => {
+    const { bridge, store, envelope, requestApi, execute } = fixture();
+    const regular = requestApi.getMockImplementation()!;
+    requestApi.mockImplementation(async (...args) => {
+      if (!args[1].endsWith('/ack') || JSON.parse(String(args[2].body)).status !== 'applied') return regular(...args);
+      if (scenario === 'inbox-changed') store.put('inbox:command-1', { ...store.get<InboxEntry>('inbox:command-1')!, state: 'unknown' });
+      const response = { status: 'applied', statusVersion: scenario === 'stale-version' ? '2' : '4' };
+      if (scenario === 'legacy') return Response.json({ code: 0, data: response });
+      const result = { ...envelope.command, ...response,
+        ...(scenario === 'wrong-claim' ? { claimId: 'different' } : {}),
+        ...(scenario === 'wrong-request' ? { request: { ...envelope.request, deviceId: 'other' } } : {}),
+        runId: scenario === 'wrong-run' || scenario === 'conflict' ? 'other' : envelope.command.runId,
+        commandId: scenario === 'wrong-command' ? 'other' : envelope.command.commandId };
+      return Response.json(scenario === 'conflict' ? { code: 47024, data: { currentCommand: result } } : { code: 0, data: result });
+    });
+    await bridge.claim();
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(store.hasStateKey('inbox:other')).toBe(false);
+    expect(store.get('inbox:command-1')).toMatchObject({
+      command: { commandId: 'command-1', runId: 'server-run', claimId: 'claim', statusVersion: scenario === 'legacy' ? '4' : '3' },
+      state: scenario === 'inbox-changed' ? 'unknown' : 'applied', result: { outcome: 'started' },
+    });
+    await bridge.claim(); expect(execute).toHaveBeenCalledTimes(1); bridge.stop();
+  });
+
+  it.each(['compacted', 'non-permit', 'paused', 'late-device'])
+  ('keeps the original unknown receipt across incompatible recovery responses (%s)', async scenario => {
+    const { bridge, store, envelope, requestApi, execute } = fixture();
+    await bridge.claim();
+    const saved = store.get<InboxEntry>('inbox:command-1')!;
+    const original = { ...saved, state: 'unknown', result: null, command: { ...saved.command, status: 'received', statusVersion: '3' } };
+    store.put('inbox:command-1', original);
+    const response = { ...envelope.command, status: 'applied', statusVersion: '4',
+      runId: scenario === 'late-device' ? envelope.command.runId : 'different', result: { outcome: 'started' } };
+    requestApi.mockImplementation(async (_owner, path) => {
+      if (path.includes('/commands?')) return Response.json({ code: 0, data: { items: [
+        scenario === 'compacted' ? { ...response, detailState: 'compacted' } : envelope,
+      ] } });
+      if (scenario === 'late-device') bridge.registration = { ...bridge.registration, deviceId: 'other' };
+      return Response.json({ code: 0, data: { command: response, executionPermit: null } });
+    });
+    if (scenario === 'paused') { bridge.quotaBlocked = true; await bridge.reconcilePaused(); }
+    else await bridge.reconcile();
+    expect(store.get('inbox:command-1')).toEqual(original);
+    expect(execute).toHaveBeenCalledTimes(1); bridge.stop();
+  });
+
+  it.each(['dispatch', 'origin', 'history', 'broken-history', 'active', 'gateway', 'isolation'])
+  ('does not re-prepare a start with surviving %s evidence after losing its original mapping', async source => {
+    const { bridge, store, requestApi, execute, envelope } = fixture();
+    const runId = envelope.command.runId;
+    // Simulate a partial legacy restore with no inbox, mapping, or runPublished marker.
+    if (source === 'dispatch') store.db.prepare("INSERT INTO local_execution_dispatch VALUES ('former',?,'mobile','owner','boot','dispatching',2)").run(runId);
+    if (source === 'origin') store.db.prepare("INSERT INTO local_execution_origin VALUES ('former',?,'mobile','owner','{}')").run(runId);
+    if (source === 'history') store.put(`runHistory:former:${runId}`, { runId, status: 'succeeded' });
+    if (source === 'broken-history') store.db.prepare("INSERT INTO remote_state VALUES(?,'{')").run(`runHistory:former:${runId}`);
+    if (source === 'isolation') store.db.prepare("INSERT INTO remote_run_isolation VALUES('former',?,'damaged','mobile')").run(runId);
+    if (source === 'active') store.put('run:former', { runId, status: 'running' });
+    if (source === 'gateway') store.put('gatewayRun:former', { remoteRunId: runId });
+    const prepare = vi.spyOn(bridge.deps, 'prepare');
+    await bridge.claim();
+    (envelope as any).currentClaimId = 'claim';
+    await bridge.reconcile();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(store.hasStateKey('inbox:command-1')).toBe(false);
+    expect(requestApi.mock.calls.some(([, path]) => path.endsWith('/ack'))).toBe(false);
+    const reconcile = requestApi.mock.calls.find(([, path]) => path.endsWith('/reconcile'))!;
+    expect(JSON.parse(String(reconcile[2].body))).toMatchObject({ observedExecution: 'unknown', requestExecutionPermit: false });
+    bridge.stop();
+  });
+
+  it('finishes the lost-claim evidence check despite unrelated writes and preserves unreadable run blockers', () => {
+    const { bridge, store, envelope } = fixture();
+    store.transaction(() => {
+      const insert = store.db.prepare('INSERT INTO remote_state VALUES(?,?)');
+      for (let i = 0; i < 4096; i++) insert.run(`run:session-${i}`, JSON.stringify({ runId: `run-${i}` }));
+    });
+    for (let n = 0; n < 3; n++) {
+      store.put('unrelated', n);
+      expect(bridge.noMatchingRunEvidence(envelope.command)).toBe(true);
+    }
+    store.db.exec("INSERT INTO remote_state VALUES ('run:truncated','{')");
+    expect(bridge.noMatchingRunEvidence(envelope.command)).toBe(false);
+    store.put('run:truncated', { runId: 'another', data: 'x'.repeat(1048576) });
+    expect(bridge.noMatchingRunEvidence(envelope.command)).toBe(false);
+    store.put('run:truncated', { runId: envelope.command.runId });
+    expect(bridge.noMatchingRunEvidence(envelope.command)).toBe(false);
+    bridge.stop();
+  });
+
+  it.each(['claim', 'reconcile'])('rejects a historical command with a different run after a lost inbox and another turn (%s)', async path => {
+    const { bridge, store, requestApi, execute, envelope } = fixture();
+    const { command } = envelope;
+    Object.assign(command, { type: 'send_message' });
+    Object.assign(envelope.request, { type: 'send_message', sessionId: command.sessionId });
+    envelope.requestHash = payloadHash(envelope.request);
+    store.transaction(() => {
+      store.db.exec("INSERT INTO cowork_sessions VALUES('local','Task',1,1,'idle')");
+      store.assignNew('local', owner, 'remote_command');
+      store.bindRemote('local', command.sessionId, 'desktop');
+      store.beginRun('local', 'prior-run', command.commandId);
+      store.db.prepare("INSERT INTO local_execution_origin VALUES('local','prior-run','mobile',?,?)").run(payloadHash(owner),
+        JSON.stringify({ mobile: { deviceId: 'desktop', operation: { commandId: command.commandId, runId: 'prior-run' } } }));
+      store.markRunDispatched('local');
+      store.updateRun('local', 'succeeded');
+      store.beginRun('local', 'second-run', 'second-command');
+      store.markRunDispatched('local');
+      store.updateRun('local', 'succeeded');
+    });
+    const prepare = vi.spyOn(bridge.deps, 'prepare').mockImplementation(() =>
+      ({ localSessionId: 'local', remoteSessionId: command.sessionId, runId: command.runId }));
+    if (path === 'claim') await bridge.claim();
+    else {
+      (envelope as any).currentClaimId = 'claim';
+      await bridge.reconcile();
+    }
+    expect(prepare).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(store.hasStateKey('inbox:command-1')).toBe(false);
+    expect(store.run('local')?.runId).toBe('second-run');
+    expect(requestApi.mock.calls.some(([, route]) => route.endsWith('/ack'))).toBe(false);
+    if (path === 'reconcile') {
+      const reconcile = requestApi.mock.calls.find(([, route]) => route.endsWith('/reconcile'))!;
+      expect(JSON.parse(String(reconcile[2].body))).toMatchObject({ observedExecution: 'unknown', requestExecutionPermit: false });
+    }
+    bridge.stop();
+  });
+
+  it.each([true, false])('does not recreate a lost inbox over a historical run after another turn (published marker: %s)', async marker => {
+    const { bridge, store, envelope, execute, requestApi } = fixture();
+    await bridge.claim();
+    store.beginRun('local', envelope.command.runId, envelope.command.commandId);
+    store.markRunDispatched('local');
+    store.updateRun('local', 'succeeded');
+    store.beginRun('local', 'new-turn');
+    store.remove('inbox:command-1');
+    if (!marker) {
+      store.remove('runPublished:server-run');
+      Object.assign(envelope.command, { type: 'send_message' });
+      Object.assign(envelope.request, { type: 'send_message', sessionId: 'remote' });
+      envelope.requestHash = payloadHash(envelope.request);
+    }
+    (envelope as any).currentClaimId = 'claim';
+    const prepare = vi.spyOn(bridge.deps, 'prepare');
+    execute.mockClear();
+    await bridge.reconcile();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(store.run('local')?.runId).toBe('new-turn');
+    const reconcile = requestApi.mock.calls.find(([, path]) => path.endsWith('/reconcile'))!;
+    expect(JSON.parse(String(reconcile[2].body))).toMatchObject({ observedExecution: 'unknown', requestExecutionPermit: false });
+    bridge.stop();
+  });
+
+  it.each(['intact', 'prior-boot', 'missing-marker', 'entered-dispatch', 'different-command', 'late-dispatch', 'late-ack',
+    'malformed-permit', 'expired-permit', 'stale-version', 'wrong-run', 'missing-ledger', 'committed-origin', 'corrupt-history'])
+  ('accepts a renewed start permit only for a still-proven prepared reservation (%s)', async scenario => {
+    const { bridge, store, envelope, execute, requestApi } = fixture();
+    const { command } = envelope;
+    if (scenario === 'prior-boot') {
+      Object.assign(command, { type: 'send_message' });
+      Object.assign(envelope.request, { type: 'send_message', sessionId: 'remote' });
+      envelope.requestHash = payloadHash(envelope.request);
+    }
+    store.transaction(() => {
+      store.db.exec("INSERT INTO cowork_sessions VALUES('local','Task',1,1,'idle')");
+      store.assignNew('local', owner, 'remote_command');
+      store.bindRemote('local', command.sessionId, 'desktop');
+      store.beginRun('local', command.runId, command.commandId);
+      store.put('inbox:command-1', { owner, command: { ...command, ...envelope, claimId: 'prior' },
+        localSessionId: 'local', remoteSessionId: command.sessionId, runId: command.runId, state: 'prepared', result: null });
+    });
+    if (scenario === 'prior-boot') store.db.exec("UPDATE local_execution_dispatch SET boot_id='prior-boot'");
+    if (scenario === 'committed-origin') store.db.exec("INSERT INTO local_execution_origin VALUES('local','server-run','mobile','owner','{}')");
+    if (scenario === 'corrupt-history') store.put('runHistory:local:server-run', { runId: 'wrong' });
+    if (scenario === 'missing-marker') store.remove('runPublished:server-run');
+    if (scenario === 'entered-dispatch') store.markExecutionDispatch('local', command.runId);
+    if (scenario === 'different-command') store.put('runCommand:local', 'different');
+    if (scenario === 'missing-ledger') store.db.exec("DELETE FROM local_execution_dispatch WHERE session_id='local'");
+    const regular = requestApi.getMockImplementation()!;
+    requestApi.mockImplementation(async (...args) => {
+      if (args[1].endsWith('/ack') && scenario === 'late-ack') store.markExecutionDispatch('local', command.runId);
+      if (!args[1].endsWith('/reconcile')) return regular(...args);
+      if (scenario === 'late-dispatch') store.markExecutionDispatch('local', command.runId);
+      return new Response(JSON.stringify({ code: 0, data: { command: { ...command, status: 'accepted',
+        runId: scenario === 'wrong-run' ? 'other' : command.runId, statusVersion: scenario === 'stale-version' ? '2' : '3' },
+        executionPermit: { claimId: 'replacement', claimToken: 'new-token',
+          claimUntil: scenario === 'malformed-permit' ? 'invalid' : new Date(Date.now() + (scenario === 'expired-permit' ? -1 : 15_000)).toISOString() } } }));
+    });
+    await bridge.reconcile();
+    const reconcile = requestApi.mock.calls.find(([, path]) => path.endsWith('/reconcile'))!;
+    const originallyPrepared = ['intact', 'prior-boot', 'late-dispatch', 'late-ack', 'malformed-permit', 'expired-permit', 'stale-version', 'wrong-run'].includes(scenario);
+    expect(JSON.parse(String(reconcile[2].body))).toMatchObject({ observedExecution: originallyPrepared ? 'not_started' : 'unknown',
+      requestExecutionPermit: originallyPrepared });
+    const acks = requestApi.mock.calls.filter(([, path]) => path.endsWith('/ack'));
+    if (scenario === 'intact' || scenario === 'prior-boot') {
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(() => store.markExecutionDispatch('local', command.runId)).not.toThrow();
+      expect(JSON.parse(String(acks[0][2].body))).toMatchObject({ claimId: 'replacement', status: 'received' });
+      expect(store.get('inbox:command-1')).toMatchObject({ state: 'applied' });
+    } else {
+      expect(execute).not.toHaveBeenCalled();
+      expect(acks).toHaveLength(scenario === 'late-ack' ? 1 : 0);
+      expect(store.get('inbox:command-1')).toMatchObject({ state: 'prepared', command: { claimId: scenario === 'late-ack' ? 'replacement' : 'prior' } });
+    }
+    bridge.stop();
+  });
+
   it('reports uncertain execution after restart without requesting a new permit', async () => {
     const { bridge, execute, requestApi, store } = fixture(); await bridge.claim();
     const entry = store.get<InboxEntry>('inbox:command-1')!; entry.state = 'executing'; store.put('inbox:command-1', entry);
@@ -1698,6 +2007,62 @@ describe('bounded command recovery and claim fairness', () => {
     expect(f.bridge.generation).toBeNull(); expect(f.execute).not.toHaveBeenCalled();
     expect(f.bridge.commandTaskRetryAt.size).toBe(0); f.bridge.stop();
   });
+  it('stops a busy ACK batch without closing the socket or authorizing another execution', async () => {
+    const f = multiFixture();
+    f.setAck(async () => { throw new RemoteApiError(47011, 'busy', { retryAfterMs: 85000 }, 429); });
+    const generation = f.bridge.generation;
+    try {
+      await expect(f.bridge.claim()).rejects.toMatchObject({ code: 47011 });
+      expect(f.bridge.generation).toBe(generation);
+      expect(f.execute).not.toHaveBeenCalled();
+      for (const { command } of f.commands) {
+        expect(f.store.get<InboxEntry>(`inbox:${command.commandId}`)).toMatchObject({ state: 'prepared', command: { claimToken: 'secret' } });
+      }
+      expect(f.bridge.commandTaskRetryAt.size).toBe(0);
+      expect(f.bridge.commandRetryAt).toBeGreaterThan(Date.now() + 80000);
+      const recover = vi.fn();
+      await f.bridge.commandBatch(f.commands, recover, true);
+      expect(recover).not.toHaveBeenCalled();
+    } finally { f.bridge.stop(); }
+  });
+  it('honors database admission cooldown across a paused recovery page without erasing claims', async () => {
+    const f = multiFixture();
+    for (const { command, ...claim } of f.commands) {
+      f.store.put(`inbox:${command.commandId}`, { owner, command: { ...command, ...claim }, runId: command.runId,
+        localSessionId: null, remoteSessionId: command.sessionId, state: 'unknown', result: null });
+    }
+    f.bridge.connectionRemoved = true;
+    f.requestApi.mockRejectedValue(new RemoteApiError(47011, 'busy', { limitKind: 'database_admission', retryAfterMs: 70000 }, 429));
+    try {
+      await f.bridge.reconcilePaused();
+      await f.bridge.reconcilePaused();
+      expect(f.requestApi).toHaveBeenCalledTimes(1);
+      expect(f.store.get<InboxEntry>('inbox:command-c')?.command.claimToken).toBe('secret');
+      expect(f.execute).not.toHaveBeenCalled();
+    } finally { f.bridge.stop(); }
+  });
+  it('holds both command paths through WS wakes and keeps the longest admission delay', async () => {
+    const f = multiFixture();
+    const generation = f.bridge.generation, start = Date.now();
+    const reconcile = vi.spyOn(f.bridge, 'reconcile').mockRejectedValue(new RemoteApiError(47011, 'busy',
+      { limitKind: 'database_admission', retryAfterMs: 20000, syncDiagnostic: { version: 1, retryAfterMs: 90000 } }, 429, null, 80000));
+    try {
+      f.bridge.startCommandReconciliation();
+      await f.bridge.reconcileWork;
+      expect(f.bridge.generation).toBe(generation);
+      const retry = f.bridge.commandRetryAt;
+      expect(retry).toBeGreaterThanOrEqual(start + 90000);
+      expect(f.bridge.reconcileRetryAt).toBe(retry);
+      f.bridge.commandPollAt = 0;
+      f.bridge.startCommandReconciliation();
+      expect(reconcile).toHaveBeenCalledTimes(1);
+      expect(f.bridge.deferBusyCommands(new RemoteApiError(47003, 'busy', { limitKind: 'database_admission' }, 503))).toBe(true);
+      expect(f.bridge.deferBusyCommands(new RemoteApiError(47003, 'offline', null, 503))).toBe(false);
+      expect(f.bridge.deferBusyCommands(new RemoteApiError(47013, 'denied', null, 429))).toBe(false);
+      f.bridge.disconnect();
+      expect(f.bridge.commandRetryAt).toBe(retry);
+    } finally { f.bridge.stop(); }
+  });
   it('keeps a slow reconciliation single-flight without waiting before claiming', async () => {
     const f = multiFixture(); let release!: () => void;
     const held = new Promise<void>(resolve => { release = resolve; });
@@ -1736,6 +2101,107 @@ describe('bounded command recovery and claim fairness', () => {
   });
 });
 
+describe('read-only synchronization repair', () => {
+  const syncTarget = { version: 1, dataSpaceId: 'space-a', dataGeneration: '3' };
+  const applied = { kind: RemoteSyncRepairKind.Starts, reason: RemoteSyncRepairReason.Missing,
+    commandId: 'command-1', runId: 'server-run', statusVersion: '4', sessionId: 'remote' };
+  function repairFixture() {
+    const f = fixture(), { bridge } = f;
+    const target = bridge.targets.activate({ owner, deviceId: 'desktop', syncTarget, bootstrap: true, allowPartialLegacy: true });
+    bridge.targetId = target.targetId;
+    bridge.registration.syncTarget = syncTarget;
+    bridge.capabilitySnapshot = { capabilities: [RemoteSyncTarget.Capability, RemoteSyncRepairProtocol.Capability] };
+    return f;
+  }
+  it('opts in on v1 and forwards only verified identifiers to publication, never to a command action', async () => {
+    const { bridge, store, requestApi, execute } = repairFixture();
+    const publish = vi.spyOn(bridge.availability, 'repairCandidate').mockReturnValue(true);
+    const verify = vi.fn(() => true);
+    bridge.deps.security = { verifyExecutionCommit: verify };
+    requestApi.mockResolvedValueOnce(Response.json({ code: 0, data: bridge.capabilitySnapshot }))
+      .mockResolvedValueOnce(Response.json({ code: 0, data: { scanComplete: true,
+        items: [{ ...applied, request: { text: 'not an instruction' }, executionPermit: 'ignored' }, applied] } }));
+    try {
+      await bridge.api('/capabilities', 'GET', undefined, false);
+      const [, discovery, caps] = requestApi.mock.calls[0];
+      expect(discovery).toBe('/api/remote/v1/capabilities');
+      expect(caps.headers[RemoteSyncRepairProtocol.Header]).toBe(RemoteSyncRepairProtocol.Capability);
+      await bridge.syncRepair.tick();
+      expect(requestApi).toHaveBeenCalledTimes(2);
+      const [, route, init] = requestApi.mock.calls[1];
+      expect(route).toBe('/api/remote/v4/devices/desktop/sync-repair-candidates?kind=starts&limit=20');
+      expect(init.method).toBe('GET');
+      expect(init.body).toBeUndefined();
+      expect(init.headers).toMatchObject({ 'X-Remote-Device-Credential': 'desktop.key', 'X-Remote-Connection-Generation': '1',
+        [RemoteSyncTarget.SpaceHeader]: 'space-a', [RemoteSyncTarget.GenerationHeader]: '3',
+        [RemoteSyncRepairProtocol.Header]: RemoteSyncRepairProtocol.Capability });
+      expect(publish).toHaveBeenCalledExactlyOnceWith(applied, expect.any(Function));
+      const proof = { sequence: 1 };
+      expect((publish.mock.calls[0][1] as (record: unknown) => boolean)(proof)).toBe(true);
+      expect(verify).toHaveBeenCalledWith(proof);
+      expect(store.get('inbox:command-1')).toBeNull();
+      expect(execute).not.toHaveBeenCalled();
+    } finally { bridge.stop(); }
+  });
+
+  it('requires negotiation, active target and connection, and drops a late page after reconnect', async () => {
+    const { bridge, requestApi, execute } = repairFixture();
+    const publish = vi.spyOn(bridge.availability, 'repairCandidate');
+    const caps = bridge.capabilitySnapshot;
+    bridge.capabilitySnapshot = { capabilities: [RemoteSyncTarget.Capability] };
+    await bridge.syncRepair.tick();
+    bridge.capabilitySnapshot = caps;
+    bridge.registration.syncTarget = { ...syncTarget, dataGeneration: '9' };
+    await bridge.syncRepair.tick();
+    bridge.registration.syncTarget = syncTarget;
+    bridge.generation = null;
+    await bridge.syncRepair.tick();
+    expect(requestApi).not.toHaveBeenCalled();
+    bridge.generation = '1';
+    requestApi.mockImplementationOnce(async () => {
+      bridge.generation = '2';
+      return Response.json({ code: 0, data: { scanComplete: false, nextCursor: 'stale', items: [applied] } });
+    }).mockResolvedValueOnce(Response.json({ code: 47017, message: 'unsupported' }, { status: 404 }));
+    await bridge.syncRepair.tick();
+    await bridge.syncRepair.tick();
+    expect(requestApi).toHaveBeenCalledTimes(2);
+    expect(requestApi.mock.calls[1][1]).not.toContain('cursor=');
+    expect(bridge.generation).toBe('2');
+    expect(bridge.commandRetryAt).toBe(0);
+    expect(bridge.unresolvedCursor).toBeNull();
+    expect(publish).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    bridge.stop();
+  });
+
+  it('invalidates only checks on the original confirmed legacy import, without resetting its durable state', async () => {
+    const { bridge, store, requestApi, execute } = repairFixture();
+    const schedule = vi.spyOn(bridge, 'scheduleHistorySync').mockImplementation(() => {});
+    const saved = { importId: 'original', sessionId: 'remote', owner, deviceId: 'desktop', environment: bridge.targetId, beginConfirmed: true };
+    store.transaction(() => {
+      store.db.prepare("INSERT INTO cowork_sessions VALUES ('local','hello',1,1,'idle')").run();
+      store.assignNew('local', owner, 'remote_command');
+      store.bindRemote('local', 'remote', 'desktop', bridge.targetId);
+      store.put('import:local', saved);
+    });
+    bridge.verifiedImports.set('original', saved);
+    bridge.sessionChecks.add('local');
+    store.put('localGcDeleted:local', true);
+    bridge.recheckLegacyImport('remote');
+    expect(schedule).not.toHaveBeenCalled();
+    expect(bridge.verifiedImports.has('original')).toBe(true);
+    store.remove('localGcDeleted:local');
+    bridge.recheckLegacyImport('remote');
+    expect(schedule).toHaveBeenCalledOnce();
+    expect(bridge.verifiedImports.has('original')).toBe(false);
+    expect(bridge.sessionChecks.has('local')).toBe(false);
+    expect(store.get('import:local')).toEqual(saved);
+    expect(requestApi).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    bridge.stop();
+  });
+});
+
 describe('isolated command recovery compatibility', () => {
   it('negotiates v4 and retains unreadable execution evidence while reconciling healthy rows', async () => {
     const f = fixture();
@@ -1759,6 +2225,22 @@ describe('isolated command recovery compatibility', () => {
     expect(f.requestApi.mock.calls.filter(([, pathname]) => pathname.endsWith('/reconcile')).length).toBeGreaterThan(callsBefore);
     expect(f.store.get('inbox:unreadable')).toEqual(before); f.bridge.stop();
   });
+  it.each([1, 4])('abandons an invalid repeated unresolved cursor before processing the page on v%s', async version => {
+    const f = fixture();
+    if (version === 4) f.bridge.capabilitySnapshot = { capabilities: [RemoteCapability.IsolatedCommandRecovery] };
+    const paths: string[] = [];
+    f.requestApi.mockImplementation(async (_owner, pathname) => {
+      paths.push(pathname);
+      const nextCursor = paths.length > 2 ? null : 'same-page';
+      return Response.json({ code: 0, data: { items: [], unresolvedItems: [], nextCursor, scanComplete: !nextCursor } });
+    });
+    await f.bridge.reconcile();
+    await expect(f.bridge.reconcile()).rejects.toThrow('REMOTE_COMMAND_RECOVERY_PAGE_INVALID');
+    await f.bridge.reconcile();
+    expect(paths.map(path => path.includes('cursor='))).toEqual([false, true, false]);
+    f.bridge.stop();
+  });
+
   it('restarts the signed cursor for a new connection and falls back to v1 for an old server', async () => {
     const f = fixture(); f.bridge.capabilitySnapshot = { capabilities: [RemoteCapability.IsolatedCommandRecovery] };
     const paths: string[] = [];

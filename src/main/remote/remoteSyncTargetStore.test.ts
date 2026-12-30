@@ -6,10 +6,14 @@ import type { RemoteOwner } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteRetention, type RetentionState } from '../../shared/remote/retention';
 import { RemoteSyncTarget, type RemoteSyncTargetIdentity } from '../../shared/remote/syncTarget';
-import { stableJson } from './canonical';
+import { payloadHash, stableJson } from './canonical';
+import type { InboxEntry } from './remoteBridge';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
+import { RemoteSecurityCoordinator } from './remoteSecurityCoordinator';
+import { RemoteSecurityJournal } from './remoteSecurityJournal';
 import { RemoteStore } from './remoteStore';
 import { RemoteSyncAdmissionBudgetError, RemoteSyncAdmissionStore } from './remoteSyncAdmission';
+import { RemoteSyncRepairKind, RemoteSyncRepairReason } from './remoteSyncRepair';
 import { archivedRemoteSyncReferences, RemoteSyncTargetActivationKind, remoteSyncTargetId, RemoteSyncTargetStore } from './remoteSyncTargetStore';
 
 const owner = { userId: 'user', scopeKey: 'personal' }, other = { userId: 'other', scopeKey: 'personal' };
@@ -75,6 +79,37 @@ describe('durable incremental admission', () => {
     expect(restarted.isAdmitted(owner, 'device-a', target, 'a')).toBe(true);
     expect(restarted.isAdmitted(owner, 'device-a', target, 'z')).toBe(true);
   });
+  test('retains an ambiguous dispatch and the original ACK across interrupted admission, account switch and restart', () => {
+    const f = fixture(); f.add('held'); f.add('clean'); f.bind('held');
+    const target = remoteSyncTargetId(spaceA, owner), inbox = `inbox:${target}:previous`;
+    f.store.beginRun('held', 'uncertain', 'previous');
+    f.store.markExecutionDispatch('held', 'uncertain');
+    f.store.put(inbox, { owner, targetId: target, state: 'unknown', localSessionId: 'held', remoteSessionId: f.store.sync('held')!.session_id,
+      command: { commandId: 'previous', type: 'send_message', runId: 'uncertain' } });
+    expect(f.targets.resumeAdmission(input())).toBeNull();
+    f.add('other-session', other);
+    const otherTarget = f.targets.activate(input(spaceA, other));
+    let db = f.db;
+    for (let restart = 0; restart < 2; restart++) {
+      db = new Database(db.serialize()); databases.push(db);
+      const store = new RemoteStore(db, { deferredProjection: true, restoreRuns: false });
+      const targets = new RemoteSyncTargetStore(store);
+      let result = null;
+      for (let step = 0; !result && step < 80; step++) result = targets.resumeAdmission(input());
+      expect(result?.targetId).toBe(target);
+      expect(targets.isAdmitted(owner, 'device-a', target, 'clean')).toBe(true);
+      expect(targets.isAdmitted(owner, 'device-a', target, 'held')).toBe(false);
+      expect(targets.isAdmitted(other, 'device-a', otherTarget.targetId, 'other-session')).toBe(true);
+      expect(targets.isAdmitted(other, 'device-a', otherTarget.targetId, 'held')).toBe(false);
+      expect(store.get(inbox)).toMatchObject({ state: 'unknown', command: { runId: 'uncertain' } });
+      expect(store.sync('held')).toMatchObject({ source_seq: 8, ack_seq: 5, server_seq: '12' });
+      expect(() => store.beginRun('held', 'uncertain', 'previous')).toThrow('REMOTE_SESSION_BUSY');
+      expect(() => store.markExecutionDispatch('held', 'uncertain')).toThrow('REMOTE_RUN_CHANGED');
+      expect(db.prepare("SELECT run_id,phase,version FROM local_execution_dispatch WHERE session_id='held'").all())
+        .toEqual([{ run_id: 'uncertain', phase: 'dispatching', version: 2 }]);
+    }
+  });
+
   test('quarantines an oversized original row and still admits its healthy neighbor', () => {
     const f = fixture(); f.add('bad'); f.add('good');
     const oversized = 'x'.repeat(1024 * 1024 + 1);
@@ -258,6 +293,189 @@ describe('active synchronization target working sets', () => {
     expect(f.store.get<any>('inbox:c').targetId).toBe(legacy.targetId);
     expect(f.targets.controlAdmissionBlocked(owner, upgraded.targetId)).toBe(true);
     expect(() => f.targets.activateLegacy({ owner, deviceId: 'device-a', legacyStates: [f.proof()] })).toThrow('downgraded');
+  });
+
+  test('indexes pre-upgrade mobile command evidence without parsing broken or oversized rows on each claim', () => {
+    const db = new Database(':memory:'); databases.push(db);
+    db.pragma('trusted_schema=OFF');
+    db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT);
+      CREATE TABLE cowork_messages(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,content TEXT,metadata TEXT,created_at INTEGER,sequence INTEGER);
+      CREATE TABLE local_execution_origin(session_id TEXT NOT NULL,run_id TEXT NOT NULL,origin TEXT NOT NULL,
+        owner_hash TEXT NOT NULL,evidence_json TEXT NOT NULL,PRIMARY KEY(session_id,run_id));`);
+    const insert = db.prepare("INSERT INTO local_execution_origin VALUES ('s',?,'mobile',?,?)");
+    const ownerHash = payloadHash(owner), commandId = 'prior-command';
+    const evidence = stableJson({ mobile: { deviceId: 'desktop', operation: { commandId } } });
+    for (const [index, value] of [evidence, evidence, '{', '{}', 'x'.repeat(1048577)].entries()) insert.run(String(index), ownerHash, value);
+    const store = new RemoteStore(db, { deferSynchronization: true });
+    expect(store.hasMobileCommandEvidence(commandId, owner, 's', 'different')).toBe(true);
+    expect(store.hasMobileCommandEvidence(commandId, owner, null, 'desktop')).toBe(true);
+    expect(store.hasMobileCommandEvidence(commandId, other, 's', 'desktop')).toBe(false);
+    expect(store.hasMobileCommandEvidence(commandId, owner, 'unrelated', 'different')).toBe(false);
+    expect(store.hasMobileCommandEvidence('fresh', owner, 's', 'desktop')).toBe(false);
+    const sql = (store as any).mobileCommandEvidenceStmt.source;
+    const plan = db.prepare('EXPLAIN QUERY PLAN ' + sql).all({ commandId, ownerHash, sessionId: 's', deviceId: 'desktop' });
+    expect(plan).toEqual([expect.objectContaining({ detail: expect.stringMatching(/SEARCH .*idx_remote_mobile_command/u) })]);
+    expect(db.pragma('integrity_check', { simple: true })).toBe('ok');
+  });
+
+  test('retains a never-dispatched mobile reservation across verified migration without reserving it twice', () => {
+    const f = fixture(); f.add(); f.bind();
+    const deviceId = 'device-a', runId = 'prepared-run', commandId = 'prepared-command';
+    const legacy = f.targets.activateLegacy({ owner, deviceId, legacyStates: [f.proof()] });
+    const sessionId = f.store.sync('s')!.session_id;
+    const request = { commandId, type: 'send_message', sessionId, deviceId, payload: { text: 'fixture' } };
+    const key = (id: string) => `inbox:${id}:${commandId}`;
+    f.store.beginRun('s', runId, commandId);
+    f.store.put(key(legacy.targetId), { owner, localSessionId: 's', remoteSessionId: sessionId, runId, targetId: legacy.targetId,
+      state: 'prepared', result: null, command: { commandId, sessionId, runId, type: request.type, request, requestHash: payloadHash(request) } });
+    expect(f.store.hasPreparedMobileStart(f.store.get<InboxEntry>(key(legacy.targetId))!, deviceId)).toBe(true);
+    const target = f.activate(spaceA, { legacyStates: [f.proof()] });
+    const db = new Database(f.db.serialize()); databases.push(db);
+    const restored = new RemoteStore(db, { deferSynchronization: true });
+    expect(restored.run('s')?.status).toBe('reconciling');
+    const moved = restored.get<InboxEntry>(key(target.targetId))!;
+    expect(moved).toMatchObject({ state: 'prepared', targetId: target.targetId });
+    expect(() => restored.beginRun('s', runId, commandId)).toThrow('REMOTE_SESSION_BUSY');
+    expect(restored.resumePreparedMobileStart(moved, deviceId)).toBe(true);
+    restored.markExecutionDispatch('s', runId);
+    expect(restored.resumePreparedMobileStart(moved, deviceId)).toBe(false);
+    expect(restored.getDispatchSummary('s', runId)).toMatchObject({ phase: 'dispatching' });
+  });
+
+  test.each(['confirmed', 'late-create', 'late-message', 'compacted'])('repairs only the exact signed applied run moved by verified legacy admission (%s)', async mode => {
+    const f = fixture(); f.add(); f.bind();
+    const deviceId = 'device-a', localSessionId = 's', runId = 'prior-run', commandId = 'prior-command';
+    const legacy = f.targets.activateLegacy({ owner, deviceId, legacyStates: [f.proof()] });
+    const sessionId = f.store.sync(localSessionId)!.session_id;
+    const inboxKey = `inbox:${legacy.targetId}:${commandId}`;
+    const request = { commandId, deviceId, payload: { text: 'fixture' },
+      ...(mode === 'late-create' ? { type: 'create_session' } : { type: 'send_message', sessionId }) };
+    const operation = { owner, commandId, requestHash: payloadHash(request), sessionId: localSessionId, runId, phase: 'executing', inboxKey };
+    const received = { request, requestHash: operation.requestHash, commandId, type: request.type, deviceId, sessionId, runId,
+      statusVersion: '3', status: 'received', result: null, error: null, updatedAt: '2026-10-01T00:00:01Z',
+      acceptedAt: '2026-10-01T00:00:00Z', expiresAt: '2026-10-01T00:01:00Z', executionTarget: { agentId: 'fixture' },
+      claimId: 'prior-claim', claimToken: 'fixture-token', claimUntil: '2026-10-01T00:00:15Z' };
+    const receipt = { statusVersion: '4', status: 'applied', result: { outcome: 'started' }, updatedAt: '2026-10-01T00:00:02Z',
+      ...(mode === 'compacted' ? { detailState: 'compacted', currentClaimId: received.claimId } : {}) };
+    const command = { ...received, ...receipt };
+    const entry = { owner, localSessionId, remoteSessionId: sessionId, runId, targetId: legacy.targetId, command };
+    const identity = { installationId: 'fixture', databaseId: 'fixture-db', deviceKey: Buffer.alloc(32, 1).toString('base64url') };
+    let current: string | null = null, previous: string | null = null;
+    const journal = () => new RemoteSecurityJournal(identity, {
+      async read() { return { current, previous }; },
+      async replace(expected, value) { expect(current).toBe(expected); previous = current; current = value; },
+      close() { /* in memory */ },
+    }, true);
+    const security = new RemoteSecurityCoordinator(f.store, journal(), identity, 0);
+    try {
+      await security.available();
+      f.store.beginRun(localSessionId, runId, commandId);
+      const commit = vi.fn(() => f.store.put(inboxKey, { ...entry, state: 'executing', result: null, command: received }));
+      await security.commit(commandId, operation, commit);
+      f.store.markExecutionDispatch(localSessionId, runId);
+      f.store.markRunDispatched(localSessionId);
+      const archived = { ...entry, state: 'applied', result: { outcome: 'started' }, command: mode === 'confirmed' ? command : received };
+      f.store.put(inboxKey, archived);
+      f.store.updateRun(localSessionId, 'succeeded');
+      const original = f.store.run(localSessionId);
+      const candidate = { sessionId, commandId, runId, statusVersion: '4', kind: RemoteSyncRepairKind.Starts, reason: RemoteSyncRepairReason.Missing };
+      const verify = security.verifyExecutionCommit.bind(security);
+      const rejectDuplicate = (store: RemoteStore) => {
+        const dispatch = store.getDispatchSummary(localSessionId, runId);
+        expect(() => store.beginRun(localSessionId, runId, commandId)).toThrow('REMOTE_RUN_EVIDENCE_INVALID');
+        expect(() => store.beginRun(localSessionId, runId, 'other-command')).toThrow('REMOTE_RUN_EVIDENCE_INVALID');
+        expect(() => store.beginRun(localSessionId, 'other-run', commandId)).toThrow('REMOTE_RUN_EVIDENCE_INVALID');
+        expect(store.run(localSessionId)).toEqual(original);
+        expect(store.getDispatchSummary(localSessionId, runId)).toEqual(dispatch);
+      };
+      rejectDuplicate(f.store);
+      expect(f.store.repairableMobileRun(localSessionId, legacy.targetId, deviceId, candidate, verify)).toEqual(original);
+      const target = f.activate(spaceA, { legacyStates: [f.proof()] });
+      const moved = `inbox:${target.targetId}:${commandId}`;
+      expect(f.targets.isAdmitted(owner, deviceId, target.targetId, localSessionId)).toBe(true);
+      expect(f.store.get(inboxKey)).toBeNull();
+      expect(f.store.get(moved)).toMatchObject({ targetId: target.targetId, state: 'applied' });
+      const offer = () => f.store.repairableMobileRun(localSessionId, target.targetId, deviceId, candidate, verify);
+      if (mode !== 'confirmed') {
+        expect(offer()).toBeNull();
+        const retained = f.store.get<InboxEntry>(moved)!;
+        f.store.put(moved, { ...retained, command: { ...retained.command, ...receipt } });
+      }
+      const before = f.db.prepare('SELECT total_changes()').pluck().get();
+      expect(offer()).toEqual(original);
+      expect(offer()).toEqual(original);
+      expect(f.db.prepare('SELECT total_changes()').pluck().get()).toBe(before);
+      expect(f.store.repairableMobileRun(localSessionId, target.targetId, deviceId, candidate, () => false)).toBeNull();
+      expect(f.store.repairableMobileRun(localSessionId, target.targetId, deviceId, { ...candidate, statusVersion: '5' }, verify)).toBeNull();
+      const reject = (change: () => void) => {
+        f.db.exec('SAVEPOINT corrupt');
+        try { change(); expect(offer()).toBeNull(); }
+        finally { f.db.exec('ROLLBACK TO corrupt; RELEASE corrupt'); }
+      };
+      const archive = `admission:${target.targetId}`;
+      for (const key of [localSessionId, inboxKey, `runPublished:${runId}`, `runHistory:${localSessionId}:${runId}`, `syncRunTarget:${runId}`]) {
+        reject(() => f.db.prepare('DELETE FROM remote_sync_admission_evidence WHERE archive_id=? AND row_key=?').run(archive, key));
+      }
+      reject(() => f.db.exec("UPDATE remote_sync_session_admissions SET admission='unverified'"));
+      reject(() => f.db.exec("UPDATE remote_sync_session_admissions SET device_id='different'"));
+      reject(() => f.db.exec("UPDATE remote_sync_session_admissions SET owner_scope_key='different'"));
+      reject(() => f.db.exec("UPDATE remote_sync SET sync_environment='different'"));
+      reject(() => f.db.exec('UPDATE remote_sync SET migration_frozen=1'));
+      reject(() => f.db.exec('DELETE FROM remote_sync_target_aliases'));
+      reject(() => f.db.exec('DELETE FROM remote_sync_target_active'));
+      reject(() => f.store.remove(moved));
+      reject(() => f.store.put(inboxKey, entry));
+      reject(() => f.store.put(`inbox:${commandId}`, entry));
+      reject(() => f.store.put(moved, { ...f.store.get<object>(moved), state: 'unknown', result: null }));
+      const changeReceipt = f.db.prepare("UPDATE remote_sync_admission_evidence SET row_json=? WHERE archive_id=? AND row_key=?");
+      if (mode !== 'confirmed') {
+        const current = f.store.get<InboxEntry>(moved)!;
+        for (const delta of [{ claimId: 'other' }, { currentClaimId: 'other' }, { claimToken: 'changed' }, { requestHash: 'changed' },
+          { request: null }, { result: null }, { result: { outcome: 'cancel_requested' } }, { error: {} },
+          { executionTarget: { agentId: 'other' } }, { updatedAt: 'invalid' }, { updatedAt: '2026-10-01T00:00:00Z' }])
+          reject(() => f.store.put(moved, { ...current, command: { ...current.command, ...delta } }));
+        for (const delta of [{ status: 'unknown' }, { statusVersion: '2' }, { statusVersion: '4' },
+          { result: receipt.result }, { updatedAt: 'invalid' }, { claimToken: 'modified' }]) {
+          const changed = { ...archived, command: { ...archived.command, ...delta } };
+          reject(() => changeReceipt.run(stableJson({ key: inboxKey, value: stableJson(changed) }), archive, inboxKey));
+        }
+        for (const delta of [{ state: 'unknown' }, { result: null }])
+          reject(() => changeReceipt.run(stableJson({ key: inboxKey, value: stableJson({ ...archived, ...delta }) }), archive, inboxKey));
+      }
+      reject(() => changeReceipt.run('{', archive, inboxKey));
+      reject(() => changeReceipt.run(stableJson({ key: inboxKey, value: stableJson({ ...entry, command: null }) }), archive, inboxKey));
+      // Even two matching copies must still agree with the original signed operation and positive final receipt.
+      for (const change of [{ command: { ...command, claimToken: 'different' } },
+        { command: { ...command, request: { ...request, payload: {} } } },
+        { command: { ...command, status: 'received', statusVersion: '3' } },
+        { state: 'unknown', result: null }, { state: 'executing', result: null }]) {
+        reject(() => {
+          const prior = { ...entry, state: 'applied', result: { outcome: 'started' }, ...change };
+          changeReceipt.run(stableJson({ key: inboxKey, value: stableJson(prior) }), archive, inboxKey);
+          f.store.put(moved, { ...prior, targetId: target.targetId });
+        });
+      }
+      expect(offer()).toEqual(original);
+      security.close();
+      const db = new Database(f.db.serialize()); databases.push(db);
+      const restored = new RemoteStore(db, { deferSynchronization: true });
+      const restarted = new RemoteSecurityCoordinator(restored, journal(), identity, 0);
+      try {
+        await restarted.available();
+        const check = restarted.verifyExecutionCommit.bind(restarted);
+        expect(restored.repairableMobileRun(localSessionId, target.targetId, deviceId, candidate, check)).toEqual(original);
+        rejectDuplicate(restored);
+        expect(restored.beginRun(localSessionId, 'follow-up', 'next-command').runId).toBe('follow-up');
+        restored.markExecutionDispatch(localSessionId, 'follow-up');
+        restored.markRunDispatched(localSessionId);
+        restored.updateRun(localSessionId, 'succeeded');
+        expect(() => restored.beginRun(localSessionId, runId, 'replay')).toThrow('REMOTE_RUN_EVIDENCE_INVALID');
+        expect(() => restored.beginRun(localSessionId, 'swapped-run', commandId)).toThrow('REMOTE_RUN_EVIDENCE_INVALID');
+        expect(restored.repairableMobileRun(localSessionId, target.targetId, deviceId, candidate, check)).toEqual(original);
+        expect(restored.beginRun(localSessionId).status).toBe('starting');
+      } finally { restarted.close(); }
+      expect(commit).toHaveBeenCalledOnce();
+    } finally { security.close(); }
   });
 
   test('upgrades the latest legacy settings and operation routing without reviving stale account defaults', () => {

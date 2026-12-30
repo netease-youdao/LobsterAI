@@ -221,7 +221,7 @@ describe('negotiated history coverage', () => {
     expect(ledger.db.prepare("SELECT revision FROM availability_history_items WHERE object_id='m1'").pluck().get()).toBe(3);
   });
 
-  it('persists a bounded seek through 10,000 sparse, tied and unnumbered rows and resumes after interrupted writes', async () => {
+  it('persists a bounded seek through 35,000 sparse, tied and unnumbered rows and resumes after interrupted writes', async () => {
     const f = fixture(0);
     // Simulate a pre-upgrade archive. No live source rows or journal entries exist for these old records.
     const archive = new Database(':memory:');
@@ -235,7 +235,7 @@ describe('negotiated history coverage', () => {
       CREATE TABLE remote_live_tools(session_id TEXT,tool_id TEXT,revision INTEGER,PRIMARY KEY(session_id,tool_id));
       CREATE TABLE remote_live_tool_sources(session_id TEXT,message_id TEXT,tool_id TEXT,PRIMARY KEY(session_id,message_id));
       INSERT INTO remote_live_revisions VALUES('local','removed',9,1);
-      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+      WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<35000)
       INSERT INTO cowork_messages SELECT 'archive'||i,'local','assistant','',NULL,1700000000+(i%11),
         CASE WHEN i%3=0 THEN NULL ELSE i%47 END FROM n;`);
     archive.transaction(() => initializeHistoryDiscovery(archive))();
@@ -252,7 +252,7 @@ describe('negotiated history coverage', () => {
     expect(cursor()).toEqual(before);
     db.exec('DROP TRIGGER stop_scan');
     const durations: number[] = [];
-    for (let page = 0; page < 325; page++) {
+    for (let page = 0; page < 1120; page++) {
       if (page % 7 === 0) backfill = new RemoteHistoryBackfill(f.publisher.ledger);
       const start = performance.now();
       const candidates = backfill.candidates(archive, state, true);
@@ -263,8 +263,8 @@ describe('negotiated history coverage', () => {
     expect(cursor().scanned).toBe(1);
     const ids = db.prepare('SELECT object_id FROM availability_history_items ORDER BY object_id').pluck().all();
     expect(ids).toEqual(archive.prepare("SELECT id FROM cowork_messages UNION SELECT 'removed' AS id ORDER BY id").pluck().all());
-    expect(db.prepare('SELECT pending,deletions FROM availability_history_checks').get()).toEqual({ pending: 10000, deletions: 1 });
-    expect(durations.length).toBeLessThanOrEqual(324);
+    expect(db.prepare('SELECT pending,deletions FROM availability_history_checks').get()).toEqual({ pending: 35000, deletions: 1 });
+    expect(durations.length).toBeLessThanOrEqual(1119);
     if (process.env.LOBSTER_HISTORY_TIMING) {
       const sorted = durations.sort((a, b) => a - b);
       console.info('history scan timings (ms)', { pages: sorted.length, p95: sorted[Math.floor(sorted.length * 0.95)], max: sorted.at(-1) });

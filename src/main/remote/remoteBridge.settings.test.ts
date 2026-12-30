@@ -5,6 +5,7 @@ import { join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { AgentId } from '../../shared/agent/constants';
+import { RemoteAgentSettings } from '../../shared/remote/agentSettings';
 import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteConnectionReason, RemoteConnectionStatus, RemoteHistoryRestore, RemoteSyncStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteReplyCapability, RemoteReplyModelLabelCapability } from '../../shared/remote/reply';
@@ -81,6 +82,60 @@ const settingsPatches = (request: ReturnType<typeof vi.fn>) => request.mock.call
 afterEach(() => { for (const dispose of disposables.splice(0).reverse()) dispose(); vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('remote settings persistence', () => {
+  it('invalidates the entire binding before classifying missing settings on a different target', async () => {
+    const { bridge, deps } = fixture();
+    const syncTarget = { version: 1, dataSpaceId: 'space-a', dataGeneration: '1' };
+    bridge.registration.syncTarget = syncTarget;
+    const base = { enabled: true, protocolVersions: [REMOTE_PROTOCOL_VERSION], syncTarget };
+    await bridge.refreshCapabilities({ ...base, capabilities: [RemoteCapability.SameAccountAccess, RemoteAgentSettings.Capability] });
+    await expect(bridge.refreshCapabilities({ ...base, syncTarget: { ...syncTarget, dataGeneration: '2' },
+      capabilities: [] })).rejects.toThrow('Remote data identity changed');
+    expect(bridge.registration).toBeNull();
+    expect(bridge.capabilitySnapshot).toBeNull();
+    expect(bridge.discoveredTarget).toBeNull();
+    expect(deps.execute).not.toHaveBeenCalled();
+  });
+
+  it('coalesces capability discovery and allows a new request after failure', async () => {
+    const { bridge, request } = fixture(false);
+    request.mockRejectedValueOnce(new Error('unavailable'));
+    const results = await Promise.allSettled([bridge.refreshCapabilities(), bridge.refreshCapabilities()]);
+    expect(results.map(r => r.status)).toEqual(['rejected', 'rejected']);
+    expect(request).toHaveBeenCalledTimes(1);
+    await bridge.refreshCapabilities();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(bridge.capabilitiesKnown).toBe(true);
+  });
+
+  it('discards a confirmed snapshot while availability is pending across an account switch', async () => {
+    const { bridge, switchOwner, request } = fixture(false);
+    await bridge.refreshCapabilities();
+    const replay = bridge.refreshCapabilities(bridge.capabilitySnapshot);
+    switchOwner({ userId: '20002', scopeKey: 'team:20' });
+    expect(bridge.capabilitySnapshot).toBeNull();
+    await expect(replay).rejects.toThrow(/account changed/i);
+    expect(bridge.capabilitiesKnown).toBe(false);
+    expect(bridge.sameAccountAccess).toBe(false);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('cannot replay an older declaration over a fresh response for the same account', async () => {
+    const { bridge } = fixture(false);
+    await bridge.refreshCapabilities();
+    const old = bridge.capabilitySnapshot;
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    bridge.agentSettings = { refreshAvailability: vi.fn().mockReturnValueOnce(pending),
+      configure: vi.fn(), available: () => false, fence: vi.fn() };
+    const replay = bridge.refreshCapabilities(old);
+    const current = { ...old, capabilities: [...old.capabilities, RemoteAgentSettings.Capability] };
+    vi.spyOn(bridge, 'api').mockResolvedValueOnce(current);
+    await bridge.refreshCapabilities();
+    release();
+    await replay;
+    expect(bridge.capabilitySnapshot).toBe(current);
+  });
+
   it.each([false, true])('negotiates reply model labels without sending a server-only capability in device writes (registered: %s)', async registered => {
     const f = fixture(registered);
     const original = f.request.getMockImplementation()!;
@@ -113,6 +168,59 @@ describe('remote settings persistence', () => {
     expect(f.bridge.controls()).toEqual([]);
   });
 
+  it('consumes a matching enabled declaration without rotating auth but always delivers disable', async () => {
+    const f = fixture();
+    await f.bridge.configure({ enabled: true });
+    const original = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (actor, pathname, init) => {
+      if (pathname.endsWith('/settings') && init.method !== 'PATCH') {
+        const next = f.bridge.controls()[0];
+        return new Response(JSON.stringify({ code: 0, data: { remoteEnabled: next.enabled, settingsVersion: '7',
+          protocolVersion: REMOTE_PROTOCOL_VERSION, workspaces: next.workspaces,
+          capabilities: [...f.bridge.advertisedCapabilities(next.createSessionAvailable)].reverse() } }));
+      }
+      return original(actor, pathname, init);
+    });
+    f.bridge.generation = '9';
+    await f.bridge.writeSettings();
+    expect(f.bridge.controls()).toEqual([]);
+    expect(f.bridge.settings().settingsVersion).toBe('7');
+    expect(settingsPatches(f.request)).toEqual([]);
+    expect(f.bridge.generation).toBe('9');
+    await f.bridge.configure({ enabled: false });
+    await f.bridge.writeSettings();
+    expect(settingsPatches(f.request)).toMatchObject([{ expectedSettingsVersion: '7', remoteEnabled: false }]);
+    expect(f.bridge.generation).toBeNull();
+  });
+
+  it('re-reads after a settings CAS conflict, retaining extensions and the existing socket when a peer already converged', async () => {
+    const { bridge, request } = fixture();
+    await bridge.configure({ enabled: true });
+    bridge.generation = '5';
+    const capabilities = [...bridge.advertisedCapabilities(), 'future_extension'];
+    const read = (version: string, values: string[]) => new Response(JSON.stringify({ code: 0, data: {
+      remoteEnabled: true, protocolVersion: REMOTE_PROTOCOL_VERSION, settingsVersion: version,
+      workspaces: bridge.controls()[0].workspaces, capabilities: values,
+    } }));
+    request.mockResolvedValueOnce(read('2', ['future_extension']))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ code: 47026, data: { currentSettingsVersion: '3' } }), { status: 409 }))
+      .mockResolvedValueOnce(read('3', capabilities));
+    await bridge.writeSettings();
+    expect(settingsPatches(request)).toMatchObject([{ expectedSettingsVersion: '2', capabilities }]);
+    expect(bridge.controls()).toEqual([]);
+    expect(bridge.generation).toBe('5');
+    expect(bridge.settings().settingsVersion).toBe('3');
+  });
+  it('keeps an unresolved settings intent on a second conflict without spinning', async () => {
+    const { bridge, request } = fixture();
+    await bridge.configure({ enabled: true });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation(async (actor, path, init) => init.method === 'PATCH'
+      ? new Response(JSON.stringify({ code: 47026 }), { status: 409 }) : original(actor, path, init));
+    await expect(bridge.writeSettings()).rejects.toMatchObject({ code: 47026 });
+    expect(settingsPatches(request)).toHaveLength(2);
+    expect(bridge.controls()).toHaveLength(1);
+  });
   it('republishes the capability declaration when the service record drifted, then checks again only after the interval', async () => {
     const f = fixture(true);
     const original = f.request.getMockImplementation()!;
@@ -127,6 +235,8 @@ describe('remote settings persistence', () => {
     const patches = settingsPatches(f.request);
     expect(patches).toHaveLength(1);
     expect(patches[0].capabilities).toContain('session.read');
+    expect(patches[0]).not.toHaveProperty('remoteEnabled');
+    expect(patches[0]).not.toHaveProperty('workspaces');
     expect(f.bridge.controls()).toEqual([]);
     const requests = f.request.mock.calls.length;
     await f.bridge.writeSettings();
@@ -134,6 +244,35 @@ describe('remote settings persistence', () => {
     f.bridge.capabilityReconcileAt = 0;
     await f.bridge.writeSettings();
     expect(settingsPatches(f.request)).toHaveLength(1);
+  });
+
+  it.each([429, 500, 503])('makes only one early declaration recheck after HTTP %s, without dispatch or blind writes', async status => {
+    const { bridge, request, deps } = fixture();
+    await bridge.refreshCapabilities();
+    const clock = vi.spyOn(Date, 'now');
+    const start = Date.now();
+    const reads = () => request.mock.calls.filter(([, path]) => path.endsWith('/settings')).length;
+    const unavailable = () => new Response(JSON.stringify({ code: status === 429 ? 47011 : status,
+      data: { retryable: true, retryAfterMs: 40_000 } }), { status, headers: { 'Retry-After': '60' } });
+    request.mockImplementationOnce(async () => unavailable()).mockImplementationOnce(async () => unavailable());
+    try {
+      clock.mockReturnValue(start);
+      await bridge.writeSettings();
+      clock.mockReturnValue(start + 59_999);
+      await bridge.writeSettings();
+      expect(reads()).toBe(1);
+      clock.mockReturnValue(start + 60_000);
+      await Promise.all([bridge.writeSettings(), bridge.writeSettings()]);
+      expect(reads()).toBe(2);
+      clock.mockReturnValue(start + 120_000);
+      await bridge.writeSettings();
+      expect(reads()).toBe(2);
+      clock.mockReturnValue(start + 360_000);
+      await bridge.writeSettings();
+      expect(reads()).toBe(3);
+      expect(settingsPatches(request)).toEqual([]);
+      expect(deps.execute).not.toHaveBeenCalled();
+    } finally { clock.mockRestore(); }
   });
 
   it('defaults to enabled without overriding an explicit disabled preference', () => {
@@ -910,6 +1049,56 @@ describe('remote error recovery', () => {
     expect(socket.close).toHaveBeenCalled();
   });
 
+  it('withholds settings on missing, deferred or stale targets and fences unsuccessful readiness probes', async () => {
+    const { store, deps } = fixture();
+    const agentSettings = {
+      service: { read: vi.fn(), prepare: vi.fn(), apply: vi.fn(), recover: vi.fn() },
+      store: { get: vi.fn(() => undefined), set: vi.fn(), delete: vi.fn() },
+      available: () => true, refreshAvailability: vi.fn(async () => true),
+      conversationReady: () => true, listAgents: () => [],
+    };
+    const bridge: any = new RemoteBridge({ ...deps, agentSettings: agentSettings as any });
+    disposables.push(() => bridge.stop());
+    bridge.accountChanged();
+    vi.spyOn(bridge, 'isRemoteControlActive').mockReturnValue(true);
+    const protocol = bridge.agentSettings;
+    protocol.configure(true);
+    await protocol.refreshAvailability();
+    bridge.syncAgentSettingsCapability();
+    expect(bridge.agentSettingsCapability).toBe(false);
+    const target = { version: 1, dataSpaceId: 'space-a', dataGeneration: '1' } as const;
+    bridge.discoveredTarget = target;
+    bridge.syncAgentSettingsCapability();
+    expect(bridge.agentSettingsCapability).toBe(true);
+    const active = new RemoteSyncTargetStore(store).activate({
+      owner: firstOwner, deviceId: 'desktop', syncTarget: target, bootstrap: true, allowPartialLegacy: true,
+    });
+    bridge.targetId = active.targetId;
+    bridge.registration = { deviceId: 'desktop', ...firstOwner, metadataVersion: '1', syncTarget: target };
+    bridge.generation = '1';
+    expect(bridge.agentSettingsConnection()?.active).toBe(true);
+    bridge.admissionDeferred = true;
+    expect(bridge.agentSettingsConnection()).toBeNull();
+    bridge.admissionDeferred = false;
+    bridge.discoveredTarget = { ...target, dataGeneration: '2' };
+    expect(bridge.agentSettingsConnection()).toBeNull();
+    bridge.discoveredTarget = target;
+    bridge.targetId = 'stale';
+    expect(bridge.agentSettingsConnection()).toBeNull();
+    bridge.targetId = active.targetId;
+    agentSettings.refreshAvailability.mockRejectedValueOnce(new Error('temporarily unavailable'));
+    expect(await protocol.refreshAvailability()).toBe(false);
+    expect(protocol.available()).toBe(false);
+    await protocol.refreshAvailability();
+    expect(protocol.available()).toBe(true);
+    const stale = protocol.refreshAvailability();
+    protocol.fence();
+    expect(await stale).toBe(false);
+    expect(protocol.available()).toBe(false);
+    expect(agentSettings.service.read).not.toHaveBeenCalled();
+    expect(agentSettings.service.apply).not.toHaveBeenCalled();
+  });
+
   it('filters agentSettings.listAgents to current-space publishable and synced catalog agents', () => {
     const { store, deps } = fixture();
     const rawAgents = [
@@ -1020,5 +1209,25 @@ describe('remote error recovery', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('device-wide remote load shedding', () => {
+  it('shares device backpressure but keeps control calls and session-specific limits independent', async () => {
+    const { bridge, request } = fixture();
+    const busy = (kind: string) => new Response(JSON.stringify({ code: 47011, data: { limitKind: kind,
+      syncDiagnostic: { version: 1, retryAfterMs: 45000 } } }), { status: 429, headers: { 'Retry-After': '20' } });
+    request.mockResolvedValueOnce(busy('history_recovery')).mockResolvedValueOnce(busy('database_admission'));
+    await expect(bridge.api('/sync/recoveries')).rejects.toMatchObject({ code: 47011 });
+    expect(bridge.backgroundBusyUntil).toBe(0);
+    const before = Date.now();
+    await expect(bridge.api('/sync/live-projections')).rejects.toMatchObject({ code: 47011 });
+    expect(bridge.backgroundBusyUntil).toBeGreaterThanOrEqual(before + 45000);
+    expect(bridge.commandBusyUntil).toBe(0);
+    const sync = vi.spyOn(bridge, 'syncSessions');
+    bridge.startHistorySync();
+    expect(sync).not.toHaveBeenCalled();
+    await expect(bridge.api('/devices/desktop/commands/claim', 'POST', {})).resolves.toEqual({ items: [] });
+    expect(request).toHaveBeenCalledTimes(3);
   });
 });

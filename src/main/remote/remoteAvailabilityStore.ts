@@ -6,6 +6,7 @@ import { payloadHash, stableJson } from './canonical';
 import { RemoteAnnotationDisplayVersion } from './remoteAnnotationText';
 import { AvailabilityRecoveryLane, completeAvailabilityRecovery } from './remoteAvailabilityAutoRecovery';
 import { advanceAvailabilityMigration, AvailabilityMigration } from './remoteAvailabilityMigration';
+import { initializeFinalizations, trackLiveStream } from './remoteLiveFinalization';
 import { receivedRepresentation } from './remoteLiveReceipt';
 import { assertRemoteSidecarHeadroom } from './remoteSidecarHeadroom';
 import { emitCommittedTelemetry, observeSyncCommit, SyncTelemetry } from './remoteSyncTelemetry';
@@ -16,11 +17,26 @@ export interface AvailabilitySession {
   phase: 'activating' | 'bootstrap' | 'active'; operationId: string; pendingCommandIds: string[]; pendingRunIds: string[];
   pendingApprovalIds?: string[]; pendingQuestionIds?: string[]; streamEpoch?: string; historyGeneration?: string; historyResolvedSourceSeq?: string;
   requiredRunIds?: string[];
+  /** Local scheduling only. Old ledgers have no command observations. */
+  bootstrapObservation?: {
+    activationId: string;
+    commands: Array<{ id: string; runId: string; status: string; statusVersion: string; claimId: string | null }>;
+  };
+  bootstrapExpiry?: { count: number; nextAt: number };
+  bootstrapRunWait?: {
+    evidence: string; startedAt: number; nextAt: number; probes: number;
+    replacement?: { activationId?: string; commandId: string; status: string; statusVersion: string };
+  };
+  /** Bounded local cooldown for repeated discovery pages. Never used to establish an ACK. */
+  repairHints?: Array<{ key: string; at: number }>;
   /** Original immutable fact batch awaiting coverage by a compatible checkpoint. */
   taskCreditsRecoveryBatchId?: string;
   privacyRecoveryBatchId?: string;
   controlRevision: string; factSeq: string; records: Record<string, string>;
 }
+const controlIndexIdentity = (state: AvailabilitySession): string => payloadHash([
+  'control-ack-v1', state.sessionId, state.writerGeneration, state.controlEpoch, state.operationId,
+]);
 export interface AvailabilityRequest {
   key: string; lane: 'control' | 'live'; scope: string; localId: string; method: string; pathname: string; version: number;
   body: Record<string, any>; lookup: string | null; lookupVersion: number; createdAt: number; attempted: boolean;
@@ -51,6 +67,18 @@ const boundedRecordHashes = (records: Record<string, string>): Record<string, st
 const LEDGER_REQUEST_BYTES = 256 * 1024 * 1024;
 const record = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value);
 const identifier = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/u.test(value);
+function validBootstrapScheduling({ bootstrapObservation: observation, bootstrapRunWait: wait, bootstrapExpiry: expiry }: Record<string, any>): boolean {
+  if (expiry !== undefined && (!record(expiry) || !Number.isSafeInteger(expiry.count) || expiry.count < 1 || expiry.count > 4
+    || !Number.isSafeInteger(expiry.nextAt))) return false;
+  if (observation !== undefined && (!record(observation) || !identifier(observation.activationId)
+    || !Array.isArray(observation.commands) || observation.commands.length > 256
+    || observation.commands.some(command => !record(command) || !identifier(command.id) || !identifier(command.runId)
+      || !identifier(command.status) || !/^\d{1,19}$/u.test(command.statusVersion)
+      || command.claimId !== null && !identifier(command.claimId)))) return false;
+  return wait === undefined || record(wait) && typeof wait.evidence === 'string' && /^[a-f0-9]{64}$/u.test(wait.evidence)
+    && Number.isSafeInteger(wait.startedAt) && Number.isSafeInteger(wait.nextAt) && wait.nextAt >= wait.startedAt
+    && Number.isSafeInteger(wait.probes) && wait.probes >= 0;
+}
 function decode(body: string): Record<string, any> {
   if (Buffer.byteLength(body) > RECORD_BYTES) throw new AvailabilityRecordError();
   let value: unknown;
@@ -144,6 +172,9 @@ export class RemoteAvailabilityStore {
         CREATE INDEX IF NOT EXISTS idx_availability_requests_lane ON availability_requests(scope,lane,local_id);
         CREATE TABLE IF NOT EXISTS availability_objects(scope TEXT NOT NULL,local_id TEXT NOT NULL,object_id TEXT NOT NULL,
           source_revision TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(scope,local_id,object_id));
+        CREATE TABLE IF NOT EXISTS availability_control_acks(
+          scope TEXT NOT NULL,local_id TEXT NOT NULL,object_key TEXT NOT NULL,digest TEXT NOT NULL,confirmed_seq TEXT NOT NULL,
+          PRIMARY KEY(scope,local_id,object_key)) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS availability_receipts(operation_id TEXT PRIMARY KEY,result TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS availability_bootstrap_rechecks(operation_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS availability_progress(scope TEXT NOT NULL,local_id TEXT NOT NULL,lane TEXT NOT NULL,ack_at INTEGER NOT NULL,PRIMARY KEY(scope,local_id,lane));
@@ -159,13 +190,14 @@ export class RemoteAvailabilityStore {
         CREATE TABLE IF NOT EXISTS availability_faults(scope TEXT NOT NULL,local_id TEXT NOT NULL,object_key TEXT NOT NULL,
           fingerprint TEXT NOT NULL,attempts INTEGER NOT NULL,window_start INTEGER NOT NULL,next_retry INTEGER NOT NULL,
           PRIMARY KEY(scope,local_id,object_key));`);
+      initializeFinalizations(database);
       // Independent identity columns survive a damaged request body. Unknown legacy identity stays unknown.
       const columns = new Set((database.prepare('PRAGMA table_info(availability_requests)').all() as Array<{ name: string }>).map(row => row.name));
       for (const column of ['object_id', 'object_kind', 'request_hash', 'resolution_body', 'resolution_receipt']) {
         if (!columns.has(column)) database.exec(`ALTER TABLE availability_requests ADD COLUMN ${column} TEXT`);
       }
       // Scheduling hints live with the sealed operation, outside its immutable bytes and hash.
-      for (const [column, type] of [['wait_key', 'TEXT'], ['wait_until', 'INTEGER'], ['wait_count', 'INTEGER']]) {
+      for (const [column, type] of [['wait_key', 'TEXT'], ['wait_until', 'INTEGER'], ['wait_count', 'INTEGER'], ['wait_not_before', 'INTEGER']]) {
         if (!columns.has(column)) database.exec(`ALTER TABLE availability_requests ADD COLUMN ${column} ${type}`);
       }
       database.exec(`CREATE INDEX IF NOT EXISTS idx_availability_request_object ON availability_requests(scope,lane,local_id,object_kind,object_id);
@@ -212,6 +244,7 @@ export class RemoteAvailabilityStore {
       || !identifier(value.operationId) || !identifier(value.controlEpoch) || !['activating','bootstrap','active'].includes(value.phase)
       || value.privacyRecoveryBatchId !== undefined && !identifier(value.privacyRecoveryBatchId)
       || value.taskCreditsRecoveryBatchId !== undefined && !identifier(value.taskCreditsRecoveryBatchId)
+      || !validBootstrapScheduling(value)
       || !/^\d{1,19}$/u.test(value.controlRevision) || !/^\d{1,19}$/u.test(value.factSeq) || !record(value.records)
       || !Array.isArray(value.pendingCommandIds) || !Array.isArray(value.pendingRunIds)
       || !value.pendingCommandIds.every(identifier) || !value.pendingRunIds.every(identifier)) throw new AvailabilityRecordError();
@@ -230,6 +263,37 @@ export class RemoteAvailabilityStore {
     const growth = bytes - (previous?.bytes || 0);
     if (growth > 0) assertRemoteSidecarHeadroom(this.db.name, growth, RECEIPT_RESERVE_BYTES);
     this.db.prepare('INSERT INTO availability_sessions VALUES(?,?,?) ON CONFLICT(scope,local_id) DO UPDATE SET body=excluded.body').run(value.scope, value.localId, body);
+  }
+  // The empty key fences the entire index to the verified receipt chain. A downgraded
+  // writer may advance the session without touching the index. That breaks the fence.
+  private controlIndexCurrent(state: AvailabilitySession, expectedSeq: string): boolean | undefined {
+    const head = this.db.prepare("SELECT digest,confirmed_seq FROM availability_control_acks WHERE scope=? AND local_id=? AND object_key=''")
+      .get(state.scope, state.localId) as { digest: string; confirmed_seq: string } | undefined;
+    return head && head.digest === controlIndexIdentity(state) && head.confirmed_seq === expectedSeq;
+  }
+  controlHashes(state: AvailabilitySession, keys: string[]): Record<string, string> {
+    const current = this.controlIndexCurrent(state, state.factSeq);
+    if (current === undefined) return state.records; // Pre-upgrade bounded receipt cache. Never import computed snapshots.
+    if (!current) return {};
+    const rows = this.db.prepare(`SELECT object_key,digest FROM availability_control_acks
+      WHERE scope=? AND local_id=? AND object_key IN (SELECT value FROM json_each(?)) AND object_key<>''`)
+      .all(state.scope, state.localId, JSON.stringify(keys)) as Array<{ object_key: string; digest: string }>;
+    return Object.fromEntries(rows.map(row => [row.object_key, row.digest]));
+  }
+  /** Only from a verified checkpoint or committed batch, inside its ACK transaction. */
+  confirmControlHashes(state: AvailabilitySession, entries: Record<string, string>, previousSeq?: string): void {
+    if (!this.db.inTransaction) throw new Error('REMOTE_CONTROL_ACK_TRANSACTION_REQUIRED');
+    if (previousSeq === undefined || !this.controlIndexCurrent(state, previousSeq)) {
+      this.db.prepare('DELETE FROM availability_control_acks WHERE scope=? AND local_id=?').run(state.scope, state.localId);
+    }
+    const upsert = this.db.prepare(`INSERT INTO availability_control_acks VALUES(?,?,?,?,?)
+      ON CONFLICT(scope,local_id,object_key) DO UPDATE SET digest=excluded.digest,confirmed_seq=excluded.confirmed_seq`);
+    for (const [key, digest] of Object.entries(entries)) upsert.run(state.scope, state.localId, key, digest, state.factSeq);
+    upsert.run(state.scope, state.localId, '', controlIndexIdentity(state), state.factSeq);
+  }
+  forgetControlHash(state: AvailabilitySession, key: string): void {
+    delete state.records[key];
+    this.db.prepare('DELETE FROM availability_control_acks WHERE scope=? AND local_id=? AND object_key=?').run(state.scope, state.localId, key);
   }
   private decodeRequest(row: { key: string; lane: string; scope: string; local_id: string; body: string; request_hash: string | null }): AvailabilityRequest {
     if (typeof row.body !== 'string') throw new AvailabilityRecordError();
@@ -315,6 +379,7 @@ export class RemoteAvailabilityStore {
       this.db.prepare('INSERT INTO availability_requests(key,lane,scope,local_id,body,bytes,object_id,object_kind,request_hash) VALUES(?,?,?,?,?,?,?,?,?)')
         .run(value.key, value.lane, value.scope, value.localId, body, bytes, identifier(value.body.objectId) ? value.body.objectId : null,
           ['message','tool'].includes(value.body.objectKind) ? value.body.objectKind : null, payloadHash(value));
+      trackLiveStream(this.db, value);
     })();
     const kind = value.lane === 'live' ? SyncTelemetry.Kind.Live
       : value.pathname === '/sync/mode-activations' ? SyncTelemetry.Kind.Activation
@@ -410,7 +475,8 @@ export class RemoteAvailabilityStore {
     const hasHistory = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='availability_history_queue'").get()
       && (!!this.db.prepare('SELECT 1 FROM availability_history_queue WHERE scope=? AND local_id=?').get(scope, localId)
         || !!this.db.prepare('SELECT 1 FROM availability_history_scans WHERE scope=? AND local_id=?').get(scope, localId));
-    const hasExtras = hasHistory || !!this.db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId)
+    const hasExtras = hasHistory || !!this.db.prepare('SELECT 1 FROM availability_live_streams WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId)
+      || !!this.db.prepare('SELECT 1 FROM availability_faults WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId)
       || !!this.db.prepare('SELECT 1 FROM availability_encoding_probes WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId)
       || !!this.db.prepare('SELECT 1 FROM availability_tool_refresh WHERE scope=? AND local_id=? LIMIT 1').get(scope, localId);
     if (!rows.length && !hasExtras) return false;
@@ -421,6 +487,8 @@ export class RemoteAvailabilityStore {
         }
         this.db.prepare('DELETE FROM availability_requests WHERE key=?').run(row.key);
       }
+      this.db.prepare('DELETE FROM availability_live_streams WHERE scope=? AND local_id=?').run(scope, localId);
+      this.db.prepare('DELETE FROM availability_stream_scan WHERE scope=? AND local_id=?').run(scope, localId);
       this.db.prepare('DELETE FROM availability_faults WHERE scope=? AND local_id=?').run(scope, localId);
       this.db.prepare('DELETE FROM availability_encoding_probes WHERE scope=? AND local_id=?').run(scope, localId);
       this.db.prepare('DELETE FROM availability_tool_refresh WHERE scope=? AND local_id=?').run(scope, localId);
@@ -471,11 +539,22 @@ export class RemoteAvailabilityStore {
       operationId: request.body.publicationId, operationKind: SyncTelemetry.Kind.Live, publicationKind: SyncTelemetry.Kind.Live,
       objectId: request.body.objectId, objectRevision: request.body.sourceObjectRevision, lane: request.lane });
     observeSyncCommit(telemetry, () => this.db.transaction(() => {
+      const previous = this.object(request.scope, request.localId, `${request.body.objectKind}:${request.body.objectId}`);
+      if (previous && previous.result.writerGeneration === request.body.writerGeneration
+        && previous.result.sessionId === request.body.sessionId && /^[1-9]\d{0,18}$/u.test(previous.sourceRevision)
+        && /^[1-9]\d{0,18}$/u.test(request.body.sourceObjectRevision)
+        && BigInt(previous.sourceRevision) > BigInt(request.body.sourceObjectRevision)) {
+        // A late reply can close only its original operation. Preserve the newer display and fault state.
+        this.complete(request.key, result.state === 'accepted' || result.state === 'superseded');
+        return;
+      }
       this.db.prepare(`INSERT INTO availability_objects VALUES(?,?,?,?,?) ON CONFLICT(scope,local_id,object_id)
         DO UPDATE SET source_revision=excluded.source_revision,result=excluded.result`).run(request.scope, request.localId,
           `${request.body.objectKind}:${request.body.objectId}`, request.body.sourceObjectRevision, stableJson({ ...result,
             ...(typeof request.body.payloadHash === 'string' ? { payloadHash: request.body.payloadHash } : {}),
             representation: receivedRepresentation(request.body, result),
+            ...(request.body.objectKind === 'message' && ['complete','streaming'].includes(request.body.payload?.status)
+              ? { messageStatus: request.body.payload.status } : {}),
             ...(request.replyModelDisplayVersion === ReplyModelDisplayVersion && ['accepted', 'superseded'].includes(result.state)
               ? { replyModelDisplayVersion: ReplyModelDisplayVersion } : {}),
             ...(request.replyModelLabelChecked === true && (result.state === 'accepted' || result.state === 'superseded' && result.reason === 'ALREADY_REPRESENTED')
@@ -483,6 +562,8 @@ export class RemoteAvailabilityStore {
             ...(request.annotationDisplayVersion === RemoteAnnotationDisplayVersion && (result.state === 'accepted'
               || result.state === 'superseded' && result.reason === 'ALREADY_REPRESENTED')
               ? { annotationDisplayVersion: RemoteAnnotationDisplayVersion } : {}) }));
+      if (result.state === 'accepted' || result.state === 'superseded' && result.reason === 'ALREADY_REPRESENTED')
+        trackLiveStream(this.db, request, true);
       if (result.state === 'accepted' || result.state === 'superseded') {
         const objectKey = `${request.body.objectKind}:${request.body.objectId}`;
         this.db.prepare('DELETE FROM availability_faults WHERE scope=? AND local_id=? AND object_key=?').run(request.scope, request.localId, objectKey);

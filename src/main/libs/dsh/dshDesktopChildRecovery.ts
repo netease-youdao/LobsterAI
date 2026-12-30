@@ -2,14 +2,23 @@ import { DshRemoteTurnUnknownReason } from '../../../shared/dshEngine/hostConsta
 import { type RemoteOwner, RemoteRunStatus } from '../../../shared/remote/constants';
 import { sameOwner } from '../../remote/canonical';
 import { LocalDispatchOrigin, LocalDispatchPhase, type RemoteStore } from '../../remote/remoteStore';
+import type { CoworkSessionRecoverySnapshot } from '../agentEngine/types';
 import { DshChildEvent } from './dshSubagentHistory';
 
 const childSources = new Set<string>([DshChildEvent.Relay, DshChildEvent.Settled]);
 
 export function isIdleChildCandidate(evidence: {
   accepted?: boolean; turn?: number | null; hasActiveRun?: boolean; unknownReason?: string; foreignSourceKinds?: string[];
+  activity?: CoworkSessionRecoverySnapshot['activity'];
 }): boolean {
-  return evidence.accepted === true && Number.isSafeInteger(evidence.turn) && evidence.hasActiveRun === false
+  // A single stale child count can only request a full, read-only host
+  // inspection. It is never sufficient to stop or release a turn.
+  const { activity } = evidence;
+  const late = evidence.hasActiveRun === true && evidence.unknownReason === DshRemoteTurnUnknownReason.AmbiguousChildren
+    && evidence.foreignSourceKinds?.length === 1 && evidence.foreignSourceKinds[0] === DshChildEvent.Settled
+    && activity?.children === 1 && activity.nextTurn === 0 && activity.nextStep === 0 && activity.linkedSteps === 0
+    && !activity.agentRunning;
+  return evidence.accepted === true && Number.isSafeInteger(evidence.turn) && (evidence.hasActiveRun === false || late)
     && (evidence.unknownReason === DshRemoteTurnUnknownReason.ForeignInput
       || evidence.unknownReason === DshRemoteTurnUnknownReason.AmbiguousChildren)
     && Array.isArray(evidence.foreignSourceKinds) && evidence.foreignSourceKinds.length > 0

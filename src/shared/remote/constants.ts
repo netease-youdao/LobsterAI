@@ -57,6 +57,10 @@ export const RemoteCommandKind = {
 export type RemoteCommandKind = typeof RemoteCommandKind[keyof typeof RemoteCommandKind];
 export const RemoteCapability = { IsolatedCommandRecovery: 'isolated_command_recovery_v1', DualApproval: 'approval_dual_control_v1', CreateSession: 'session.create', SessionPermissionPreset: 'session.permission_preset', CreatePermissionPreset: 'session.create_permission_preset', PermissionDefault: 'device.permission_default', SameAccountAccess: 'same_account_access', SessionAgent: 'session_agent_v1', AgentCatalog: 'agent_catalog_v1', AgentSelection: 'agent_selection_v1', AgentOwnershipClaim: 'agent_ownership_claim_v1' } as const;
 export const RemoteConnectionStatus = { Online: 'online', Offline: 'offline' } as const;
+export const RemoteConnectionFailureStage = {
+  Authentication: 'authentication', Capabilities: 'capabilities', Registration: 'registration', Ticket: 'ticket', Socket: 'socket',
+} as const;
+export type RemoteConnectionFailureStage = typeof RemoteConnectionFailureStage[keyof typeof RemoteConnectionFailureStage];
 export const RemoteConnectionReason = {
   QuotaBlocked: 'quota_blocked', Removed: 'removed',
   Connecting: 'connecting', Reconnecting: 'reconnecting', Disabled: 'disabled', SignedOut: 'signed_out',
@@ -136,6 +140,8 @@ export interface RemoteAdmissionProgress {
 export const RemoteSyncLaneStatus = { Idle: 'idle', Pending: 'pending', InFlight: 'in_flight', Backoff: 'backoff', Degraded: 'degraded', Unknown: 'unknown' } as const;
 export type RemoteSyncLanes = Partial<Record<'control' | 'live' | 'history' | 'deletion' | 'recovery', typeof RemoteSyncLaneStatus[keyof typeof RemoteSyncLaneStatus]>>;
 export interface RemoteSyncHealth {
+  /** Last local bulk operation. A confirmed initial control snapshot does not certify file or history coverage. */
+  batchProgress?: { batchOperationId: string; total: number; firstConfirmed: number; firstPending: number; failed: number };
   /** Optional display statistics failed, expired or have not completed; never an execution gate. */
   statisticsUnavailable?: boolean;
   lanes?: RemoteSyncLanes;
@@ -174,6 +180,7 @@ export interface RemoteSettingsState {
   screenLocked?: boolean; hostName?: string; stateRevision?: number; accountEpoch?: string;
   connectionStatus?: typeof RemoteConnectionStatus[keyof typeof RemoteConnectionStatus];
   connectionReason?: RemoteConnectionReasonValue; errorCode?: number;
+  connectionFailureStage?: RemoteConnectionFailureStage;
   initializationFailure?: RemoteInitializationFailureValue;
   settingsSyncStatus?: typeof RemoteSyncStatus[keyof typeof RemoteSyncStatus];
   nameSyncStatus?: typeof RemoteSyncStatus[keyof typeof RemoteSyncStatus];

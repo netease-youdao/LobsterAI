@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
-import { REMOTE_DEVICE_RETIRED_CODE, RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, RemoteConnectionFailureStage, RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
 import { isNewRemoteState, isRemoteOnline, needsRemoteSignIn, normalizeRemoteDeviceName, remoteAttention, remoteConnectionDescription, remoteConnectionFailure, remoteOwnerKey, remoteSettingsSwitchChecked, remoteSyncDescription, remoteTaskContentSummary, toggleRemoteSettingsSwitch } from './remoteControlState';
 
 const connected: RemoteSettingsState = {
@@ -25,6 +25,18 @@ describe('remote settings state boundaries', () => {
       expect(remoteConnectionFailure(paused)).toBeNull();
       expect(remoteConnectionDescription(paused)).toBe(reason === RemoteConnectionReason.Removed ? 'remoteConnectionRemoved' : 'remoteWaitingForConnection');
     }
+  });
+
+  test.each([
+    [RemoteConnectionFailureStage.Authentication, 'remoteAuthRetry'], [RemoteConnectionFailureStage.Capabilities, 'remoteCapabilitiesRetry'],
+    [RemoteConnectionFailureStage.Registration, 'remoteRegistrationRetry'], [RemoteConnectionFailureStage.Ticket, 'remoteTicketRetry'], [RemoteConnectionFailureStage.Socket, 'remoteSocketRetry'],
+  ] as const)('describes a %s failure without hiding higher-priority errors', (stage, message) => {
+    const state = { ...connected, connected: false, connectionFailureStage: stage, connectionReason: RemoteConnectionReason.ServerUnavailable };
+    expect(remoteConnectionDescription(state)).toBe(message);
+    expect(remoteConnectionFailure(state)).toBe('remoteUnavailable');
+    expect(remoteConnectionDescription({ ...state, errorCode: 401 })).toBe('remoteLoginExpired');
+    expect(remoteConnectionDescription({ ...state, errorCode: 47022 })).toBe('remoteWaitingForConnection');
+    expect(remoteConnectionDescription({ ...connected, connectionFailureStage: stage })).toBe('remoteCurrentDevice');
   });
 
   test('device revalidation is recoverable and does not imply a sign-in failure', () => {

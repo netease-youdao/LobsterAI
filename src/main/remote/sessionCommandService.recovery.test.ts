@@ -949,3 +949,30 @@ it('bounds rapid running-reconciling observation loss loops until a real gateway
   expect(f.runtime.restoreSessionObservation).toHaveBeenCalledTimes(7);
   expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Running);
 });
+
+it('only accepts the exact inactive DSH terminal under the same unresolved deletion fence', async () => {
+  const f = fixture();
+  f.remote.beginRun('task', 'original-run', 'original-command');
+  f.remote.updateRun('task', 'running');
+  const session = f.store.getSession('task')!;
+  vi.spyOn(f.store, 'getSession').mockReturnValue({ ...session, claudeSessionId: DSH_SESSION_ID_PREFIX + 'native' });
+  f.remote.put('gatewayRun:task', { runId: 'gateway-run', remoteRunId: 'original-run',
+    sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  let valid = true;
+  const check = () => f.service.reconcileSession('task', { runId: 'original-run', current: () => valid });
+  const terminalSnapshot = f.snapshot({ sessionKey: 'native', status: 'cancelled', gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  for (const invalid of [{ status: 'running' as const }, { hasActiveRun: true }, { runId: 'another' },
+    { sessionKey: 'different' }, { idleChildrenConfirmed: true }, { status: 'unknown' as const }]) {
+    f.runtime.querySessionRecovery.mockResolvedValueOnce({ ...terminalSnapshot, ...invalid });
+    expect(await check()).toBe(false);
+    expect(f.remote.run('task')?.status).toBe('running');
+  }
+  f.runtime.querySessionRecovery.mockImplementationOnce(async () => { valid = false; return terminalSnapshot; });
+  expect(await check()).toBe(false);
+  valid = true;
+  f.runtime.querySessionRecovery.mockResolvedValueOnce(terminalSnapshot);
+  expect(await check()).toBe(true);
+  expect(f.remote.run('task')).toMatchObject({ runId: 'original-run', status: 'cancelled' });
+  expect(f.runtime.restoreSessionObservation).not.toHaveBeenCalled();
+  expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
+});

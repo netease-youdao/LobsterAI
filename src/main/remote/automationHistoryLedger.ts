@@ -39,6 +39,10 @@ export function installHistoryLedger(db: Database.Database): void {
     CREATE TABLE IF NOT EXISTS ${EVICTION_CONTEXT_TABLE}(id INTEGER PRIMARY KEY CHECK(id=1), active INTEGER NOT NULL DEFAULT 0);
     INSERT OR IGNORE INTO ${EVICTION_CONTEXT_TABLE}(id, active) VALUES (1, 0);
     CREATE TABLE IF NOT EXISTS automation_auto_sync(scope TEXT PRIMARY KEY, since INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS automation_auto_catchup(
+      grant_id TEXT PRIMARY KEY, scope TEXT NOT NULL, generation INTEGER NOT NULL,
+      from_ms INTEGER NOT NULL, through_ms INTEGER NOT NULL, before_at, before_id TEXT, retry_at INTEGER NOT NULL DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS automation_catchup_scope ON automation_auto_catchup(scope,retry_at);
   `);
   // Store references, never copies of conversations. Triggers cover cascade, offline
   // deletion and the window between a successful HTTP write and its local receipt.

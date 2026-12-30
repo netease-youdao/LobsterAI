@@ -93,6 +93,42 @@ describe('same-account Agent settings', () => {
     expect(f.protocol.access.bindings(f.connection)[0].grantVersion).toBe('2');
     expect(f.request.mock.calls.filter(([path]) => path.endsWith('/settings-access'))).toHaveLength(2);
   });
+  it('scopes unresolved settings cursors to the current account and restarts after a rejected cursor', async () => {
+    const f = await fixture('owner', false), original = f.request.getMockImplementation()!;
+    const cursors: Array<string | null> = [];
+    f.request.mockImplementation(async (path, method, body) => {
+      if (path.includes('unresolved=true')) {
+        cursors.push(new URL(path, 'https://example.test').searchParams.get('cursor'));
+        if (cursors.length === 2) throw new Error('cursor rejected');
+        return { items: [], nextCursor: 'page-two' };
+      }
+      if (path.endsWith('/claim')) return { items: [] };
+      return original(path, method, body);
+    });
+    await f.protocol['poll']();
+    await expect(f.protocol['poll']()).rejects.toThrow('cursor rejected');
+    await f.protocol['poll']();
+    f.protocol.fence();
+    f.connection.owner = { userId: 'other', scopeKey: 'personal' };
+    await f.protocol['poll']();
+    expect(cursors).toEqual([null, 'page-two', null, null]);
+    expect(f.service.read).not.toHaveBeenCalled();
+    expect(f.service.apply).not.toHaveBeenCalled();
+  });
+  it.each(['unresolved=true', '/agent-settings-access', '/agent-settings-access-candidates'])(
+    'ignores a late settings page after local authorization changed (%s)', async endpoint => {
+      const f = await fixture('owner', false), original = f.request.getMockImplementation()!;
+      f.request.mockImplementation(async (path, method, body) => {
+        const result = await original(path, method, body);
+        if (path.includes(endpoint)) f.protocol.fence();
+        return result;
+      });
+      await expect(f.protocol['poll']()).rejects.toThrow('SETTINGS_ACCESS_STALE');
+      expect(f.request.mock.calls.at(-1)?.[0]).toContain(endpoint);
+      expect(f.request.mock.calls.every(([, method]) => method === 'GET')).toBe(true);
+      expect(f.service.read).not.toHaveBeenCalled();
+      expect(f.service.apply).not.toHaveBeenCalled();
+    });
   it('continues a large access snapshot on the next tick without revoking missing local bindings', async () => {
     const f = await fixture(), original = f.request.getMockImplementation()!;
     const existing = f.protocol.access.bindings(f.connection)[0];
@@ -109,6 +145,72 @@ describe('same-account Agent settings', () => {
     await poll(f, 6000);
     expect(f.request.mock.calls.filter(([path]) => path.endsWith('/settings-access'))).toHaveLength(1);
     expect(f.protocol.access.bindings(f.connection)[0].status).toBe('active');
+  });
+  it.each(['agent-settings-access', 'agent-settings-access-candidates'])(
+    'drops an incomplete %s snapshot after cursor rejection and starts the next poll from page one', async endpoint => {
+      const f = await fixture(), original = f.request.getMockImplementation()!;
+      const existing = f.protocol.access.bindings(f.connection)[0];
+      const cursors: Array<string | null> = [];
+      f.request.mockClear().mockImplementation(async (path, method, body) => {
+        const url = new URL(path, 'https://example.test');
+        if (url.pathname.endsWith('/' + endpoint)) {
+          const cursor = url.searchParams.get('cursor');
+          cursors.push(cursor);
+          if (cursor) throw Object.assign(new Error('cursor rejected'), { httpStatus: 400 });
+          const stale = { ...existing, bindingId: 'other', mobileDeviceId: 'other-phone' };
+          // A legacy first page must neither apply the abandoned page nor revoke absent bindings.
+          return cursors.length === 1 ? { items: [stale], nextCursor: 'expired' } : { items: [] };
+        }
+        if (path.endsWith('/claim')) return { items: [] };
+        return original(path, method, body);
+      });
+      await expect(f.protocol['poll']()).rejects.toThrow('cursor rejected');
+      expect(f.request.mock.calls.every(([, method]) => method === 'GET')).toBe(true);
+      await f.protocol['poll']();
+      expect(cursors).toEqual([null, 'expired', null]);
+      expect(f.protocol.access.bindings(f.connection)).toEqual([existing]);
+      expect(f.request.mock.calls.filter(([, method]) => method !== 'GET').map(([path]) => path))
+        .toEqual(['/devices/desktop/agent-settings-operations/claim']);
+      expect(f.service.read).not.toHaveBeenCalled();
+      expect(f.service.apply).not.toHaveBeenCalled();
+    });
+  it('rejects an access response if the connection generation changed in place', async () => {
+    const f = await fixture('owner', false), original = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (path, method, body) => {
+      const result = await original(path, method, body);
+      if (path.endsWith('/agent-settings-access-candidates')) f.connection.connectionGeneration = 'generation-2';
+      return result;
+    });
+    await expect(f.protocol['poll']()).rejects.toThrow('SETTINGS_ACCESS_STALE');
+    expect(f.request.mock.calls.every(([, method]) => method === 'GET')).toBe(true);
+    expect(f.protocol.access.pending(f.connection)).toEqual([]);
+  });
+  it('keeps the current page on throttling and waits for the normal poll backoff', async () => {
+    const f = await fixture(), original = f.request.getMockImplementation()!;
+    const cursors: Array<string | null> = [];
+    f.request.mockClear().mockImplementation(async (path, method, body) => {
+      if (path.includes('/agent-settings-access-candidates')) {
+        const cursor = new URL(path, 'https://example.test').searchParams.get('cursor');
+        cursors.push(cursor);
+        if (!cursor) return { items: [], nextCursor: 'next' };
+        if (cursors.length === 2) throw Object.assign(new Error('busy'), { httpStatus: 429 });
+        return { items: [], nextCursor: null };
+      }
+      if (path.endsWith('/claim')) return { items: [] };
+      return original(path, method, body);
+    });
+    const now = Date.now(), clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      f.protocol.tick(); await f.protocol['working'];
+      clock.mockReturnValue(now + 14_999);
+      f.protocol.tick();
+      expect(cursors).toEqual([null, 'next']);
+      clock.mockReturnValue(now + 15_000);
+      f.protocol.tick(); await f.protocol['working'];
+      expect(cursors).toEqual([null, 'next', 'next']);
+      expect(f.service.read).not.toHaveBeenCalled();
+      expect(f.service.apply).not.toHaveBeenCalled();
+    } finally { clock.mockRestore(); }
   });
   it('upgrades old partial section permissions automatically', async () => {
     const permissions = emptyAgentSettingsPermissions(); permissions.memory = { read: true, directUpdate: false, conversationUpdate: true };

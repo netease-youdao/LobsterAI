@@ -10,6 +10,7 @@ import { RemoteNetworkFailure, RemoteSocketCloseReason, RemoteSocketStage } from
 import { RemoteSecurityJournalError } from './remoteSecurityJournal';
 import {
   RemoteAvailabilityDiagnosticError,
+  remoteBridgeFailureMetadata,
   RemoteConnectionDiagnostic,
   remoteDiagnosticLog,
   remoteDiagnosticRoute,
@@ -35,9 +36,22 @@ function messageEvent() {
 }
 
 describe('remote sync diagnostic metadata', () => {
+  it('classifies the bridge failure without logging credentials, request keys or untrusted paths', () => {
+    for (const [path, stage] of [['/capabilities', 'capabilities'], ['/devices/register', 'registration'],
+      ['/connection-tickets', 'ticket'], ['/devices/private-host/settings', 'settings'], ['/device-connections', 'connections'],
+      ['/private-host', 'request']]) {
+      const meta = remoteBridgeFailureMetadata(new Error('private-host'), `1:POST:${path}?secret=private-host`);
+      expect(meta.stage).toBe(stage);
+      expect(JSON.stringify(meta)).not.toContain('private-host');
+    }
+    expect(remoteBridgeFailureMetadata({ httpStatus: 401 }, '1:POST:/connection-tickets').stage).toBe('authentication');
+    expect(remoteBridgeFailureMetadata({ code: 40100 }, '1:POST:/connection-tickets').stage).toBe('authentication');
+    expect(remoteBridgeFailureMetadata({ name: 'RemoteSecurityJournalError' }).stage).toBe('local_recovery');
+  });
   it('separates endpoint, route epoch and local classification failures without logging URLs', () => {
     const route = remoteDiagnosticRoute('/devices/private-host/commands/unresolved?cursor=secret');
     expect(route).toBe('/devices/:deviceId/commands/unresolved');
+    expect(remoteDiagnosticRoute('/devices/private-host/sync-repair-candidates?cursor=secret')).toBe('/devices/:deviceId/sync-repair-candidates');
     expect(remoteDiagnosticRoute('/device-connections?secret=hidden')).toBe('/device-connections');
     expect(remoteSyncRequestMetadata('/device-connections', {})).toMatchObject({ operation: 'connection' });
     expect(remoteSyncErrorMetadata({ data: { limitKind: 'database_admission' } })).toMatchObject({ limitKind: 'database_admission' });

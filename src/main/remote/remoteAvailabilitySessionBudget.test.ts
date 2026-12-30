@@ -52,3 +52,21 @@ describe('availability session hash-cache budget', () => {
     expect(ledger.session(state.scope, 'healthy')?.phase).toBe('active');
   });
 });
+
+it.each([1023, 1024, 1025])('keeps %i verified hashes through cache eviction and rejects stale generations', size => {
+  const { ledger, state } = fixture();
+  const hashes = Object.fromEntries(Object.entries(largeHashes()).slice(0, size));
+  ledger.db.transaction(() => {
+    state.records = hashes;
+    ledger.confirmControlHashes(state, hashes);
+    ledger.saveSession(state);
+  })();
+  const keys = Object.keys(hashes);
+  const restored = ledger.session(state.scope, state.localId)!;
+  for (let round = 0; round < 3; round++) expect(ledger.controlHashes(restored, keys)).toEqual(hashes);
+  for (const changes of [{ factSeq: '100' }, { controlEpoch: 'other' }, { writerGeneration: 'other' },
+    { operationId: 'checkpoint' }, { sessionId: 'other' }])
+    expect(ledger.controlHashes({ ...restored, ...changes }, keys)).toEqual({});
+  ledger.forgetControlHash(restored, keys[0]);
+  expect(ledger.controlHashes(restored, keys.slice(0, 2))).toEqual({ [keys[1]]: hashes[keys[1]] });
+});

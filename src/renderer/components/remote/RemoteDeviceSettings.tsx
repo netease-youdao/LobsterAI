@@ -103,7 +103,7 @@ export function RemoteDeviceSettings({ onLogin, loginAllowed }: RemoteDeviceSett
       .replace('{processed}', String(admissionProgress.processed))
       .replace('{total}', String(admissionProgress.total))
     : t('remoteHistoryAdmissionInProgress');
-  const connectionFailure = remoteConnectionFailure(state);
+  const connectionFailure = remoteConnectionFailure(state, true);
   const displayName = state?.owner ? state.name || state.hostName : state?.hostName;
   const connections = !initializationFailed && !retired && state?.accountEpoch === management.accountEpoch ? management.data : null;
   const showConnections = Boolean(!initializationFailed && !retired && state?.owner && !signInRequired && (state.deviceConnectionManagementSupported || connections?.supported) && management.accountEpoch === state.accountEpoch);

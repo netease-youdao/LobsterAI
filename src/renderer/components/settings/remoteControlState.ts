@@ -1,4 +1,4 @@
-import { REMOTE_DEVICE_RETIRED_CODE, type RemoteConfigureRequest, RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteSyncTaskIssue, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
+import { REMOTE_DEVICE_RETIRED_CODE, type RemoteConfigureRequest, RemoteConnectionFailureStage, RemoteConnectionReason, RemoteConnectionStatus, RemoteInitializationFailure, type RemoteSettingsState, RemoteSyncHealthReason, RemoteSyncHealthStatus, RemoteSyncLaneStatus, RemoteSyncStatus, type RemoteSyncTaskIssue, RemoteSyncTaskIssueStatus } from '../../../shared/remote/constants';
 
 export function remoteOwnerKey(state: RemoteSettingsState | null): string {
   return state?.owner ? JSON.stringify([state.owner.userId, state.owner.scopeKey]) : '';
@@ -41,7 +41,7 @@ export function remoteConnectionDescription(state: RemoteSettingsState | null): 
   if (!state.enabled) return 'remoteDisabled';
   if (state.connectionReason === RemoteConnectionReason.Removed || state.errorCode === 47121) return 'remoteConnectionRemoved';
   if (state.connectionReason === RemoteConnectionReason.QuotaBlocked || state.errorCode === 47022) return 'remoteWaitingForConnection';
-  const failure = remoteConnectionFailure(state);
+  const failure = remoteConnectionFailure(state, true);
   if (failure) return failure;
   if (state.connectionReason === RemoteConnectionReason.WorkspaceUnavailable) return 'remoteWorkspaceUnavailable';
   if (isRemoteOnline(state)) return 'remoteCurrentDevice';
@@ -70,7 +70,7 @@ export function normalizeRemoteDeviceName(value: string): string | null {
 
 
 /** A failure remains visible while the bridge waits or retries; raw server errors stay out of UI. */
-export function remoteConnectionFailure(state: RemoteSettingsState | null): string | null {
+export function remoteConnectionFailure(state: RemoteSettingsState | null, includeStage = false): string | null {
   if (!state?.owner || !state.enabled && !state.initializationFailure) return null;
   if (needsRemoteSignIn(state)) return 'remoteLoginExpired';
   if (state.initializationFailure) {
@@ -94,6 +94,13 @@ export function remoteConnectionFailure(state: RemoteSettingsState | null): stri
   if (state.connectionReason === RemoteConnectionReason.ServerUpgradeRequired) return 'remoteServerUpgradeRequired';
   if (state.connectionReason === RemoteConnectionReason.DeviceUnavailable) return 'remoteDeviceUnavailable';
   if (state.connectionReason === RemoteConnectionReason.LocalRecovery) return 'remoteLocalRecoveryPending';
+  if (includeStage && !state.connected && state.connectionFailureStage) {
+    const messages: Record<typeof state.connectionFailureStage, string> = {
+      [RemoteConnectionFailureStage.Authentication]: 'remoteAuthRetry', [RemoteConnectionFailureStage.Capabilities]: 'remoteCapabilitiesRetry', [RemoteConnectionFailureStage.Registration]: 'remoteRegistrationRetry',
+      [RemoteConnectionFailureStage.Ticket]: 'remoteTicketRetry', [RemoteConnectionFailureStage.Socket]: 'remoteSocketRetry',
+    };
+    if (Object.prototype.hasOwnProperty.call(messages, state.connectionFailureStage)) return messages[state.connectionFailureStage];
+  }
   if (state.error || state.errorCode || state.connectionReason === RemoteConnectionReason.ServerUnavailable) return 'remoteUnavailable';
   if (state.agentCatalogSyncStatus === RemoteSyncStatus.Error) return 'remoteAgentCatalogSyncFailed';
   if (state.syncHealth?.lanes?.control === RemoteSyncLaneStatus.Backoff

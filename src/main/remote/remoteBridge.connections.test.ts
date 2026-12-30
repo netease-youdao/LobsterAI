@@ -1,10 +1,12 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { AuthSessionStatus } from '../../shared/auth/constants';
 import { REMOTE_CONNECTION_MANAGEMENT_CAPABILITY, RemoteConnectionReleaseState, RemoteDeviceAdmissionState, type RemoteDeviceConnection, RemoteDeviceConnectionState } from '../../shared/remote/connections';
-import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteCommandKind, RemoteConnectionReason, type RemoteOwner, RemoteRead, RemoteRunStatus, RemoteSyncHealthStatus } from '../../shared/remote/constants';
+import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteCommandKind, RemoteConnectionFailureStage, RemoteConnectionReason, type RemoteOwner, RemoteRead, RemoteRunStatus, RemoteSyncHealthStatus } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteSyncTarget } from '../../shared/remote/syncTarget';
+import { AuthSessionRequestError } from '../libs/authSessionManager';
 import { resumeMobileRemoteOnWake } from '../libs/mobileRemoteStartup';
 import { payloadHash } from './canonical';
 import { RemoteCommandStatus } from './legacyRunEvidence';
@@ -539,6 +541,53 @@ describe('unattended desktop recovery with the real bridge scheduler', () => {
 });
 
 describe('recovering an interrupted desktop connection', () => {
+  it.each(Object.values(RemoteConnectionFailureStage))
+  ('runs only one recovery chain after a transient %s failure and keeps execution blocked until hello', async stage => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const { bridge, request, deps, execute } = fixture(true);
+    const original = request.getMockImplementation()!;
+    const createSocket = vi.fn(() => new TestConnection());
+    Object.assign(deps, { createSocket });
+    const failurePath = stage === RemoteConnectionFailureStage.Registration ? '/devices/register' : stage === RemoteConnectionFailureStage.Ticket ? '/connection-tickets' : '/capabilities';
+    let injected = false;
+    request.mockImplementation(async (actor, path, init) => {
+      if (stage !== RemoteConnectionFailureStage.Socket && !injected && path.endsWith(failurePath)) {
+        injected = true;
+        if (stage === RemoteConnectionFailureStage.Authentication) throw new AuthSessionRequestError(AuthSessionStatus.TemporarilyUnavailable, 'temporarily unavailable');
+        return Response.json({ code: 47003, data: { retryAfterMs: 35_000, limitKind: 'database_admission' } }, { status: 503 });
+      }
+      if (path === ticketPath) return reply({ wsUrl: 'wss://example.com/api/remote/v1/ws?ticket=fresh' });
+      if (path === policyPath) return policy();
+      if (path.includes('/commands') || path.includes('/access-requests')) return reply({ items: [] });
+      return original(actor, path, init);
+    });
+    await bridge.tick();
+    if (stage === RemoteConnectionFailureStage.Socket) bridge.socket.drop(1013);
+    else {
+      expect(injected).toBe(true);
+      expect(bridge.errorRequestKey).toContain(failurePath);
+      if (stage !== RemoteConnectionFailureStage.Authentication) expect(bridge.transportRetryAt - Date.now()).toBeGreaterThanOrEqual(35_000);
+    }
+    expect(bridge.state().connected).toBe(false);
+    expect(request.mock.calls.some(([, path]) => path.includes('/commands/claim'))).toBe(false);
+    expect(bridge.state().connectionFailureStage).toBe(stage);
+    if (stage === RemoteConnectionFailureStage.Ticket) {
+      bridge.recordConnectionFailure(new AuthSessionRequestError(AuthSessionStatus.TemporarilyUnavailable, 'temporarily unavailable'));
+      expect(bridge.state().connectionFailureStage).toBe(RemoteConnectionFailureStage.Ticket);
+    }
+    const count = request.mock.calls.length;
+    await Promise.all([bridge.tick(), bridge.tick()]);
+    expect(request.mock.calls).toHaveLength(count);
+    vi.setSystemTime(Math.max(bridge.retryAfter, bridge.transportRetryAt) + 1);
+    await Promise.all([bridge.tick(), bridge.tick()]);
+    expect(createSocket).toHaveBeenCalledTimes(stage === RemoteConnectionFailureStage.Socket ? 2 : 1);
+    expect(execute).not.toHaveBeenCalled();
+    bridge.socket.hello(2);
+    expect(bridge.state().connected).toBe(true);
+    expect(bridge.errorRequestKey).toBeUndefined();
+    expect(bridge.state().connectionFailureStage).toBeUndefined();
+  });
+
   it('recovers a legacy 4403 followed by 500 and 429 without relogin, settings writes or a manual retry', async () => {
     const { bridge, request, paths, socket, retry } = await onlineFixture();
     const claim = vi.spyOn(bridge, 'claim');
@@ -701,6 +750,20 @@ describe('recovering an interrupted desktop connection', () => {
     request.mockResolvedValueOnce(policy({ connectionVersion: '5', remoteEnabled: true }));
     await retry();
     expect(paths().filter(path => path === ticketPath)).toHaveLength(1);
+  });
+
+  it('keeps a contradictory occupied offline slot paused until one fresh authority read allows reconnect', async () => {
+    const { bridge, request, paths, socket, retry } = await onlineFixture();
+    socket().drop(RemoteSocketCloseCode.AuthorizationChanged);
+    request.mockResolvedValueOnce(policy({ connectionVersion: '2', slotOccupied: true, admissionState: RemoteDeviceAdmissionState.Offline }));
+    await retry();
+    expect(paths()).toEqual([policyPath]);
+    expect(bridge.syncPaused()).toBe(true);
+    request.mockResolvedValueOnce(policy({ connectionVersion: '3', slotOccupied: true, admissionState: RemoteDeviceAdmissionState.Reconnecting }));
+    await retry();
+    expect(paths()).toEqual([policyPath, policyPath, ticketPath]);
+    socket().hello(2);
+    expect(bridge.state().connected).toBe(true);
   });
 
   it('persists a removed connection, even if the control read also reports unavailable presence', async () => {

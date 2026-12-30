@@ -43,6 +43,61 @@ beforeEach(() => { vi.spyOn(process, 'kill').mockReturnValue(true); vi.spyOn(con
 afterEach(async () => { transports.splice(0).forEach(transport => transport.dispose()); await settle(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('supervised remote network transport', () => {
+  it('reserves queue admission for command receipts and input leases under a full history receipt backlog', async () => {
+    const { transport, children } = fixture();
+    const receipt = 'https://example.com/api/remote/v3/sync/state';
+    const queued = Promise.allSettled(Array.from({ length: 64 }, () => transport.queuedFetch(receipt)));
+    const paths = ['/commands/current/ack', '/commands/prior/reconcile', '/input-preparations/active/renew'];
+    const foreground = Promise.allSettled(paths.map(path => transport.queuedFetch(base + path, { method: 'POST' })));
+    await settle();
+    const child = children[0];
+    const sent = () => child.messages.filter(message => message.type === Message.Fetch);
+    expect(sent()).toHaveLength(3);
+    for (const message of sent()) success(child, message.id);
+    await settle();
+    expect(sent().slice(3).map(message => message.url)).toEqual(paths.map(path => base + path));
+    for (const message of sent().slice(3)) success(child, message.id);
+    expect((await foreground).every(item => item.status === 'fulfilled')).toBe(true);
+    transport.dispose();
+    await queued;
+  });
+
+  it('bounds original receipt wait during 20 continuous polling bursts with file and live slots blocked', async () => {
+    const { transport, children } = fixture();
+    const receipt = 'https://example.com/api/remote/v3/sync/state';
+    const live = 'https://example.com/api/remote/v3/sync/live-projections';
+    const held = Promise.allSettled([transport.queuedFetch(base + '/artifact-uploads/test/parts/1', { method: 'PUT', body: new Uint8Array(1) }),
+      transport.queuedFetch(live, { method: 'POST' }), transport.queuedFetch(live, { method: 'POST' })]);
+    const active = Promise.allSettled(Array.from({ length: 3 }, () => transport.queuedFetch(receipt)));
+    await settle();
+    const child = children[0];
+    const control = () => child.messages.filter(message => message.type === Message.Fetch && ![live, base + '/artifact-uploads/test/parts/1'].includes(message.url));
+    expect(control()).toHaveLength(3);
+    const windows: Array<Promise<PromiseSettledResult<Response>[]>> = [];
+    let released = 0;
+    const release = async () => {
+      success(child, control()[released++].id);
+      await settle();
+    };
+    for (let i = 0; i < 20; i++) {
+      windows.push(Promise.allSettled([transport.queuedFetch(receipt + '?sample=' + i),
+        ...Array.from({ length: 4 }, () => transport.queuedFetch(base + '/devices/desktop/commands/claim', { method: 'POST' }))]));
+      for (let j = 0; j < 4; j++) await release();
+    }
+    while (released < control().length) await release();
+    const sent = control();
+    expect(sent).toHaveLength(103);
+    const waits = windows.map((_, i) => sent.findIndex(message => message.url === receipt + '?sample=' + i) - 2 - i * 4);
+    // Measure in freed physical permits. Independent of the machine's load and clock speed.
+    expect(waits.slice().sort((a, b) => a - b)[18]).toBeLessThanOrEqual(4);
+    expect(Math.max(...waits)).toBeLessThanOrEqual(4);
+    expect((await Promise.all(windows)).flat().every(item => item.status === 'fulfilled')).toBe(true);
+    expect(children).toHaveLength(1);
+    await active;
+    transport.dispose();
+    await held;
+  });
+
   it('admits recovery and command traffic ahead of a full queue of sync receipts without extra workers', async () => {
     const { transport, children } = fixture();
     const receipt = 'https://example.com/api/remote/v3/sync/state';

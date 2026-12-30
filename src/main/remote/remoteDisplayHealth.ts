@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import path from 'path';
 
-import { type RemoteOwner, type RemoteSyncLanes, RemoteSyncLaneStatus as Lane, type RemoteSyncTaskIssue, RemoteSyncTaskIssueSource, RemoteSyncTaskIssueStatus, type RemoteWorkspace } from '../../shared/remote/constants';
+import { type RemoteOwner, type RemoteSyncHealth, type RemoteSyncLanes, RemoteSyncLaneStatus as Lane, type RemoteSyncTaskIssue, RemoteSyncTaskIssueSource, RemoteSyncTaskIssueStatus, type RemoteWorkspace } from '../../shared/remote/constants';
 import { mergeRecoveryDisplay, RemoteSyncRecoveryState } from '../../shared/remote/recovery';
 import { payloadHash } from './canonical';
 import { availabilityRecoveryMetadataValid, liveAutoRecoveryRetryable, readAvailabilityRecoveryDisplay } from './remoteAvailabilityAutoRecovery';
@@ -43,6 +43,7 @@ export type RemoteDisplayHealthResult = {
   /** Snapshot only; configure/command handlers continue to use live authoritative checks. */
   taskHealth?: TaskSyncHealth;
   pendingDeletions?: number;
+  batchProgress?: RemoteSyncHealth['batchProgress'];
 } | { status: typeof RemoteDisplayHealthStatus.Unknown; observedAt: number; reason: typeof RemoteDisplayHealthFailure[keyof typeof RemoteDisplayHealthFailure]; detail?: RemoteDisplayHealthDetail };
 const Limit = { Sessions: 128, DeletedRows: 4096, LegacyRows: 10000, JsonBytes: 1024 * 1024, DurationMs: 4500 } as const;
 class DisplayHealthError extends Error {
@@ -70,6 +71,22 @@ function jsonRecord(value: string | null): Record<string, unknown> {
   if (value === null) return unknown(RemoteDisplayHealthFailure.Budget, RemoteDisplayHealthDetail.StateBudget);
   try { const parsed: unknown = JSON.parse(value); if (object(parsed)) return parsed; } catch { /* Fixed failure only. */ }
   return unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.StateInvalid);
+}
+// Read one bounded local receipt, never build an IN clause or transfer session IDs to the renderer.
+// A missing/old schema or a different owner's latest receipt simply has no batch display.
+function recentBatch(core: Database.Database, owner: RemoteOwner) {
+  try {
+    if (!scalar(core, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ownership_batch_operations'")) return;
+    const row = scalar<{ id: string; ids: string }>(core, `SELECT batch_operation_id AS id,committed_session_ids_json AS ids
+      FROM ownership_batch_operations WHERE rowid=(SELECT MAX(rowid) FROM ownership_batch_operations)
+      AND owner_user_id=? AND owner_scope_key=? AND octet_length(committed_session_ids_json)<=262144`, owner.userId, owner.scopeKey);
+    if (!row || typeof row.id !== 'string' || !row.id || row.id.length > 64) return;
+    const ids: unknown = JSON.parse(row.ids);
+    if (!Array.isArray(ids) || !ids.length || ids.length > 5000 || !ids.every(id => typeof id === 'string' && id.length > 0)) return;
+    const members = new Set<string>(ids);
+    if (members.size !== ids.length) return;
+    return { members, progress: { batchOperationId: row.id, total: ids.length, firstConfirmed: 0, firstPending: 0, failed: 0 } };
+  } catch { return; }
 }
 /** Display-only collector. No Store constructors, migrations, repair, signing or admission mutation. */
 export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): RemoteDisplayHealthResult {
@@ -165,6 +182,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
         || !!scalar(core, 'SELECT 1 FROM remote_sync_target_aliases WHERE target_id=? AND environment=?', input.target, row.sync_environment));
     };
     const visible = (id: string): boolean => !!control && currentBinding(id) && !hasAvailability(id);
+    const batch = control && input.deviceId ? recentBatch(core, input.owner) : undefined;
     const legacyRows = core.prepare(`SELECT s.local_id,r.dirty_at AS oldest FROM remote_sync s
       LEFT JOIN remote_session_revisions r ON r.session_id=s.local_id JOIN cowork_session_ownership o ON o.session_id=s.local_id
       WHERE o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=?
@@ -174,6 +192,38 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
     if (legacyRows.length > Limit.LegacyRows) unknown(RemoteDisplayHealthFailure.Budget, RemoteDisplayHealthDetail.LegacyRowsBudget);
     guard();
     const legacyPending = legacyRows.filter(row => { guard(); return visible(row.local_id); });
+    if (batch && control) {
+      // Sampled health rows can all precede the new batch. Read only the batch's first
+      // snapshot markers by key, independently of the full per-session health budget.
+      const marker = control.prepare(`SELECT json_extract(body,'$.scope') AS scope,json_extract(body,'$.localId') AS localId,
+        json_extract(body,'$.sessionId') AS sessionId,json_extract(body,'$.writerGeneration') AS writer,
+        json_extract(body,'$.controlRevision') AS revision,json_extract(body,'$.phase') AS phase
+        FROM availability_sessions WHERE scope=? AND local_id=? AND octet_length(body)<=? AND json_valid(body)`);
+      const rows = core.prepare(`SELECT s.local_id,s.session_id,s.device_id,s.sync_environment,s.needs_snapshot,s.server_seq
+        FROM json_each(?) b JOIN remote_sync s ON s.local_id=b.value JOIN cowork_session_ownership o ON o.session_id=s.local_id
+        JOIN cowork_sessions c ON c.id=s.local_id
+        WHERE o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=?
+          AND NOT EXISTS(SELECT 1 FROM remote_state closed WHERE closed.key IN ('deletionClosed:'||s.local_id,'localGcDeleted:'||s.local_id))`)
+        .all(JSON.stringify([...batch.members]), input.owner.userId, input.owner.scopeKey) as Array<{
+          local_id: string; session_id: string | null; device_id: string | null; sync_environment: string | null;
+          needs_snapshot: number; server_seq: string;
+        }>;
+      for (const row of rows) {
+        guard();
+        if (!currentBinding(row.local_id)) continue;
+        const saved = marker.get(scope, row.local_id, Limit.JsonBytes) as Record<string, unknown> | undefined;
+        if (saved) {
+          if (!row.session_id || row.device_id !== input.deviceId || saved.scope !== scope || saved.localId !== row.local_id
+            || saved.sessionId !== row.session_id || typeof saved.writer !== 'string' || !saved.writer || !sequence(saved.revision)) continue;
+          if (saved.phase === 'active') batch.progress.firstConfirmed++;
+          else if (saved.phase === 'activating' || saved.phase === 'bootstrap') batch.progress.firstPending++;
+          continue;
+        }
+        if (row.needs_snapshot && (!row.session_id || row.server_seq === '0')) batch.progress.firstPending++;
+        else if (row.needs_snapshot === 0 && row.session_id && row.device_id === input.deviceId && row.sync_environment
+          && sequence(row.server_seq) && row.server_seq !== '0') batch.progress.firstConfirmed++;
+      }
+    }
     const last = state(core, `lastSuccessfulSync:${input.owner.userId}:${input.owner.scopeKey}`);
     if (last !== null && (typeof last !== 'string' || !Number.isFinite(Date.parse(last)))) unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.StateInvalid);
     const legacy = { pendingSessions: legacyPending.length, oldest: minTime(legacyPending.map(row => timestamp(row.oldest))), lastSuccess: last as string | null };
@@ -320,6 +370,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
         if (inventory?.gap) taskLanes.history = Lane.Degraded;
         else if (inventory?.pending && (!taskLanes.history || taskLanes.history === Lane.Idle)) taskLanes.history = Lane.Pending;
         const unreadyControl = input.coverageSupported && !deletion && saved.phase !== 'active' && !!recovery;
+        if (!deletion && batch?.members.has(row.local_id) && (fault || recovery || inventory?.gap)) batch.progress.failed++;
         if (fault || recovery || inventory?.gap) {
           availabilityFailedSessions++;
           const nextRetryAt = fault ? count(faultRow.nextRetryAt) : 0;
@@ -373,6 +424,7 @@ export function collectRemoteDisplayHealth(input: RemoteDisplayHealthInput): Rem
       if (Number(db.pragma('data_version', { simple: true })) !== version) unknown(RemoteDisplayHealthFailure.Inconsistent, RemoteDisplayHealthDetail.DataVersionChanged);
     }
     const result: RemoteDisplayHealthResult = { status: RemoteDisplayHealthStatus.Known, observedAt: Date.now(), settings, pendingSettings, pendingName, catalogFailed, legacy, availability,
+      ...(batch ? { batchProgress: batch.progress } : {}),
       ...(pendingDeletions ? { pendingDeletions } : {}), ...(taskHealth ? { taskHealth } : {}) };
     if (Buffer.byteLength(JSON.stringify(result)) > 64 * 1024) unknown(RemoteDisplayHealthFailure.Budget, RemoteDisplayHealthDetail.ResultBudget);
     return result;

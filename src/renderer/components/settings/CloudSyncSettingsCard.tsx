@@ -567,6 +567,8 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
     );
   };
 
+  const batch = cloudSyncOn && !state?.accountTransitionPending && !state?.syncHealth?.statisticsUnavailable
+    ? state?.syncHealth?.batchProgress : undefined;
   return (
     <>
       <SettingsGroup
@@ -613,6 +615,19 @@ const CloudSyncSettingsCard: React.FC<CloudSyncSettingsCardProps> = ({
                 disabled={busy || !state}
                 onToggle={handleToggleCloudSync}
               />
+              {batch && (
+                <p className={`mt-2 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
+                  {formatCount('cloudSyncBatchSnapshotProgress', {
+                    total: formatCountNumber(batch.total),
+                    confirmed: formatCountNumber(batch.firstConfirmed),
+                    pending: formatCountNumber(batch.firstPending),
+                    unknown: formatCountNumber(Math.max(0, batch.total - batch.firstConfirmed - batch.firstPending)),
+                  })}
+                  {batch.failed > 0 && <span className="ml-1 text-amber-700 dark:text-amber-300">
+                    {formatCount('cloudSyncBatchSnapshotIssues', { count: formatCountNumber(batch.failed) })}
+                  </span>}
+                </p>
+              )}
               {summary?.account && (
                 <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-secondary">
                   <span className="truncate">

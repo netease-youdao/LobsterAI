@@ -61,7 +61,7 @@ function fixture(rows = stopped, live = false, childRows = child) {
   const ctx = { get: (key: keyof typeof services) => services[key] };
   const confirm = (cancel = true) => remoteTurnOperation(ctx, target, cancel, true);
   const observe = () => remoteTurnOperation(ctx, params, false);
-  return { ctx, events, childEvents, header, agent, parent, agents, append, flush, splice, handle, childHandle, confirm, observe };
+  return { ctx, events, childEvents, header, agent, parent, agents, append, flush, splice, handle, childHandle, open, confirm, observe };
 }
 
 // The first child settled in turn 1. A sibling created in turn 2 wakes it
@@ -80,6 +80,25 @@ export function siblingReplyFixture() {
   sibling.session.header.id = siblingId;
   f.agents.set(siblingId, sibling);
   return { ...f, sibling };
+}
+
+// The older child wakes during the request. The newly catalogued sibling
+// only posts its settlement after the shared turn has already closed.
+export function lateSettlementFixture(live = true) {
+  const first = { ...notice, id: 'first-end' };
+  const siblingId = 'sibling';
+  const second = row(catalog.type, { ...catalog.data, childId: siblingId, name: siblingId });
+  const wake = { ...notice, id: 'wake', source: { ...notice.source, senderSessionId: siblingId } };
+  const f = fixture([
+    start(1), catalog, queue([first]), queue([], 1), user(first), end(1),
+    ...prefix, second, queue([notice], 0, 'next-step'), queue([], 1, 'next-step'), user(notice), stepEnd, end(2),
+    queue([wake]), start(3), queue([], 1), user(wake), end(3),
+  ], live);
+  const { agent: sibling, childHandle, childEvents: siblingEvents } = fixture();
+  sibling.session.header.id = childHandle.id = siblingId;
+  if (live) f.agents.set(siblingId, sibling);
+  else f.open.mockImplementation(async (id: string) => id === sessionId ? f.handle : id === siblingId ? childHandle : f.childHandle);
+  return { ...f, sibling, siblingEvents, wake };
 }
 
 export { abort, catalog, child, delayed, end, fixture, input, notice, params, prefix, queue, relay, remoteTurnOperation, row, sessionId, stamp, start, stopped, target, task, user };

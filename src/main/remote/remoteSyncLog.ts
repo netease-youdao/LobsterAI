@@ -1,7 +1,7 @@
 import { createHash } from 'crypto';
 
 import { REMOTE_DEVICE_CONNECTIONS_PATH } from '../../shared/remote/connections';
-import { RemoteConnectionReason, RemoteSyncConflict } from '../../shared/remote/constants';
+import { RemoteConnectionFailureStage, RemoteConnectionReason, RemoteSyncConflict } from '../../shared/remote/constants';
 import { RemoteInputReason } from '../../shared/remote/input';
 import { RemoteQuestion } from '../../shared/remote/questions';
 import { RemoteReply } from '../../shared/remote/reply';
@@ -183,6 +183,7 @@ const operationRoutes: Array<[RegExp, string]> = [
   [/^\/devices\/[A-Za-z0-9_-]{1,64}\/connections(?:\/[A-Za-z0-9_-]{1,64})?$/u, 'connection'],
 ];
 const diagnosticRoutes: Array<[RegExp, string]> = [
+  [/^\/devices\/[^/]+\/sync-repair-candidates$/u, '/devices/:deviceId/sync-repair-candidates'],
   [/^\/devices\/[^/]+\/commands\/unresolved$/u, '/devices/:deviceId/commands/unresolved'],
   [/^\/devices\/[^/]+\/commands\/claim$/u, '/devices/:deviceId/commands/claim'],
   [/^\/devices\/[^/]+\/commands$/u, '/devices/:deviceId/commands'],
@@ -203,6 +204,21 @@ export function remoteDiagnosticRoute(pathname: string): string | null {
   const path = pathname.split('?')[0];
   return diagnosticExactRoutes.has(path) ? path : diagnosticRoutes.find(([pattern]) => pattern.test(path))?.[1] ?? null;
 }
+/** Only report the failing operation, never the original request key or the failure message. */
+export function remoteBridgeFailureMetadata(error: unknown, requestKey?: string): Record<string, unknown> {
+  const meta = remoteSyncErrorMetadata(error);
+  const path = /^\d+:[A-Z]+:(\/.*)$/u.exec(requestKey ?? '')?.[1];
+  const routeTemplate = path ? remoteDiagnosticRoute(path) : null;
+  const stage = meta.errorType === 'AuthSessionRequestError' || meta.httpStatus === 401 || meta.code === 401 || meta.code === 40100 ? RemoteConnectionFailureStage.Authentication
+    : routeTemplate === '/capabilities' ? RemoteConnectionFailureStage.Capabilities
+    : routeTemplate === '/devices/register' ? RemoteConnectionFailureStage.Registration
+    : routeTemplate === '/connection-tickets' ? RemoteConnectionFailureStage.Ticket
+    : routeTemplate === REMOTE_DEVICE_CONNECTIONS_PATH ? 'connections'
+    : routeTemplate === '/devices/:deviceId/settings' ? 'settings'
+    : meta.errorType === 'RemoteSecurityJournalError' ? 'local_recovery'
+    : path ? 'request' : 'local';
+  return { ...meta, stage, routeTemplate };
+}
 function remoteOperationMetadata(pathname: string, raw: unknown): Record<string, unknown> | null {
   const route = pathname.split('?')[0], operation = operationRoutes.find(([pattern]) => pattern.test(route))?.[1];
   if (!operation) return null;
@@ -218,6 +234,11 @@ function remoteOperationMetadata(pathname: string, raw: unknown): Record<string,
 
 export const RemoteConnectionDiagnostic = {
   Event: 'remote.connection.changed',
+} as const;
+export const RemoteRepairDiagnostic = {
+  NoUniqueBinding: 'REPAIR_NO_UNIQUE_BINDING', BindingMismatch: 'REPAIR_BINDING_MISMATCH',
+  AdmissionUnconfirmed: 'REPAIR_ADMISSION_UNCONFIRMED', JournalUnverified: 'REPAIR_JOURNAL_UNVERIFIED',
+  RunUnverified: 'REPAIR_RUN_UNVERIFIED',
 } as const;
 export const RemoteInputDiagnostic = {
   Event: 'remote.input.preparation',
@@ -246,7 +267,7 @@ const diagnosticNumbers = new Set(['routeEpoch','apiVersion','httpStatus','close
 const diagnosticBooleans = new Set(['wasClean', 'opened']);
 const diagnosticConnectionReasons = new Set<string>(Object.values(RemoteConnectionReason));
 const diagnosticValues = new Set(['desktop','mobile','im','cron','control','live','history','files','transport','success','failed','unknown','deferred','corrupt','active','ready','blocked','fencing','stopping','validating','recovery_required','prepared','executing','applied','rejected','accepted','superseded','starting','running','waiting_approval','waiting_local','waiting_user','succeeded','cancelled','interrupted','complete','error']);
-const diagnosticReasons = new Set([...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), ...Object.values(RemoteSocketCloseReason),
+const diagnosticReasons = new Set([...Object.values(RemoteRepairDiagnostic), ...Object.values(RemoteDeletionReason), ...Object.values(RemoteInputReason), ...Object.values(RemoteSocketCloseReason),
   ...Object.values(RemoteRecoveryTrigger), RemoteInputDiagnostic.SizeMismatch, RemoteInputDiagnostic.HashMismatch, RemoteInputDiagnostic.DownloadRejected, RemoteInputDiagnostic.ImageInvalid, 'LOCAL_IO_FAILED', 'FILE_OPERATION_FAILED','RECORD_INVALID','ENCODING_FAILED','STORAGE_UNAVAILABLE','REQUEST_FAILED','CONTEXT_CHANGED','EXECUTION_UNKNOWN','DEPENDENCY_UNAVAILABLE','STATE_CHANGED','REMOTE_AVAILABILITY_RECORD_INVALID']);
 const diagnosticWindows = new Map<string, { at: number; count: number }>();
 /** Never let diagnostic output or an injected logger change a committed business result. */

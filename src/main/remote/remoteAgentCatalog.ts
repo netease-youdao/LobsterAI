@@ -303,6 +303,7 @@ export class RemoteAgentCatalog {
     // GET first proves whether a previous uncertain PUT committed, including after WS reconnect.
     const current = await api(path);
     if (!isCurrent()) throw new Error('Account changed');
+    if (current.deviceId !== undefined && current.deviceId !== deviceId) throw new Error('Agent catalog identity mismatch');
     if (targetId && current.deviceId === deviceId && Array.isArray(current.items)) this.store.publicationOrigins.claimLegacyAgents(owner, deviceId, targetId, current.items);
     if (state.pending && current.lastPublicationId === state.pending.publicationId) {
       const operationId = state.pending.publicationId;
@@ -319,6 +320,10 @@ export class RemoteAgentCatalog {
         items: await this.refresh(owner, deviceId, isCurrent, canPublishAgent) };
       if (!isCurrent()) throw new Error('Account changed');
       if (publication.items.length > limits.items || !publication.items.some(item => item.agentId === AgentId.Main && item.kind === AgentOwnerKind.Default)) throw new RemoteAgentError(47012, 'PAYLOAD_TOO_LARGE', 'CATALOG_LIMIT');
+      // A later workspace probe may have yielded to an edit of an earlier Agent.
+      // Recheck before sealing a new ID, without rewriting an already pending publication.
+      if (publication.items.some(item => this.ownership.get(item.agentId)?.version !== item.version))
+        throw new Error('Agent changed while resolving the catalog');
       this.fitExpertIcons(owner, publication, generation, limits.bytes);
       const items = publication.items;
       if (state.syncedHash === payloadHash(items) && current.syncStatus === 'ready' && payloadHash(current.items) === state.syncedHash) {
@@ -332,7 +337,9 @@ export class RemoteAgentCatalog {
         phase: SyncTelemetry.Stage.Sealed, outcome: SyncTelemetry.Outcome.Completed, businessStatus: 'pending', recordCount: items.length });
     }
     // Pending content is immutable. A different admission context may delay it, never filter/rewrite its ID.
-    if (state.pending.items.some(item => !this.canPublishHere(item.agentId, owner) || !canPublishAgent(item.agentId))) throw new Error('Agent ownership synchronization is waiting for server support');
+    if (state.pending.items.some(item => !this.ownership.canPublish(item.agentId, owner)
+      || !this.canPublishHere(item.agentId, owner) || !canPublishAgent(item.agentId)))
+      throw new Error('Agent ownership synchronization is waiting for server support');
     let result;
     try { result = await api(path, 'PUT', { ...state.pending, connectionGeneration: generation }); }
     catch (error) {

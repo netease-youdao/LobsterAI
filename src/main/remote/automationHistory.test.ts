@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { TaskStatus } from '../../scheduledTask/constants';
 import { HistoryKind } from '../../shared/remote/automationHistory';
+import { RemoteDeletion } from '../../shared/remote/deletions';
 import { AutomationHistory } from './automationHistory';
 import { type HistoryContext, shareText } from './automationHistoryContent';
 import { historyTable, recordImHistoryTurn } from './automationHistoryLedger';
@@ -177,6 +178,134 @@ describe('separate automation history', () => {
     await f.drain(8);
     expect(f.sent.filter(item => item.body).map(item => JSON.parse(item.body!).answer)).toContain('recent');
     expect(f.sent.filter(item => item.body).map(item => JSON.parse(item.body!).answer)).not.toContain('too-old');
+  });
+
+  test('publishes a running task once after completion during pause, excluding starts before authorization', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(baseNow);
+    const f = fixture();
+    const start = f.db.prepare(`INSERT INTO lobster_scheduled_task_runs(id,task_id,session_id,status,started_at)
+      VALUES(?,'daily','s',?,?)`);
+    start.run('before', TaskStatus.Running, new Date(baseNow - 1000).toISOString());
+    await f.history.publish();
+    start.run('after', TaskStatus.Running, new Date(baseNow + 1000).toISOString());
+    vi.setSystemTime(baseNow + 40_000);
+    await f.history.publish();
+    expect(f.sent).toEqual([]);
+    f.ctx.writable = false;
+    f.db.prepare('UPDATE lobster_scheduled_task_runs SET status=?,finished_at=?,summary=id')
+      .run(TaskStatus.Success, new Date(Date.now()).toISOString());
+    await f.restart().publish();
+    expect(f.sent).toEqual([]);
+    f.ctx.writable = true;
+    await f.drain(2, f.restart());
+    await f.restart().publish();
+    expect(f.sent).toHaveLength(2);
+    expect(f.sent.filter(packet => packet.body).map(packet => JSON.parse(packet.body!).answer)).toEqual(['after']);
+    expect(f.counts()).toEqual({ pending: 0, accepted: 1, verified: 1 });
+  });
+
+  test('preserves a sealed scheduled run across a lost receipt, delivery edit and restart', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(baseNow);
+    const f = fixture();
+    await f.history.publish();
+    f.run('sealed', baseNow + 1000);
+    const post = f.post.getMockImplementation()!;
+    f.post.mockImplementationOnce(async body => {
+      await post(body);
+      throw new Error('response lost');
+    });
+    await expect(f.history.publish()).rejects.toThrow('response lost');
+    const [sent] = f.sent;
+    f.db.prepare("UPDATE lobster_scheduled_tasks SET delivery_json=? WHERE id='daily'")
+      .run('{"mode":"announce","channel":"weixin"}');
+    vi.setSystemTime(baseNow + 40_000);
+    const resumed = f.restart();
+    await resumed.publish();
+    expect(f.sent[1]).toEqual(sent);
+    await resumed.publish();
+    expect(f.sent[2]).toMatchObject({ id: sent.id, sourceId: sent.sourceId, verify: true, digest: sent.digest });
+    expect(f.counts()).toEqual({ pending: 0, accepted: 1, verified: 1 });
+    f.run('next', baseNow + 41_000);
+    await resumed.publish();
+    expect(f.sent[3].sourceId).not.toBe(sent.sourceId);
+    expect(JSON.parse(f.sent[3].body!).answer).toBe('next');
+  });
+
+  test('isolates an inaccessible catch-up grant and retries its original page after restart', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(baseNow);
+    const f = fixture();
+    await f.history.publish();
+    f.addTask('locked', 'sl');
+    f.run('locked-run', baseNow + 1000, 'sl', 'locked', 'locked');
+    f.store.put(RemoteDeletion.Fence + 'sl', { phase: RemoteDeletion.Reconciling });
+    f.run('ready-run', baseNow + 2000);
+    vi.setSystemTime(baseNow + 40_000);
+    await f.history.publish();
+    expect(f.sent.map(item => JSON.parse(item.body!).answer)).toEqual(['ready-run']);
+    const pending = () => f.db.prepare('SELECT before_id,retry_at FROM automation_auto_catchup').get();
+    expect(pending()).toEqual({ before_id: null, retry_at: baseNow + 100_000 });
+
+    f.store.remove(RemoteDeletion.Fence + 'sl');
+    f.addTask('other', 'so');
+    f.run('other-run', baseNow + 5000, 'so', 'other', 'other');
+    const publisher = f.restart();
+    await f.drain(4, publisher);
+    expect(pending()).toEqual({ before_id: null, retry_at: baseNow + 100_000 });
+    vi.setSystemTime(baseNow + 100_000);
+    await f.drain(6, publisher);
+    expect(f.sent.filter(item => item.body).map(item => JSON.parse(item.body!).answer)).toEqual(['ready-run', 'other', 'locked']);
+    expect(pending()).toBeUndefined();
+  });
+
+  test.each([99, 100, 101])('resumes a bounded catch-up for %i same-time scheduled runs across restart', async count => {
+    vi.useFakeTimers();
+    vi.setSystemTime(baseNow);
+    const f = fixture();
+    await f.history.publish();
+    f.addTask('late', 'sl');
+    for (let i = 0; i < count; i++) f.run('id-' + i, baseNow + 2000, 'sl', 'answer-' + i, 'late');
+    f.run('excluded', baseNow, 'sl', 'not authorized', 'late');
+    vi.setSystemTime(baseNow + 40_000);
+    await f.history.publish();
+    if (count > 100) expect(f.db.prepare('SELECT before_id FROM automation_auto_catchup').get()).toBeTruthy();
+    f.ctx.writable = false;
+    const previous = f.sent.length;
+    await f.restart().publish();
+    expect(f.sent).toHaveLength(previous);
+    f.ctx.writable = true;
+    await f.drain(count * 2, f.restart());
+    const answers = f.sent.filter(item => item.body).map(item => JSON.parse(item.body!).answer);
+    expect(new Set(answers)).toEqual(new Set(Array.from({ length: count }, (_, i) => 'answer-' + i)));
+    expect(f.counts()).toMatchObject({ pending: 0, accepted: count, verified: count });
+    expect(f.db.prepare('SELECT 1 FROM automation_auto_catchup').get()).toBeUndefined();
+  });
+
+  test('isolates missing and contradictory receipts, then reconciles their original IDs after restart', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(baseNow);
+    const f = fixture();
+    await f.history.publish();
+    for (let i = 0; i < 7; i++) f.run('run-' + i, baseNow + 1000 + i);
+    const post = f.post.getMockImplementation()!;
+    f.post.mockImplementationOnce(async body => {
+      const { receipts } = await post(body);
+      return { receipts: [receipts[0], { ...receipts[0], verified: true }] };
+    });
+    await f.history.publish();
+    const first = [...f.sent];
+    expect(f.counts()).toEqual({ pending: 7, accepted: 0, verified: 0 });
+    const restored = f.restart();
+    for (let i = 0; i < 14; i++) await restored.publish();
+    expect(f.counts().verified).toBe(7 - first.length);
+    for (const packet of first) expect(f.sent.filter(item => item.id === packet.id)).toEqual([packet]);
+    vi.setSystemTime(baseNow + 60_000);
+    for (let i = 0; i < 14; i++) await restored.publish();
+    expect(f.counts()).toEqual({ pending: 0, accepted: 7, verified: 7 });
+    for (const packet of first)
+      expect(f.sent.filter(item => item.id === packet.id && item.body)).toEqual([packet, packet]);
   });
 
   test('reserving a follow-up is scoped and stable across lost replies and restart', async () => {

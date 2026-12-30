@@ -49,7 +49,7 @@ type Progress = {
   client?: DshTypertClient; cancelledTurn?: number; lastSeq?: number; lastChange: number; wake?: AbortSignal;
 };
 type Status = SteerEvidence & { stopId?: string; cancelRequested?: boolean; foreground?: number; seq?: number; status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean; canFinalizeStop?: boolean;
-  accepted?: boolean; canFinalizeChildren?: boolean; idleChildrenConfirmed?: boolean; childDiscardConfirmed?: boolean;
+  accepted?: boolean; canFinalizeChildren?: boolean; idleChildrenConfirmed?: boolean; childDiscardConfirmed?: boolean; lateSettlementTurn?: number;
   mayRepairInterruptedTurn?: boolean;
   pendingItem?: string; activity?: CoworkSessionRecoverySnapshot['activity'];
   unknownReason?: string; foreignSourceKinds?: string[]; recoveredCompletedCua?: boolean };
@@ -445,7 +445,8 @@ export class DshDesktopStop {
           check();
           if (receipt.turn !== turn || receipt.hasActiveRun !== false || (discard
             ? receipt.status !== DshRemoteTurnStatus.Cancelled || !receipt.childDiscardConfirmed
-            : receipt.status !== DshRemoteTurnStatus.Interrupted || !receipt.idleChildrenConfirmed)) return false;
+            : receipt.status !== DshRemoteTurnStatus.Interrupted || !receipt.idleChildrenConfirmed
+              || receipt.lateSettlementTurn !== (observation.hasActiveRun ? turn! + 1 : undefined))) return false;
           observation = receipt;
         }
         if (observation.childDiscardConfirmed) {
@@ -503,7 +504,7 @@ export class DshDesktopStop {
             const fresh = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn,
               observation.idleChildrenConfirmed ? { ...params, confirmChildren: { turn } } : params, signal, check);
             if (fresh.status !== observation.status || fresh.turn !== turn || fresh.hasActiveRun !== false
-              || observation.idleChildrenConfirmed && !fresh.idleChildrenConfirmed
+              || observation.idleChildrenConfirmed && (!fresh.idleChildrenConfirmed || fresh.lateSettlementTurn !== observation.lateSettlementTurn)
               || observation.childDiscardConfirmed && !fresh.childDiscardConfirmed) {
               report(false, 'Desktop turn changed after withdrawal');
               return false;

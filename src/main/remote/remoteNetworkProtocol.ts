@@ -11,11 +11,11 @@ export const RemoteNetworkLimit = { Requests: 6, BodyBytes: 2 * 1024 * 1024, Hea
   JsonDepth: 32, JsonNodes: 20000, FrameBytes: 64 * 1024, FramesPending: 16, FramesPerSecond: 60, SocketBufferedBytes: 64 * 1024, WorkerMemoryMb: 128 } as const;
 export const RemoteNetworkBodyEncoding = { Base64: 'base64' } as const;
 export interface RemoteNetworkRequestBody { body?: string; bodyEncoding?: typeof RemoteNetworkBodyEncoding.Base64 }
-/** Preserve existing APIs; v4 only adds the negotiated, read-only command recovery page. */
+/** Preserve existing APIs; v4 only exposes negotiated, read-only recovery pages. */
 export function remoteNetworkRequestAllowed(url: URL, method: unknown): boolean {
   return url.protocol === 'https:' && typeof method === 'string' && ['GET','POST','PUT','PATCH','DELETE'].includes(method)
     && (/^\/api\/remote\/v[1-3]\//u.test(url.pathname)
-      || method === 'GET' && /^\/api\/remote\/v4\/devices\/[A-Za-z0-9_-]{1,64}\/commands\/unresolved$/u.test(url.pathname));
+      || method === 'GET' && /^\/api\/remote\/v4\/devices\/[A-Za-z0-9_-]{1,64}\/(?:commands\/unresolved|sync-repair-candidates)$/u.test(url.pathname));
 }
 /** Existing bounded PUT part APIs are the only binary request-body routes. */
 export function remoteNetworkUploadBytes(url: string, method = 'GET'): number {
@@ -145,6 +145,7 @@ export function remoteNetworkRequestLane(url: string, method = 'GET'): RemoteNet
   // A download must never occupy the permit needed to renew its preparation lease or report its result.
   if (method.toUpperCase() === 'POST' && /^\/api\/remote\/v1\/input-preparations\/[^/]+\/(?:renew|result)$/u.test(path)) return RemoteNetworkLane.Control;
   if (method.toUpperCase() === 'GET' && /^\/api\/remote\/v[12]\/devices\/[^/]+\/input-preparations$/u.test(path)) return RemoteNetworkLane.Background;
+  if (method.toUpperCase() === 'GET' && /^\/api\/remote\/v4\/devices\/[^/]+\/sync-repair-candidates$/u.test(path)) return RemoteNetworkLane.Background;
   const receipt = method.toUpperCase() === 'GET' && (/^\/api\/remote\/v3\/sync\/(?:state|(?:recoveries|live-projections|mode-activations)\/[^/]+)$/u.test(path)
     || /^\/api\/remote\/v1\/sync\/imports\/[^/]+$/u.test(path));
   const abort = /^\/api\/remote\/(?:v3\/sync\/recoveries|v1\/sync\/imports)\/[^/]+\/abort$/u.test(path);

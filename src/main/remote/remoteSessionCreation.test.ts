@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 
-import { delayed, fixture as childJournal, remoteTurnOperation, siblingReplyFixture, stopped } from '../../../tests/fixtures/dshDesktopChildRecovery';
+import { delayed, fixture as childJournal, lateSettlementFixture, remoteTurnOperation, siblingReplyFixture, stopped } from '../../../tests/fixtures/dshDesktopChildRecovery';
 import { AgentId } from '../../shared/agent/constants';
 import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
@@ -579,10 +579,12 @@ it('stops a live request once and permits only a new follow-up after the last ch
 });
 
 it.each([
-  { scenario: 'stop', stop: true, createJournal: () => childJournal(stopped) },
+  { scenario: 'stop', stop: true, discard: true, createJournal: () => childJournal(stopped) },
   { scenario: 'delayed reply', stop: false, createJournal: () => childJournal(delayed) },
   { scenario: 'sibling reply', stop: false, createJournal: siblingReplyFixture },
-])('upgrades a blocked desktop journal on readiness without user input or replay, $scenario', async ({ stop, createJournal }) => {
+  { scenario: 'late settlement', stop: false, createJournal: () => lateSettlementFixture(false) },
+  { scenario: 'stop after a late settlement', stop: true, createJournal: () => lateSettlementFixture(true) },
+])('upgrades a blocked desktop journal on readiness without user input or replay, $scenario', async ({ stop, discard, createJournal }) => {
   const dir = mkdtempSync(join(tmpdir(), 'lobster-child-upgrade-'));
   onTestFinished(() => removeFixtureDirectory(dir));
   const file = join(dir, 'cowork.sqlite');
@@ -601,7 +603,7 @@ it.each([
   const upgraded = fixture(file);
   const { remote, store } = upgraded;
   const { service, callOps, promptSession } = childRecoveryRuntime(store, journal);
-  const expected = stop ? RemoteRunStatus.Cancelled : RemoteRunStatus.Interrupted;
+  const expected = discard ? RemoteRunStatus.Cancelled : RemoteRunStatus.Interrupted;
   try {
     expect(remote.isPriorDesktopDispatch(id, run.runId)).toBe(true);
     service.recovery.gatewayReady();
@@ -613,8 +615,9 @@ it.each([
     expect(store.getSession(id)?.messages).toEqual(original.messages);
     expect(store.getSession(id)?.status).toBe(CoworkSessionStatusValue.Idle);
     expect(historyRecoveryToken(store, store.getSession(id)!, owner, 'epoch')).toBeUndefined();
-    expect(journal.append).toHaveBeenCalledTimes(stop ? 1 : 0);
-    expect(callOps.mock.calls.filter(([, params]) => params.confirmChildren)).toHaveLength(1);
+    expect(journal.append).toHaveBeenCalledTimes(discard ? 1 : 0);
+    expect(journal.splice).not.toHaveBeenCalled();
+    expect(callOps.mock.calls.filter(([, params]) => params.confirmChildren)).toHaveLength(stop && !discard ? 2 : 1);
     expect(callOps.mock.calls.some(([action]) => action === DshOpsAction.CancelRemoteTurn)).toBe(false);
     expect(promptSession).not.toHaveBeenCalled();
   } finally { service.recovery.dispose(); }
@@ -622,6 +625,10 @@ it.each([
   upgraded.db.close();
   const next = fixture(file);
   expect(next.remote.run(id)?.status).toBe(expected);
+  next.remote.setEnabledOwner(owner);
+  next.remote.project(id);
+  const projected = next.remote.snapshot(id).records.filter(record => record.eventType === 'run.updated');
+  expect(projected.map(record => record.payload.run)).toMatchObject([{ runId: run.runId, status: expected }]);
   const send = vi.fn(async () => ({ success: true }));
   expect(await next.service.submit({ sessionId: id, prompt: 'new instruction' }, false, send)).toEqual({ success: true });
   expect(send).toHaveBeenCalledOnce();
@@ -660,6 +667,41 @@ it('rechecks sibling replies once and admits only the new desktop instruction af
     expect(promptSession).not.toHaveBeenCalled();
     expect(await service.submit({ sessionId: id, prompt: 'next' }, false, send)).toEqual({ success: true });
     expect(send).toHaveBeenCalledOnce();
+  } finally { service.recovery.dispose(); }
+});
+
+it.each([false, true])('guards a stale child count until a fresh cross-turn proof (stop=%s)', async stop => {
+  const { store, remote, id, native, requestId, run } = detachedDesktopTurn();
+  remote.updateRun(id, RemoteRunStatus.Reconciling);
+  if (stop) remote.put(`desktopStop:${id}`, { owner, route: RemoteEnvironment.Test, runId: run.runId, nativeId: native, requestId });
+  const journal = lateSettlementFixture();
+  const { service, callOps, promptSession } = childRecoveryRuntime(store, journal);
+  const send = vi.fn(async () => ({ success: true }));
+  try {
+    journal.sibling.status = DshRemoteTurnStatus.Running;
+    expect((await service.submit({ sessionId: id, prompt: 'blocked' }, false, send)).success).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    journal.sibling.status = CoworkSessionStatusValue.Idle;
+    // An older host can only attest the original turn. Never use such a
+    // response as proof that its outstanding child settled in the next turn.
+    callOps.mockResolvedValueOnce(await journal.observe()).mockResolvedValueOnce({
+      status: DshRemoteTurnStatus.Interrupted, turn: 2, idleChildrenConfirmed: true, hasActiveRun: false,
+    });
+    expect(await service.reconcileSession(id)).toBe(false);
+    remote.put(`runCommand:${id}`, 'mobile');
+    expect(await service.reconcileSession(id)).toBe(false);
+    remote.remove(`runCommand:${id}`);
+    expect(remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+    callOps.mockClear();
+    expect(await Promise.all([service.reconcileSession(id), service.reconcileSession(id)])).toEqual([true, true]);
+    const proofs = callOps.mock.calls.filter(([, params]) => params.confirmChildren);
+    expect(proofs).toHaveLength(stop ? 2 : 1);
+    expect(proofs.every(([action]) => action === DshOpsAction.InspectDesktopTurn)).toBe(true);
+    expect(remote.run(id)).toMatchObject({ status: RemoteRunStatus.Interrupted, runId: run.runId });
+    expect(await service.submit({ sessionId: id, prompt: 'new' }, false, send)).toEqual({ success: true });
+    expect(send).toHaveBeenCalledOnce();
+    expect(promptSession).not.toHaveBeenCalled();
+    expect(journal.splice).not.toHaveBeenCalled();
   } finally { service.recovery.dispose(); }
 });
 

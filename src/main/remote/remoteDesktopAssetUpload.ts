@@ -3,7 +3,7 @@ import { createReadStream, promises as fs } from 'fs';
 
 import type { RemoteOwner } from '../../shared/remote/constants';
 import type { RemoteInputAsset } from '../../shared/remote/input';
-import { RemoteFileRequestError } from './remoteFileRetry';
+import { fileRequestRejection, RemoteFileRequestError } from './remoteFileRetry';
 import { captureRemoteFileTelemetry, remoteFileRequestBytes, remoteFileRequestFailure, remoteFileRequestFailureFields, remoteFileRequestOperation, RemoteFileTelemetry as Telemetry } from './remoteFileTelemetry';
 import { requestRemoteFilePart } from './remoteFileTransferLog';
 import { withRemoteTelemetryRequest } from './remoteTelemetryTransport';
@@ -27,6 +27,7 @@ export interface DesktopMessageAssetUploadDependencies {
   /** Full fixed remote API path. The bridge adds JWT and the device credential. */
   request(path: string, init: RequestInit): Promise<Response>;
   current(): boolean;
+  onBusy?(code: number, status: number, data: unknown, retryAfter: string | null): void;
   /** Called only after a new part has a validated receipt, never for an idempotent status query. */
   progress?(): void;
   /** Synchronous transaction in the same owner scope. Never overwrite immutable source fields. */
@@ -84,7 +85,11 @@ export async function uploadDesktopMessageAsset(job: DesktopMessageAssetJob, dep
       if (!response.ok || envelope.code !== 0) tracker.finish('response_rejected', { http_status: response.status, business_code: envelope.code, failure_stage: 'api' });
       if (response.status === 401 || response.status === 403) fail('ACCESS_DENIED');
       if (response.status === 410 || envelope.code === 47062) fail('ASSET_EXPIRED');
-      if (!response.ok || envelope.code !== 0 || !envelope.data) throw new RemoteFileRequestError('ASSET_UPLOAD_FAILED', response.status, response.headers.get('Retry-After'), typeof envelope.data?.reason === 'string' ? envelope.data.reason : undefined);
+      if (!response.ok || envelope.code !== 0 || !envelope.data) {
+        const retryAfter = response.headers.get('Retry-After');
+        deps.onBusy?.(envelope.code ?? response.status, response.status, envelope.data, retryAfter);
+        throw fileRequestRejection(response.status, retryAfter, envelope.data ?? null, 'ASSET_UPLOAD_FAILED');
+      }
       tracker.finish('api_ok', { http_status: response.status });
       return envelope.data;
     } catch (error) {

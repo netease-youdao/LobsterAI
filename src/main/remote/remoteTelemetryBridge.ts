@@ -17,6 +17,7 @@ const routes: Array<[RegExp, string, string]> = [
   [/^\/sync\//u, 'unknown', 'history'],
   [/\/input-preparations(?:\/|$)/u, 'input_preparation', 'control'],
   [/\/session-deletions(?:\/|$)/u, 'deletion', 'control'],
+  [/\/sync-repair-candidates$/u, 'sync_state', 'history'],
   [/\/commands(?:\/|$)/u, 'command', 'control'],
   [/\/reply-content(?:\/|$)/u, 'reply_content', 'live'],
   [/\/(?:agents|models)(?:\/|$)/u, 'catalog', 'control'],

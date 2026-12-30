@@ -108,6 +108,7 @@ it.each([
   ['/v2/device-connections', 'GET'], ['/v3/sync/recoveries/recovery-1', 'GET'],
   ['/v1/commands/command-1/reconcile', 'POST'], ['/v3/sync/live-projections', 'POST'],
   ['/v4/devices/desktop-1/commands/unresolved?limit=20&cursor=opaque%2Fcursor', 'GET'],
+  ['/v4/devices/desktop-1/sync-repair-candidates?kind=starts&limit=20', 'GET'],
 ])('allows the existing APIs and negotiated recovery through the real worker: %s', async (pathname, method) => {
   const { result, started } = await request(base + pathname, method);
   expect(result).toMatchObject({ type: Message.Result, status: 200, jsonValid: true,
@@ -115,6 +116,7 @@ it.each([
   expect(started).toHaveLength(1); expect(child.pid).not.toBe(process.pid);
 });
 it.each([
+  ['/v4/devices/desktop/sync-repair-candidates', 'POST'], ['/v4/devices/desktop/sync-repair-candidates/extra', 'GET'],
   ['/v4/capabilities', 'GET'], ['/v4/devices/desktop/commands', 'GET'],
   ['/v4/devices/desktop/commands/unresolved/extra', 'GET'], ['/v4/devices/desktop/commands/unresolved', 'POST'],
   ['/v4/devices/desktop/commands/unresolved', 'DELETE'], ['/v4/devices/desktop/commands/unresolved', 'HEAD'],

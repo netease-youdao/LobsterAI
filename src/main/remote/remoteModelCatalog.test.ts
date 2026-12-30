@@ -19,6 +19,47 @@ function fixture(getTargetId?: () => string | null) {
     replace: (next: LocalRemoteModel[]) => { models = next; }, remove: () => { models = []; } };
 }
 describe('remote model references', () => {
+  it.each([true, false])('recovers only a proven model conflict, same source = %s', async sameSource => {
+    const { catalog } = fixture();
+    const [initial] = catalog.refresh(owner, 'pc');
+    const attempts: any[] = [];
+    const api = vi.fn(async (_path: string, method?: string, body?: any) => {
+      if (method !== 'POST') return { catalogVersion: '6', items: [] };
+      attempts.push(structuredClone(body));
+      if (attempts.length === 1) throw Object.assign(new Error('version conflict'), { code: 47042, httpStatus: 409, data: {
+        reason: 'MODEL_VERSION_CONFLICT', conflictingModelRef: initial.modelRef, currentModelVersion: '11', sameSource,
+      } });
+      return { catalogVersion: '7' };
+    });
+    expect(await catalog.publish(owner, 'pc', '1', api, () => true)).toBe(false);
+    expect(() => catalog.resolve(owner, 'pc', initial.modelRef, initial.version)).toThrow();
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+    expect(await catalog.publish(owner, 'pc', '1', api, () => true)).toBe(true);
+    expect(api).toHaveBeenCalledTimes(4);
+    expect(attempts[1].publicationId).not.toBe(attempts[0].publicationId);
+    expect(attempts[0].items[0]).toEqual(initial);
+    expect(attempts[1].items[0].version).toBe(sameSource ? '12' : '1');
+    expect(attempts[1].items[0].modelRef === initial.modelRef).toBe(sameSource);
+  });
+  it('retires a rejected pending receipt without restoring a model removed during a disconnect', async () => {
+    const { catalog, remove } = fixture();
+    const [initial] = catalog.refresh(owner, 'pc');
+    const ids: string[] = [];
+    const api = async (_path: string, method?: string, body?: any) => {
+      if (method !== 'POST') return { catalogVersion: '6', items: [] };
+      ids.push(body.publicationId);
+      if (ids.length === 1) throw new Error('disconnected');
+      throw Object.assign(new Error('version conflict'), { code: 47042, httpStatus: 409, data: {
+        reason: 'MODEL_VERSION_CONFLICT', conflictingModelRef: initial.modelRef, currentModelVersion: '11', sameSource: true,
+      } });
+    };
+    await expect(catalog.publish(owner, 'pc', '1', api, () => true)).rejects.toThrow('disconnected');
+    remove();
+    expect(await catalog.publish(owner, 'pc', '2', api, () => true)).toBe(false);
+    expect(await catalog.publish(owner, 'pc', '3', api, () => true)).toBe(true);
+    expect(ids).toEqual([ids[0], ids[0]]);
+    expect(catalog.refresh(owner, 'pc')).toEqual([]);
+  });
   it('publishes model reordering promptly without changing model references or versions', async () => {
     const { catalog, replace } = fixture();
     const base = catalog.resolve(owner, 'pc', catalog.refresh(owner, 'pc')[0].modelRef).local;

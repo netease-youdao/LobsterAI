@@ -78,6 +78,8 @@ describe('target-scoped deletion evidence', () => {
     const binding = { scope: 'target-a:test-owner:personal:device-a', sessionId: 'remote-a', deviceId: 'device-a', writerGeneration: 'writer', controlEpoch: 'control' };
     rememberRemoteDeletionAdoption(f.store, 'local', context, binding);
     const before = f.db.prepare('SELECT total_changes() AS n').get();
+    expect(() => rememberRemoteDeletionAdoption(f.store, 'local', context, { ...binding, controlEpoch: 'different' }))
+      .toThrow('REMOTE_DELETION_BINDING_UNRESOLVED');
     expect(hasRemoteDeletionAdoption(f.store, 'local', context)).toBe(true);
     expect(hasRemoteDeletionAdoption(f.store, 'local', { ...context, targetId: 'target-b' })).toBe(false);
     expect(f.db.prepare('SELECT total_changes() AS n').get()).toEqual(before);

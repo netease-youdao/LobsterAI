@@ -47,6 +47,17 @@ describe('desktop message private asset uploads', () => {
     expect([...f.parts.values()].map(part => part.byteLength)).toEqual([3, 3, 1]);
     expect(Buffer.concat([...f.parts.values()])).toEqual(Buffer.from('abcdefg'));
   });
+  it('passes on the shared cooldown and the write hold for an input attachment', async () => {
+    const f = await fixture();
+    const data = { reasonDetail: 'WRITE_OUTCOME_UNKNOWN', limitKind: 'database_admission', syncDiagnostic: { retryAfterMs: 13000 } };
+    const seen: unknown[][] = [];
+    f.deps.onBusy = (...args) => { seen.push(args); };
+    f.deps.request = async () => new Response(JSON.stringify({ code: 47003, data }), { status: 503, headers: { 'Retry-After': '7' } });
+    await expect(uploadDesktopMessageAsset(f.job, f.deps)).rejects.toMatchObject({
+      message: 'ASSET_UPLOAD_FAILED', httpStatus: 503, retryAfterMs: 13000, outcomeUnknown: true,
+    });
+    expect(seen).toEqual([[47003, 503, data, '7']]);
+  });
   it('reuses uploadRequestId and skips acknowledged parts after a lost response', async () => {
     const f = await fixture(); const original = f.deps.request; let failOnce = true;
     f.deps.request = async (url, init) => { const value = await original(url, init); if (url.endsWith('/parts/2') && failOnce) { failOnce = false; throw new Error('connection lost'); } return value; };

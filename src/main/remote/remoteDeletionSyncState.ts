@@ -112,7 +112,14 @@ export function rememberRemoteDeletionAdoption(store: RemoteStore, localId: stri
   if (!row || !sameOwner(store.owner(localId), context.owner) || !sameEnvironment(store, context, row.sync_environment)
     || !validControlBinding(binding, context, row)) throw new Error(RemoteDeletionReason.Binding);
   const key = adoptionKey(localId, context), value = { version: VERSION, binding };
-  if (payloadHash(readState(store, key)) !== payloadHash(value)) store.put(key, value);
+  const saved = readState(store, key);
+  if (saved !== null) {
+    if (payloadHash(saved) !== payloadHash(value)) throw new Error(RemoteDeletionReason.Binding);
+    return;
+  }
+  // A retained but invalid JSON null must not be treated as a fresh installation.
+  if (store.db.prepare('SELECT 1 FROM remote_state WHERE key=?').get(key)) throw new Error(RemoteDeletionReason.Binding);
+  store.put(key, value);
 }
 function executionProofValid(store: DeletionSyncReader, tombstone: Tombstone, sync: SyncRow): boolean {
   const proof = tombstone.completionReceipt;

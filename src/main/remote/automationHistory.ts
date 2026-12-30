@@ -6,6 +6,7 @@ import { publishedFollowUp } from './automationFollowUp';
 import { HistoryContentReader, type HistoryContext, historyScope as scopeOf, type Origin } from './automationHistoryContent';
 import { historyTable, installHistoryLedger } from './automationHistoryLedger';
 import { sameOwner } from './canonical';
+import { connectionRetryAfterMs } from './remoteConnectionRecovery';
 import type { RemoteStore } from './remoteStore';
 
 interface GrantRow {
@@ -26,6 +27,8 @@ interface Entry {
   digest: string | null;
   generation: number;
   selector: string;
+  kind: HistoryKind;
+  since: number | null;
   ref: string;
   anonymous: number;
 }
@@ -122,6 +125,10 @@ export class AutomationHistory {
           WHERE json_extract(scope,'$[0]')=? AND json_extract(scope,'$[1]')=? AND since IS NOT NULL`)
           .run(owner.userId, owner.scopeKey);
       }
+      if (historyTable(this.db, 'automation_auto_catchup')) {
+        this.db.prepare(`DELETE FROM automation_auto_catchup
+          WHERE json_extract(scope,'$[0]')=? AND json_extract(scope,'$[1]')=?`).run(owner.userId, owner.scopeKey);
+      }
       if (hasAuto) {
         this.db.prepare(`DELETE FROM automation_auto_sync
           WHERE json_extract(scope,'$[0]')=? AND json_extract(scope,'$[1]')=?`)
@@ -151,7 +158,9 @@ export class AutomationHistory {
     const isInitial = !existingAuto;
     const autoSince = existingAuto?.since ?? now;
 
-    const newlyActivated: { origin: Origin; grantId: string; generation: number }[] = [];
+    const schedule = this.db.prepare(`INSERT OR REPLACE INTO automation_auto_catchup(grant_id,scope,generation,from_ms,through_ms)
+      VALUES(?,?,?,?,?)`);
+    const catchupFrom = Math.max(autoSince + 1, now - MAX_AUTO_CATCHUP_MS);
     this.db.transaction(() => {
       if (isInitial) {
         this.db.prepare('INSERT OR REPLACE INTO automation_auto_sync(scope,since) VALUES(?,?)').run(scope, autoSince);
@@ -169,9 +178,11 @@ export class AutomationHistory {
         `UPDATE automation_grants SET since=NULL
          WHERE scope=? AND kind='${HistoryKind.Scheduled}' AND ref=? AND selector<>? AND since IS NOT NULL`,
       );
+      // A sealed digest may already have committed remotely despite a lost response.
+      // Only never-sent objects can safely move to a replacement grant under a new ID.
       const dropSupersededPending = this.db.prepare(
         `DELETE FROM automation_objects
-         WHERE accepted=0 AND deleted=0 AND grant_id IN (
+         WHERE accepted=0 AND deleted=0 AND digest IS NULL AND grant_id IN (
            SELECT id FROM automation_grants
            WHERE scope=? AND kind='${HistoryKind.Scheduled}' AND ref=? AND selector<>?
          )`,
@@ -185,22 +196,24 @@ export class AutomationHistory {
             retireSupersededScheduled.run(scope, origin.ref, origin.key);
             dropSupersededPending.run(scope, origin.ref, origin.key);
           }
-          newlyActivated.push({ origin, grantId: id, generation: 1 });
+          if (!isInitial && catchupFrom <= now) schedule.run(id, scope, 1, catchupFrom, now);
         } else if (existing.since === null && existing.anonymous === 0) {
           reactivateGrant.run(autoSince, existing.id);
           if (origin.kind === HistoryKind.Scheduled) {
             retireSupersededScheduled.run(scope, origin.ref, origin.key);
             dropSupersededPending.run(scope, origin.ref, origin.key);
           }
-          newlyActivated.push({ origin, grantId: existing.id, generation: existing.generation });
+          if (!isInitial && catchupFrom <= now) schedule.run(existing.id, scope, existing.generation, catchupFrom, now);
         }
       }
     })();
 
-    if (isInitial || !newlyActivated.length) return;
-    const catchupFrom = Math.max(autoSince + 1, now - MAX_AUTO_CATCHUP_MS);
-    if (catchupFrom > now) return;
+  }
 
+  /** Continue the original authorization window. New runs are covered by the ledger triggers. */
+  private catchUp(ctx: HistoryContext): void {
+    const scope = scopeOf(ctx);
+    const reader = new HistoryContentReader(this.store, ctx);
     const alreadyTracked = this.db.prepare(
       `SELECT 1 FROM automation_objects o
        JOIN automation_grants g ON g.id=o.grant_id
@@ -210,17 +223,60 @@ export class AutomationHistory {
       `INSERT OR IGNORE INTO automation_objects(id,grant_id,local_id,session_id,answer_id,generation,priority)
        VALUES(?,?,?,?,?,?,1)`,
     );
-    this.db.transaction(() => {
-      for (const { origin, grantId, generation } of newlyActivated) {
-        const rows = reader.candidates(origin, catchupFrom, now, MAX_AUTO_CATCHUP_ITEMS);
-        for (const entry of rows) {
-          if (alreadyTracked.get(scope, origin.kind, entry.id)) continue;
-          const record = reader.read(origin, entry.id);
-          if (!record) continue;
-          enqueue.run(newId(), grantId, entry.id, record.session, record.answerId ?? null, generation);
-        }
+    let selected: { grant_id: string; generation: number } | undefined;
+    const postpone = (task: NonNullable<typeof selected>) => this.db.prepare(
+      'UPDATE automation_auto_catchup SET retry_at=? WHERE scope=? AND grant_id=? AND generation=?',
+    ).run(Date.now() + 60000, scope, task.grant_id, task.generation);
+    const advance = this.db.transaction(() => {
+      const task = this.db.prepare(`SELECT c.*,g.ref,g.selector,g.since,a.since AS enabled
+        FROM automation_auto_catchup c LEFT JOIN automation_grants g ON g.id=c.grant_id AND g.scope=c.scope
+          AND g.generation=c.generation AND g.anonymous=0
+        LEFT JOIN automation_auto_sync a ON a.scope=c.scope
+        WHERE c.scope=? AND c.retry_at<=? ORDER BY c.retry_at,c.rowid LIMIT 1`).get(scope, Date.now()) as {
+          grant_id: string; generation: number; ref: string; selector: string; since: number | null; enabled: number | null;
+          from_ms: number; through_ms: number; before_at: number | string | null; before_id: string | null;
+        } | undefined;
+      if (!task) return;
+      const finish = () => this.db.prepare('DELETE FROM automation_auto_catchup WHERE grant_id=?').run(task.grant_id);
+      if (task.since === null || task.enabled === null || task.from_ms <= Math.max(task.enabled, task.since)
+        || task.through_ms < task.from_ms || task.through_ms - task.from_ms > MAX_AUTO_CATCHUP_MS) {
+        finish();
+        return;
       }
-    })();
+      selected = task;
+      const origin = reader.sources(task.ref).find(item => item.key === task.selector && isAutoEligible(item));
+      if (!origin) {
+        postpone(task);
+        return;
+      }
+      const before = task.before_at !== null && task.before_id ? { at: task.before_at, id: task.before_id } : undefined;
+      const rows = reader.candidates(origin, task.from_ms, task.through_ms, MAX_AUTO_CATCHUP_ITEMS + 1, before);
+      const started = performance.now();
+      let processed = 0;
+      for (const entry of rows) {
+        if (processed >= MAX_AUTO_CATCHUP_ITEMS || (processed && performance.now() - started >= 8)) break;
+        processed++;
+        if (alreadyTracked.get(scope, origin.kind, entry.id)) continue;
+        const record = reader.read(origin, entry.id);
+        if (record) enqueue.run(newId(), task.grant_id, entry.id, record.session, record.answerId ?? null, task.generation);
+      }
+      if (processed === rows.length) finish();
+      else {
+        const last = rows[processed - 1];
+        // Rotate a long source behind the other pending sources, even within one millisecond.
+        this.db.prepare(`INSERT OR REPLACE INTO automation_auto_catchup
+          (grant_id,scope,generation,from_ms,through_ms,before_at,before_id,retry_at) VALUES(?,?,?,?,?,?,?,?)`)
+          .run(task.grant_id, scope, task.generation, task.from_ms, task.through_ms, last.at, last.id, Date.now());
+      }
+    });
+    try {
+      advance();
+    } catch (error) {
+      // A single inaccessible session (e.g. pending deletion) rolls back this page only.
+      // Preserve its cursor and let fences, tombstones and other sources progress.
+      if (!selected || String((error as { code?: unknown } | null)?.code).startsWith('SQLITE_')) throw error;
+      postpone(selected);
+    }
   }
 
   wake(): void {
@@ -228,7 +284,7 @@ export class AutomationHistory {
     this.busy = true;
     this.next = Date.now() + 2500;
     void pause().then(() => this.publish()).then(() => { this.attempts = 0; }, (error: { retryAfterMs?: number }) => {
-      this.next = Date.now() + Math.max(error?.retryAfterMs ?? 0, Math.min(300000, 2000 * 2 ** Math.min(8, ++this.attempts)));
+      this.next = Date.now() + Math.max(connectionRetryAfterMs(error || {}), Math.min(300000, 2000 * 2 ** Math.min(8, ++this.attempts)));
     }).finally(() => { this.busy = false; });
   }
 
@@ -237,7 +293,10 @@ export class AutomationHistory {
     if (!ctx?.connection) return;
     if (!ctx.writable && !historyTable(this.db, 'automation_grants')) return;
     this.initialize();
-    if (ctx.writable) this.ensureAutoGrants(ctx);
+    if (ctx.writable) {
+      this.ensureAutoGrants(ctx);
+      this.catchUp(ctx);
+    }
     const scope = scopeOf(ctx);
     const envelope = {
       owner: { userId: ctx.owner.userId, scopeKey: ctx.owner.scopeKey },
@@ -253,7 +312,7 @@ export class AutomationHistory {
       }
       return;
     }
-    const rows = this.db.prepare(`SELECT o.*,g.selector,g.ref,g.anonymous FROM automation_objects o
+    const rows = this.db.prepare(`SELECT o.*,g.selector,g.ref,g.anonymous,g.kind,g.since FROM automation_objects o
       JOIN automation_grants g ON g.id=o.grant_id WHERE g.scope=? AND o.verified=0 AND o.retry_at<=?
       AND (o.deleted=1 OR (o.generation=g.generation AND ?=1))
       ORDER BY o.deleted DESC,o.accepted,o.priority DESC,o.rowid DESC LIMIT 6`)
@@ -269,7 +328,17 @@ export class AutomationHistory {
         continue;
       }
       try {
-        const origin = reader.sources(row.ref).find(item => item.key === row.selector);
+        const sources = reader.sources(row.ref);
+        let origin = sources.find(item => item.key === row.selector);
+        let replacementSince: number | undefined;
+        if (!origin && row.kind === HistoryKind.Scheduled && row.digest && row.since === null && !row.anonymous) {
+          // A delivery-setting edit changes the selector. Keep the original publication identity
+          // only while the current grant still covers this exact run in the same scope.
+          origin = sources.find(item => item.kind === HistoryKind.Scheduled && isAutoEligible(item));
+          replacementSince = origin && this.db.prepare(`SELECT since FROM automation_grants
+            WHERE scope=? AND selector=? AND anonymous=0 AND since IS NOT NULL`).pluck().get(scope, origin.key) as number | undefined;
+          if (replacementSince === undefined) throw new Error('Source changed');
+        }
         if (origin && origin.kind === HistoryKind.Im && origin.group) {
           this.db.prepare('UPDATE automation_grants SET since=NULL WHERE id=?').run(row.grant_id);
           if (!row.accepted) {
@@ -280,7 +349,9 @@ export class AutomationHistory {
           continue;
         }
         const record = origin && Number(origin.anonymous) === row.anonymous && reader.read(origin, row.local_id);
-        if (!record || record.session !== row.session_id) throw new Error('Source changed');
+        if (!record || record.session !== row.session_id
+          || replacementSince !== undefined && !(Date.parse(record.content.occurredAt) > replacementSince))
+          throw new Error('Source changed');
         // A rename after acceptance cannot change the digest of the bytes the server received.
         if (row.accepted && row.digest) {
           items.push({ ...base, digest: row.digest, verify: true });
@@ -313,13 +384,23 @@ export class AutomationHistory {
       }
       throw error;
     }
-    if (!this.current(ctx, false) || !Array.isArray(reply?.receipts)) return;
+    if (!this.current(ctx, false)) return;
+    const receipts = Array.isArray(reply?.receipts) ? reply.receipts : [];
+    const postpone = this.db.prepare('UPDATE automation_objects SET retry_at=? WHERE id=? AND revision=? AND verified=0');
     const update = this.db.prepare(`UPDATE automation_objects SET accepted=?,verified=?,retry_at=0
       WHERE id=? AND revision=? AND (deleted=1 OR EXISTS(SELECT 1 FROM automation_grants g
         WHERE g.id=grant_id AND g.generation=automation_objects.generation AND g.scope=?))`);
     for (const sent of items) {
-      const receipt = reply.receipts.find((item: Receipt) => item.id === sent.id && item.revision === sent.revision && item.digest === sent.digest);
-      if (receipt) update.run(Number(!receipt.missing), Number(!receipt.missing && receipt.verified === true), sent.id, sent.revision, scope);
+      const matches = receipts.filter((item: Receipt) => item?.id === sent.id);
+      const receipt = matches[0];
+      // A partial or ambiguous reply cannot prove this object. Keep its ID and free the bounded page for other runs.
+      if (matches.length !== 1 || receipt.revision !== sent.revision || receipt.digest !== sent.digest
+        || (receipt.verified === true && receipt.missing === true)
+        || ('verify' in sent && sent.verify) !== (receipt.verified === true || receipt.missing === true)) {
+        postpone.run(Date.now() + 60_000, sent.id, sent.revision);
+        continue;
+      }
+      update.run(Number(receipt.missing !== true), Number(receipt.verified === true), sent.id, sent.revision, scope);
     }
   }
 }

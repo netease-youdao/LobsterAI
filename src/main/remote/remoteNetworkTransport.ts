@@ -52,9 +52,11 @@ const RESERVED_BYTES = 128 * 1024;
 interface QueuedRequest { lane: Lane; bytes: number; urgent: boolean; start(): void; cancel(): void }
 
 /** Use the existing control permits. A backlog of sync receipts must not block ticket renewal or command polling. */
-function isConnectionControl(url: string): boolean {
-  return /^\/api\/remote\/v[124]\/(?:capabilities|device-connections|connection-tickets|devices\/[^/]+\/commands\/(?:claim|unresolved))$/u
-    .test(new URL(url).pathname);
+function isConnectionControl(url: string, method = 'GET'): boolean {
+  const path = new URL(url).pathname;
+  return /^\/api\/remote\/v[124]\/(?:capabilities|device-connections|connection-tickets|devices\/[^/]+\/commands\/(?:claim|unresolved))$/u.test(path)
+    || (method.toUpperCase() === 'POST'
+      && /^\/api\/remote\/v1\/(?:commands\/[^/]+\/(?:ack|reconcile)|input-preparations\/[^/]+\/(?:renew|result))$/u.test(path));
 }
 interface Pending {
   lane: Lane; resolve(response: Response): void; reject(error: Error): void;
@@ -128,6 +130,7 @@ export class RemoteNetworkTransport {
   private workerDiagnostic: ReturnType<typeof remotePerformance.begin> | null = null;
   private readonly killTimes = new WeakMap<NetworkChild, number>();
   private draining = false;
+  private urgentBurst = 0;
   constructor(private readonly spawn?: typeof fork, private readonly filename = remoteWorkerPath(RemoteWorkerFile.Network)) {}
   private async ensure(): Promise<NetworkChild> {
     if (this.starting && this.startingEpoch === this.epoch) return this.starting;
@@ -485,7 +488,7 @@ export class RemoteNetworkTransport {
     if (headerBytes > Limit.HeaderBytes || urlBytes > Limit.HeaderBytes) return Promise.reject(new RemoteNetworkError(Failure.RequestBudget));
     // Include JSON/base64 IPC expansion before allocating the immutable body snapshot.
     const bytes = body.bytes + headerBytes + urlBytes + 256, background = lane === Lane.Background;
-    const urgent = lane === Lane.Control && isConnectionControl(url);
+    const urgent = lane === Lane.Control && isConnectionControl(url, options.method);
     const capacity = background ? Limit.BackgroundQueueBytes : Limit.QueueBytes - (urgent ? 0 : RESERVED_BYTES);
     const queued = this.queue.filter(item => (item.lane === Lane.Background) === background);
     if (this.queue.length >= MAX_QUEUE - (urgent ? 0 : RESERVED_REQUESTS) || background && queued.length >= Limit.BackgroundQueueRequests
@@ -519,9 +522,13 @@ export class RemoteNetworkTransport {
     try {
       for (const lane of [Lane.Control, Lane.Live, Lane.Background]) {
         while (this.pending.size < Limit.Requests && [...this.pending.values()].filter(item => item.lane === lane).length < capacities[lane]) {
-          const next = (lane === Lane.Control ? this.queue.find(item => item.urgent) : undefined)
-            ?? this.queue.find(item => item.lane === lane);
+          const regular = this.queue.find(item => item.lane === lane && !item.urgent);
+          // A continuous command stream may use one full control window before an older receipt gets a turn.
+          const urgent = lane === Lane.Control && (!regular || this.urgentBurst < capacities[Lane.Control])
+            ? this.queue.find(item => item.urgent) : undefined;
+          const next = urgent ?? regular;
           if (!next) break;
+          if (lane === Lane.Control) this.urgentBurst = urgent && regular ? this.urgentBurst + 1 : 0;
           next.start();
         }
       }
@@ -549,6 +556,7 @@ export class RemoteNetworkTransport {
   }
   dispose(): void {
     this.epoch++;
+    this.urgentBurst = 0;
     for (const request of [...this.queue]) request.cancel();
     if (this.child) { this.failed(this.child, 'WORKER_DISPOSE'); return; }
     for (const request of this.pending.values()) { request.removeAbort(); this.reject(request, new RemoteNetworkError(Failure.Cancelled)); }

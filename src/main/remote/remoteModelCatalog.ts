@@ -140,7 +140,30 @@ export class RemoteModelCatalog {
     try {
       result = await api(`/devices/${deviceId}/models/publish`, 'POST', { ...state.pending, connectionGeneration: generation });
     } catch (error) {
-      const rejection = error as { code?: number; httpStatus?: number; message?: string } | null;
+      const rejection = error as { code?: number; httpStatus?: number; message?: string;
+        data?: { reason?: string; conflictingModelRef?: string; currentModelVersion?: string; sameSource?: boolean } } | null;
+      if (rejection?.code === 47042 && rejection.httpStatus === 409 && rejection.data?.reason === 'MODEL_VERSION_CONFLICT') {
+        if (!isCurrent() || epoch !== this.publicationEpoch) throw new RemoteInputError(RemoteInputReason.Account);
+        const latest = this.state(owner, deviceId);
+        if (latest.pending?.publicationId !== publicationId) return false;
+        const { conflictingModelRef: ref, currentModelVersion: floor, sameSource } = rejection.data;
+        const rejected = latest.pending.items.find(item => item.modelRef === ref);
+        const binding = latest.bindings.find(item => item.modelRef === ref && !item.removed);
+        if (rejected && typeof sameSource === 'boolean' && typeof floor === 'string'
+          && /^[1-9]\d{0,18}$/u.test(floor) && BigInt(floor) <= 9223372036854775807n
+          && (!sameSource || BigInt(floor) >= BigInt(rejected.version))) {
+          // Retire only this explicitly rejected publication. The next pass must GET the catalog
+          // again. A changed source cannot take over an old ref or inherit a mobile selection.
+          if (binding) {
+            if (!sameSource || floor === '9223372036854775807') binding.removed = true;
+            else if (BigInt(binding.version) <= BigInt(floor)) binding.version = String(BigInt(floor) + 1n);
+          }
+          delete latest.pending;
+          this.store.put(this.key(owner, deviceId), latest);
+          this.checkedHash = ''; this.retryAt = Date.now() + 1500;
+          return false;
+        }
+      }
       if (rejection?.code === 47019 && rejection.httpStatus === 400 && rejection.message === 'Unknown request field'
         && state.pending.items.some(item => Object.hasOwn(item, 'modelId'))) {
         if (!isCurrent() || epoch !== this.publicationEpoch) throw new RemoteInputError(RemoteInputReason.Account);

@@ -73,6 +73,7 @@ export interface BatchOwnershipPanelState {
   /** True while manually rechecking local remote module initialization. */
   recheckingRemote?: boolean;
   preview?: OwnershipBatchPreview;
+  progressRequestId?: string;
   progress?: OwnershipBatchProgressEvent;
   result?: OwnershipBatchCommitResult;
   error?: string | { messageKey: string };
@@ -1024,6 +1025,8 @@ export const ownershipBatchService = {
       }
 
       const requestId = crypto.randomUUID();
+      if (!panel || reqSeq !== sequence || gen !== currentGeneration()) return null;
+      panel = { ...panel, progressRequestId: requestId, progress: undefined };
       const result = unwrap(await window.electron.ownership.commitBatch({
         planId: targetPreview.planId,
         planVersion: targetPreview.planVersion,
@@ -1129,7 +1132,8 @@ export const ownershipBatchService = {
       }
     });
     const unsubscribeProgress = window.electron?.ownership?.onBatchProgress?.(event => {
-      if (!panel || !panel.committing) return;
+      if (!panel || !panel.committing || event.requestId !== panel.progressRequestId) return;
+      if (panel.progress && (panel.progress.done || event.processedSessions < panel.progress.processedSessions)) return;
       if (panel.preview?.account?.partition && event.accountPartition !== panel.preview.account.partition) return;
       panel = { ...panel, progress: event };
       notifyPanel();

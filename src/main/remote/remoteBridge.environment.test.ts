@@ -427,6 +427,86 @@ describe('remote synchronization follows the effective service', () => {
     expect(activate).toHaveBeenCalledOnce();
     expect(f.request.mock.calls.filter(([, path]) => path.endsWith('/devices/register'))).toHaveLength(1);
   });
+  it('resumes interrupted legacy admission after switching owners without sending prior sessions or replaying an unresolved command', async () => {
+    const f = fixture();
+    const other = { userId: 'other', scopeKey: 'personal' };
+    const actor = vi.spyOn(f.deps, 'getOwner').mockReturnValue(owner);
+    const original = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (current, path, init) => path.endsWith('/devices/register')
+      ? response({ ...current, deviceId: 'desktop', metadataVersion: '1', syncTarget: targetA }) : original(current, path, init));
+    const targetId = remoteSyncTargetId(targetA, owner);
+    const unknown = { targetId, state: 'unknown', localSessionId: 'legacy-a', remoteSessionId: 'remote-legacy-a',
+      owner, command: { commandId: 'prior-a', type: 'send_message', runId: 'unsettled-a' } };
+    f.seed('legacy-a');
+    f.store.put(`inbox:${targetId}:prior-a`, unknown);
+    let now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    disposables.push(() => clock.mockRestore());
+    vi.spyOn(f.bridge.targets, 'activate').mockImplementationOnce(() => { throw new RemoteSyncAdmissionBudgetError(targetId); });
+    await f.bridge.ensureRegistration();
+    now += 100;
+    await f.bridge.resumeAdmission();
+    expect(f.bridge.admissionDeferred).toBe(true);
+    expect(f.store.areControlsAdmitted()).toBe(false);
+    actor.mockReturnValue(other);
+    f.bridge.accountChanged();
+    f.request.mockClear();
+    await f.bridge.ensureRegistration();
+    await f.bridge.syncSessions(true);
+    for (const [current, path, init] of f.request.mock.calls) {
+      expect(current).toEqual(other);
+      expect(path + String(init.body)).not.toMatch(/legacy-a|prior-a|unsettled-a/u);
+    }
+    expect(f.store.get(`inbox:${targetId}:prior-a`)).toEqual(unknown);
+    actor.mockReturnValue(owner);
+    f.bridge.accountChanged();
+    await f.bridge.ensureRegistration();
+    for (let page = 0; page < 50 && f.bridge.admissionDeferred; page++) {
+      now += 100;
+      await f.bridge.resumeAdmission();
+    }
+    await f.bridge.syncSessions(true);
+    expect(f.bridge.admissionDeferred).toBe(false);
+    expect(f.store.sync('legacy-a')).toMatchObject({ session_id: 'remote-legacy-a', source_seq: 12, ack_seq: 9 });
+    expect(f.store.get(`inbox:${targetId}:prior-a`)).toEqual(unknown);
+    expect(f.deps.prepare).not.toHaveBeenCalled();
+    expect(f.deps.execute).not.toHaveBeenCalled();
+  });
+
+  it('does not let a stale admission failure pause the next account', async () => {
+    let now = Date.now(); const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    disposables.push(() => clock.mockRestore());
+    const f = fixture(); f.seed();
+    const actor = vi.spyOn(f.deps, 'getOwner').mockReturnValue(owner);
+    vi.spyOn(f.bridge.targets, 'activate').mockImplementationOnce(() => { throw new RemoteSyncAdmissionBudgetError(remoteSyncTargetId(targetA, owner)); });
+    await f.bridge.ensureRegistration();
+    const refresh = vi.spyOn(f.bridge, 'refreshCapabilities').mockImplementationOnce(async () => {
+      actor.mockReturnValue({ userId: 'other', scopeKey: 'personal' });
+      f.bridge.accountChanged();
+      throw new Error('previous account disconnected');
+    });
+    for (let page = 0; page < 50 && f.bridge.admissionDeferred; page++) {
+      now += 100; await f.bridge.resumeAdmission();
+    }
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(f.bridge.admissionRetryAt).toBe(0);
+    expect(f.bridge.admissionDeferred).toBe(false);
+    expect(f.store.sync('local')).toMatchObject({ session_id: 'remote-local', ack_seq: 9 });
+    expect(f.deps.execute).not.toHaveBeenCalled();
+  });
+  it('skips a stale admission step if the service route epoch changed under the same URL', async () => {
+    const f = fixture(); f.seed();
+    vi.spyOn(f.bridge.targets, 'activate').mockImplementationOnce(() => { throw new RemoteSyncAdmissionBudgetError(remoteSyncTargetId(targetA, owner)); });
+    await f.bridge.ensureRegistration();
+    const resume = vi.spyOn(f.bridge.targets, 'resumeAdmission');
+    f.bridge.deps.getRouteEpoch = () => 2;
+    f.bridge.admissionRetryAt = 0;
+    await f.bridge.resumeAdmission();
+    expect(resume).not.toHaveBeenCalled();
+    expect(f.store.areControlsAdmitted()).toBe(false);
+    expect(f.deps.execute).not.toHaveBeenCalled();
+  });
+
   it('resumes bounded admission after reconnect and preserves its original ACK', async () => {
     let now = Date.now(); const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     disposables.push(() => clock.mockRestore());

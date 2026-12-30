@@ -14,6 +14,7 @@ import { AvailabilityIdle, AvailabilityPriority, AvailabilityTurn, historyDiscov
 import { availabilityControlSnapshot, type ControlSnapshot, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import { AvailabilityReadState, type AvailabilityRequest, type AvailabilitySession, RemoteAvailabilityStore, ReplyModelDisplayVersion } from './remoteAvailabilityStore';
 import { shouldSuppressRemoteUpload } from './remoteCloudSyncPolicy';
+import { connectionRetryAfterMs } from './remoteConnectionRecovery';
 import { RemoteDeletionProtocol, RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
 import { hasRemoteDeletionAdoption, matchesRemoteDeletionAdoption, readRemoteDeletionSync, reconcileRemoteDeletionSync, rememberRemoteDeletionAdoption, type RemoteDeletionSyncContext } from './remoteDeletionSyncState';
 import { ensureDesktopInputJobs } from './remoteDesktopInputJobs';
@@ -23,6 +24,7 @@ import { inventoryHealth } from './remoteHistoryInventory';
 import { HistoryProtocol, HistoryStatus } from './remoteHistoryProtocol';
 import { type HistoryContext, type HistoryOperation,HistoryPreparation } from './remoteHistoryStore';
 import { recentLiveCandidates } from './remoteLiveCandidates';
+import { LiveFinalizations } from './remoteLiveFinalization';
 import { RemoteLiveEncoderVersion, RemoteLiveEncodingError } from './remoteLiveMetadata';
 import { RemoteLiveProjectionJob } from './remoteLiveProjectionJob';
 import { assertLiveReceipt, receivedRepresentation, submittedRepresentation } from './remoteLiveReceipt';
@@ -32,11 +34,14 @@ import { remotePerformance, RemotePerformanceStage } from './remotePerformanceLo
 import { unsafePublication } from './remotePublicationPrivacy';
 import { recoveryEvents, recoveryRequired, recoverySourceManifest } from './remoteRecoveryProof';
 import { replyModelPresetNames } from './remoteReplyModel';
+import type { RemoteSecurityCommit } from './remoteSecurityJournal';
 import { startupHistoryDeferred } from './remoteStartup';
 import type { CoreRemoteBinding, RemoteStore } from './remoteStore';
-import { RemoteAvailabilityDiagnosticError, remoteDiagnosticLog, remoteSyncErrorMetadata } from './remoteSyncLog';
+import { RemoteAvailabilityDiagnosticError, remoteDiagnosticLog, RemoteRepairDiagnostic, remoteSyncErrorMetadata } from './remoteSyncLog';
 import type { RemoteRecoveryLimiter } from './remoteSyncRecoveryLedger';
 import { recoveryFailure } from './remoteSyncRecoveryPolicy';
+import { type RemoteSyncRepairCandidate, RemoteSyncRepairKind, RemoteSyncRepairReason } from './remoteSyncRepair';
+import { activeRemoteSyncTargetContext } from './remoteSyncTargetStore';
 import { observeSyncCommit, SyncTelemetry } from './remoteSyncTelemetry';
 import { hasTaskCreditsSnapshot, isInheritedTaskUsage, taskUsageForkAt } from './remoteTaskCredits';
 import { captureRemoteTelemetry } from './remoteTelemetry';
@@ -50,6 +55,7 @@ interface Dependencies {
   context(): AvailabilityContext | null;
   admitted(localId: string): boolean;
   recoveryLimiter?: RemoteRecoveryLimiter;
+  backgroundRetryAt?: () => number;
   request(path: string, method: string, body: unknown, version: number, timeoutMs?: number): Promise<any>;
   onLiveObjectAcknowledged?(localId: string, objectKind: 'message' | 'tool', objectId: string): void;
 }
@@ -70,13 +76,14 @@ const recordHash = (record: { eventType: string; payload: Record<string, any> })
 };
 const CONTROL_TURN_YIELDED = 'REMOTE_CONTROL_TURN_YIELDED';
 const SEALED_HISTORY_RUN_MISSING = 'REMOTE_SEALED_HISTORY_RUN_MISSING';
-const BOOTSTRAP_RUN_SET_STALE = 'REMOTE_BOOTSTRAP_RUN_SET_STALE';
+const BOOTSTRAP_RUN_SET_STALE = RemoteAvailabilityDiagnosticError.BootstrapRunSetStale;
+const RUN_PROBE_DELAYS = [60_000, 300_000, 1_800_000, 3_600_000];
 const CONTEXT_CHANGED = 'REMOTE_AVAILABILITY_CONTEXT_CHANGED';
 const CONTROL_WIRE_BUDGET_BYTES = 64 * 1024;
 const NON_ACTIONABLE_BACKOFF_MS = 30 * 60_000;
 const publisherEpoch = Symbol('publisherEpoch');
 const recoveredBootstrapReceipt = Symbol('recoveredBootstrapReceipt');
-const silentDataErrorFlag = Symbol('silentDataError');
+const backgroundDeferred = Symbol('backgroundDeferred');
 const silentControlErrors = new Set<string>([
   RemoteAvailabilityDiagnosticError.ControlCheckpointBudget,
   RemoteAvailabilityDiagnosticError.ControlFactObjectBudget,
@@ -88,6 +95,7 @@ const silentControlErrors = new Set<string>([
   RemoteAvailabilityDiagnosticError.ControlDecisionEvidenceMissing,
   RemoteAvailabilityDiagnosticError.ControlReconciliationInvalid,
   RemoteAvailabilityDiagnosticError.DeletionBindingUnresolved,
+  RemoteAvailabilityDiagnosticError.DeletionIdentityConflict,
   RemoteAvailabilityDiagnosticError.CreditsRecoveryEvidenceMissing,
   RemoteAvailabilityDiagnosticError.PrivacyCoverageInvalid,
 ]);
@@ -103,7 +111,6 @@ const silentLiveErrors = new Set<string>([
   RemoteLiveEncodingError.ToolIdentityMissing,
 ]);
 function isSilentDataError(lane: string | undefined, error: unknown): boolean {
-  if (error && typeof error === 'object' && (error as Record<symbol, unknown>)[silentDataErrorFlag] === true) return true;
   if (!(error instanceof Error)) return false;
   if (lane === 'control') return silentControlErrors.has(error.message);
   if (lane === 'live') return silentLiveErrors.has(error.message);
@@ -113,10 +120,7 @@ type CapturedContext = AvailabilityContext & { [publisherEpoch]?: number };
 const backoff = [1000, 3000, 10000, 30000, 60000];
 const historyRateLimitBackoff = [30_000, 60_000, 120_000, 300_000, 600_000];
 function retryAfterHint(error: unknown): number {
-  const candidate = error as { retryAfterMs?: unknown; data?: { retryAfterMs?: unknown } } | null;
-  const values = [candidate?.retryAfterMs, candidate?.data?.retryAfterMs]
-    .filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
-  return values.length ? Math.max(...values) : 0;
+  return connectionRetryAfterMs((error ?? {}) as Parameters<typeof connectionRetryAfterMs>[0]);
 }
 
 /** Independent control and current-content lanes. Legacy history errors never own either lane's retry clock. */
@@ -140,6 +144,7 @@ export class RemoteAvailabilityPublisher {
   private readonly taskCreditsCursors = new Map<string, string>();
   private checkpointRevision: { localId: string; revision: string } | null = null;
   private readonly historyRetry = new Map<string, number>();
+  private readonly deferredLookups = new Map<string, number>();
   private readonly historyRateLimitCounts = new Map<string, number>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private timerDue = 0;
@@ -157,6 +162,7 @@ export class RemoteAvailabilityPublisher {
   private readonly priority = new AvailabilityPriority();
   private readonly contentRepresentations = new Map<string, string>();
   private readonly liveWait: RemoteLiveWait;
+  private readonly finalizations = new LiveFinalizations();
   constructor(private readonly deps: Dependencies) {
     this.ledger = new RemoteAvailabilityStore(deps.store.db);
     this.liveWait = new RemoteLiveWait(this.ledger);
@@ -251,7 +257,7 @@ export class RemoteAvailabilityPublisher {
     this.browsing = null; this.coverageQueue.clear();
     this.checkpointDeadline = 0; this.checkpointRevision = null; this.controlDeadlines.clear();
     this.contentRepresentations.clear(); this.historyRetry.clear(); this.historyRateLimitCounts.clear(); this.pendingCursors.clear(); this.taskCreditsCursors.clear(); this.liveScan.clear();
-    this.scanOffsets.clear(); this.liveRecovery.reset(); this.failures.clear();
+    this.scanOffsets.clear(); this.liveRecovery.reset(); this.failures.clear(); this.deferredLookups.clear();
     this.wake();
   }
   dispose(): Promise<void> { this.stop(); this.ledger.dispose(); return this.encoder.dispose(); }
@@ -517,7 +523,7 @@ export class RemoteAvailabilityPublisher {
     const lane = operationLane || context && ['control', 'live', 'history'].find(value => key === `${context.scope}:${value}` || key.startsWith(`${context.scope}:${value}:`));
     const silent = Boolean(localSessionId) && isSilentDataError(lane, error);
     const baseDelay = silent && count >= 2 ? NON_ACTIONABLE_BACKOFF_MS : backoff[Math.min(count - 1, backoff.length - 1)];
-    const delay = Math.max(baseDelay, retryAfter);
+    const delay = Math.max(baseDelay, retryAfter, (previous?.retryAt ?? 0) - Date.now());
     if (context && operationLane === 'history' && (error as { httpStatus?: number } | null)?.httpStatus === 429) {
       const until = Date.now() + Math.max(30_000, retryAfter) + Math.floor(Math.random() * 1000);
       const deferred = context.scope + ':coverage';
@@ -699,6 +705,7 @@ export class RemoteAvailabilityPublisher {
       }
     }
     guard();
+    if (request.lane === 'live' && this.backgroundBusy()) return backgroundDeferred;
     if (request.lane === 'live' && (request.historyRepair || request.body.historyRepair) && historyRepairPaused(context))
       throw new Error(LiveConflict.Paused);
     if (request.lane === 'live' && request.body.expectedProjectionRevision !== undefined) {
@@ -785,12 +792,16 @@ export class RemoteAvailabilityPublisher {
     if (rows.length < 32) budget.finished.add(lane);
     this.scanOffsets.set(key,rows.length < 32 ? 0 : offset + rows.length);
     const turnKey = `${key}:turn`, turn = this.scanOffsets.get(turnKey) || 0; this.scanOffsets.set(turnKey,turn+1);
-    const ordered = rows.length ? [...rows.slice(turn % rows.length),...rows.slice(0,turn % rows.length)] : rows;
+    // A page count divisible by the page size otherwise revisits the same first task forever.
+    const pageTurnKey = `${key}:page:${offset}`, pageTurn = this.scanOffsets.get(pageTurnKey) || 0;
+    this.scanOffsets.set(pageTurnKey, pageTurn + 1);
+    const ordered = rows.length ? [...rows.slice(pageTurn % rows.length), ...rows.slice(0, pageTurn % rows.length)] : rows;
     const recent = lane === AvailabilityRecoveryLane.History ? []
       : budget.page(this.deps.store, context, 0).slice(0, 8);
     const priority = recent.length ? [recent[turn % recent.length], recent[0]] : [];
     const background: CoreRemoteBinding[] = [];
-    if (lane === AvailabilityRecoveryLane.Live && !historyDiscoveryPaused(context)) {
+    if (lane === AvailabilityRecoveryLane.Control && ordered.length) background.push(ordered[0]);
+    if (lane === AvailabilityRecoveryLane.Live && !this.backgroundBusy() && !historyDiscoveryPaused(context)) {
       const key = context.scope + ':discovery';
       if (this.eligible(key)) try {
         const reserved = this.backfill.nextSession(context.scope);
@@ -908,6 +919,9 @@ export class RemoteAvailabilityPublisher {
       }
     }
     if (state.phase === 'activating') {
+      const delay = (state.bootstrapExpiry?.nextAt || 0) - Date.now();
+      if (delay > 0 && delay <= NON_ACTIONABLE_BACKOFF_MS && !this.ledger.request(`${state.operationId}:activation`)
+        && !this.deps.store.get(`${AvailabilityDeletion.Prefix}${row.local_id}`)) return;
       if (this.deps.store.get(`${AvailabilityDeletion.Prefix}${row.local_id}`) && !this.ledger.request(`${state.operationId}:activation`))
         throw new Error('REMOTE_DELETION_BINDING_UNRESOLVED');
       const request = this.save(context, state, `${state.operationId}:activation`, 'control', '/sync/mode-activations',
@@ -915,14 +929,24 @@ export class RemoteAvailabilityPublisher {
       const result = await this.send(context, request);
       this.assertCurrent(context);
       if (result.writerGeneration !== state.writerGeneration || !['fenced', 'active'].includes(result.state)
+        || result.operationId !== undefined && result.operationId !== state.operationId
+        || result.sessionId !== undefined && result.sessionId !== state.sessionId
         || context.controlDeletionSupported && (result.sessionId !== state.sessionId || typeof result.streamEpoch !== 'string'
           || !/^[A-Za-z0-9_-]{1,128}$/u.test(result.streamEpoch))) throw new Error('REMOTE_ACTIVATION_RECEIPT_INVALID');
       state.pendingCommandIds = result.pendingCommandIds || [];
       state.requiredRunIds = result.pendingRunIds || [];
       state.pendingApprovalIds = result.pendingApprovalIds || []; state.pendingQuestionIds = result.pendingQuestionIds || [];
       for (const field of ['streamEpoch','historyGeneration','historyResolvedSourceSeq'] as const) if (typeof result[field] === 'string') state[field] = result[field];
-      state.pendingRunIds = [...new Set([...(result.pendingRunIds || []), ...(result.pendingCommands || []).filter((command: any) => command.runId && !(command.status === 'accepted' && command.claimId == null))
-        .map((command: any) => command.runId)])] as string[];
+      const claimed = (result.pendingCommands || []).filter((command: any) => command.runId && !(command.status === 'accepted' && command.claimId == null));
+      state.pendingRunIds = [...new Set([...(result.pendingRunIds || []), ...claimed.map((command: any) => command.runId)])] as string[];
+      // Preserve only the identities and versions needed for a read-only recheck, never command payloads.
+      const pendingIds = new Set(state.pendingCommandIds);
+      state.bootstrapObservation = { activationId: state.operationId, commands: claimed
+        .filter((command: any) => pendingIds.has(command.id) && ['accepted', 'received', 'reconciling'].includes(command.status)
+          && (typeof command.statusVersion === 'string' || Number.isSafeInteger(command.statusVersion))
+          && /^\d{1,19}$/u.test(String(command.statusVersion)))
+        .map((command: any) => ({ id: command.id, runId: command.runId, status: command.status,
+          statusVersion: String(command.statusVersion), claimId: command.claimId ?? null })) };
       state.phase = 'bootstrap'; state.operationId = randomUUID();
       observeSyncCommit(telemetry, () => this.ledger.db.transaction(() => {
         this.ledger.saveSession(state!); this.ledger.complete(request.key);
@@ -938,21 +962,40 @@ export class RemoteAvailabilityPublisher {
     rememberAvailabilityDeletionBinding(this.deps.store, context, state);
     if (state.phase === 'bootstrap') {
       if (await this.resumeBootstrapReplacement(context, state)) return;
+      // Recheck the dependency before rebuilding a large unsealed checkpoint.
+      // A local dispatch wakes it immediately, even during command probe backoff.
+      const wait = state.bootstrapRunWait;
+      if (wait && wait.nextAt > Date.now() && !this.ledger.request(`${state.operationId}:checkpoint`)
+        && !this.ledger.request(`${state.operationId}:begin`)
+        && state.pendingRunIds.some(id => !this.hasVisibleLocalRun(row.local_id, id))) return;
       try { await this.bootstrap(context, state); }
       catch (error) {
         this.assertCurrent(context);
-        if (error instanceof Error && error.message === CONTROL_TURN_YIELDED) throw error;
-        if (error instanceof Error && error.message === BOOTSTRAP_RUN_SET_STALE) {
-          // No checkpoint has been sealed. A rejected reservation can disappear
-          // from the server's pending set without ever becoming a public run.
-          state.phase = 'activating'; state.operationId = randomUUID(); this.ledger.saveSession(state);
+        if (error instanceof Error && error.message === CONTROL_TURN_YIELDED) {
+          const begin = this.ledger.request(`${state.operationId}:begin`);
+          const receipt = begin && this.ledger.stepReceipt(begin);
+          if (receipt && Date.parse(receipt.expiresAt) <= Date.now() + 60_000) this.priority.remember(state.localId);
           throw error;
+        }
+        if (error instanceof Error && (error.message === BOOTSTRAP_RUN_SET_STALE
+          || error.message === RemoteAvailabilityDiagnosticError.ControlCoreRunMissing)
+          && !this.ledger.request(`${state.operationId}:checkpoint`) && !this.ledger.request(`${state.operationId}:begin`)) {
+          // Missing local history can fail inside snapshot capture, before assertDeclaredRuns.
+          const missing = state.pendingRunIds.filter(id => !this.hasVisibleLocalRun(row.local_id, id));
+          if (missing.length) {
+            await this.waitForBootstrapRuns(context, state, missing);
+            return;
+          }
         }
         this.ledger.db.prepare('INSERT OR IGNORE INTO availability_bootstrap_rechecks VALUES(?)').run(state.operationId);
         const terminalReceipt = (error as { bootstrapReceipt?: { state?: string } }).bootstrapReceipt;
         if (terminalReceipt && ['aborted','expired','superseded'].includes(terminalReceipt.state || '')) {
           this.ledger.db.transaction(() => {
             this.ledger.archiveBootstrap(context.scope,state!.localId,state!.operationId,terminalReceipt);
+            if (terminalReceipt.state === 'expired') {
+              const count = Math.min(4, (state!.bootstrapExpiry?.count || 0) + 1);
+              state!.bootstrapExpiry = { count, nextAt: Date.now() + [0, 60_000, 300_000, NON_ACTIONABLE_BACKOFF_MS][count - 1] };
+            }
             state!.phase = 'activating'; state!.operationId = randomUUID(); this.ledger.saveSession(state!);
           })();
           return;
@@ -1064,6 +1107,62 @@ export class RemoteAvailabilityPublisher {
     }
     if (committed && receipt.controlReady !== true) throw new Error('REMOTE_BOOTSTRAP_RECEIPT_INVALID');
   }
+  private async waitForBootstrapRuns(context: AvailabilityContext, state: AvailabilitySession, missing: string[]): Promise<void> {
+    const { localId, operationId, bootstrapObservation: observation } = state;
+    // A server-declared run still needs a real fact even when its command is no longer pending.
+    const reservations = missing.filter(id => !state.requiredRunIds?.includes(id)).sort();
+    const commands = observation?.commands.filter(command => reservations.includes(command.runId))
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const ids = commands?.map(command => command.id) ?? [...state.pendingCommandIds].sort();
+    const evidence = payloadHash([state.sessionId, state.writerGeneration, state.controlEpoch, [...missing].sort(), commands ?? ids]);
+    const now = Date.now(), previous = state.bootstrapRunWait;
+    if (previous && (now < previous.startedAt || previous.evidence === evidence
+      && (previous.replacement || previous.nextAt > now || !ids.length || !reservations.length))) return;
+    const current = (): AvailabilitySession | null => {
+      if (!this.recoveryCurrent(context, localId, state) || shouldSuppressRemoteUpload(this.deps.store.db, localId)) return null;
+      const latest = this.ledger.session(context.scope, localId);
+      return latest?.phase === 'bootstrap' && latest.operationId === operationId && !this.ledger.request(`${operationId}:checkpoint`)
+        && !this.ledger.request(`${operationId}:begin`) ? latest : null;
+    };
+    // Reserve one read before I/O. A restart or reconnect cannot reset the deadline.
+    const retry = previous?.evidence === evidence ? previous : undefined;
+    const probes = retry ? retry.probes + 1 : 0;
+    const delay = RUN_PROBE_DELAYS[Math.min(probes, RUN_PROBE_DELAYS.length - 1)];
+    const wait = { evidence, probes, startedAt: retry?.startedAt ?? now, nextAt: now + delay + Math.floor(Math.random() * delay / 10) };
+    const reserved = this.ledger.db.transaction(() => {
+      const latest = current();
+      if (!latest || latest.bootstrapRunWait?.nextAt !== previous?.nextAt) return false;
+      latest.bootstrapRunWait = wait;
+      this.ledger.saveSession(latest);
+      return true;
+    })();
+    if (!reserved) return;
+    if (!retry) {
+      remoteDiagnosticLog('remote.sync.task_deferred', { localSessionId: localId, operationId, lane: 'control',
+        reason: BOOTSTRAP_RUN_SET_STALE, retryAfterMs: wait.nextAt - now }, 'warn');
+      return;
+    }
+    const index = retry.probes % ids.length, id = ids[index], observed = commands?.[index];
+    const command = await this.deps.request(`/commands/${id}`, 'GET', undefined, 1, 1000);
+    // A command lookup cannot grant execution, drop a run or modify an immutable checkpoint.
+    // Only a verified terminal rejection/expiry proves that this reservation left the pending set.
+    if (command?.commandId !== id || command.sessionId !== state.sessionId || command.deviceId !== context.deviceId
+      || !['create_session', 'send_message'].includes(command.type) || !['rejected', 'expired'].includes(command.status)
+      || !reservations.includes(command.runId) || observed && observed.runId !== command.runId
+      || typeof command.statusVersion !== 'string' || !/^\d{1,19}$/u.test(command.statusVersion)
+      || BigInt(command.statusVersion) <= BigInt(observed?.statusVersion ?? '0')) return;
+    this.ledger.db.transaction(() => {
+      const latest = current();
+      if (!latest || latest.bootstrapRunWait?.nextAt !== wait.nextAt || latest.bootstrapRunWait.evidence !== evidence
+        || this.hasVisibleLocalRun(localId, command.runId)) return;
+      latest.bootstrapRunWait.replacement = { ...(observation ? { activationId: observation.activationId } : {}), commandId: id,
+        status: command.status, statusVersion: command.statusVersion };
+      latest.phase = 'activating';
+      latest.operationId = randomUUID();
+      this.ledger.saveSession(latest);
+    })();
+  }
+
   private assertDeclaredRuns(state: AvailabilitySession, snapshot: ControlSnapshot, sealedHistory = false, allowStaleReset = false): void {
     if (!state.pendingRunIds.length) return;
     const included = new Set(snapshot.records.filter(record => record.eventType === 'run.updated')
@@ -1108,18 +1207,24 @@ export class RemoteAvailabilityPublisher {
       const privacyCoverage = recovery && state.privacyRecoveryBatchId === recovery.key ? {
         batchId: recovery.key, originalBodyHash: payloadHash(recovery.body), originalEvents: covered,
       } : undefined;
+      // Size the envelope once. Each canonical array costs two brackets plus one comma per additional record.
+      const envelope = this.controlWireBytes(context, state, { controlEpoch: state.controlEpoch, records: [], payloadHash: '0'.repeat(64) }) - 2;
+      const limit = Math.min(60 * 1024, CONTROL_WIRE_BUDGET_BYTES - envelope);
       const parts: Array<{ records: typeof snapshot.records; payloadHash: string }> = [];
+      const sizes: number[] = [];
+      let records: typeof snapshot.records = [], bytes = 2;
+      const seal = () => {
+        parts.push({ records, payloadHash: payloadHash(records) });
+        sizes.push(bytes);
+        records = []; bytes = 2;
+      };
       for (const record of snapshot.records) {
-        let part = parts.at(-1);
-        const nextRecords = part ? [...part.records, record] : [record];
-        const fits = !!part && part.records.length < 64
-          && Buffer.byteLength(stableJson(nextRecords)) <= 60 * 1024
-          && this.controlWireBytes(context, state, { controlEpoch: state.controlEpoch, records: nextRecords, payloadHash: '0'.repeat(64) }) <= CONTROL_WIRE_BUDGET_BYTES;
-        if (!fits) {
-          part = { records: [], payloadHash: '' }; parts.push(part);
-        }
-        part!.records.push(record); part!.payloadHash = payloadHash(part!.records);
+        const size = Buffer.byteLength(stableJson(record));
+        if (records.length === 64 || records.length && bytes + size + 1 > limit) seal();
+        bytes += size + Number(records.length > 0);
+        records.push(record);
       }
+      if (records.length) seal();
       const paged = snapshot.records.length > 64 || parts.length > 4;
       if (parts.length > (context.checkpointPagesSupported ? 256 : 4) || paged && !context.checkpointPagesSupported) throw new Error('REMOTE_CONTROL_CHECKPOINT_BUDGET');
       const descriptors = parts.map((part, partNo) => ({ partNo, payloadHash: part.payloadHash, recordCount: part.records.length }));
@@ -1127,8 +1232,8 @@ export class RemoteAvailabilityPublisher {
         .map(type => [type, snapshot.records.filter(record => record.eventType === type).length]));
       const describe = (ids: string[]): { count: number; sortedIdsDigest: string } => ({ count: ids.length, sortedIdsDigest: payloadHash([...ids].sort()) });
       const pagedManifest = paged ? { checkpointFormat: 'paged_v1', captureControlRevision: snapshot.revision,
-        totalRecords: snapshot.records.length, totalBytes: parts.reduce((sum, part) => sum + Buffer.byteLength(stableJson(part.records)), 0),
-        pageManifest: descriptors.map((descriptor, i) => ({ ...descriptor, bytes: Buffer.byteLength(stableJson(parts[i].records)),
+        totalRecords: snapshot.records.length, totalBytes: sizes.reduce((sum, size) => sum + size, 0),
+        pageManifest: descriptors.map((descriptor, i) => ({ ...descriptor, bytes: sizes[i],
           kindCounts: Object.fromEntries([...new Set(parts[i].records.map(record => record.eventType))].map(type => [type, parts[i].records.filter(record => record.eventType === type).length])) })),
         requiredSets: { commands: describe(state.pendingCommandIds), runs: describe(state.requiredRunIds || state.pendingRunIds),
           approvals: describe(state.pendingApprovalIds || []), questions: describe(state.pendingQuestionIds || []) }, ...options?.extra } : null;
@@ -1232,6 +1337,10 @@ export class RemoteAvailabilityPublisher {
       const currentState = this.ledger.session(context.scope,state.localId);
       if (!currentState || BigInt(currentState.factSeq) <= BigInt(checkpoint.throughFactSeq)) {
         state.phase = 'active'; state.factSeq = String(checkpoint.throughFactSeq); state.controlRevision = String(checkpoint.revision); state.records = checkpoint.recordHashes;
+        delete state.bootstrapObservation;
+        delete state.bootstrapRunWait;
+        delete state.bootstrapExpiry;
+        this.ledger.confirmControlHashes(state, checkpoint.recordHashes);
         this.ledger.saveSession(state);
       } else Object.assign(state,currentState);
       this.ledger.archiveBootstrap(context.scope, state.localId, state.operationId, receipt);
@@ -1292,13 +1401,14 @@ export class RemoteAvailabilityPublisher {
       const snapshot = availabilityControlSnapshot(this.deps.store, state.localId, reconciliation?.runIds || [], true,
         { approvalIds: reconciliation?.approvalIds, questionIds: reconciliation?.questionIds, deletedMessageIds: reconciliation?.deletedMessageIds }, { incremental: true });
       this.reconciliation.pruneForeignPending(this.deps.store, state.localId, snapshot.revision);
-      const changed = snapshot.records.filter(record => state.records[recordKey(record)] !== recordHash(record)
+      const confirmed = this.ledger.controlHashes(state, snapshot.records.map(recordKey));
+      const changed = snapshot.records.filter(record => confirmed[recordKey(record)] !== recordHash(record)
         // Message preview changes belong to the live lane; a scan alone must not invent a new control revision.
         && (record.eventType !== 'session.upsert' || snapshot.revision !== state.controlRevision));
       // Identical objects already have durable server receipts. Clear only the captured revisions,
       // including when this bounded page contains no new facts, so later dirty objects can progress.
       this.deps.store.db.transaction(() => {
-        for (const record of snapshot.records) if (state.records[recordKey(record)] === recordHash(record))
+        for (const record of snapshot.records) if (confirmed[recordKey(record)] === recordHash(record))
           this.deps.store.db.prepare('DELETE FROM remote_control_pending WHERE session_id=? AND object_key=? AND revision<=?')
             .run(state.localId, recordKey(record), snapshot.revision);
       })();
@@ -1320,8 +1430,11 @@ export class RemoteAvailabilityPublisher {
         if (changed.length) throw new Error('REMOTE_CONTROL_FACT_OBJECT_BUDGET');
         this.ledger.db.transaction(() => {
           const reconciled = !reconciliation || this.reconciliation.advance(this.deps.store, state, reconciliation.page);
-          state.controlRevision = reconciled && !this.deps.store.db.prepare('SELECT 1 FROM remote_control_pending WHERE session_id=? LIMIT 1').get(state.localId) ? snapshot.revision : state.controlRevision;
-          this.ledger.saveSession(state);
+          if (reconciled && state.controlRevision !== snapshot.revision
+            && !this.deps.store.db.prepare('SELECT 1 FROM remote_control_pending WHERE session_id=? LIMIT 1').get(state.localId)) {
+            state.controlRevision = snapshot.revision;
+            this.ledger.saveSession(state);
+          }
         })();
         return;
       }
@@ -1333,30 +1446,46 @@ export class RemoteAvailabilityPublisher {
       request.body.coreRevision = !reconciliation && records.length === changed.length ? snapshot.revision : state.controlRevision;
       request.body.ackCoreRevision = snapshot.revision;
       request.body.knownCheckpointId = state.operationId;
-      if (reconciliation && records.length === changed.length && reconciliation.page.revision === snapshot.revision)
+      if (reconciliation && records.length === changed.length && reconciliation.page.observedRevision === snapshot.revision)
         request.body.controlReconciliation = reconciliation.page;
       this.ledger.updateRequest(request);
     }
     const deletes = request.body.facts.some((fact: any) => fact.eventType === 'session.deleted');
     const result = (deletes && this.ledger.stepReceipt(request)) || await this.send(context, request);
     this.assertCurrent(context);
+    if (!['committed', 'covered_by_checkpoint'].includes(result?.state)
+      || !/^\d{1,19}$/u.test(String(result.lastFactSeq)) || BigInt(result.lastFactSeq) < BigInt(request.body.lastFactSeq)
+      || result.operationId !== undefined && result.operationId !== request.body.batchId
+      || ['batchId', 'sessionId', 'writerGeneration', 'controlEpoch', 'firstFactSeq']
+        .some(field => result[field] !== undefined && result[field] !== request!.body[field]))
+      throw new Error('REMOTE_CONTROL_FACT_RECEIPT_INVALID');
     if (deletes) {
       // The core ACK retains the validated response; the sealed sidecar request survives either commit failing.
       acknowledgeAvailabilityDeletion(this.deps.store, context, state, request, result);
       this.ledger.confirmStep(request, result);
     }
-    if (!['committed', 'covered_by_checkpoint'].includes(result.state) || BigInt(result.lastFactSeq) < BigInt(request.body.lastFactSeq)) throw new Error('REMOTE_CONTROL_FACT_RECEIPT_INVALID');
+    let acknowledgedCurrentFacts = false;
     observeSyncCommit(telemetry, () => this.ledger.db.transaction(() => {
       const current = this.ledger.session(context.scope,state.localId)!;
       Object.assign(state,current);
       const newerCheckpoint = BigInt(current.factSeq) > BigInt(request!.body.lastFactSeq)
         || request!.body.knownCheckpointId && current.operationId !== request!.body.knownCheckpointId;
       state.factSeq = String([current.factSeq,result.lastFactSeq,request!.body.lastFactSeq].map(value => BigInt(value)).reduce((a,b) => a > b ? a : b));
-      if (!newerCheckpoint) {
+      if (!newerCheckpoint && result.state === 'committed' && String(result.lastFactSeq) === request!.body.lastFactSeq) {
+        acknowledgedCurrentFacts = true;
         state.controlRevision = request!.body.coreRevision;
-        for (const fact of request!.body.facts) state.records[recordKey(fact)] = recordHash({ eventType: fact.eventType, payload: fact.payload });
+        const hashes: Record<string, string> = {};
+        for (const fact of request!.body.facts) hashes[recordKey(fact)] = recordHash({ eventType: fact.eventType, payload: fact.payload });
+        Object.assign(state.records, hashes);
+        this.ledger.confirmControlHashes(state, hashes, current.factSeq);
         if (request!.body.controlReconciliation && this.reconciliation.advance(this.deps.store, state, request!.body.controlReconciliation as ControlReconciliationPage))
           state.controlRevision = request!.body.controlReconciliation.revision;
+      } else if (!newerCheckpoint) {
+        // A covering baseline closes this operation, but its object bytes may differ.
+        // Preserve dirty work and rebuild from the authoritative source.
+        state.controlRevision = '0';
+        state.records = {};
+        this.ledger.confirmControlHashes(state, {});
       }
       if (state.taskCreditsRecoveryBatchId === request!.key) delete state.taskCreditsRecoveryBatchId;
       this.ledger.saveSession(state); this.ledger.complete(request!.key);
@@ -1367,6 +1496,7 @@ export class RemoteAvailabilityPublisher {
       stage: SyncTelemetry.Stage.Facts, phase: SyncTelemetry.Stage.LocalAck, outcome: SyncTelemetry.Outcome.Completed,
       businessStatus: result.state, firstFactSeq: request.body.firstFactSeq, lastFactSeq: result.lastFactSeq,
       recordCount: request.body.facts.length, persistOutcome: 'success' });
+    if (!acknowledgedCurrentFacts) return;
     for (const fact of request.body.facts) this.deps.store.db.prepare('DELETE FROM remote_control_pending WHERE session_id=? AND object_key=? AND revision<=?')
       .run(state.localId, recordKey(fact), request.body.ackCoreRevision || request.body.coreRevision);
     if (this.deps.store.db.prepare('SELECT 1 FROM remote_control_pending WHERE session_id=? LIMIT 1').get(state.localId)) {
@@ -1415,6 +1545,15 @@ export class RemoteAvailabilityPublisher {
         }
         const session = prepared.session;
         operation = history.pending(historyContext).find(item => item.kind === 'recovery');
+        if (this.backgroundBusy()) {
+          // A previously committed recovery still needs its local receipt, even while uploads are paused.
+          if (operation && this.ledger.db.prepare('SELECT 1 FROM availability_receipts WHERE operation_id=?')
+            .get((operation.request.checkpointState as AvailabilitySession).operationId)) {
+            await this.recoverHistory(context, operation);
+            this.releaseHistoryPayload(context, history.operation(historyContext, operation.id)!);
+          }
+          continue;
+        }
         if (!operation) {
           if (!context.historySupported) continue;
           const metadata = history.legacyMetadata(historyContext);
@@ -1657,6 +1796,7 @@ export class RemoteAvailabilityPublisher {
     if (!this.current(context)) throw new Error('REMOTE_AVAILABILITY_CONTEXT_CHANGED');
     telemetry.emit(SyncTelemetry.Event.Reconciled, { stage: result ? SyncTelemetry.Stage.Reconcile : SyncTelemetry.Stage.Replay,
       outcome: SyncTelemetry.Outcome.Pending, reconcileTrigger: 'receipt_missing', receiptState: result?.state });
+    if (this.backgroundBusy() && !['committed','aborted','expired'].includes(result?.state)) return;
     if (!result) result = await this.deps.request('/sync/recoveries','POST',{ ...begin,connectionGeneration: context.generation },3);
     if (!this.current(context)) throw new Error('REMOTE_AVAILABILITY_CONTEXT_CHANGED');
     if (['aborted','expired'].includes(result.state)) {
@@ -1665,11 +1805,13 @@ export class RemoteAvailabilityPublisher {
       return;
     }
     if (result.state !== 'committed') {
+      if (this.backgroundBusy()) return;
       // Recent content already uses independent live publication. Empty merge preserves all healthy history and explicitly records the sealed gap.
       const objects: unknown[] = [], manifest = { parts: [{ partNo: 0,payloadHash: payloadHash(objects),bytes: 2,objectCount: 0 }],objectPlanHash: payloadHash(objects) };
       const manifestHash = payloadHash(manifest), common = { ...this.body(context,state),connectionGeneration: context.generation };
       await this.deps.request(`${prefix}/parts/0`,'PUT',{ ...common,objects,manifest,manifestHash },3);
       if (!this.current(context)) throw new Error('REMOTE_AVAILABILITY_CONTEXT_CHANGED');
+      if (this.backgroundBusy()) return;
       result = await this.deps.request(`${prefix}/commit`,'POST',{ ...common,manifestHash },3);
     }
     if (!this.current(context)) throw new Error('REMOTE_AVAILABILITY_CONTEXT_CHANGED');
@@ -1713,6 +1855,9 @@ export class RemoteAvailabilityPublisher {
       : 'SELECT revision FROM remote_live_tools WHERE session_id=? AND tool_id=?')
       .get(localId, body.objectId) as { revision: number } | undefined;
     return !!source && String(source.revision) === body.sourceObjectRevision;
+  }
+  private backgroundBusy(): boolean {
+    return (this.deps.backgroundRetryAt?.() ?? 0) > Date.now();
   }
   private historyAllowed(context: AvailabilityContext): boolean {
     return (this.historyRetry.get(context.scope + ':coverage') ?? 0) <= Date.now();
@@ -1799,7 +1944,9 @@ export class RemoteAvailabilityPublisher {
         }
         if (this.liveWait.deleting(state)) continue;
         const rowStart = sent;
-        const tail = this.idle.tail(context, this.deps.store, state);
+        const busy = this.backgroundBusy();
+        const tail = busy ? '' : this.idle.tail(context, this.deps.store, state);
+        const finalizing = busy ? [] : this.finalizations.candidates(this.deps.store.db, this.ledger, state);
         const recent = tail === '' ? [] : recentLiveCandidates(this.deps.store.db, row.local_id);
         const afterRead = budget.pause();
         if (afterRead) {
@@ -1808,8 +1955,8 @@ export class RemoteAvailabilityPublisher {
           if (!resumed(row, state)) continue;
         }
         // Account for actual visits, not global ticks. Even page counts must not starve the second page.
-        const paused = historyDiscoveryPaused(context);
-        const visit = this.backfill.turn(state, !paused), recoveryFirst = visit % 2 === 0, annotationFirst = visit % 4 === 0;
+        const paused = busy || historyDiscoveryPaused(context);
+        const visit = this.backfill.turn(state, !paused), recoveryFirst = !busy && visit % 2 === 0, annotationFirst = visit % 4 === 0;
         let history: RecoveryCandidate[] = [];
         const backgroundKey = context.scope + ':discovery:' + row.local_id;
         if (!paused && !startupHistoryDeferred() && this.eligible(backgroundKey)) try {
@@ -1823,7 +1970,7 @@ export class RemoteAvailabilityPublisher {
         const credits = recoveryFirst ? this.taskCreditsCandidates(context, row.local_id) : [];
         const recovery = annotationFirst && visit !== 4 ? [...credits, ...annotations, ...faults] : [...faults, ...annotations, ...credits];
         // Give current work and old faults a turn each; neither an archived fault nor a busy tail can starve the other.
-        const merged: RecoveryCandidate[] = [];
+        const merged: RecoveryCandidate[] = [...finalizing];
         for (let index = 0; index < Math.max(recent.length, recovery.length); index++) {
           if (recovery[index]) merged.push(recovery[index]);
           if (recent[index]) merged.push(recent[index]);
@@ -1875,7 +2022,7 @@ export class RemoteAvailabilityPublisher {
           }
           budget.charge();
           if (item.state === AvailabilityReadState.Corrupt) {
-            if (context.publicationResolutionSupported && this.eligible(item.key)) {
+            if (!this.backgroundBusy() && context.publicationResolutionSupported && this.eligible(item.key)) {
               sent++;
               try { await this.resolveLive(context, state, item.key); if (current()) this.failures.delete(item.key); }
               catch (error) { if (current()) this.fail(item.key, error, context, row.local_id, 'live'); }
@@ -1889,6 +2036,18 @@ export class RemoteAvailabilityPublisher {
           }
           const request = item.value, key = `${taskKey}:${request.body.objectKind}:${request.body.objectId}`;
           if (!this.eligible(key) || !this.eligible(request.key) || request.historyRepair && !this.historyAllowed(context)) continue;
+          if (this.backgroundBusy()) {
+            if (this.liveWait.blocked(state, request, historyRepairPaused(context))) {
+              this.liveWait.shareRunWait(state, request);
+              continue;
+            }
+            if (request.attempted && request.lookup && (this.deferredLookups.get(request.key) ?? 0) <= Date.now()) {
+              sent++;
+              try { await this.publishLive(context, request); }
+              catch (error) { if (current()) this.fail(key, error, context, row.local_id, 'live'); }
+            }
+            continue;
+          }
           if (request.body.expectedProjectionRevision !== undefined && !this.sourceMatches(request)) {
             if (!this.activeWriter(context, state) || request.body.writerGeneration !== state.writerGeneration
               || request.body.sessionId !== state.sessionId) continue;
@@ -1922,7 +2081,10 @@ export class RemoteAvailabilityPublisher {
             continue;
           }
           if ((rebuild || request.body.payload?.modelLabel !== undefined && !context.replyModelLabelSupported) && !context.publicationResolutionSupported) continue;
-          if (!rebuild && this.liveWait.blocked(state, request, historyRepairPaused(context))) continue;
+          if (!rebuild && this.liveWait.blocked(state, request, historyRepairPaused(context))) {
+            this.liveWait.shareRunWait(state, request);
+            continue;
+          }
           sent++;
           try {
             if (rebuild) await this.resolveLive(context, state, request.key, request);
@@ -1942,6 +2104,7 @@ export class RemoteAvailabilityPublisher {
         let batchBytes = Buffer.byteLength(stableJson({ ...this.body(context, state), connectionGeneration: context.generation, publications: [] }));
         const batchKey = taskKey + ':historyBatch';
         for (const candidate of candidates) {
+          if (this.backgroundBusy()) break;
           if (first && candidate.position > first.position && !candidate.history && !candidate.repair) continue;
           if (candidate.history && (!this.historyAllowed(context) || historyRepairPaused(context) && !candidate.inventoryOnly)
             || batch.length && !candidate.historyDigest) continue;
@@ -2106,7 +2269,7 @@ export class RemoteAvailabilityPublisher {
             }
             if (this.liveWait.blocked(state, draftRequest, historyRepairPaused(context))) {
               // Keep its identity even if the busy live window moves before the run is acknowledged.
-              this.ledger.saveRequest(draftRequest);
+              this.liveWait.shareRunWait(state, this.ledger.saveRequest(draftRequest));
               continue;
             }
             if (candidate.historyDigest && supportsHistory(context) && this.eligible(batchKey)) {
@@ -2217,6 +2380,99 @@ export class RemoteAvailabilityPublisher {
       retire();
     })();
   }
+  /** A candidate may wake an existing writer or dirty a proven run. It never enters the command inbox. */
+  repairCandidate(candidate: RemoteSyncRepairCandidate, verify: (record: RemoteSecurityCommit) => boolean): boolean {
+    const { store } = this.deps;
+    const context = this.deps.context();
+    if (!context?.supported || !context.targetId || !context.generation || !this.current(context)
+      || activeRemoteSyncTargetContext(store, context.owner)?.targetId !== context.targetId
+      || store.needsSecurityRecovery() || candidate.reason === RemoteSyncRepairReason.Expired) return false;
+    // Aggregate by reason only. Diagnostic identifiers would otherwise be logged verbatim.
+    const deferred = (reason: typeof RemoteRepairDiagnostic[keyof typeof RemoteRepairDiagnostic]): false => {
+      if (candidate.kind === RemoteSyncRepairKind.Starts && candidate.reason === RemoteSyncRepairReason.Missing)
+        remoteDiagnosticLog('remote.sync.task_deferred', { lane: 'control', reason }, 'warn');
+      return false;
+    };
+    const localId = store.uniqueLocalSessionId(candidate.sessionId);
+    if (!localId) return deferred(RemoteRepairDiagnostic.NoUniqueBinding);
+    const state = this.ledger.session(context.scope, localId), row = store.sync(localId);
+    const { targetId, deviceId } = context;
+    if (!row || row.device_id !== deviceId || row.sync_environment !== targetId
+      || row.session_id !== candidate.sessionId) return deferred(RemoteRepairDiagnostic.BindingMismatch);
+    if (!store.isTaskAdmitted(localId)) return deferred(RemoteRepairDiagnostic.AdmissionUnconfirmed);
+    if (!store.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(localId)) return deferred(RemoteRepairDiagnostic.BindingMismatch);
+    const verifiedRun = () => {
+      let journalUnverified = false;
+      const run = store.repairableMobileRun(localId, targetId, deviceId, candidate, record => {
+        const verified = verify(record);
+        journalUnverified = !verified;
+        return verified;
+      });
+      if (!run) deferred(journalUnverified ? RemoteRepairDiagnostic.JournalUnverified : RemoteRepairDiagnostic.RunUnverified);
+      return run;
+    };
+    const deletion = this.deletionContext(context, row, state);
+    const snapshot = candidate.reason === RemoteSyncRepairReason.Snapshot;
+    if (candidate.kind === RemoteSyncRepairKind.Initial && !snapshot) return false;
+    const anonymous = candidate.kind === RemoteSyncRepairKind.Initial && candidate.commandId === null
+      && candidate.runId === null && candidate.statusVersion === null;
+    if (!state) {
+      // Match the existing never-published legacy case. A missing sidecar after adoption is not a fresh writer.
+      if ((!anonymous && candidate.kind !== RemoteSyncRepairKind.Starts) || row.ack_seq !== 0 || row.server_seq !== '0'
+        || row.sync_protocol_version !== 1 || row.stream_epoch || !row.needs_snapshot
+        || !this.bindingCurrent(context, row) || store.isSyncClosed(localId)
+        || store.hasStateKey(`${AvailabilityDeletion.Prefix}${localId}`) || store.hasStateKey(`${RemoteDeletion.Fence}${localId}`)
+        || store.hasStateKey(`import:${localId}`) || hasRemoteDeletionAdoption(store, localId, deletion)
+        || store.db.prepare('SELECT 1 FROM remote_history_migrations WHERE scope=? AND local_id=? LIMIT 1').get(context.scope, localId)
+        || this.ledger.scanPending(context.scope, 'control', localId, '', 1).rows.length
+        || this.ledger.scanPending(context.scope, 'live', localId, '', 1).rows.length
+        || (anonymous ? (store.get(`origin:${localId}`) ?? 'desktop') !== 'desktop' || !!store.get(`runCommand:${localId}`)
+          : !verifiedRun())) return false;
+      this.wake(localId);
+      return true;
+    }
+    if (state.sessionId !== candidate.sessionId) return deferred(RemoteRepairDiagnostic.BindingMismatch);
+    if (!this.recoveryCurrent(context, localId, state)
+      || shouldSuppressRemoteUpload(store.db, localId) || this.liveWait.deleting(state)
+      || !matchesRemoteDeletionAdoption(store, localId, deletion, deletion.controlBinding!)) return false;
+
+    const run = anonymous ? null : verifiedRun();
+    if (!anonymous && !run) return false;
+    if (state.phase !== 'active') {
+      // Keep the existing operation, frozen request, evidence wait and retry clock intact.
+      if (state.phase === 'bootstrap' && !snapshot && (!run || !state.pendingRunIds.includes(run.runId))) return false;
+      this.wake(localId);
+      return true;
+    }
+    if (!snapshot && (!run || (candidate.reason !== RemoteSyncRepairReason.Missing
+      && (candidate.reason !== RemoteSyncRepairReason.Pending || !run.finishedAt)))) return false;
+    if (snapshot) {
+      // A catalog hint alone cannot create an active writer. Only its original checkpoint and
+      // an intact local source may recover the missing baseline via a real session.upsert.
+      if (store.hasStateKey(`import:${localId}`) || !this.ledger.db.prepare(`SELECT 1 FROM availability_receipts
+        WHERE operation_id=? AND CASE WHEN json_valid(result) THEN json_extract(result,'$.state')='committed'
+          AND json_extract(result,'$.operationId')=? AND json_extract(result,'$.sessionId')=?
+          AND json_extract(result,'$.writerGeneration')=? AND json_extract(result,'$.controlEpoch')=? END`)
+        .get(state.operationId, state.operationId, state.sessionId, state.writerGeneration, state.controlEpoch)) return false;
+    }
+    if (BigInt(state.controlRevision) > BigInt(this.reconciliation.revision(store, localId))) return false;
+    // A lost ACK is resolved by the immutable batch/receipt path first, never by a parallel publication.
+    if (this.ledger.scanPending(context.scope, 'control', localId, '', 1).rows.length) {
+      this.wake(localId);
+      return false;
+    }
+    const now = Date.now();
+    const key = payloadHash([state.writerGeneration, state.controlEpoch, state.operationId, candidate.commandId,
+      candidate.statusVersion, run?.runId ?? null, run?.statusVersion ?? null, snapshot]);
+    const recent = Array.isArray(state.repairHints)
+      ? state.repairHints.filter(hint => hint && hint.at <= now && hint.at > now - NON_ACTIONABLE_BACKOFF_MS) : [];
+    if (recent.some(hint => hint.key === key)) return false;
+    state.repairHints = [...recent.slice(-15), { key, at: now }];
+    // Republish the real current summary before historical facts, at the original controlVersion.
+    const summary = snapshot || store.run(localId)?.runId !== run?.runId;
+    this.enqueueMissingControl(state, run?.runId, { summary });
+    return true;
+  }
   private hasVisibleLocalRun(localId: string, runId: string): boolean {
     const targetHistory = this.deps.store.get<{ runIds?: string[] }>(`syncTargetHistory:${localId}`);
     if (Array.isArray(targetHistory?.runIds) && targetHistory.runIds.includes(runId)) return false;
@@ -2240,24 +2496,28 @@ export class RemoteAvailabilityPublisher {
         WHERE t.session_id=? AND t.tool_id=? ORDER BY m.sequence DESC LIMIT 1`).get(localId, request.body.objectId) as { created_at: number } | undefined)?.created_at;
     return createdAt !== undefined && isInheritedTaskUsage(createdAt, forkedAt);
   }
-  private enqueueMissingControlRun(state: AvailabilitySession, runId: string): void {
+  private enqueueMissingControl(state: AvailabilitySession, runId: string | undefined, repair?: { summary: boolean }): void {
     const { localId } = state;
-    // The server explicitly needs this fact. An identical cached hash would let facts()
-    // discard even an already pending run without publishing it.
-    const objectKey = `run.updated:${runId}`;
-    if (Object.hasOwn(state.records, objectKey)) {
-      delete state.records[objectKey];
-      this.ledger.saveSession(state);
-    }
-    this.deps.store.db.transaction(() => {
+    const objectKey = runId && `run.updated:${runId}`;
+    // Mark the source first. A failed core commit must not persist a repair cooldown or forget an ACK.
+    if (objectKey) this.deps.store.db.transaction(() => {
       touchAvailabilityControl(this.deps.store.db, localId);
       markAvailabilityControl(this.deps.store.db, localId, objectKey);
     })();
-    this.wake();
+    this.ledger.db.transaction(() => {
+      if (repair?.summary) {
+        this.ledger.forgetControlHash(state, `session.upsert:${state.sessionId}`);
+        state.controlRevision = '0';
+      }
+      if (objectKey) this.ledger.forgetControlHash(state, objectKey);
+      this.ledger.saveSession(state);
+    })();
+    this.wake(repair ? localId : undefined);
   }
   private async publishHistory(context: AvailabilityContext, state: AvailabilitySession, drafts: AvailabilityRequest[]): Promise<void> {
     const current = (): boolean => this.activeWriter(context, state) && this.historyAllowed(context) && !historyRepairPaused(context);
     if (!current()) return;
+    if (this.backgroundBusy()) return;
     // Encoding another object may have yielded to an edit or deletion. Seal only the still-current revisions.
     const batch = drafts.filter(request => this.sourceMatches(request)
       && !this.ledger.hasPendingObject(context.scope, state.localId, request.body.objectKind, request.body.objectId));
@@ -2292,7 +2552,20 @@ export class RemoteAvailabilityPublisher {
       operationId: request.body.publicationId, operationKind: SyncTelemetry.Kind.Live, objectId: request.body.objectId,
       objectRevision: request.body.sourceObjectRevision });
     let result: any;
-    try { result = receipt ?? await this.send(context, request); this.assertCurrent(context); }
+    try {
+      result = receipt ?? await this.send(context, request);
+      this.assertCurrent(context);
+      if (result === backgroundDeferred) {
+        // A missing receipt cannot be replayed during congestion. Give other operations a turn.
+        const deadline = this.deps.backgroundRetryAt?.() ?? 0;
+        if (request.attempted && request.lookup && deadline > Date.now()) {
+          if (this.deferredLookups.size >= 1024) this.deferredLookups.delete(this.deferredLookups.keys().next().value!);
+          this.deferredLookups.set(request.key, deadline);
+        }
+        return;
+      }
+      this.deferredLookups.delete(request.key);
+    }
     catch (error) {
       this.assertCurrent(context);
       const failure = error as { httpStatus?: number; code?: number; data?: { reasonDetail?: unknown } };
@@ -2312,10 +2585,10 @@ export class RemoteAvailabilityPublisher {
               this.assertCurrent(context);
               return;
             }
-            if (error && typeof error === 'object') (error as Record<symbol, unknown>)[silentDataErrorFlag] = true;
-            throw error;
+            this.liveWait.defer(state, request, conflict, Math.max(NON_ACTIONABLE_BACKOFF_MS, retryAfterHint(error)));
+            return;
           }
-          this.enqueueMissingControlRun(state, runId);
+          this.enqueueMissingControl(state, runId);
         }
         this.liveWait.defer(state, request, conflict, retryAfterHint(error));
         return;

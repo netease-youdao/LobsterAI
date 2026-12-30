@@ -58,7 +58,9 @@ describe('Cowork mobile dispatch', () => {
     expect(() => hooks.onAccepted('other', id)).toThrow();
     await Promise.resolve();
     expect(completed).not.toHaveBeenCalled();
+    expect(binding.get('gatewayRun:local')).not.toHaveProperty('acceptedCommandId');
     hooks.onAccepted('native', id);
+    expect(binding.get('gatewayRun:local')).toMatchObject({ acceptedCommandId: 'command', remoteRunId: 'run', runId: id });
     await waiting;
     expect(completed).toHaveBeenCalledOnce();
   });

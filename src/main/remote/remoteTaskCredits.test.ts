@@ -198,6 +198,46 @@ describe('task credits public projection', () => {
     expect(restored.knownTurnCount).toBe(1);
     expect(f.live().turnUsage.displayCreditsUsed).toBe('4.84');
   });
+  it('keeps live attribution stable across ACK-only updates but rechecks target changes and oversized rows', () => {
+    const f = fixture();
+    f.add('u', { remoteCommandId: 'command', turnUsage: usage() });
+    f.add('a', {}, 3, 'assistant');
+    f.store.put('syncTargetHistory:s', { targetId: 'current', runIds: [] });
+    const key = 'inbox:current:command';
+    const entry = { targetId: 'current', localSessionId: 's', command: { commandId: 'command', status: 'accepted' }, state: 'prepared' };
+    f.store.put(key, entry);
+    const revisions = () => f.db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' ORDER BY object_id").pluck().all() as number[];
+    const control = () => f.db.prepare("SELECT revision FROM remote_control_revisions WHERE session_id='s'").pluck().get() as number;
+    const before = revisions(), version = control(), projected = f.live();
+    f.store.put(key, { ...entry, command: { ...entry.command, status: 'applied', statusVersion: '4',
+      updatedAt: '2026-12-29T10:00:00Z', result: { outcome: 'started' }, error: null }, state: 'applied', result: { outcome: 'started' } });
+    expect(revisions()).toEqual(before);
+    expect(f.live()).toEqual(projected);
+    expect(control()).toBeGreaterThan(version);
+    f.store.put(key, { ...entry, targetId: 'other' });
+    expect(revisions()).toEqual(before.map(value => value + 1));
+    expect(f.live()).not.toHaveProperty('turnUsage');
+    f.store.put(key, entry);
+    f.store.put(key, { ...entry, result: 'x'.repeat(RemoteTaskCredits.MetadataBytes) });
+    expect(revisions()).toEqual(before.map(value => value + 3));
+    f.store.put(key, entry);
+    expect(revisions()).toEqual(before.map(value => value + 4));
+    expect(f.live()).toEqual(projected);
+  });
+  it('does not issue a live revision for identical message or tool values', () => {
+    const f = fixture();
+    f.add('u', null);
+    f.add('tool', { toolUseId: 'tool-id' }, 3, 'tool_use');
+    const revisions = () => f.db.prepare("SELECT revision FROM remote_live_revisions ORDER BY object_id").pluck().all();
+    const tool = () => f.db.prepare("SELECT revision FROM remote_live_tools WHERE tool_id='tool-id'").pluck().get();
+    f.db.exec('UPDATE cowork_messages SET content=content,metadata=metadata,sequence=sequence');
+    expect(revisions()).toEqual([1, 1]);
+    expect(tool()).toBe(1);
+    f.db.exec("UPDATE cowork_messages SET content='final' WHERE id='tool'");
+    f.db.exec("UPDATE cowork_messages SET metadata=NULL WHERE id='u'");
+    expect(revisions()).toEqual([2, 2]);
+    expect(tool()).toBe(2);
+  });
   it('invalidates cached run visibility and fails closed for malformed attribution state', () => {
     const f = fixture();
     f.db.prepare("INSERT INTO local_execution_origin VALUES('s','run','desktop',?,'{}')").run(payloadHash(owner));

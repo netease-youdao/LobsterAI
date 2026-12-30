@@ -162,7 +162,7 @@ export function buildMobileRemoteBridge(deps: MobileRemoteDependencies): RemoteB
       defaultRemoteControlEnabled: false,
       ...(agentSettings ? { agentSettings: { ...agentSettings, conversationReady: () => false } } : {}),
       createSocket: url => remoteNetworkTransport.socket(url),
-      deletion: { service: deps.deletion(), runtime: deps.runtime(), reconcileStop: id => commands.reconcileSession(id) },
+      deletion: { service: deps.deletion(), runtime: deps.runtime(), reconcileStop: (id, runId, current) => commands.reconcileSession(id, { runId, current }) },
       input: { models, preparations, refreshSessionModel: sessionId => { commands.recordCurrentInputModel(sessionId); } },
       files: {
         cacheRoot: path.join(rawUserData, 'remote-file-uploads'), access: filePath => deps.captureFile(filePath),

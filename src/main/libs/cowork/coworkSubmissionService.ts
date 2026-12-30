@@ -19,6 +19,7 @@ interface NativeBinding {
   sessionKey: string;
   gatewayBootId: string;
   transportStarted?: boolean;
+  acceptedCommandId?: string;
 }
 
 /** Reserve desktop work before asynchronous file preparation and preserve the mobile command's reservation. */
@@ -169,6 +170,12 @@ export function prepareCoworkSubmission(store: CoworkStore, sessionId: string,
       const binding = store.remote.get<NativeBinding>(`gatewayRun:${sessionId}`);
       if (!sent || binding?.remoteRunId !== runId || binding.runId !== nativeRequestId
         || binding.sessionKey !== nativeId) throw new Error('Native acceptance does not match the reserved turn');
+      // A dispatch attempt is not an admission receipt. Record only DSH's
+      // positive response, before the asynchronous command ACK can be lost.
+      if (mobile && source?.commandId && actor && sameOwner(actor, owner()) && !binding.acceptedCommandId) {
+        try { store.remote.put(`gatewayRun:${sessionId}`, { ...binding, acceptedCommandId: source.commandId }); }
+        catch { console.warn('[Cowork] Could not retain the native command admission receipt'); }
+      }
       accept();
     },
   };

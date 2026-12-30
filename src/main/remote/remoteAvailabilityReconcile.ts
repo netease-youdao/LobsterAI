@@ -17,7 +17,7 @@ interface Cursor {
   pass: string; revision: string; phase: typeof Phase[keyof typeof Phase]; cursor: string;
 }
 export interface ControlReconciliationPage extends Cursor {
-  nextPhase: Cursor['phase']; nextCursor: string;
+  nextPhase: Cursor['phase']; nextCursor: string; observedRevision?: string;
 }
 export interface ControlReconciliationSelection {
   page: ControlReconciliationPage;
@@ -35,7 +35,9 @@ export class RemoteAvailabilityReconcile {
       db.exec(`CREATE TABLE IF NOT EXISTS availability_control_reconcile(
         scope TEXT NOT NULL,local_id TEXT NOT NULL,writer_generation TEXT NOT NULL,control_epoch TEXT NOT NULL,
         pass TEXT NOT NULL,revision TEXT NOT NULL,phase TEXT NOT NULL,cursor TEXT NOT NULL,
-        PRIMARY KEY(scope,local_id));`);
+        PRIMARY KEY(scope,local_id));
+      CREATE TABLE IF NOT EXISTS availability_control_bounds(
+        scope TEXT NOT NULL,local_id TEXT NOT NULL,bounds TEXT NOT NULL,PRIMARY KEY(scope,local_id));`);
       this.initialized = db;
     }
     return db;
@@ -104,17 +106,48 @@ export class RemoteAvailabilityReconcile {
         pass=excluded.pass,revision=excluded.revision,phase=excluded.phase,cursor=excluded.cursor`)
       .run(state.scope, state.localId, state.writerGeneration, state.controlEpoch, cursor.pass, cursor.revision, cursor.phase, cursor.cursor);
   }
+  // Freeze the upper key per source at the beginning of each round. Hot writes are
+  // still consumed via remote_control_pending. A dirty round cannot mark the source
+  // reconciled, even when a different target already consumed those shared hints.
+  private upperBounds(store: RemoteStore, state: AvailabilitySession): Record<string, string> {
+    const { localId } = state;
+    const last = (sql: string, ...args: string[]): string => {
+      const row = store.db.prepare(sql).get(...args) as { key: string } | undefined;
+      return row ? boundedKey(row.key) : '';
+    };
+    const lastState = (name: string): string => {
+      const prefix = `${name}:${localId}:`;
+      return last('SELECT key FROM remote_state WHERE key>=? AND key<? ORDER BY key DESC LIMIT 1', prefix, `${prefix}\uffff`);
+    };
+    return {
+      sessionId: state.sessionId, checkpointId: state.operationId,
+      [Phase.Baseline]: boundedKey(Object.keys(state.records).sort().at(-1) || ''),
+      [Phase.Run]: lastState('runHistory'), [Phase.Approval]: lastState('approval'), [Phase.Question]: lastState('question'),
+      [Phase.PrivateQuestion]: last('SELECT key FROM remote_question_bindings WHERE session_id=? ORDER BY key DESC LIMIT 1', localId),
+      [Phase.DeletedMessage]: last('SELECT object_id AS key FROM remote_live_revisions WHERE session_id=? AND deleted=1 ORDER BY object_id DESC LIMIT 1', localId),
+    };
+  }
   next(store: RemoteStore, state: AvailabilitySession, pass: string): ControlReconciliationSelection | null {
     const revision = this.revision(store, state.localId), saved = this.read(state);
-    const cursor: Cursor = saved && saved.writer_generation === state.writerGeneration && saved.control_epoch === state.controlEpoch
-      && saved.revision === revision && (saved.pass === pass || saved.phase !== Phase.Complete)
-      ? { ...saved, pass } : { pass, revision, phase: Phase.Baseline, cursor: '' };
+    const boundsRow = this.database().prepare('SELECT bounds FROM availability_control_bounds WHERE scope=? AND local_id=?')
+      .get(state.scope, state.localId) as { bounds: string } | undefined;
+    const previousBounds = boundsRow && JSON.parse(boundsRow.bounds);
+    const resume = previousBounds?.sessionId === state.sessionId && previousBounds.checkpointId === state.operationId
+      && saved && saved.writer_generation === state.writerGeneration && saved.control_epoch === state.controlEpoch
+      && BigInt(saved.revision) <= BigInt(revision) && (saved.phase !== Phase.Complete || (saved.pass === pass && revision === saved.revision));
+    const cursor: Cursor = resume ? { ...saved, pass } : { pass, revision, phase: Phase.Baseline, cursor: '' };
     if (cursor.phase === Phase.Complete) return null;
-    this.save(state, cursor);
+    const bounds = resume ? previousBounds : this.upperBounds(store, state);
+    const upper = boundedKey(bounds[cursor.phase]);
+    this.database().transaction(() => {
+      if (!resume) this.database().prepare('INSERT OR REPLACE INTO availability_control_bounds VALUES(?,?,?)')
+        .run(state.scope, state.localId, JSON.stringify(bounds));
+      if (!resume || cursor.pass !== saved.pass) this.save(state, cursor);
+    })();
     const selection = { runIds: [] as string[], approvalIds: [] as string[], questionIds: [] as string[], deletedMessageIds: [] as string[] };
     let keys: string[] = [];
     if (cursor.phase === Phase.Baseline) {
-      keys = Object.keys(state.records).filter(key => key > cursor.cursor).sort().slice(0, PAGE);
+      keys = Object.keys(state.records).filter(key => key > cursor.cursor && key <= upper).sort().slice(0, PAGE);
       for (const key of keys) {
         if (key.startsWith('run.updated:')) selection.runIds.push(key.slice('run.updated:'.length));
         if (key.startsWith('approval.updated:')) selection.approvalIds.push(key.slice('approval.updated:'.length));
@@ -127,37 +160,44 @@ export class RemoteAvailabilityReconcile {
     } else if (cursor.phase === Phase.PrivateQuestion) {
       const rows = store.db.prepare(`SELECT CASE WHEN octet_length(key)<=1024 THEN key END AS key,
         CASE WHEN octet_length(question_id)<=1024 THEN question_id END AS question_id
-        FROM remote_question_bindings WHERE session_id=? AND key>? ORDER BY key LIMIT ?`)
-        .all(state.localId, cursor.cursor, PAGE) as Array<{ key: string | null; question_id: string | null }>;
+        FROM remote_question_bindings WHERE session_id=? AND key>? AND key<=? ORDER BY key LIMIT ?`)
+        .all(state.localId, cursor.cursor, upper, PAGE) as Array<{ key: string | null; question_id: string | null }>;
       keys = rows.map(row => boundedKey(row.key)); selection.questionIds = rows.map(row => boundedKey(row.question_id));
     } else if (cursor.phase === Phase.DeletedMessage) {
-      const rows = store.db.prepare('SELECT CASE WHEN octet_length(object_id)<=1024 THEN object_id END AS object_id FROM remote_live_revisions WHERE session_id=? AND object_id>? AND deleted=1 ORDER BY object_id LIMIT ?')
-        .all(state.localId, cursor.cursor, PAGE) as Array<{ object_id: string | null }>;
+      const rows = store.db.prepare('SELECT CASE WHEN octet_length(object_id)<=1024 THEN object_id END AS object_id FROM remote_live_revisions WHERE session_id=? AND object_id>? AND object_id<=? AND deleted=1 ORDER BY object_id LIMIT ?')
+        .all(state.localId, cursor.cursor, upper, PAGE) as Array<{ object_id: string | null }>;
       keys = rows.map(row => boundedKey(row.object_id)); selection.deletedMessageIds = keys;
     } else {
       const prefix = `${cursor.phase === Phase.Run ? 'runHistory' : cursor.phase}:${state.localId}:`;
-      const rows = store.db.prepare('SELECT CASE WHEN octet_length(key)<=1024 THEN key END AS key FROM remote_state WHERE key>=? AND key<? AND key>? ORDER BY key LIMIT ?')
-        .all(prefix, `${prefix}\uffff`, cursor.cursor, PAGE) as Array<{ key: string | null }>;
+      const rows = store.db.prepare('SELECT CASE WHEN octet_length(key)<=1024 THEN key END AS key FROM remote_state WHERE key>=? AND key<? AND key>? AND key<=? ORDER BY key LIMIT ?')
+        .all(prefix, `${prefix}\uffff`, cursor.cursor, upper, PAGE) as Array<{ key: string | null }>;
       keys = rows.map(row => boundedKey(row.key));
       const ids = keys.map(key => key.slice(prefix.length));
       if (cursor.phase === Phase.Run) selection.runIds = ids;
       else if (cursor.phase === Phase.Approval) selection.approvalIds = ids;
       else selection.questionIds = ids;
     }
-    return { ...selection, page: { pass, revision, phase: cursor.phase, cursor: cursor.cursor,
-      nextPhase: keys.length === PAGE ? cursor.phase : phases[phases.indexOf(cursor.phase) + 1],
+    const next = phases.slice(phases.indexOf(cursor.phase) + 1).find(phase => phase === Phase.Complete || bounds[phase]);
+    return { ...selection, page: { pass, revision: cursor.revision, observedRevision: revision, phase: cursor.phase, cursor: cursor.cursor,
+      nextPhase: keys.length === PAGE ? cursor.phase : next!,
       nextCursor: keys.length === PAGE ? keys.at(-1)! : '' } };
   }
   /** Called after a verified ACK, or after every selected object matches an existing ACK hash. */
   advance(store: RemoteStore, state: AvailabilitySession, page: ControlReconciliationPage): boolean {
     if (!phases.includes(page.phase) || !phases.includes(page.nextPhase) || typeof page.nextCursor !== 'string'
-      || Buffer.byteLength(page.nextCursor) > 1024 || ![page.phase, phases[phases.indexOf(page.phase) + 1]].includes(page.nextPhase))
+      || Buffer.byteLength(page.nextCursor) > 1024 || phases.indexOf(page.nextPhase) < phases.indexOf(page.phase))
       throw new Error('REMOTE_CONTROL_RECONCILIATION_INVALID');
     const saved = this.read(state);
     if (!saved || saved.writer_generation !== state.writerGeneration || saved.control_epoch !== state.controlEpoch
       || saved.pass !== page.pass || saved.revision !== page.revision || saved.phase !== page.phase || saved.cursor !== page.cursor
-      || this.revision(store, state.localId) !== page.revision) return false;
+      || BigInt(this.revision(store, state.localId)) < BigInt(page.observedRevision ?? page.revision)) return false;
+    const skipped = phases.slice(phases.indexOf(page.phase) + 1, phases.indexOf(page.nextPhase));
+    const row = this.database().prepare('SELECT bounds FROM availability_control_bounds WHERE scope=? AND local_id=?')
+      .get(state.scope, state.localId) as { bounds: string } | undefined;
+    const bounds = row && JSON.parse(row.bounds);
+    if (bounds?.sessionId !== state.sessionId || bounds.checkpointId !== state.operationId
+      || skipped.some(phase => bounds[phase] !== '')) return false;
     this.save(state, { ...page, phase: page.nextPhase, cursor: page.nextCursor });
-    return page.nextPhase === Phase.Complete;
+    return page.nextPhase === Phase.Complete && this.revision(store, state.localId) === page.revision;
   }
 }

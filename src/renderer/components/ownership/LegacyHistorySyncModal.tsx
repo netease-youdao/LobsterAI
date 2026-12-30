@@ -549,6 +549,8 @@ const LegacyHistorySyncModal: React.FC<LegacyHistorySyncModalProps> = ({ onOpenT
                         {formatCount('cloudSyncBatchProgressLabel', {
                           processed: formatCountNumber(progress.processedSessions),
                           total: formatCountNumber(progress.totalSessions),
+                          queued: formatCountNumber(progress.committedSessions),
+                          busy: formatCountNumber(progress.skippedBusy),
                         })}
                       </p>
                     </>

@@ -51,6 +51,47 @@ describe('control ledger locator', () => {
 });
 
 describe('availability request integrity and durable backoff', () => {
+  it('retains the activation and probe deadline across process restarts and refuses damaged wait metadata', () => {
+    const { ledger } = fixture();
+    const state: AvailabilitySession = { scope: pending.scope, localId: pending.localId, writerGeneration: 'writer',
+      controlEpoch: 'epoch', operationId: 'checkpoint', sessionId: 'remote', phase: 'bootstrap', records: {},
+      pendingCommandIds: ['command'], pendingRunIds: ['r1'], controlRevision: '0', factSeq: '0',
+      bootstrapObservation: { activationId: 'activation', commands: [
+        { id: 'command', runId: 'r1', status: 'received', statusVersion: '2', claimId: 'claim' },
+      ] },
+      bootstrapRunWait: { startedAt: 1, nextAt: 60_001, probes: 0, evidence: 'a'.repeat(64) } };
+    ledger.saveSession(state);
+    for (let restart = 0; restart < 3; restart++) {
+      ledger.close();
+      expect(ledger.session(state.scope, state.localId)).toEqual(state);
+    }
+    ledger.db.prepare("UPDATE availability_sessions SET body=json_set(body,'$.bootstrapRunWait.nextAt',-1)").run();
+    expect(() => ledger.session(state.scope, state.localId)).toThrow('REMOTE_AVAILABILITY_RECORD_INVALID');
+  });
+
+  it('holds a sibling tool behind the same run after its original message is retired and the ledger reopened', () => {
+    const { ledger } = fixture();
+    const state: AvailabilitySession = { scope: pending.scope, localId: pending.localId, writerGeneration: 'writer',
+      controlEpoch: 'epoch', operationId: 'base', sessionId: 'remote', phase: 'active', records: {},
+      pendingCommandIds: [], pendingRunIds: [], controlRevision: '1', factSeq: '1' };
+    const body = { sessionId: state.sessionId, writerGeneration: state.writerGeneration, payload: { runId: 'r1' } };
+    const message = ledger.saveRequest({ ...pending, body: { ...body, objectKind: 'message', publicationId: pending.key } });
+    const tool = ledger.saveRequest({ ...pending, key: 'tool', body: { ...body, objectKind: 'tool', publicationId: 'tool' } });
+    const waits = new RemoteLiveWait(ledger);
+    waits.defer(state, message, LiveConflict.Run);
+    waits.shareRunWait(state, tool);
+    waits.defer(state, message, LiveConflict.Run);
+    ledger.complete(message.key);
+    ledger.close();
+    const reopened = new RemoteLiveWait(ledger);
+    expect(reopened.blockedOperations(state, 'r1')).toBe(1);
+    expect(reopened.blockedOperations({ ...state, controlEpoch: 'new' }, 'r1')).toBe(0);
+    state.records['run.updated:r1'] = 'contradicted-ack';
+    expect(reopened.blocked(state, tool, false)).toBe(true);
+    expect(ledger.request(tool.key)).toEqual(tool);
+    expect(reopened.blocked({ ...state, controlEpoch: 'new' }, tool, false)).toBe(false);
+  });
+
   it('coalesces retries by run and bounds repeated rejections even when the server keeps acknowledging the same fact', () => {
     const { ledger } = fixture();
     const state: AvailabilitySession = { scope: pending.scope, localId: pending.localId, writerGeneration: 'writer',
@@ -80,6 +121,31 @@ describe('availability request integrity and durable backoff', () => {
     }
   });
 
+  it('persists an explicit retry floor through restart and new run evidence without shortening it', () => {
+    const { ledger } = fixture();
+    const state: AvailabilitySession = { scope: pending.scope, localId: pending.localId, writerGeneration: 'writer',
+      controlEpoch: 'epoch', operationId: 'base', sessionId: 'remote', phase: 'active', records: {},
+      pendingCommandIds: [], pendingRunIds: [], controlRevision: '1', factSeq: '1' };
+    const request = ledger.saveRequest({ ...pending, body: { ...pending.body, payload: { runId: 'r1' } } });
+    const waits = new RemoteLiveWait(ledger);
+    const started = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(started);
+    try {
+      waits.defer(state, request, LiveConflict.Run, 720_000);
+      ledger.close();
+      const reopened = new RemoteLiveWait(ledger);
+      const ack = { ...state, records: { 'run.updated:r1': 'hash' } };
+      expect(reopened.blocked(ack, request, true)).toBe(true);
+      clock.mockReturnValue(started + 1_000);
+      reopened.defer(state, request, LiveConflict.Run, 15_000);
+      clock.mockReturnValue(started + 719_999);
+      expect(reopened.blocked(state, request, true)).toBe(true);
+      clock.mockReturnValue(started + 720_000);
+      expect(reopened.blocked(ack, request, true)).toBe(false);
+      expect(ledger.request(request.key)).toEqual(request);
+    } finally { clock.mockRestore(); }
+  });
+
   it('preserves sealed bytes and dependency waits on disk through upgrade, reconnect, and a writer change', () => {
     const { ledger, file } = fixture();
     const state: AvailabilitySession = { scope: pending.scope, localId: pending.localId, writerGeneration: 'writer',
@@ -92,6 +158,7 @@ describe('availability request integrity and durable backoff', () => {
     old.exec(`DROP INDEX idx_availability_request_wait;
       ALTER TABLE availability_requests DROP COLUMN wait_key;
       ALTER TABLE availability_requests DROP COLUMN wait_count;
+      ALTER TABLE availability_requests DROP COLUMN wait_not_before;
       ALTER TABLE availability_requests DROP COLUMN wait_until;`);
     old.close();
     const waits = new RemoteLiveWait(ledger);
@@ -308,4 +375,18 @@ describe('annotation display evidence', () => {
     ledger.markAnnotationDisplayChecked(request.scope, request.localId, 'message:message', '7');
     expect(ledger.object(request.scope, request.localId, 'message:message')?.result).not.toHaveProperty('annotationDisplayVersion');
   });
+});
+
+it('does not restore streaming state from an older response after a newer final ACK', () => {
+  const { ledger } = fixture();
+  const seal = (id: string, status: string, revision: string) => ledger.saveRequest({
+    ...pending, key: id, body: { sessionId: 's', writerGeneration: 'writer', publicationId: id, objectKind: 'message',
+      objectId: 'm', sourceObjectRevision: revision, payload: { status, runId: 'run' } },
+  });
+  const initial = seal('live', 'streaming', '1'), final = seal('final', 'complete', '2');
+  const ack = { sessionId: 's', writerGeneration: 'writer', state: 'accepted' };
+  ledger.completeObject(final, ack);
+  ledger.completeObject(initial, ack);
+  expect(ledger.object(initial.scope, initial.localId, 'message:m')).toMatchObject({ sourceRevision: '2', result: { messageStatus: 'complete' } });
+  expect(ledger.db.prepare('SELECT * FROM availability_live_streams').all()).toEqual([]);
 });

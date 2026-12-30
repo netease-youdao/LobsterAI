@@ -14,7 +14,7 @@ import { getLanguage, t } from '../i18n';
 import { inLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
 import type { DesktopInputRun } from './desktopInputMetadata';
-import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGatewayRunBinding } from './legacyRunEvidence';
+import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGatewayRunBinding, RemoteCommandStatus, RemoteInboxState } from './legacyRunEvidence';
 import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArtifactProjection';
 import { initializeAvailabilityProjectionSources, initializeAvailabilitySource, markAvailabilityControl, touchAvailabilityControl } from './remoteAvailabilitySource';
 import type { InboxEntry } from './remoteBridge';
@@ -28,6 +28,7 @@ import { matchesProjectedArtifact } from './remoteDeliveryOutcome';
 import { ensureRecentDesktopInputJobs } from './remoteDesktopInputJobs';
 import { samePersistedRemoteEnvironment } from './remoteEnvironmentMigration';
 import { RemoteHistoryStore } from './remoteHistoryStore';
+import { liveRunFinished } from './remoteLiveFinalization';
 import { acknowledgeRemoteSessionDeletion } from './remoteLocalGc';
 import { remotePerformance, RemotePerformanceStage } from './remotePerformanceLog';
 import { RemoteProjectionCoordinator } from './remoteProjectionCoordinator';
@@ -43,8 +44,9 @@ import { RemoteSyncStateError, retentionEventId, retentionSequence, safeSourceSe
 import type { RemoteSecurityCommit } from './remoteSecurityJournal';
 import { fitExpertSessionPreview, SessionTitlePrefix, syncedSessionTitle } from './remoteSessionPreview';
 import { remoteDiagnosticLog, remoteLogMessage, remoteSyncErrorMetadata } from './remoteSyncLog';
+import { type RemoteSyncRepairCandidate, RemoteSyncRepairKind } from './remoteSyncRepair';
 import { activeRemoteSyncTargetContext } from './remoteSyncTargetStore';
-import { hasTaskUsageRunOrigin, isInheritedTaskUsage, readTaskUsageState, remoteTaskUsage, remoteTurnUsage, taskUsageVisible } from './remoteTaskCredits';
+import { hasTaskUsageRunOrigin, isInheritedTaskUsage, readTaskUsageState, remoteTaskUsage, remoteTurnUsage, taskUsageForkAt, taskUsageVisible } from './remoteTaskCredits';
 import { RemoteTaskDataError } from './remoteTaskSyncState';
 
 export interface ProjectionRecord { eventType: string; payload: Record<string, any> }
@@ -72,6 +74,16 @@ const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
 const projectionModeKey = (environment: string, owner: RemoteOwner, deviceId: string): string =>
   `projectionMode:${JSON.stringify([environment, owner.userId, owner.scopeKey, deviceId])}`;
 
+// A legacy restore can retain a dispatch or history row without its remote-to-local mapping.
+// Keep lookups bounded even while unrelated sessions are writing. Invalid current rows still block absence proofs.
+const executionStateRange = "(key GLOB 'run:*' OR key GLOB 'runHistory:*' OR key GLOB 'gatewayRun:*')";
+const executionStateRunId = `CASE WHEN octet_length(value)<=1048576 AND json_valid(value) THEN CASE
+  WHEN key GLOB 'gatewayRun:*' THEN json_extract(value,'$.remoteRunId')
+  WHEN json_type(value,'$.runId')='text' THEN json_extract(value,'$.runId') END END`;
+// Keep the immutable command identity searchable after a later turn replaces the dispatch row.
+const executionCommandId = `CASE WHEN octet_length(evidence_json)<=1048576 AND json_valid(evidence_json)
+  THEN CASE WHEN length(json_extract(evidence_json,'$.mobile.operation.commandId')) BETWEEN 1 AND 128
+    THEN json_extract(evidence_json,'$.mobile.operation.commandId') END END`;
 const pendingApprovalSql = `(key GLOB 'approval:*' OR key GLOB 'localApprovalBlocker:*')
   AND CASE WHEN json_valid(value) THEN json_extract(value,'$.status') END='pending'`;
 const preview = (text: string): string => trimTrailingUnsafeReplyText(Buffer.from(text).subarray(0, 3000).toString('utf8').replace(/\uFFFD$/u, ''));
@@ -300,6 +312,8 @@ export class RemoteStore {
   private readonly projectionTargetContexts = new WeakMap<ProjectionWork, string>();
   private readonly getStmt: Database.Statement;
   private readonly hasStateKeyStmt: Database.Statement;
+  private readonly executionEvidenceStmt: Database.Statement;
+  private readonly mobileCommandEvidenceStmt: Database.Statement;
   private readonly ownerStmt: Database.Statement;
   private readonly ownershipRecordStmt: Database.Statement;
   private readonly controlBindingStmt: Database.Statement;
@@ -327,6 +341,11 @@ export class RemoteStore {
       CREATE TABLE IF NOT EXISTS remote_ownership_pending(session_id TEXT PRIMARY KEY,owner_user_id TEXT NOT NULL,owner_scope_key TEXT NOT NULL,operation_id TEXT NOT NULL,database_id TEXT);
       CREATE TABLE IF NOT EXISTS remote_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS idx_remote_pending_approval ON remote_state(key) WHERE ${pendingApprovalSql};
+      CREATE INDEX IF NOT EXISTS idx_remote_dispatch_run ON local_execution_dispatch(run_id);
+      CREATE INDEX IF NOT EXISTS idx_remote_origin_run ON local_execution_origin(run_id);
+      CREATE INDEX IF NOT EXISTS idx_remote_mobile_command ON local_execution_origin(${executionCommandId}) WHERE origin='mobile';
+      CREATE INDEX IF NOT EXISTS idx_remote_isolated_run ON remote_run_isolation(run_id);
+      CREATE INDEX IF NOT EXISTS idx_remote_execution_state ON remote_state(${executionStateRunId},key) WHERE ${executionStateRange};
       CREATE TABLE IF NOT EXISTS remote_write_context (id INTEGER PRIMARY KEY CHECK(id=1), trusted INTEGER NOT NULL);
       INSERT OR IGNORE INTO remote_write_context VALUES (1,0);
       CREATE TABLE IF NOT EXISTS cowork_session_ownership (
@@ -339,6 +358,7 @@ export class RemoteStore {
         local_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, device_id TEXT NOT NULL DEFAULT '',
         source_seq INTEGER NOT NULL DEFAULT 0, ack_seq INTEGER NOT NULL DEFAULT 0,
         server_seq TEXT NOT NULL DEFAULT '0', needs_snapshot INTEGER NOT NULL DEFAULT 1);
+      CREATE INDEX IF NOT EXISTS idx_remote_sync_session_id ON remote_sync(session_id);
 
       CREATE TABLE IF NOT EXISTS remote_source_owner (source_id TEXT PRIMARY KEY, owner_json TEXT NOT NULL);
     `);
@@ -410,6 +430,19 @@ export class RemoteStore {
     })();
     this.getStmt = db.prepare('SELECT value FROM remote_state WHERE key=?');
     this.hasStateKeyStmt = db.prepare('SELECT 1 FROM remote_state WHERE key=?');
+    this.mobileCommandEvidenceStmt = db.prepare(`SELECT 1 FROM local_execution_origin INDEXED BY idx_remote_mobile_command
+      WHERE origin='mobile' AND ${executionCommandId}=@commandId AND owner_hash=@ownerHash
+        AND (session_id=@sessionId OR CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json,'$.mobile.deviceId') END=@deviceId)
+      LIMIT 1`);
+    this.executionEvidenceStmt = db.prepare(`SELECT 1 FROM local_execution_dispatch WHERE run_id=@runId
+      UNION ALL SELECT 1 FROM local_execution_origin WHERE run_id=@runId
+      UNION ALL SELECT 1 FROM remote_run_isolation WHERE run_id=@runId
+      UNION ALL SELECT 1 FROM remote_state INDEXED BY idx_remote_execution_state
+        WHERE ${executionStateRange} AND ${executionStateRunId}=@runId
+      UNION ALL SELECT 1 FROM remote_state INDEXED BY idx_remote_execution_state
+        WHERE ${executionStateRange} AND ${executionStateRunId} IS NULL
+          AND ((@requireHistory AND key GLOB 'run:*') OR (key GLOB 'runHistory:*' AND substr(key,-length(@runId)-1)=':'||@runId))
+      LIMIT 1`);
     this.ownerStmt = db.prepare("SELECT owner_user_id,owner_scope_key FROM cowork_session_ownership WHERE session_id=? AND ownership_status='confirmed'");
     this.ownershipRecordStmt = db.prepare('SELECT * FROM cowork_session_ownership WHERE session_id=?');
     this.controlBindingStmt = db.prepare('SELECT local_id,session_id,device_id,sync_environment,migration_frozen FROM remote_sync WHERE local_id=?');
@@ -1164,6 +1197,12 @@ export class RemoteStore {
       return version;
     });
   }
+  hasMobileCommandEvidence(commandId: string, owner: RemoteOwner | null, sessionId: string | null, deviceId: string | null): boolean {
+    return !!owner && !!this.mobileCommandEvidenceStmt.get({ commandId, ownerHash: payloadHash(owner), sessionId, deviceId });
+  }
+  hasExecutionEvidence(runId: string, requireHistory: boolean): boolean {
+    return !!this.executionEvidenceStmt.get({ runId, requireHistory: requireHistory ? 1 : 0 });
+  }
   hasStateKey(key: string): boolean {
     return !!this.hasStateKeyStmt.get(key);
   }
@@ -1515,6 +1554,12 @@ export class RemoteStore {
   localSessionId(remoteSessionId: string): string | null {
     return (this.db.prepare('SELECT local_id FROM remote_sync WHERE session_id=?').get(remoteSessionId) as any)?.local_id || null;
   }
+  /** Repair hints never disambiguate a duplicate local binding by row order. */
+  uniqueLocalSessionId(remoteSessionId: string): string | null {
+    const rows = this.db.prepare('SELECT local_id FROM remote_sync WHERE session_id=? LIMIT 2')
+      .all(remoteSessionId) as Array<{ local_id: string }>;
+    return rows.length === 1 ? rows[0].local_id : null;
+  }
   bindRemote(sessionId: string, remoteId: string, deviceId: string, environment?: string | null): void {
     const row = this.sync(sessionId);
     if (row?.sync_protocol_version === RemoteRetention.Version && (row.session_id !== remoteId || row.device_id !== deviceId)) throw new RemoteSyncStateError('Cannot rebind an active synchronization stream');
@@ -1602,15 +1647,21 @@ export class RemoteStore {
     if (previous && !terminal.has(previous.status)) throw new Error('REMOTE_SESSION_BUSY');
     const run: RemoteRun = { runId, status: 'starting', statusVersion: '1', startedAt: iso(Date.now()), finishedAt: null, error: null };
     this.transaction(() => {
+      // The claim may predate a concurrent commit. Do not overwrite execution evidence when reserving a mobile run.
+      const owner = this.owner(sessionId);
+      if (commandId !== null && (this.get(`runCommand:${sessionId}`) === commandId || this.hasStateKey(`runPublished:${runId}`)
+        || this.hasStateKey(`syncRunTarget:${runId}`) || this.hasStateKey(`runHistory:${sessionId}:${runId}`)
+        || this.hasExecutionEvidence(runId, false)
+        || this.hasMobileCommandEvidence(commandId, owner, sessionId, this.controlBinding(sessionId)?.device_id || null)))
+        throw new Error('REMOTE_RUN_EVIDENCE_INVALID');
       this.advanceDeletionGuard(sessionId, runId);
       this.remove(`gatewayRun:${sessionId}`);
       this.db.prepare('INSERT OR REPLACE INTO local_execution_dispatch VALUES (?,?,?,?,?,?,1)').run(
         sessionId, runId, commandId ? LocalDispatchOrigin.Mobile : LocalDispatchOrigin.Unknown,
-        payloadHash(this.owner(sessionId)), this.dispatchBootId, LocalDispatchPhase.Prepared);
+        payloadHash(owner), this.dispatchBootId, LocalDispatchPhase.Prepared);
       this.afterCommit(() => this.prepareFileRunOrdinal(sessionId, runId));
       this.put(`run:${sessionId}`, run);
       this.put(`runHistory:${sessionId}:${runId}`, run);
-      const owner = this.owner(sessionId);
       const target = owner && (commandId !== null || this.sync(sessionId)) ? activeRemoteSyncTargetContext(this, owner) : null;
       if (target) this.put(`syncRunTarget:${runId}`, target.targetId);
       this.put(`runCommand:${sessionId}`, commandId);
@@ -1671,22 +1722,188 @@ export class RemoteStore {
       return true;
     });
   }
+  /** Missing publication or origin records alone never prove a mobile start was not dispatched. */
+  hasPreparedMobileStart(entry: InboxEntry, deviceId: string): boolean {
+    const { localSessionId: id, remoteSessionId, runId, command, owner } = entry;
+    if (!id || !runId || !remoteSessionId || entry.state !== RemoteInboxState.Prepared || entry.result !== null
+      || command.runId !== runId || command.sessionId !== remoteSessionId || command.request?.deviceId !== deviceId
+      || this.uniqueLocalSessionId(remoteSessionId) !== id || this.sync(id)?.device_id !== deviceId
+      || !sameOwner(owner, this.owner(id)) || this.isRunIsolated(id) || this.hasStateKey(`gatewayRun:${id}`)
+      || this.get(`runCommand:${id}`) !== command.commandId || this.get(`runPublished:${runId}`) !== false
+      || entry.targetId && this.get(`syncRunTarget:${runId}`) !== entry.targetId) return false;
+    const run = this.run(id);
+    return !!run && run.runId === runId && ['starting', 'reconciling'].includes(run.status)
+      && stableJson(run) === stableJson(this.get(`runHistory:${id}:${runId}`))
+      && !!this.db.prepare(`SELECT 1 FROM local_execution_dispatch d
+        WHERE session_id=? AND run_id=? AND origin=? AND phase=? AND version=1 AND owner_hash=?
+        AND NOT EXISTS (SELECT 1 FROM local_execution_origin o WHERE o.session_id=d.session_id AND o.run_id=d.run_id)`)
+        .get(id, runId, LocalDispatchOrigin.Mobile, LocalDispatchPhase.Prepared, payloadHash(owner));
+  }
+  /** Only a fresh server permit may transfer an intact prior-boot reservation to this process. */
+  resumePreparedMobileStart(entry: InboxEntry, deviceId: string): boolean {
+    return this.transaction(() => this.hasPreparedMobileStart(entry, deviceId)
+      && this.db.prepare('UPDATE local_execution_dispatch SET boot_id=? WHERE session_id=? AND run_id=? AND phase=? AND version=1')
+        .run(this.dispatchBootId, entry.localSessionId, entry.runId, LocalDispatchPhase.Prepared).changes === 1);
+  }
   private mobileOriginMatches(sessionId: string, runId: string, owner: RemoteOwner, fact: MobileOriginEvidence): boolean {
+    return !!fact.operation && this.get(`runCommand:${sessionId}`) === fact.operation.commandId
+      && !!this.mobileOriginEntry(sessionId, runId, owner, fact);
+  }
+  private mobileOrigin(sessionId: string, runId: string, owner: RemoteOwner): MobileOriginEvidence | null {
+    const origin = this.db.prepare('SELECT evidence_json FROM local_execution_origin WHERE session_id=? AND run_id=? AND origin=? AND owner_hash=?')
+      .get(sessionId, runId, LocalDispatchOrigin.Mobile, payloadHash(owner)) as { evidence_json: string } | undefined;
+    return origin ? JSON.parse(origin.evidence_json)?.mobile ?? null : null;
+  }
+  private mobileOriginEntry(sessionId: string, runId: string, owner: RemoteOwner, fact: MobileOriginEvidence,
+    readState: <T>(key: string) => T | null = key => this.get(key)): InboxEntry | null {
     const operation = fact.operation;
     if (!operation || operation.phase !== 'executing' || operation.sessionId !== sessionId || operation.runId !== runId
-      || !sameOwner(operation.owner, owner) || operation.inboxKey !== fact.inboxKey || !fact.inboxKey.startsWith('inbox:')
-      || operation.commandId !== fact.journal.operationId || payloadHash(operation) !== fact.journal.operationDigest
-      || this.get(`runCommand:${sessionId}`) !== operation.commandId) return false;
-    const entry = this.get<InboxEntry>(fact.inboxKey), binding = this.controlBinding(sessionId);
-    return !!entry && !!binding && !!fact.deviceId && binding.device_id === fact.deviceId && binding.session_id === entry.remoteSessionId
+      || !operation.owner || !sameOwner(operation.owner, owner) || operation.inboxKey !== fact.inboxKey || !fact.inboxKey?.startsWith('inbox:')
+      || operation.commandId !== fact.journal.operationId || payloadHash(operation) !== fact.journal.operationDigest) return null;
+    const entry = readState<InboxEntry>(fact.inboxKey), binding = this.controlBinding(sessionId);
+    return !!entry?.command && !!entry.owner && !!binding && !!fact.deviceId && binding.device_id === fact.deviceId && binding.session_id === entry.remoteSessionId
       && entry.localSessionId === sessionId && entry.runId === runId && sameOwner(entry.owner, owner)
       && entry.command.commandId === operation.commandId && entry.command.runId === runId
       && ['create_session', 'send_message'].includes(entry.command.type) && entry.command.request?.type === entry.command.type
       && entry.command.request?.commandId === operation.commandId && entry.command.requestHash === operation.requestHash
       && payloadHash(entry.command.request) === operation.requestHash && (entry.targetId || null) === fact.targetId
-      && (!fact.targetId || this.get(`syncRunTarget:${runId}`) === fact.targetId)
+      && (!fact.targetId || readState(`syncRunTarget:${runId}`) === fact.targetId)
       && !!fact.claimId && entry.command.claimId === fact.claimId && typeof entry.command.claimToken === 'string'
-      && payloadHash(entry.command.claimToken) === fact.claimTokenHash && Number.isFinite(Date.parse(entry.command.claimUntil || ''));
+      && payloadHash(entry.command.claimToken) === fact.claimTokenHash && Number.isFinite(Date.parse(entry.command.claimUntil || '')) ? entry : null;
+  }
+  // A verified legacy upgrade moves the inbox key and run routing, but cannot rewrite the signed operation.
+  // Only the read-only repair path may compare the archived receipt with the migrated copy.
+  private migratedAppliedReceipt(sessionId: string, run: RemoteRun, owner: RemoteOwner, targetId: string,
+    candidate: RemoteSyncRepairCandidate, fact: MobileOriginEvidence): InboxEntry | null {
+    const remoteSessionId = candidate.sessionId;
+    const legacy = `legacy:${payloadHash([owner.userId, owner.scopeKey, fact.deviceId])}`;
+    const { commandId } = fact.operation;
+    if (!terminal.has(run.status) || fact.targetId !== legacy || fact.inboxKey !== `inbox:${legacy}:${commandId}`
+      || this.hasStateKey(fact.inboxKey) || this.hasStateKey(`inbox:${commandId}`)) return null;
+    const archive = `admission:${targetId}`;
+    const verified = this.db.prepare(`SELECT 1 FROM remote_sync_session_admissions a
+      JOIN remote_sync_target_active x ON x.target_id=a.target_id AND x.owner_user_id=a.owner_user_id AND x.owner_scope_key=a.owner_scope_key
+      JOIN remote_sync r ON r.local_id=a.local_session_id AND r.session_id=a.remote_session_id AND r.device_id=a.device_id
+        AND r.sync_environment=a.target_id AND r.migration_frozen=0
+      JOIN remote_sync_targets t ON t.target_id=a.target_id AND t.device_id=a.device_id AND json_valid(t.sync_target_json)=1
+      JOIN remote_sync_targets p ON p.target_id=a.origin_environment AND p.device_id=a.device_id AND p.sync_target_json IS NULL
+      JOIN remote_sync_target_aliases m ON m.target_id=a.target_id AND m.environment=a.origin_environment
+      WHERE a.target_id=? AND a.local_session_id=? AND a.remote_session_id=? AND a.device_id=? AND a.owner_user_id=? AND a.owner_scope_key=?
+        AND a.origin_environment=? AND a.admission='verified' AND a.archive_id=?
+        AND t.owner_user_id=a.owner_user_id AND t.owner_scope_key=a.owner_scope_key
+        AND p.owner_user_id=a.owner_user_id AND p.owner_scope_key=a.owner_scope_key`)
+      .get(targetId, sessionId, remoteSessionId, fact.deviceId, owner.userId, owner.scopeKey, legacy, archive);
+    if (!verified) return null;
+    const read = this.db.prepare(`SELECT row_json FROM remote_sync_admission_evidence
+      WHERE archive_id=? AND table_name=? AND row_key=? AND octet_length(row_json)<=1048576`).pluck();
+    const archived = <T>(table: string, key: string): T | null => {
+      const raw = read.get(archive, table, key);
+      if (typeof raw !== 'string') return null;
+      try { return JSON.parse(raw); } catch { return null; }
+    };
+    const binding = archived<SyncRow>('remote_sync', sessionId);
+    if (!binding || binding.migration_frozen !== 0 || binding.local_id !== sessionId || binding.session_id !== remoteSessionId
+      || binding.device_id !== fact.deviceId || binding.sync_environment !== legacy) return null;
+    const readState = <T>(key: string): T | null => {
+      const row = archived<{ key: string; value: string }>('remote_state', key);
+      if (row?.key !== key || typeof row.value !== 'string') return null;
+      try { return JSON.parse(row.value); } catch { return null; }
+    };
+    if (readState(`runPublished:${run.runId}`) !== true
+      || stableJson(readState(`runHistory:${sessionId}:${run.runId}`)) !== stableJson(run)) return null;
+    const prior = this.mobileOriginEntry(sessionId, run.runId, owner, fact, readState);
+    if (!prior || prior.state !== RemoteInboxState.Applied) return null;
+    const moved = this.get<InboxEntry>(`inbox:${targetId}:${commandId}`);
+    if (moved?.command?.status !== RemoteCommandStatus.Applied) return null;
+    if (prior.command.status === RemoteCommandStatus.Applied)
+      return stableJson(moved) === stableJson({ ...prior, targetId }) ? moved : null;
+
+    // A local started result is saved before its ACK. Accept only that exact next server receipt
+    // on the verified route, with the original signed request, claim and terminal history intact.
+    type Receipt = InboxEntry['command'] & { result?: unknown; error?: unknown; updatedAt?: string; deviceId?: string; currentClaimId?: string };
+    const before = prior.command as Receipt, after = moved.command as Receipt;
+    if (candidate.kind !== RemoteSyncRepairKind.Starts || before.status !== RemoteCommandStatus.Received
+      || before.result !== null || before.error !== null || before.detailState !== undefined
+      || before.currentClaimId !== undefined && before.currentClaimId !== fact.claimId
+      || before.deviceId !== fact.deviceId || before.request.deviceId !== fact.deviceId
+      || before.type === 'send_message' && before.request.sessionId !== remoteSessionId
+      || typeof before.statusVersion !== 'string' || !/^[1-9]\d{0,18}$/u.test(before.statusVersion)
+      || BigInt(before.statusVersion) < 3n || String(BigInt(before.statusVersion) + 1n) !== candidate.statusVersion
+      || typeof before.updatedAt !== 'string' || typeof after.updatedAt !== 'string'
+      || !(Date.parse(after.updatedAt) >= Date.parse(before.updatedAt))
+      || stableJson(prior.result ?? null) !== stableJson({ outcome: 'started' })) return null;
+    const command = { ...before, status: RemoteCommandStatus.Applied, statusVersion: candidate.statusVersion,
+      updatedAt: after.updatedAt, result: prior.result, ...(after.detailState === RemoteRetention.Compacted
+        ? { detailState: RemoteRetention.Compacted, currentClaimId: fact.claimId } : {}) };
+    return stableJson(moved) === stableJson({ ...prior, targetId, command }) ? moved : null;
+  }
+  /** The current dispatch row is replaced on each turn. Older starts must retain their own signed origin and terminal history. */
+  repairableMobileRun(sessionId: string, targetId: string, deviceId: string,
+    candidate: RemoteSyncRepairCandidate, verify: (record: RemoteSecurityCommit) => boolean): RemoteRun | null {
+    const { commandId, runId, statusVersion } = candidate;
+    const owner = this.owner(sessionId);
+    if (!owner || !commandId || !runId || !statusVersion || !/^[1-9]\d{0,18}$/u.test(statusVersion)
+      || this.needsSecurityRecovery() || !this.isTaskAdmitted(sessionId) || this.get(`runPublished:${runId}`) !== true
+      || this.get(`syncRunTarget:${runId}`) !== targetId) return null;
+    const current = this.run(sessionId);
+    if (!current || this.get(`runPublished:${current.runId}`) !== true || this.get(`syncRunTarget:${current.runId}`) !== targetId) return null;
+    const history = this.get<{ targetId: string; runIds: string[] }>(`syncTargetHistory:${sessionId}`);
+    if (history && (history.targetId !== targetId || !Array.isArray(history.runIds)
+      || history.runIds.includes(runId) || history.runIds.includes(current.runId))) return null;
+    const run = this.get<RemoteRun>(`runHistory:${sessionId}:${runId}`);
+    if (!run || run.runId !== runId || typeof run.statusVersion !== 'string' || !/^[1-9]\d{0,18}$/u.test(run.statusVersion)
+      || BigInt(run.statusVersion) > 9223372036854775807n || typeof run.startedAt !== 'string'
+      || Object.keys(run).some(key => !['runId', 'status', 'statusVersion', 'startedAt', 'finishedAt', 'error'].includes(key))
+      || run.error !== null && (typeof run.error?.message !== 'string'
+        || payloadHash(run.error) !== payloadHash(remoteError(47019, 'EXECUTION_FAILED', run.error.message)))) return null;
+    const started = Date.parse(run.startedAt), finished = Date.parse(run.finishedAt || '');
+    if (!Number.isFinite(started) || isInheritedTaskUsage(started, taskUsageForkAt(this.db, sessionId))
+      || (terminal.has(run.status) ? !Number.isFinite(finished) || finished < started : run.finishedAt !== null)) return null;
+    if (current.runId === runId) {
+      const dispatch = this.getDispatchSummary(sessionId, runId);
+      if (dispatch?.origin !== LocalDispatchOrigin.Mobile || dispatch.phase !== LocalDispatchPhase.Dispatching
+        || this.get(`runCommand:${sessionId}`) !== commandId || payloadHash(run) !== payloadHash(current)) return null;
+    } else if (!terminal.has(run.status) || !(finished <= Date.parse(current.startedAt || ''))
+      || this.get(`runCommand:${sessionId}`) === commandId) return null;
+
+    const fact = this.mobileOrigin(sessionId, runId, owner);
+    if (!fact || fact.deviceId !== deviceId || fact.operation?.commandId !== commandId || !verify(fact.journal)) return null;
+    const entry = fact.targetId === targetId ? this.mobileOriginEntry(sessionId, runId, owner, fact)
+      : this.migratedAppliedReceipt(sessionId, run, owner, targetId, candidate, fact);
+    if (!entry || entry.command.sessionId !== candidate.sessionId || entry.remoteSessionId !== candidate.sessionId) return null;
+    if (entry.state === RemoteInboxState.Applied) {
+      if (entry.result?.outcome !== 'started') return null;
+    } else if ((entry.state !== RemoteInboxState.Executing && entry.state !== RemoteInboxState.Unknown)
+      || entry.result !== null || current.runId !== runId || !this.nativeStartReceipt(sessionId, runId, commandId)) return null;
+    // An ACK can be lost after the desktop durably saved its applied result. Never change that receipt here.
+    const { status, statusVersion: observed } = entry.command;
+    if (status === RemoteCommandStatus.Applied) return observed === statusVersion ? run : null;
+    return (status === RemoteCommandStatus.Received || status === RemoteCommandStatus.Unknown)
+      && typeof observed === 'string' && /^[1-9]\d{0,18}$/u.test(observed) && BigInt(observed) < BigInt(statusVersion) ? run : null;
+  }
+  private nativeStartReceipt(sessionId: string, runId: string, commandId: string): boolean {
+    const binding = this.get<PersistedGatewayRunBinding & { acceptedCommandId?: string }>(`gatewayRun:${sessionId}`);
+    if (!binding?.sessionKey || binding.remoteRunId !== runId || binding.acceptedCommandId !== commandId
+      || binding.runId !== 'mobile-' + createHash('sha256').update(runId).digest('hex')) return false;
+    const native = this.db.prepare('SELECT claude_session_id FROM cowork_sessions WHERE id=?').pluck().get(sessionId) as string | null | undefined;
+    return classifyPersistedRunBinding(binding, runId, native, true) === LegacyRunClassification.ActiveDshBinding;
+  }
+  /** A positive native receipt can outlive the process about to ACK it. */
+  hasAcceptedMobileStart(entry: InboxEntry, deviceId: string, verify: (record: RemoteSecurityCommit) => boolean): boolean {
+    const { localSessionId: sessionId, runId, command, owner } = entry;
+    if (!sessionId || !runId || !deviceId || !['unknown', 'executing'].includes(entry.state)
+      || !['create_session', 'send_message'].includes(command.type) || !sameOwner(owner, this.owner(sessionId))
+      || this.isRunIsolated(sessionId) || this.needsSecurityRecovery()
+      || command.sessionId !== entry.remoteSessionId || command.runId !== runId
+      || this.get(`runPublished:${runId}`) !== true || this.run(sessionId)?.runId !== runId) return false;
+    if (!this.nativeStartReceipt(sessionId, runId, command.commandId)) return false;
+    const dispatch = this.getDispatchSummary(sessionId, runId);
+    if (dispatch?.origin !== LocalDispatchOrigin.Mobile || dispatch.phase !== LocalDispatchPhase.Dispatching) return false;
+    const fact = this.mobileOrigin(sessionId, runId, owner);
+    return !!fact && fact.deviceId === deviceId && fact.operation?.commandId === command.commandId
+      && fact.operation.requestHash === command.requestHash && fact.claimId === command.claimId
+      && typeof command.claimToken === 'string' && payloadHash(command.claimToken) === fact.claimTokenHash
+      && (entry.targetId ?? null) === fact.targetId && verify(fact.journal) && this.mobileOriginMatches(sessionId, runId, owner, fact);
   }
   /** Copy original execution evidence inside the same core commit, never infer it from missing inbox rows. */
   recordCommittedExecution(operationId: string, value: unknown, journal: RemoteSecurityCommit): void {
@@ -2113,7 +2330,7 @@ export class RemoteStore {
       WHERE r.session_id=? AND r.last_message_id IS NOT NULL ORDER BY a.id`).all(sessionId) as any[] : [];
     for (const [displayIndex, m] of visible.entries()) {
       let metadata: any = {};
-      try { metadata = JSON.parse(m.metadata || '{}'); } catch { /* Legacy malformed metadata is not transmitted. */ }
+      try { metadata = JSON.parse(m.metadata || '{}') ?? {}; } catch { /* Legacy malformed metadata is not transmitted. */ }
       const command = targetHistory?.targetId && metadata.remoteCommandId && !metadata.remoteRunId
         ? this.get<{ targetId?: string }>(`inbox:${targetHistory.targetId}:${metadata.remoteCommandId}`) || this.get<{ targetId?: string }>(`inbox:${metadata.remoteCommandId}`) : null;
       const foreignHistory = foreignRuns.has(metadata.remoteRunId)
@@ -2182,7 +2399,7 @@ export class RemoteStore {
       const modelLabel = this.replyModelLabelSupported && !foreignHistory && (!desktopInput || sameOwner(desktopInput.owner, this.owner(sessionId)))
         ? replyMessageModelLabel(this.db, sessionId, m, metadata, this.modelPresetNames, inputRun?.modelPresetId, foreignRuns) : null;
       const activeRun = run && run.runId === metadata.remoteRunId;
-      const streaming = metadata.isStreaming && !(activeRun && terminal.has(run.status));
+      const streaming = metadata.isStreaming && (foreignHistory || !liveRunFinished(this.db, sessionId, metadata.remoteRunId));
       const message: any = { ...(modelLabel ? { modelLabel } : {}), ...(turnUsage ? { turnUsage } : {}), messageId: m.id, ordinal: String(Math.max(1, m.sequence || 1)), revision: '0',
         runId: foreignHistory ? null : metadata.remoteRunId || null, commandId: foreignHistory ? null : metadata.remoteCommandId || null,
         role: isTool ? 'tool' : this.replyProjectionSupported && m.type === 'system' ? 'notice' : m.type, status: streaming ? 'streaming' : 'complete', createdAt: iso(m.created_at),

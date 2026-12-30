@@ -3,7 +3,7 @@ import { expect, test } from 'vitest';
 import { DshRemoteTurnStatus as Status } from '../src/main/libs/dsh/dshRemoteTurnEvidence';
 import { DshRemoteTurnUnknownReason } from '../src/shared/dshEngine/hostConstants';
 import {
-  abort, catalog, child, delayed, end, fixture, input, notice, params, prefix, queue, relay,
+  abort, catalog, child, delayed, end, fixture, input, lateSettlementFixture, notice, params, prefix, queue, relay,
   remoteTurnOperation, row, sessionId, siblingReplyFixture, stamp, start, stopped, target, task, user,
 } from './fixtures/dshDesktopChildRecovery';
 
@@ -58,6 +58,109 @@ test('a sibling reply requires both children to stay idle and grants only a desk
   expect(await f.confirm(false)).toMatchObject({ status: Status.Interrupted, hasActiveRun: false, idleChildrenConfirmed: true });
   expect(await f.observe()).toMatchObject(ambiguous);
   expect(f.events).toEqual(original);
+  expect(f.splice).not.toHaveBeenCalled();
+});
+
+test.each([true, false])('a late settlement is a desktop-only inactivity proof without cancellation (live=%s)', async live => {
+  const f = lateSettlementFixture(live);
+  const original = structuredClone(f.events);
+  const stale = { status: Status.Unknown, unknownReason: DshRemoteTurnUnknownReason.AmbiguousChildren,
+    hasActiveRun: true, activity: { children: 1, nextTurn: 0, nextStep: 0 }, foreignSourceKinds: [notice.source.kind] };
+  expect(await f.observe()).toMatchObject(stale);
+  expect(await remoteTurnOperation(f.ctx, params, true, true)).toMatchObject(stale);
+  expect((await f.confirm()).status).toBe(Status.Unknown);
+  expect((await remoteTurnOperation(f.ctx, target, false)).status).toBe(Status.Unknown);
+  expect(await f.confirm(false)).toMatchObject({ status: Status.Interrupted, turn: 2, lateSettlementTurn: 3,
+    hasActiveRun: false, idleChildrenConfirmed: true });
+  expect(await f.observe()).toMatchObject(stale);
+  expect(f.events).toEqual(original);
+  expect(f.append).not.toHaveBeenCalled();
+  expect(f.splice).not.toHaveBeenCalled();
+});
+
+test('rejects late notices with an intervening user, missing delivery, changed order or competing child', async () => {
+  const other = { ...input, id: 'other', source: { ...input.source, rpcId: 'other-request' } };
+  const alter = [
+    f => { f.events.splice(-5); },
+    f => { f.events.splice(-4); },
+    f => { f.events.splice(-2, 1); },
+    f => { f.events.splice(-4, 1, stamp(start(4), 0)); f.events.splice(-1, 1, stamp(end(4), 0)); },
+    f => { f.events.splice(-3, 2, stamp(user(f.wake), 0), stamp(queue([], 1), 0)); },
+    f => { f.events.splice(-3, 1, stamp(row('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [], removedCount: 1, outcome: 'canceled' }), 0)); },
+    f => { f.events.splice(-2, 1, stamp(user({ ...f.wake, content: [] }), 0)); },
+    f => { f.wake.source.stopReason = 'error'; },
+    f => { f.events.splice(-1, 0, stamp(user(other), 0)); },
+    f => { f.events.push(...[queue([other]), start(4), queue([], 1), user(other), end(4)].map(stamp)); },
+    f => { f.sibling.session.header.parentSession = 'other'; },
+    f => { f.siblingEvents.push(stamp(start(2), child.length)); },
+    f => { f.siblingEvents.push(stamp(row('job/registered', { jobId: 'job' }), child.length)); },
+    f => { f.siblingEvents.push(...[queue([other]), start(2), queue([], 1), user(other), end(2)].map((event, i) => stamp(event, child.length + i))); },
+  ] as Array<(f: ReturnType<typeof lateSettlementFixture>) => void>;
+  for (const live of [true, false]) for (const change of alter) {
+    const f = lateSettlementFixture(live);
+    change(f);
+    f.events.forEach((event, seq) => { event.seq = seq; });
+    expect((await f.confirm(false)).status).toBe(Status.Unknown);
+    expect(f.append).not.toHaveBeenCalled();
+    expect(f.splice).not.toHaveBeenCalled();
+  }
+});
+
+test('late settlement rechecks both child identities and live revisions after parent flush', async () => {
+  for (const change of [
+    f => { f.agent.status = Status.Running; },
+    f => { f.sibling.session.header.createdAt++; },
+    f => { f.events.push(stamp(start(4), f.events.length)); },
+    f => { f.siblingEvents.push(stamp(start(2), child.length)); },
+  ] as Array<(f: ReturnType<typeof lateSettlementFixture>) => void>) {
+    const f = lateSettlementFixture();
+    f.flush.mockImplementationOnce(async () => { change(f); return true; });
+    expect((await f.confirm(false)).status).toBe(Status.Unknown);
+    expect(f.flush).toHaveBeenCalledOnce();
+    expect(f.splice).not.toHaveBeenCalled();
+  }
+});
+
+test.each(['missing message', 'different content', 'canceled claim', 'unattributed task', 'mode mismatch', 'reused parent id',
+  'wrong parent', 'wrong queue', 'duplicate delivery', 'late delivery', 'duplicate admission'])(
+  'a cross-turn wake requires exactly one consumed original parent task: %s', async scenario => {
+    for (const live of [true, false]) {
+      const f = lateSettlementFixture(live);
+      const events = f.siblingEvents;
+      const replace = (index: number, event: ReturnType<typeof row>) => { events[index] = stamp(event, index); };
+      switch (scenario) {
+        case 'missing message': events.splice(5, 1); break;
+        case 'different content': replace(5, user({ ...task, content: [{ type: 'text', text: 'another task' }] })); break;
+        case 'canceled claim': replace(3, row('agent/inbox/spliced', { ...events[3].data, outcome: 'canceled' })); break;
+        case 'unattributed task':
+        case 'wrong parent': {
+          const source = scenario === 'wrong parent' ? { ...task.source, senderSessionId: 'another' } : { kind: 'user' };
+          replace(1, queue([{ ...task, source }]));
+          replace(5, user({ ...task, source }));
+          break;
+        }
+        case 'mode mismatch': replace(0, row('subagent/descriptor', { ...events[0].data, mode: 'one-shot' })); break;
+        case 'reused parent id': f.wake.id = input.id; break;
+        case 'wrong queue': replace(1, queue([task], 0, 'next-step')); replace(3, queue([], 1, 'next-step')); break;
+        case 'duplicate delivery': events.splice(5, 0, stamp(user(task), 0)); break;
+        case 'late delivery': events.push(...events.splice(5, 1)); break;
+        case 'duplicate admission': events.splice(4, 0, stamp(queue([task]), 0), stamp(queue([], 1), 0)); break;
+      }
+      events.forEach((event, seq) => { event.seq = seq; });
+      expect((await f.confirm(false)).status).toBe(Status.Unknown);
+      expect(f.append).not.toHaveBeenCalled();
+      expect(f.splice).not.toHaveBeenCalled();
+    }
+  },
+);
+
+test.each([true, false])('accepts a native child claim with no removedCount on insertion (live=%s)', async live => {
+  const f = lateSettlementFixture(live);
+  const events = f.siblingEvents;
+  events[1] = stamp(row('agent/inbox/spliced', { target: 'next-turn', start: 0, inserted: [task] }), 1);
+  events[5] = stamp(user(structuredClone(task)), 5);
+  expect(await f.confirm(false)).toMatchObject({ status: Status.Interrupted, hasActiveRun: false, lateSettlementTurn: 3 });
+  expect(f.append).not.toHaveBeenCalled();
   expect(f.splice).not.toHaveBeenCalled();
 });
 

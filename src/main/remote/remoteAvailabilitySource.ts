@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 
 import { OpenClawCronRunMetadataKey } from '../../shared/cowork/openclawCronSessionKey';
+import { RemoteTaskCredits } from '../../shared/remote/taskCredits';
 import { stableJson } from './canonical';
 import { replaceCoreTrigger } from './remoteCoreTriggers';
 import { initializeHistoryDiscovery } from './remoteHistoryDiscovery';
@@ -11,6 +12,24 @@ import { fitExpertSessionPreview, syncedSessionTitle } from './remoteSessionPrev
 import type { ProjectionRecord, RemoteRun, RemoteStore } from './remoteStore';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
+const sourceTool = (ref: string): string => `COALESCE(CASE WHEN json_valid(${ref}.metadata)
+  THEN COALESCE(json_extract(${ref}.metadata,'$.toolUseId'),json_extract(${ref}.metadata,'$.toolCallId')) END,${ref}.id)`;
+
+// An unresolved dependency (both IDs NULL) invalidates the whole affected session.
+// Unknown metadata cannot prove independence. The projection reader still owns all authorization.
+function invalidateAttribution(dependencies: string): string {
+  const affected = `FROM (${dependencies}) d JOIN cowork_messages m ON m.session_id=d.session_id
+    WHERE CASE WHEN d.run_id IS NULL AND d.command_id IS NULL THEN 1
+      WHEN m.metadata IS NULL THEN 0
+      WHEN octet_length(m.metadata)>${ReplyModelMetadataBytes} OR NOT json_valid(m.metadata) THEN 1
+      WHEN d.run_id IS NOT NULL THEN json_extract(m.metadata,'$.remoteRunId')=d.run_id
+      ELSE json_extract(m.metadata,'$.remoteCommandId')=d.command_id END`;
+  return `UPDATE remote_live_revisions SET revision=revision+1 WHERE deleted=0 AND (session_id,object_id) IN (
+      SELECT m.session_id,m.id ${affected});
+    UPDATE remote_live_tools SET revision=revision+1 WHERE (session_id,tool_id) IN (
+      SELECT m.session_id,${sourceTool('m')} ${affected} AND m.type IN ('tool_use','tool_result'));`;
+}
+
 /** Durable source versions and deletion identities belong to the core commit; cloud projection revisions are separate. */
 export function initializeAvailabilitySource(db: Database.Database): void {
   db.transaction(() => {
@@ -25,6 +44,22 @@ export function initializeAvailabilitySource(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_remote_message_model_turn ON cowork_messages(session_id,type,sequence);
     CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_sequence ON cowork_messages(session_id,sequence DESC);`);
   initializeHistoryDiscovery(db);
+  const messageColumns = new Set(db.prepare('PRAGMA table_info(cowork_messages)').all().map(row => (row as { name: string }).name));
+  const sourceColumns = ['id', 'session_id', 'type', 'content', 'metadata', 'created_at', 'sequence'];
+  const messageChanged = sourceColumns.every(column => messageColumns.has(column))
+    ? sourceColumns.map(column => `OLD.${column} IS NOT NEW.${column}`).join(' OR ') : '1';
+  // Only the delivery state, result and ACK fields may vary. History and live
+  // attribution read the inbox target, and the credit reader also enforces a
+  // byte limit. Fall back to full invalidation for unbound or oversized rows.
+  const withoutAck = (ref: string) => `json_remove(${ref}.value,'$.state','$.result','$.command.status',
+    '$.command.statusVersion','$.command.updatedAt','$.command.result','$.command.error','$.command.claimUntil','$.command.claimToken','$.command.claimId')`;
+  const liveAttributionChanged = `CASE WHEN OLD.key=NEW.key AND NEW.key GLOB 'inbox:*'
+      AND octet_length(OLD.value)<=${RemoteTaskCredits.MetadataBytes} AND octet_length(NEW.value)<=${RemoteTaskCredits.MetadataBytes}
+      AND json_valid(OLD.value) AND json_valid(NEW.value)
+    THEN CASE WHEN json_type(NEW.value,'$.targetId')='text' AND json_type(NEW.value,'$.localSessionId')='text'
+        AND length(json_extract(NEW.value,'$.targetId'))>0 AND length(json_extract(NEW.value,'$.localSessionId'))>0
+      THEN ${withoutAck('OLD')} IS NOT ${withoutAck('NEW')} ELSE 1 END
+    ELSE 1 END`;
   for (const operation of ['INSERT', 'UPDATE', 'DELETE']) {
     const ref = operation === 'DELETE' ? 'OLD' : 'NEW';
     const refs = operation === 'UPDATE' ? ['OLD', 'NEW'] : [ref];
@@ -44,41 +79,53 @@ export function initializeAvailabilitySource(db: Database.Database): void {
           AND m.sequence<COALESCE((SELECT MIN(u.sequence) FROM cowork_messages u WHERE u.session_id=${value}.session_id
             AND u.type='user' AND u.sequence>${value}.sequence),9223372036854775807)`).join(' UNION ')}
       ); END;`);
-    const attributionSessions = refs.map(value => `SELECT substr(${value}.key,19) AS session_id WHERE ${value}.key GLOB 'syncTargetHistory:*'
-      UNION SELECT session_id FROM local_execution_origin WHERE ${value}.key GLOB 'runPublished:*' AND run_id=substr(${value}.key,14)
+    const dependencies = refs.map(value => `SELECT substr(${value}.key,19) AS session_id,NULL AS run_id,NULL AS command_id
+        WHERE ${value}.key GLOB 'syncTargetHistory:*'
+      UNION SELECT session_id,run_id,NULL FROM local_execution_origin WHERE ${value}.key GLOB 'runPublished:*' AND run_id=substr(${value}.key,14)
       UNION SELECT COALESCE(json_extract(${value}.value,'$.localSessionId'),
-        (SELECT local_id FROM remote_sync WHERE session_id=json_extract(${value}.value,'$.remoteSessionId') LIMIT 1))
+        (SELECT local_id FROM remote_sync WHERE session_id=json_extract(${value}.value,'$.remoteSessionId') LIMIT 1)),NULL,
+        CASE WHEN octet_length(${value}.value)<=${RemoteTaskCredits.MetadataBytes}
+          AND json_type(${value}.value,'$.command.commandId')='text' AND length(json_extract(${value}.value,'$.command.commandId'))>0
+          AND ${value}.key IN ('inbox:'||json_extract(${value}.value,'$.command.commandId'),
+            'inbox:'||json_extract(${value}.value,'$.targetId')||':'||json_extract(${value}.value,'$.command.commandId'))
+          THEN json_extract(${value}.value,'$.command.commandId') END
         WHERE ${value}.key GLOB 'inbox:*' AND json_valid(${value}.value)`).join(' UNION ');
+    const attributionSessions = `SELECT session_id FROM (${dependencies})`;
     replaceCoreTrigger(db, `CREATE TRIGGER remote_usage_state_${operation.toLowerCase()} AFTER ${operation} ON remote_state
       WHEN (${refs.map(value => `${value}.key GLOB 'syncTargetHistory:*' OR ${value}.key GLOB 'runPublished:*' OR ${value}.key GLOB 'inbox:*'`).join(' OR ')})
       ${operation === 'UPDATE' ? 'AND (OLD.key IS NOT NEW.key OR OLD.value IS NOT NEW.value)' : ''} BEGIN
       UPDATE remote_session_revisions SET revision=revision+1 WHERE session_id IN (${attributionSessions});
       UPDATE remote_control_revisions SET revision=revision+1 WHERE session_id IN (${attributionSessions});
-      UPDATE remote_live_revisions SET revision=revision+1 WHERE session_id IN (${attributionSessions}) AND deleted=0;
+      ${invalidateAttribution(operation === 'UPDATE' ? `SELECT * FROM (${dependencies}) WHERE ${liveAttributionChanged}` : dependencies)}
     END;`);
 
     replaceCoreTrigger(db, `CREATE TRIGGER remote_usage_origin_${operation.toLowerCase()} AFTER ${operation} ON local_execution_origin
       ${operation === 'UPDATE' ? 'WHEN OLD.session_id IS NOT NEW.session_id OR OLD.run_id IS NOT NEW.run_id OR OLD.owner_hash IS NOT NEW.owner_hash' : ''} BEGIN
       UPDATE remote_session_revisions SET revision=revision+1 WHERE session_id IN (${refs.map(value => `${value}.session_id`).join(',')});
       UPDATE remote_control_revisions SET revision=revision+1 WHERE session_id IN (${refs.map(value => `${value}.session_id`).join(',')});
-      UPDATE remote_live_revisions SET revision=revision+1 WHERE session_id IN (${refs.map(value => `${value}.session_id`).join(',')}) AND deleted=0;
+      ${invalidateAttribution(refs.map(value => `SELECT ${value}.session_id AS session_id,${value}.run_id AS run_id,NULL AS command_id`).join(' UNION '))}
     END;`);
-    replaceCoreTrigger(db, `CREATE TRIGGER remote_usage_${operation.toLowerCase()} AFTER ${operation} ON cowork_messages WHEN ${ref}.type='user' BEGIN
-      INSERT INTO remote_control_revisions VALUES(${ref}.session_id,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1; END;`);
-    const toolId = `COALESCE(CASE WHEN json_valid(${ref}.metadata) THEN COALESCE(json_extract(${ref}.metadata,'$.toolUseId'),json_extract(${ref}.metadata,'$.toolCallId')) END,${ref}.id)`;
-    // Replace pre-upgrade triggers before any desktop write; they wrote an optional join cache.
-    replaceCoreTrigger(db, `CREATE TRIGGER remote_live_tool_${operation.toLowerCase()} AFTER ${operation} ON cowork_messages WHEN ${ref}.type IN ('tool_use','tool_result') BEGIN
-      INSERT INTO remote_live_tools VALUES(${ref}.session_id,${toolId},1) ON CONFLICT(session_id,tool_id) DO UPDATE SET revision=revision+1; END;`);
-    replaceCoreTrigger(db, `CREATE TRIGGER remote_live_message_${operation.toLowerCase()} AFTER ${operation} ON cowork_messages BEGIN
-      INSERT INTO remote_live_revisions VALUES(${ref}.session_id,${ref}.id,1,${operation === 'DELETE' ? 1 : 0})
-      ON CONFLICT(session_id,object_id) DO UPDATE SET revision=revision+1,deleted=excluded.deleted;
-      ${operation === 'INSERT'
-        ? "DELETE FROM remote_control_pending WHERE session_id=NEW.session_id AND object_key='message.deleted:'||NEW.id;"
-        : operation === 'DELETE'
-          ? `INSERT INTO remote_control_revisions VALUES(OLD.session_id,1) ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
-        INSERT INTO remote_control_pending SELECT OLD.session_id,'message.deleted:'||OLD.id,revision FROM remote_control_revisions WHERE session_id=OLD.session_id
-        ON CONFLICT(session_id,object_key) DO UPDATE SET revision=excluded.revision;`
-          : ''} END;`);
+    const changed = operation === 'UPDATE' ? `WHEN ${messageChanged}` : '';
+    replaceCoreTrigger(db, `CREATE TRIGGER remote_usage_${operation.toLowerCase()} AFTER ${operation} ON cowork_messages ${changed} BEGIN
+      INSERT INTO remote_control_revisions ${refs.map(value => `SELECT ${value}.session_id,1 WHERE ${value}.type='user'`).join(' UNION ')}
+      ON CONFLICT(session_id) DO UPDATE SET revision=revision+1; END;`);
+    // A tool may have moved, been unpaired or changed type. Deduplicate OLD/NEW if they still identify one tool.
+    replaceCoreTrigger(db, `CREATE TRIGGER remote_live_tool_${operation.toLowerCase()} AFTER ${operation} ON cowork_messages ${changed} BEGIN
+      INSERT INTO remote_live_tools ${refs.map(value => `SELECT ${value}.session_id,${sourceTool(value)},1
+        WHERE ${value}.type IN ('tool_use','tool_result')`).join(' UNION ')}
+      ON CONFLICT(session_id,tool_id) DO UPDATE SET revision=revision+1; END;`);
+    const oldRemoved = operation === 'UPDATE' ? '(OLD.session_id IS NOT NEW.session_id OR OLD.id IS NOT NEW.id)' : '1';
+    replaceCoreTrigger(db, `CREATE TRIGGER remote_live_message_${operation.toLowerCase()} AFTER ${operation} ON cowork_messages ${changed} BEGIN
+      ${operation === 'INSERT' ? '' : `INSERT INTO remote_live_revisions SELECT OLD.session_id,OLD.id,1,1 WHERE ${oldRemoved}
+        ON CONFLICT(session_id,object_id) DO UPDATE SET revision=revision+1,deleted=1;
+        INSERT INTO remote_control_revisions SELECT OLD.session_id,1 WHERE ${oldRemoved}
+        ON CONFLICT(session_id) DO UPDATE SET revision=revision+1;
+        INSERT INTO remote_control_pending SELECT OLD.session_id,'message.deleted:'||OLD.id,revision FROM remote_control_revisions
+        WHERE session_id=OLD.session_id AND ${oldRemoved} ON CONFLICT(session_id,object_key) DO UPDATE SET revision=excluded.revision;`}
+      ${operation === 'DELETE' ? '' : `INSERT INTO remote_live_revisions VALUES(NEW.session_id,NEW.id,1,0)
+        ON CONFLICT(session_id,object_id) DO UPDATE SET revision=revision+1,deleted=0;
+        DELETE FROM remote_control_pending WHERE session_id=NEW.session_id AND object_key='message.deleted:'||NEW.id;`}
+    END;`);
     replaceCoreTrigger(db, `CREATE TRIGGER remote_control_session_${operation.toLowerCase()} AFTER ${operation} ON cowork_sessions BEGIN
       INSERT INTO remote_control_revisions VALUES(${ref}.id,1)
       ON CONFLICT(session_id) DO UPDATE SET revision=revision+1; END;`);

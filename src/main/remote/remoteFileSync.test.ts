@@ -64,6 +64,7 @@ const ok = (data: unknown): Response => new Response(JSON.stringify({ code: 0, d
 function fixture(sealedProducer = true, deliveries = false, fileName = 'report.md', partBytes = 4194304,
   partTransport?: (pathname: string, init: RequestInit) => Promise<Response>,
   dispatch?: { phone: boolean; mobileSession: boolean; origin?: LocalDispatchOriginValue | null }) {
+  let readable = true;
   const directory = folder(), source = path.join(directory, fileName), cache = path.join(directory, 'cache'); fs.writeFileSync(source, 'first');
   const db = new Database(':memory:'); disposable.push(() => db.close());
   db.exec(`CREATE TABLE cowork_sessions(id TEXT PRIMARY KEY,title TEXT,created_at INTEGER,updated_at INTEGER,status TEXT,model_override TEXT,thinking_level TEXT);
@@ -192,7 +193,7 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
     throw new Error(`Unexpected ${pathname}`);
   });
   const deps = { store, cacheRoot: cache, owner: () => actor, environment: () => connection().environment, enabled: () => true,
-    access: () => ({ assertAllowed: () => { if (actor !== owner) throw new Error('hidden'); } }), request,
+    access: () => ({ assertAllowed: () => { if (actor !== owner || !readable) throw new Error('hidden'); } }), request,
     isMessageContextSynced: (sessionId: string, messageId: string, runId: string) => contextSyncedCheck ? contextSyncedCheck(sessionId, messageId, runId) : true,
     wakeAvailability: () => { wakeAvailabilityHook?.(); },
     recordArtifact: deliveries ? async (candidate: { filePath: string; messageId?: string; relationKind?: string }, _owner: RemoteOwner, assert: () => void, validate: (file: LibraryIndexedFile) => void) => {
@@ -239,6 +240,7 @@ function fixture(sealedProducer = true, deliveries = false, fileName = 'report.m
     changeDevice: () => { deviceId = 'other-device'; },
     pause: () => sync.pause(),
     recordHook: (hook?: () => Promise<void>) => { recordHook = hook; },
+    setReadable: (value: boolean) => { readable = value; },
     switchOwner: () => { actor = { userId: 'B', scopeKey: 'personal' }; },
     hook: (hook?: typeof responseHook) => { responseHook = hook; },
     loseVersionReceipt: () => { loseVersionReceipt = true; },
@@ -1226,6 +1228,74 @@ describe('artifact sync durable boundaries and protocol', () => {
     expect(f.jobs()[0].reason).toBe(RemoteFileReason.Final); expect(f.uploads.size).toBe(0);
     expect(f.health()).toEqual({ degraded: true, pending: 0 });
   });
+  it.each(['allowed', 'denied', 'modified', 'next run', 'paused', 'cancelled'] as const)(
+    'honors a completion before the first file policy response (%s)', async change => {
+      const f = fixture(false, false, 'report.pptx');
+      f.hook(route => {
+        if (!route.startsWith('/file-policy')) return;
+        if (change === 'cancelled') f.store.updateRun('s', 'cancelling');
+        f.store.updateRun('s', change === 'cancelled' ? 'cancelled' : 'succeeded');
+        f.store.expireApprovals();
+        if (change === 'denied') return ok({ ...policy, features: { ...policy.features, artifactPublish: false } });
+        if (change === 'modified') {
+          const later = Date.parse(f.store.run('s')!.finishedAt!) / 1000 + 5;
+          fs.writeFileSync(f.source, 'changed');
+          fs.utimesSync(f.source, later, later);
+        }
+        if (change === 'next run') f.nextRun(2, 'other bytes');
+        if (change === 'paused') f.pause();
+      });
+      await f.tick();
+      f.hook();
+      await f.tick(); await f.tick();
+      expect(f.uploads.size).toBe(change === 'allowed' ? 1 : 0);
+      if (change === 'allowed') {
+        expect(f.bytes.get('asset1')?.toString()).toBe('first');
+        expect(f.jobs()[0].references.m1).toMatchObject({ runId: 'run1', pinned: false });
+      } else if (change === 'cancelled') {
+        expect(f.store.get('fileTerminalBoundary:s:run1')).toMatchObject({ userStopped: true });
+      } else if (change !== 'modified') expect(f.store.get('fileTerminalBoundary:s:run1')).toBeNull();
+      expect(f.references).toHaveLength(0);
+    },
+  );
+  it.each(['restored', 'legacy', 'manual', 'wrong device', 'unchanged', 'forbidden', 'other code'] as const)(
+    'rechecks only an isolated file capability registration after policy refresh (%s)', async change => {
+      const f = fixture(false, false, 'report.pptx');
+      let now = Date.now();
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      let attempts = 0;
+      f.hook(route => {
+        if (route !== '/devices/pc/artifacts') return;
+        attempts++;
+        if (attempts === 1 || change === 'unchanged') return new Response(JSON.stringify({
+          code: change === 'other code' ? 47003 : 47017, data: { reason: 'CAPABILITY_UNSUPPORTED' },
+        }), { status: change === 'forbidden' ? 403 : 409 });
+      });
+      await f.tick();
+      f.store.updateRun('s', 'succeeded');
+      await f.tick(); await f.tick();
+      expect(attempts).toBe(1);
+      const queued = f.store.entries<any>('fileOutput:')[0];
+      expect(queued.value.retry.phase).toBe(RemoteFileRetryPhase.Isolated);
+      const id = queued.value.queue[0].publicationId;
+      if (change === 'legacy') delete queued.value.queue[0].capabilityRejectedAt;
+      if (change === 'manual') queued.value.queue[0].manual = true;
+      if (change === 'wrong device') queued.value.deviceId = 'previous-pc';
+      f.store.put(queued.key, queued.value);
+      for (let i = 0; i < 3; i++) {
+        now += 1_000;
+        f.reconnect(); await f.tick(); await f.tick();
+      }
+      const success = change === 'restored' || change === 'legacy' || change === 'manual';
+      expect(attempts).toBe(success || change === 'unchanged' ? 2 : 1);
+      if (change === 'wrong device') expect(f.jobs()[0].retry.phase).toBe(RemoteFileRetryPhase.Isolated);
+      expect(f.uploads.size).toBe(success ? 1 : 0);
+      if (success) {
+        expect(f.uploads.get('asset1').publicationId).toBe(id);
+        expect(f.bytes.get('asset1')?.toString()).toBe('first');
+      }
+    },
+  );
   it('captures a late renderer registration only while the same admitted run remains terminal', async () => {
     const f = fixture(); f.db.prepare("DELETE FROM library_artifact_sessions").run(); await f.tick(); f.store.updateRun('s', 'succeeded');
     f.db.prepare("INSERT INTO library_artifact_sessions VALUES('local','s','m1','created')").run(); await f.tick();
@@ -1713,6 +1783,91 @@ describe('artifact delivery across transport reconnections', () => {
 });
 
 describe('file sync health stability and direct retry', () => {
+  it.each([['report.ppt', RemoteFileReason.Type], ['report.pptx', RemoteFileReason.Size]] as const)(
+    'preserves a permanent capture restriction for %s on reconnect', async (name, reason) => {
+      const f = fixture(false, false, name);
+      if (reason === RemoteFileReason.Size) fs.truncateSync(f.source, 31_457_281);
+      await f.tick();
+      f.store.updateRun('s', 'succeeded');
+      await f.tick();
+      f.reconnect();
+      await f.tick();
+      expect(f.uploads.size).toBe(0);
+      expect(f.jobs()[0]).toMatchObject({ reason, captureSequence: '0' });
+      expect(f.jobs()[0].terminalCaptureRetries).toBeUndefined();
+    });
+
+  function invalidHtml(bytes: number[]) {
+    const f = fixture(false, false, 'page.html');
+    f.hook(pathname => pathname.startsWith('/file-policy') ? ok({ ...policy, artifactPreview: {
+      version: '1', types: [{ previewKind: 'html', extensions: ['html'], maxFileBytes: '5242880' }],
+    } }) : undefined);
+    fs.writeFileSync(f.source, Buffer.from(bytes));
+    return f;
+  }
+
+  it.each([[0xff], [0], [0xe4, 0xb8]])('isolates invalid HTML at completion without retrying on reconnect (%i)', async (...bytes) => {
+    const f = invalidHtml(bytes);
+    await f.tick();
+    f.store.updateRun('s', 'succeeded');
+    await f.tick(); f.reconnect(); await f.tick();
+    const reason = RemoteSyncFileIssueReason.ContentInvalid;
+    expect(f.jobs()[0]).toMatchObject({ reason, captureSequence: '0', terminalRuns: ['run1'] });
+    expect(f.jobs()[0].terminalCaptureRetries).toBeUndefined();
+    expect(f.uploads.size).toBe(0);
+    expect(f.issueSummary()).toMatchObject({ issues: [{ reason, retryable: false, fileName: 'page.html' }] });
+    const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
+    expect(message?.payload.message.blocks).toContainEqual(expect.objectContaining({ type: 'artifact', availability: 'desktop_only', reason }));
+    expect(JSON.stringify(message?.payload.message.blocks)).not.toContain(f.source);
+  });
+
+  it('rechecks invalid HTML during an active run only after the file changes', async () => {
+    const f = invalidHtml([0xff]), now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    await f.tick();
+    clock.mockReturnValue(now + 2100); await f.tick();
+    expect(f.jobs()[0].reason).toBe(RemoteSyncFileIssueReason.ContentInvalid);
+    expect(f.jobs()[0].dirtyAt).toBeUndefined();
+    fs.writeFileSync(f.source, '<p>fixed</p>');
+    clock.mockReturnValue(now + 2300); await f.tick();
+    clock.mockReturnValue(now + 4500); await f.tick(); await f.tick();
+    expect(f.bytes.get('asset1')?.toString()).toBe('<p>fixed</p>');
+    expect(f.uploads.size).toBe(1);
+  });
+
+  it.each(['unchanged', 'denied', 'edited', 'no boundary', 'superseded', 'changed reply', 'over budget'] as const)(
+    'rechecks an unpublished terminal capture after reconnect (%s)', async condition => {
+      const f = fixture(false);
+      await f.tick();
+      f.setReadable(false);
+      f.store.updateRun('s', 'succeeded');
+      await f.tick();
+      expect(f.uploads.size).toBe(0);
+      expect(f.jobs()[0]).toMatchObject({ reason: RemoteFileReason.Final, captureSequence: '0', terminalRuns: ['run1'] });
+      if (condition === 'edited') {
+        fs.writeFileSync(f.source, 'different bytes');
+        const later = new Date(Date.now() + 5_000);
+        fs.utimesSync(f.source, later, later);
+      }
+      if (condition === 'no boundary') f.store.remove('fileTerminalBoundary:s:run1');
+      if (condition === 'superseded') f.store.beginRun('s', 'run2');
+      if (condition === 'changed reply') {
+        f.db.prepare("UPDATE cowork_messages SET id='new' WHERE id='m1'").run();
+        f.db.prepare("UPDATE library_artifact_sessions SET last_message_id='new'").run();
+      }
+      if (condition === 'over budget') {
+        for (let i = 0; i < 3; i++) { f.reconnect(); await f.tick(); }
+      }
+      f.setReadable(condition !== 'denied');
+      for (let i = 0; i < 2; i++) { f.reconnect(); await f.tick(); }
+      expect(f.uploads.size).toBe(condition === 'unchanged' ? 1 : 0);
+      expect(f.jobs()[0].terminalRuns).toEqual(['run1']);
+      if (condition === 'unchanged') {
+        expect(f.jobs()[0].captureSequence).toBe('1');
+        expect(f.jobs()[0].references.m1.pinned).toBe(false);
+      }
+    });
+
   it('treats an initial fallback artifact upload as pending rather than degraded while uploading', async () => {
     const f = fixture(false);
     await f.tick();
@@ -2455,6 +2610,52 @@ describe('desktop file delivery stays scoped to the current turn', () => {
         vi.unstubAllEnvs();
       }
     });
+
+  it.each([
+    ['bundle.ZIP', 'unindexed'], ['draft.doc', 'indexed'], ['slides.ppt', 'unindexed'],
+    ['mismatch.zip', 'digest'], ['replaced.zip', 'identity'], ['private.zip', 'denied'],
+    ['unclaimed.zip', 'no receipt'], ['.hidden.zip', 'hidden'], ['program.exe', 'other exclusion'],
+    ['inactive.zip', 'wrong owner'], ['origin.zip', 'wrong origin'], ['alias.zip', 'hard link'],
+  ] as const)('explains a verified explicit delivery without uploading %s (%s)', async (name, condition) => {
+    const f = fixture(false, true, name, 4194304, undefined, { phone: true, mobileSession: true });
+    f.db.exec('ALTER TABLE library_local_artifacts ADD COLUMN path_key TEXT; DELETE FROM library_artifact_sessions');
+    fs.unlinkSync(f.source);
+    await f.tick(); await f.prepareDelivery();
+    const bytes = Buffer.from('local only');
+    fs.writeFileSync(f.source, bytes);
+    const stat = fs.statSync(f.source);
+    const identity = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    if (condition === 'indexed') {
+      // A stale catalog label must not replace the verified basename with a private path.
+      f.db.prepare('UPDATE library_local_artifacts SET file_name=?,file_identity=?').run(f.source, `${stat.dev}:${stat.ino}:${Math.trunc(stat.birthtimeMs)}`);
+      f.db.exec("INSERT INTO library_artifact_sessions VALUES('local','s','m1','created')");
+    }
+    if (condition === 'hard link') fs.linkSync(f.source, f.source + '.link');
+    if (condition !== 'no receipt') new RemoteDeliveryLedger(f.db).record({
+      receiptId: 'rec-1', sessionId: 's', runId: 'run1', callId: 'c-deliver',
+      ownerHash: condition === 'wrong owner' ? payloadHash({ ...owner, userId: 'other' }) : payloadHash(owner),
+      origin: condition === 'wrong origin' ? LocalDispatchOrigin.Local : LocalDispatchOrigin.Mobile, filePath: f.source,
+      fileIdentity: condition === 'identity' ? 'stale' : identity, sizeBytes: bytes.length,
+      sha256: condition === 'digest' ? '0'.repeat(64) : createHash('sha256').update(bytes).digest('hex'),
+      sourceKind: DeliveryReceiptSource.DeliverTool, syncEligibility: DeliverySyncEligibility.Eligible,
+    });
+    if (condition === 'denied') f.setReadable(false);
+    f.store.updateRun('s', 'succeeded');
+    await f.tick(); await f.tick(); f.reconnect(); await f.tick();
+    const message = f.store.snapshot('s').records.find(row => row.eventType === 'message.upsert' && row.payload.message.messageId === 'm1');
+    const cards = message?.payload.message.blocks.filter((block: { type: string }) => block.type === 'artifact');
+    const { revision } = f.db.prepare("SELECT revision FROM remote_live_revisions WHERE session_id='s' AND object_id='m1'").get() as { revision: number };
+    const live = projectLiveMessage(f.db, { database: '', localId: 's', sessionId: f.store.sync('s')!.session_id,
+      deviceId: 'pc', owner, objectId: 'm1', revision: String(revision), environment: 'https://example.invalid' });
+    expect(live?.payload.blocks.filter((block: { type: string }) => block.type === 'artifact')).toEqual(cards);
+    if (condition === 'indexed' || condition === 'unindexed') {
+      expect(cards).toEqual([expect.objectContaining({ name, availability: 'desktop_only', reason: RemoteFileReason.Type, sizeBytes: String(bytes.length) })]);
+      expect(cards[0]).not.toHaveProperty('assetId');
+      expect(JSON.stringify(cards)).not.toContain(f.source);
+    } else expect(cards).toEqual([]);
+    expect(f.uploads.size).toBe(0);
+    expect(f.calls.some(call => call.pathname.includes('/artifacts'))).toBe(false);
+  });
 
   it('publishes an eligible deliver_tool receipt in a >256 directory without a markdown link', async () => {
     const f = fixture(false, true, 'deck.pptx', 4194304, undefined, { phone: true, mobileSession: true });

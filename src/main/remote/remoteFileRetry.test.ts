@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { RemoteFileReason } from '../../shared/remote/files';
-import { fileRetryAllowed, nextFileRetry, RemoteFileContextRequired, RemoteFileRequestError, RemoteFileRetryPhase, RemoteFileWriterStale } from './remoteFileRetry';
+import { fileRequestRejection, fileRetryAllowed, nextFileRetry, RemoteFileContextRequired, RemoteFileRequestError, RemoteFileRetryPhase, RemoteFileWriterStale } from './remoteFileRetry';
 
 describe('persistent resource retry policy', () => {
   it('backs off for an explicit missing server context without relaxing other permission failures', () => {
@@ -71,5 +71,27 @@ describe('persistent resource retry policy', () => {
     }
     expect(nextFileRetry(undefined, new Error(RemoteFileWriterStale), 5_000, '1', () => 0).nextRetryAt).toBe(5_800);
     expect(nextFileRetry(undefined, new RemoteFileRequestError(RemoteFileWriterStale, 404, null, RemoteFileWriterStale), 5_000, '1').phase).toBe(RemoteFileRetryPhase.Isolated);
+  });
+});
+
+describe('file delivery rejection evidence', () => {
+  it('only retries an explicit busy response and takes the latest retry deadline', () => {
+    const data = { reason: RemoteFileReason.Transfer, retryAfterMs: 6500, syncDiagnostic: { retryAfterMs: 8000 } };
+    const busy = fileRequestRejection(409, '7', data);
+    const state = nextFileRetry(undefined, busy, 1000, '1', () => 0);
+    expect(state).toMatchObject({ phase: 'backoff', nextRetryAt: 9000, serverRetryAt: 9000 });
+    expect(nextFileRetry(state, fileRequestRejection(429, '11', data), 2000, '1').nextRetryAt).toBe(13000);
+    for (const denied of [fileRequestRejection(409, null, null), fileRequestRejection(403, null, data),
+      fileRequestRejection(503, null, { reason: 'FILE_CONTENT_INVALID' })]) {
+      expect(nextFileRetry(undefined, denied, 1000, '1').phase).toBe('isolated');
+    }
+  });
+  it('does not bypass an uncertain write by changing the file policy', () => {
+    const error = fileRequestRejection(503, null, { reason: 'PRIVATE_INPUT_STORAGE_UNAVAILABLE',
+      reasonDetail: 'WRITE_OUTCOME_UNKNOWN', retryAfterMs: 'invalid' });
+    const held = nextFileRetry(undefined, error, 0, '1', () => 0);
+    expect(held).toMatchObject({ phase: 'waiting_dependency', nextRetryAt: 900000 });
+    expect(fileRetryAllowed(held, 899999, '2')).toBe(false);
+    expect(fileRetryAllowed(held, 900000, '2')).toBe(true);
   });
 });

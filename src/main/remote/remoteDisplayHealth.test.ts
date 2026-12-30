@@ -82,9 +82,9 @@ function fixture() {
     core.prepare('INSERT INTO remote_session_revisions VALUES(?,1000)').run(id);
     core.prepare('INSERT INTO remote_control_revisions VALUES(?,1)').run(id);
   };
-  const available = (id: string): void => {
+  const available = (id: string, controlRevision = '1'): void => {
     control.prepare('INSERT INTO availability_sessions VALUES(?,?,?)').run(input.availabilityScope, id, JSON.stringify({ scope: input.availabilityScope, localId: id,
-      sessionId: `remote-${id}`, writerGeneration: 'writer', controlRevision: '1', phase: 'active' }));
+      sessionId: `remote-${id}`, writerGeneration: 'writer', controlRevision, phase: 'active' }));
   };
   const historyReady = (id: string): void => {
     const context = { scope: input.availabilityScope, localId: id, writerGeneration: 'writer', sessionId: `remote-${id}`, deviceId: input.deviceId, owner };
@@ -247,6 +247,50 @@ describe('read-only display health collection', () => {
     expect(result).toMatchObject({ status: Status.Known, settings: null, availability: { sessions: 1, pendingSessions: 1, lanes: { history: 'pending' } } });
     expect(JSON.stringify(result)).not.toContain('private-request-body');
     expect(files.map(filename => fs.readFileSync(filename))).toEqual(before); expect(schema()).toEqual(tables);
+  });
+  it('counts all 120 first snapshots behind the first 128 unrelated health rows without revealing session IDs', () => {
+    const f = fixture();
+    const older = Array.from({ length: 128 }, (_, i) => 'a-old-' + i);
+    const batch = Array.from({ length: 120 }, (_, i) => 'z-batch-' + i);
+    f.core.transaction(() => {
+      for (const id of [...older, ...batch]) f.session(id);
+      f.core.exec('CREATE TABLE ownership_batch_operations(batch_operation_id TEXT,owner_user_id TEXT,owner_scope_key TEXT,committed_session_ids_json TEXT)');
+      f.core.prepare('INSERT INTO ownership_batch_operations VALUES(?,?,?,?)').run('batch', owner.userId, owner.scopeKey, JSON.stringify(batch));
+    })();
+    f.control.transaction(() => {
+      for (const id of [...older, ...batch.slice(0, 47)]) f.available(id);
+    })();
+    const progress = (firstConfirmed: number, firstPending: number) => {
+      const report = collectRemoteDisplayHealth(f.input);
+      expect(report).toMatchObject({ status: Status.Known, availability: { countsTruncated: true },
+        batchProgress: { batchOperationId: 'batch', total: 120, firstConfirmed, firstPending } });
+      expect(JSON.stringify(report)).not.toContain('z-batch-');
+    };
+    progress(47, 73);
+    f.control.transaction(() => { for (const id of batch.slice(47)) f.available(id); })();
+    progress(120, 0);
+    // Changed owners, bindings and deletion intent stop counting as confirmed independently of the sample.
+    f.core.prepare("UPDATE cowork_session_ownership SET owner_user_id='other' WHERE session_id=?").run(batch[0]);
+    f.core.prepare("UPDATE remote_sync SET session_id='other' WHERE local_id=?").run(batch[1]);
+    f.state('localGcDeleted:' + batch[2], { deletedAt: 2000 });
+    progress(117, 0);
+  });
+  it('reports first-snapshot evidence for only the latest batch without counting unknown or other-owned tasks as delivered', () => {
+    const f = fixture();
+    f.session('legacy'); f.session('live'); f.available('live');
+    f.session('pendingControl'); f.available('pendingControl', '0');
+    f.session('legacyAck');
+    f.core.exec("UPDATE remote_sync SET needs_snapshot=0,server_seq='12' WHERE local_id='legacyAck'");
+    f.core.exec('CREATE TABLE ownership_batch_operations(batch_operation_id TEXT,owner_user_id TEXT,owner_scope_key TEXT,committed_session_ids_json TEXT)');
+    const add = f.core.prepare('INSERT INTO ownership_batch_operations VALUES(?,?,?,?)');
+    add.run('batch', owner.userId, owner.scopeKey, JSON.stringify(['live', 'legacy', 'unverified', 'pendingControl', 'legacyAck']));
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Known,
+      batchProgress: { batchOperationId: 'batch', total: 5, firstConfirmed: 3, firstPending: 1, failed: 0 } });
+    add.run('other', 'different', owner.scopeKey, '["live"]');
+    expect(collectRemoteDisplayHealth(f.input)).not.toHaveProperty('batchProgress');
+    add.run('bad', owner.userId, owner.scopeKey, '{');
+    expect(collectRemoteDisplayHealth(f.input)).toMatchObject({ status: Status.Known });
+    expect(collectRemoteDisplayHealth(f.input)).not.toHaveProperty('batchProgress');
   });
   it('preserves legacy/v3 counts, oldest, progress and settings without changing any database bytes or schema', async () => {
     const f = fixture(); f.session('legacy'); f.session('live'); f.available('live');
