@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { until } = require('./desktop.cjs');
 const { seed, titles } = require('./performance.cjs');
-const { verifySubmission } = require('./submission.cjs');
+const { jumpToThirdTurn, verifySubmission } = require('./submission.cjs');
 const { observeTranscriptImage, inspectTranscriptImage } = require('./transcriptImage.cjs');
 const { button, session, transcript, waitMounted } = require('./sessions.cjs');
 
@@ -184,7 +184,7 @@ async function verifyConversation(context, preview) {
   const reading = client.getByText(prompt, { exact: true }).first();
   const readingTop = () => reading.evaluate(element => element.getBoundingClientRect().top);
   await step('A1 · 轮次跳转和消息复制', async () => {
-    await button(client, preview ? '跳转到第 3 轮' : '第 3 / 8 轮').click();
+    await jumpToThirdTurn(client, preview);
     await until(async () => {
       const top = await readingTop();
       return top > 30 && top < 530;
