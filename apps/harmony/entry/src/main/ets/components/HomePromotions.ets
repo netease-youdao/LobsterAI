@@ -2,6 +2,7 @@ import { common, bundleManager } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { preferences } from '@kit.ArkData';
 import { wechatCheckoutAvailable } from '../auth/WechatChannel';
+import { AdExposure, reportAd } from '../model/MobileAdAnalytics';
 import { InputConnection } from '../model/RemoteInputFile';
 import { serviceOrigin } from '../model/ServiceEnvironment';
 import { historyRequest } from '../model/RemoteHistoryRequest';
@@ -21,9 +22,16 @@ export struct HomePromotions {
   @StorageProp('appLanguage') language:string = 'zh-Hans';
   @StorageProp('availableAppVersion') @Watch('restart') availableVersion:string = '';
   @StorageProp('dismissedAppVersion') @Watch('restart') dismissedVersion:string = '';
-  @State banner?:MobileAd = undefined;
-  @State modal?:MobileAd = undefined;
-  @State showModal:boolean = false;
+  @State @Watch('updateExposures') banner?:MobileAd = undefined;
+  @State @Watch('updateExposures') modal?:MobileAd = undefined;
+  @State @Watch('updateExposures') showModal:boolean = false;
+  private bannerExposure:AdExposure = new AdExposure();
+  private modalExposure:AdExposure = new AdExposure();
+
+  private updateExposures():void {
+    this.bannerExposure.update(this.banner,this.active && this.showBanner && !this.showModal);
+    this.modalExposure.update(this.modal,this.active && this.showModal);
+  }
   private offer?:TrialOffer;
   private timer:number = -1;
   private expiry:number = -1;
@@ -124,9 +132,11 @@ export struct HomePromotions {
     return ad.expires > now && (![ad.row.linkUrl,ad.row.card.secondaryLink].includes(MobileRoute.trial) ||
       !!this.offer && this.offer.expires > now);
   }
-  private open(ad:MobileAd,link:string):void {
+  private open(ad:MobileAd,link:string,entry:string):void {
+    const clickable = this.active && this.valid(ad) && !!link;
+    if (clickable) reportAd(ad,entry);
     if (ad.row.placement === 'mobile_launch_modal') this.dismiss();
-    if (!this.active || !this.valid(ad) || !link) return;
+    if (!clickable) return;
     if (link === MobileRoute.trial) {
       if (this.offer) openTrial(this.offer);
     } else if (link === MobileRoute.plans) {
@@ -152,6 +162,13 @@ export struct HomePromotions {
       if (ad.row.imageUrl) {
         Image(ad.row.imageUrl).objectFit(ImageFit.Cover).width('100%').aspectRatio(modal ? 408/267 : 392/71)
           .accessibilityText(ad.row.card.headline || ad.row.card.title || '')
+          .onComplete(event => {
+            if (event && event.width > 0 && event.height > 0) {
+              const exposure = modal ? this.modalExposure : this.bannerExposure;
+              exposure.loadedUrl = ad.row.imageUrl || '';
+              this.updateExposures();
+            }
+          })
           .onError(() => { if (modal) this.dismiss(); else this.banner = undefined; })
       } else {
         Blank().width('100%').aspectRatio(modal ? 408/267 : 392/71)
@@ -163,7 +180,18 @@ export struct HomePromotions {
       }
     }.width('100%').borderRadius(modal ? 0 : 15).clip(true)
       .linearGradient({angle:135,colors:[[this.startColor(ad),0],[this.endColor(ad),1]]})
-      .onClick(() => { if (!modal) this.open(ad,ad.row.linkUrl); })
+      .onVisibleAreaChange([0],(visible:boolean) => {
+        const exposure = modal ? this.modalExposure : this.bannerExposure;
+        exposure.visible = visible;
+        this.updateExposures();
+      })
+      .onDisAppear(() => {
+        const exposure = modal ? this.modalExposure : this.bannerExposure;
+        exposure.visible = false;
+        exposure.loadedUrl = '';
+        this.updateExposures();
+      })
+      .onClick(() => { if (!modal) this.open(ad,ad.row.linkUrl,'creative'); })
   }
   @Builder
   sheet() {
@@ -181,11 +209,11 @@ export struct HomePromotions {
           Button(this.modal.row.card.primary || (this.language === 'en' ? 'View details' : '查看详情'))
             .width('100%').height(50).borderRadius(15).margin({top:28}).fontSize(16).fontWeight(600)
             .backgroundColor($r('app.color.primary_action_surface')).fontColor($r('app.color.primary_action_text'))
-            .onClick(() => { if (this.modal) this.open(this.modal,this.modal.row.linkUrl); })
+            .onClick(() => { if (this.modal) this.open(this.modal,this.modal.row.linkUrl,'primary'); })
           if (this.modal.row.card.secondary) {
             Button(this.modal.row.card.secondary).width('100%').height(50).borderRadius(15).margin({top:12})
               .fontSize(16).fontWeight(600).backgroundColor($r('app.color.profile_canvas')).fontColor($r('app.color.ink'))
-              .onClick(() => { if (this.modal) this.open(this.modal,this.modal.row.card.secondaryLink || ''); })
+              .onClick(() => { if (this.modal) this.open(this.modal,this.modal.row.card.secondaryLink || '','secondary'); })
           }
         }.padding({left:24,right:24,top:28,bottom:28})
       }

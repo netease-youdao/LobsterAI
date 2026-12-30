@@ -1,6 +1,7 @@
 import { XMarkIcon } from '@heroicons/react/24/outline';
 import React from 'react';
 
+import { ClientBannerPlacement } from '../../shared/clientBanner/constants';
 import { i18nService } from '../services/i18n';
 import { openClientBannerLink } from './clientBannerLink';
 import SidebarAdBannerHtml from './SidebarAdBannerHtml';
@@ -10,10 +11,12 @@ import {
   isHtmlSidebarBanner,
 } from './sidebarAdBannerState';
 import { SidebarCarouselDirection } from './sidebarExperienceCarouselState';
+import { useClientAdAnalytics } from './useClientAdAnalytics';
 
 interface SidebarAdBannerProps {
   banner: ClientBanner;
   hidden?: boolean;
+  exposureBlocked?: boolean;
   fillHeight?: boolean;
   closeLabel?: string;
   enterDirection?: SidebarCarouselDirection | null;
@@ -23,11 +26,15 @@ interface SidebarAdBannerProps {
 const SidebarAdBanner: React.FC<SidebarAdBannerProps> = ({
   banner,
   hidden = false,
+  exposureBlocked = false,
   fillHeight = false,
   closeLabel,
   enterDirection = null,
   onDismiss,
 }) => {
+  const { ref, reportClick } = useClientAdAnalytics(
+    banner, ClientBannerPlacement.DesktopSidebar, hidden || exposureBlocked,
+  );
   const dismiss = (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     onDismiss();
@@ -35,7 +42,8 @@ const SidebarAdBanner: React.FC<SidebarAdBannerProps> = ({
 
   const clickable = hasClientBannerLink(banner);
   const openBanner = async () => {
-    if (!clickable) return;
+    if (!clickable || hidden) return;
+    reportClick();
     await openClientBannerLink(banner);
   };
 
@@ -58,6 +66,7 @@ const SidebarAdBanner: React.FC<SidebarAdBannerProps> = ({
 
   return (
     <div
+      ref={ref}
       role={clickable ? 'button' : undefined}
       tabIndex={clickable && !hidden ? 0 : undefined}
       onClick={clickable ? () => void openBanner() : undefined}

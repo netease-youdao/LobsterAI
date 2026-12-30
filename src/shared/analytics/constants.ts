@@ -20,6 +20,7 @@ export const LogReporterAction = {
   CapabilityUse: 'lobsterai_capability_use',
   MediaLifecycle: 'lobsterai_media_lifecycle',
   ArtifactDelivery: 'lobsterai_artifact_delivery',
+  AdAction: 'lobsterai_ad_action',
   AgentCreateAction: 'lobsterai_agent_create_action',
   AgentSettingsAction: 'lobsterai_agent_settings_action',
   AgentEngineMaintenanceAction: 'lobsterai_agent_engine_maintenance_action',
