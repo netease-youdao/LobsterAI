@@ -20,7 +20,7 @@ async function until(action, description, timeout = 30_000) {
   throw new Error('Timed out waiting for ' + description);
 }
 
-function createProfile(model, pluginSource, requested = plugins) {
+function createProfile(model, pluginSource, requested = plugins, withSamples = requested === plugins) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-workbench-'));
   const cwd = path.join(dir, 'project');
   fs.mkdirSync(cwd);
@@ -71,7 +71,7 @@ function createProfile(model, pluginSource, requested = plugins) {
       filter: item => item !== path.join(modules, '@lobsterai'),
     });
     const samples = process.env.WORKBENCH_SAMPLES;
-    if (samples && requested === plugins) {
+    if (samples && withSamples) {
       for (const name of ['deep-view', 'dsh-zh-slash']) {
         const source = path.join(samples, name, 'package');
         const manifest = JSON.parse(fs.readFileSync(path.join(source, 'package.json'), 'utf8'));

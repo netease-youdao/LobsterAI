@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { until } = require('./desktop.cjs');
-const { button, currentTask, waitMounted } = require('./sessions.cjs');
+const { button, currentTask, session, waitMounted } = require('./sessions.cjs');
 const { restartHost } = require('./recovery.cjs');
 const { crashPreview } = require('./stability.cjs');
 
@@ -120,7 +120,23 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
     await idle();
     initial = firstReceipt();
     assert.deepEqual(initial, { bound: true, requests: 1, users: 1, replies: 1 });
-    let client = await waitMounted(desktop, title);
+    const nativeChat = await page.evaluate(() => window.electron.dshHost.nativeChat);
+    let client = nativeChat ? page : await waitMounted(desktop, title);
+    const checkPixels = async () => {
+      if (!nativeChat) return;
+      assert(!desktop.native(), 'An ordinary CUA task mounted the DSH workbench');
+      await until(() => page.evaluate(() => {
+        const canvas = document.querySelector('[data-native-cast] canvas');
+        if (!canvas || !canvas.width || !canvas.height) return false;
+        const data = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+        let pale = 0, dark = 0;
+        for (let i = 0; i < data.length; i += 100) {
+          if (data[i + 1] > 205) pale++;
+          if (data[i + 1] < 150) dark++;
+        }
+        return pale > 100 && dark > 20;
+      }), 'CountLab pixels reached product canvas', 6000);
+    };
     const registered = model.calls.at(-1).tools.map(t => t.name).filter(n => /cua|computer_use/.test(n));
     assert.deepEqual(registered, [tool]);
     const run = async (prompt, count, options) => {
@@ -148,6 +164,7 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
         const stats = await metrics();
         return stats.frames > previousFrames + 4 && stats;
       }, description, castDeadlineMs);
+      await checkPixels();
       const elapsed = performance.now() - start;
       assert(elapsed <= castDeadlineMs, description);
       assert.equal(currentTask(desktop, title).status, 'running');
@@ -159,22 +176,24 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
         covered: Boolean(document.querySelector('img.pointer-events-none.h-full.w-full[src^="data:image/"]')),
         english: /Allow computer use to launch|Allow for this session|Always deny/.test(document.body.innerText),
       }));
-      assert.deepEqual({ dock, covered, english }, { dock: false, covered: false, english: false },
+      assert.deepEqual({ dock, covered, english }, { dock: nativeChat, covered: false, english: false },
         'Native application access must have one live localized card');
     };
     const authorize = async (decision, screenshot, remember = false) => {
-      const welcome = client.getByRole('button', { name: /^知道了/ });
+      const dock = page.locator('.cowork-question-dock');
+      const welcome = nativeChat ? dock.getByText('知道了', { exact: true }) : client.getByRole('button', { name: /^知道了/ });
       // DSH appends a live countdown to the deny button after the first tick.
-      const choice = button(client, decision === '拒绝' ? /^拒绝(?:\s*\(\d+s\))?$/ : decision);
+      const choice = nativeChat ? dock.getByText(remember ? '始终允许' : decision, { exact: true }) : button(client, decision === '拒绝' ? /^拒绝(?:\s*\(\d+s\))?$/ : decision);
       const prompt = welcome.or(choice).first();
       await until(async () => locked() || await prompt.isVisible(), 'CountLab first prompt', 18_000);
       if (locked()) return;
       if (await welcome.isVisible()) await welcome.click();
       await until(async () => await choice.isVisible() || locked(), 'CountLab permission');
       if (locked()) return;
-      await client.getByText('CountLab', { exact: true }).first().waitFor();
+      if (nativeChat) await dock.getByText(/CountLab/).first().waitFor();
+      else await client.getByText('CountLab', { exact: true }).first().waitFor();
       await assertSingleApproval();
-      if (remember) await client.getByText('记住对此应用的选择', { exact: true }).click();
+      if (remember && !nativeChat) await client.getByText('记住对此应用的选择', { exact: true }).click();
       await capture(client, screenshot);
       await choice.click();
     };
@@ -182,14 +201,14 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
     await step('A6 · 单一官方执行器与首次引导', async () => {
       // A duplicate can flash between the first-use notice and the approval,
       // or while the two clients independently withdraw a settled request.
-      const probe = await page.evaluateHandle(() => {
+      const probe = await page.evaluateHandle(nativeChat => {
         let duplicate = false;
         const observer = new MutationObserver(() => {
-          if (document.querySelector('.cowork-question-dock')) duplicate = true;
+          if (document.querySelectorAll('.cowork-question-dock').length > (nativeChat ? 1 : 0)) duplicate = true;
         });
         observer.observe(document.body, { childList: true, subtree: true });
         return () => { observer.disconnect(); return duplicate; };
-      });
+      }, nativeChat);
       try {
         await run('WB 拒绝操作', 1);
         await authorize('拒绝', 'deny');
@@ -221,6 +240,31 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
       await authorize('允许', 'authorize', true);
       const cast = await liveCast(0, 0, 'native frames');
       await capture(client, 'cast');
+      if (nativeChat) {
+        // DSH permits a single frame-forwarding subscriber. A plugin workspace
+        // opened during a live cast must not take over or detach that stream.
+        // CountLab has no plugin result card. Open the same session preview
+        // directly so this check doesn't require a dedicated header button.
+        const viewId = await page.evaluate(async currentSessionId => {
+          const viewId = crypto.randomUUID();
+          const result = await window.electron.dshHost.workbench.preview({
+            viewId, currentSessionId, nativeInput: false, panel: { source: 'toolbar' }, top: 48, left: 0, bottom: 0,
+            language: 'zh', dark: false,
+          });
+          return result.ok && !result.useOriginal ? viewId : null;
+        }, currentTask(desktop, title).id);
+        assert(viewId, 'Failed to open the plugin workspace during casting');
+        const workspace = await until(() => desktop.native(), 'explicit plugin workspace', castDeadlineMs);
+        await workspace.locator('[data-lobster-plugin-panel]').waitFor({ state: 'attached', timeout: castDeadlineMs });
+        assert.equal(await workspace.locator('[data-conversation-scroll], [data-composer-seat]').count(), 0);
+        assert.equal(await workspace.evaluate(() => !!window.dshDesktop?.textures), false);
+        const prior = await metrics();
+        await until(async () => (await metrics()).frames > prior.frames + 4, 'native cast kept streaming', castDeadlineMs);
+        cast.framesWithPlugin = (await metrics()).frames - prior.frames;
+        assert(await page.evaluate(id => window.electron.dshHost.workbench.closePlugin(id), viewId));
+        await until(() => !desktop.native(), 'release plugin workspace', 5000);
+        await checkPixels();
+      }
       // Synchronize to a fresh click. Capturing a frame can consume most of
       // the 1.4 s interval before the next action is due.
       const capturedAt = value();
@@ -261,14 +305,27 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
       await until(async () => value() > before && (await metrics()).frames > prior.frames + 4, 'cast before crash');
       const interruptedAt = value();
       assert(interruptedAt < before + count);
-      await crashPreview(desktop, profile);
+      if (nativeChat) {
+        await checkPixels();
+        const panel = page.locator('[data-native-cast]');
+        await button(panel, '收起').click();
+        await panel.locator('canvas').waitFor({ state: 'detached' });
+        await button(panel, '展开').click();
+        await checkPixels();
+        await button(page.getByRole('complementary'), '新建任务').first().click();
+        await panel.waitFor({ state: 'detached' });
+      } else await crashPreview(desktop, profile);
       const interrupted = await metrics();
       assert.equal(model.calls.length, calls + 1);
       const start = performance.now();
-      await button(page, '重试').click();
-      client = await waitMounted(desktop, title);
+      if (nativeChat) await session(page, title).first().click();
+      else {
+        await button(page, '重试').click();
+        client = await waitMounted(desktop, title);
+      }
       assert.equal(currentTask(desktop, title).id, sessionId);
       await until(async () => (await metrics()).frames > interrupted.frames + 4, 'resumed cast', castDeadlineMs);
+      await checkPixels();
       const reconnectMs = Math.round(performance.now() - start);
       // Measure the live state at reconnection. A HiDPI screenshot can take
       // several seconds, during which the final actions may legitimately finish.
@@ -295,7 +352,10 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
       await run(prompt, 20);
       await until(async () => value() > before && (await metrics()).frames > prior.frames + 4, 'cast before Host restart');
       const started = performance.now();
-      client = await restartHost(desktop, title);
+      if (nativeChat) {
+        assert((await page.evaluate(() => window.electron.dshHost.restart()))?.ok);
+        await until(() => page.evaluate(async () => (await window.electron.dshHost.getStatus()).phase === 'ready'), 'Host ready');
+      } else client = await restartHost(desktop, title);
       const restartMs = Math.round(performance.now() - started);
       await until(() => currentTask(desktop, title).status !== 'running', 'interrupted operation');
       const interrupted = currentTask(desktop, title);
@@ -335,7 +395,7 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
       const next = 'WB 撤销后确认';
       await send(next);
       await until(() => currentTask(desktop, next)?.status === 'completed', 'new session');
-      client = await waitMounted(desktop, next);
+      if (!nativeChat) client = await waitMounted(desktop, next);
       await run('WB 撤销后请求计数', 1);
       await authorize('拒绝', 'deny-after-revoke');
       await until(() => currentTask(desktop, next)?.status === 'completed', 'revoked operation');

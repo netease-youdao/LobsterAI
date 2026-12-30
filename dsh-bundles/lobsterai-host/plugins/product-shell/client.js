@@ -1171,6 +1171,18 @@ window.__ModuleLoader__.load({
       // Cowork owns the left rail. Shadow only the mounted component so
       // registrations (including plugin commands) stay in DSH's slot registry.
       register('sidebar', () => null);
+      // Install the panel in place of the conversation root before selection.
+      // Never construct a hidden transcript, header, composer or drop target.
+      if (preview.pluginPanel) {
+        register('main.conversation', ({ sessionId, renderSlot }) => {
+          const { panel, panelSession } = useCatalog();
+          return h('main', {
+            'data-lobster-plugin-panel': sessionId || '',
+            style: { width: '100%', height: '100%', minWidth: 0, overflow: 'auto' },
+          }, panel?.callId && sessionId && sessionId === panelSession
+            ? renderSlot('lobster.plugin.content', { target: panel }) : null);
+        }, { children: { 'lobster.plugin.content': { kind: 'single', scope: 'session' } } });
+      }
       // Keep the dock and questions. The native bar owns its attachment slot,
       // so let it install DSH's document drop handlers on the first file drag.
       let showEditor = ctx.slots.inject('conversation.composer.bar', () =>
@@ -1190,7 +1202,7 @@ window.__ModuleLoader__.load({
         if (typeof reactDom?.flushSync === 'function') reactDom.flushSync(activateEditor);
         else activateEditor();
       };
-      register('shell.overlay', Leading, { id: 'lobster-navigation' });
+      if (!preview.pluginPanel) register('shell.overlay', Leading, { id: 'lobster-navigation' });
       register('conversation.hero.frame', ({ children }) => children, { id: 'pixel-whale' });
       register('conversation.hero.brand.mark', Home);
       register('conversation.input.placeholder', ({ matched }) => {
@@ -1238,7 +1250,17 @@ window.__ModuleLoader__.load({
 
       ctx.effect(() => {
         const style = document.createElement('style');
-        style.textContent = css;
+        // Keep every plugin-owned control. Only the outer Dockkit strip is
+        // redundant when a single plugin fills the desktop panel.
+        style.textContent = css + (preview.pluginPanel ? `
+          [data-sidebar-right-panel][data-sidebar-right-open] {
+            width:100vw !important; max-width:100vw !important; --dsh-sidebar-right-panel-width:100vw !important;
+          }
+          [data-sidebar-right-open] [data-dockkit-host="dock"] { transition:none !important; transform:none !important; }
+          [data-sidebar-right-panel] [data-dockkit-strip]:not(:has([data-dockkit-tab] ~ [data-dockkit-tab])),
+          [data-sidebar-right-panel] :is([data-dockkit-add-tab],[data-dockkit-strip-chrome],[data-dockkit-split-control]),
+          [data-lobster-result]:not(:empty) + [data-lobster-result-empty] { display:none !important; }
+        ` : '');
         document.head.append(style);
         applyIcons();
         let current = 0;
@@ -1259,7 +1281,9 @@ window.__ModuleLoader__.load({
           project('locale', 'preference', catalog.language);
           if (catalog.transcriptView) project('ui-chat', 'transcriptView', catalog.transcriptView);
         };
-        const stopLocale = ctx.inject?.(['configForms'], scope => {
+        // Cordis owns the child Fiber and runs its cleanup when this shell unloads.
+        // Calling the Fiber as a disposer would leave the navigation listener alive.
+        ctx.inject?.(['configForms'], scope => {
           settings = scope.configForms.describe();
           const stop = settings.subscribe(() => queueMicrotask(projectDisplay));
           projectDisplay();
@@ -1319,8 +1343,15 @@ window.__ModuleLoader__.load({
             // and the Cowork composer is mounted. Earlier interactions are gated.
             if (reportAfterReveal) {
               reportAfterReveal = false;
-              reportInputExtensions();
-              syncQuestion();
+              if (preview.pluginPanel) {
+                // Session-bound editor leases are only available after main has
+                // accepted the mount. An earlier Deep View pending read is denied.
+                catalog = { ...catalog, panelSession: lastHostSession };
+                changes.forEach(fn => fn());
+              } else {
+                reportInputExtensions();
+                syncQuestion();
+              }
             }
             const { collapsed, artifactsOpen = false } = event.data;
             if (collapsed === catalog.collapsed && artifactsOpen === Boolean(catalog.artifactsOpen)
@@ -1347,6 +1378,10 @@ window.__ModuleLoader__.load({
           window.clearTimeout(timer);
           checkReady = undefined;
           if (!request?.preview) return;
+          if (Boolean(request.preview.panel) !== Boolean(preview.pluginPanel)) {
+            post({ type: channel.reply, id: request.id, matched: false });
+            return;
+          }
           if (turnFooter && lastHostSession !== request.sessionId) {
             turnFooter = null;
             turnFooterChanges.forEach(fn => fn());
@@ -1413,7 +1448,10 @@ window.__ModuleLoader__.load({
             const ready = sessionsReady && workspacesReady
               && (!target || (selected && mounted.getSnapshot() === target))
               && document.querySelector('[data-slot="main"]')
-              && (initialized || document.querySelector('[data-slot="conversation.composer.bar"]'));
+              && (preview.pluginPanel
+                ? document.querySelector('[data-lobster-plugin-panel]')?.dataset.lobsterPluginPanel === request.sessionId
+                  && !document.querySelector('[data-conversation-scroll], [data-composer-seat]')
+                : initialized || document.querySelector('[data-slot="conversation.composer.bar"]'));
             if (!ready) {
               window.clearTimeout(timer);
               timer = window.setTimeout(confirm, 32);
@@ -1445,7 +1483,7 @@ window.__ModuleLoader__.load({
           event.stopImmediatePropagation();
           action(shortcut.action);
         };
-        window.addEventListener('dragenter', prepareFileDrop, true);
+        if (!preview.pluginPanel) window.addEventListener('dragenter', prepareFileDrop, true);
         window.addEventListener('keydown', shortcut, true);
         window.addEventListener('message', receive);
         post({ type: channel.ready, preview: true });
@@ -1453,7 +1491,6 @@ window.__ModuleLoader__.load({
           current++;
           selection++;
           checkReady = undefined;
-          stopLocale?.();
           stopSessions?.();
           stopWorkspaces?.();
           stopMounted?.();

@@ -1,3 +1,4 @@
+import { ViewCard } from '../../../shared/dshEngine/viewCard';
 import type { PreviewActions } from './previewTransport';
 
 export const CardRoute = '/api/deep-view';
@@ -128,12 +129,12 @@ export class PreviewCard {
       if (!card || !current(sessionId) || card.id !== viewId || !/^[\w.-]{1,128}$/.test(card.id)
         || !record(card.view) || !validCardAnswer(card.view, action, values)) return denied();
       const text = JSON.stringify({
-        kind: 'answer_to_pending_view', tool: 'show_view', callId: card.callId ?? card.id,
+        kind: ViewCard.Answer, tool: ViewCard.Tool, callId: card.callId ?? card.id,
         views: [{ id: card.id, title: card.title, view: card.view }],
         answers: [{ id: card.id, action, values }],
       });
       if (text.length > 65_536) return denied();
-      await actions.prompt({ sessionId, requestId: 'view.' + card.id, content: [{ type: 'text', text }] }, false);
+      await actions.prompt({ sessionId, requestId: ViewCard.RequestPrefix + card.id, content: [{ type: 'text', text }] }, false);
       return current(sessionId) ? Response.json({ ok: true, value: true }) : denied();
     } catch {
       return denied();

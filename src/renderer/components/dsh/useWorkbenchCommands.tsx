@@ -13,6 +13,7 @@ import { collectCommandFiles } from '../../services/workbenchCommandFiles';
 import { filterSlashCommands, isPluginLine, normalizeSlashPrefix, slashQuery } from './slashCommands';
 import { CommandAccessContext } from './WorkbenchCommandContext';
 import { appendPluginDraft } from './workbenchInteractions';
+import { useWorkbenchPreference } from './workbenchPreference';
 
 const t = (key: string) => i18nService.t(key);
 
@@ -52,27 +53,32 @@ export function useWorkbenchCommands(options: Options) {
   const access = useContext(CommandAccessContext);
   const revision = useRef(options.revision);
   revision.current = options.revision;
-  const inWorkbench = enabled && !!access && access.sessionId === sessionId;
+  const { enabled: pluginsEnabled, chineseSlash } = useWorkbenchPreference();
+  const native = dshHostService.nativeChat && pluginsEnabled;
+  const inWorkbench = enabled && (native || (!!access && access.sessionId === sessionId));
   // Tab and question updates do not invalidate a pending command on the same view.
   const commandViewId = access?.viewId;
+  const draftViewId = native && access?.sessionId === sessionId ? access?.draftViewId : commandViewId;
+  const normalizeChinese = native ? chineseSlash : access?.chineseSlash;
   const target = useMemo<WorkbenchCommandTarget | null>(() => {
     if (!inWorkbench) return null;
     if (!sessionId) return { scope: WorkbenchCommandScope.Home, cwd, agentPreset };
+    if (native) return { scope: WorkbenchCommandScope.Desktop, sessionId };
     return commandViewId ? { scope: WorkbenchCommandScope.Session, sessionId, viewId: commandViewId } : null;
-  }, [inWorkbench, commandViewId, sessionId, cwd, agentPreset]);
+  }, [inWorkbench, native, commandViewId, sessionId, cwd, agentPreset]);
   useEffect(() => {
-    if (!inWorkbench || !access?.viewId) return;
+    if (!inWorkbench || !draftViewId) return;
     return dshHostService.workbench.onPreviewInteraction((viewId, signal) => {
-      if (viewId !== access.viewId || !('draft' in signal) || !textarea.current) return;
+      if (viewId !== draftViewId || !('draft' in signal) || !textarea.current) return;
       setValue(appendPluginDraft(textarea.current.value, signal.draft));
-      textarea.current.focus();
+      if (!native) textarea.current.focus();
     });
-  }, [access?.viewId, inWorkbench, setValue, textarea]);
+  }, [draftViewId, inWorkbench, native, setValue, textarea]);
   // A registered zh-slash overlay normalizes the prefix in the native
   // Lexical editor. Mirror it in the product textarea after composition.
   useEffect(() => {
     const input = textarea.current;
-    if (!input || !inWorkbench || !access?.chineseSlash) return;
+    if (!input || !inWorkbench || !normalizeChinese) return;
     let composing = false;
     const replace = () => {
       if (composing || input !== document.activeElement || input.selectionStart !== input.selectionEnd) return;
@@ -99,7 +105,7 @@ export function useWorkbenchCommands(options: Options) {
       input.removeEventListener('compositionstart', start);
       input.removeEventListener('compositionend', finish);
     };
-  }, [access?.chineseSlash, inWorkbench, setValue, textarea]);
+  }, [normalizeChinese, inWorkbench, setValue, textarea]);
   const id = useId();
   const [catalog, setCatalog] = useState<WorkbenchCommand[] | null>();
   const [selected, setSelected] = useState(0);
@@ -240,7 +246,7 @@ export function useWorkbenchCommands(options: Options) {
         }
       }
       // A mounted conversation already renders the command/run and command/done events.
-      if (!sessionId || !result.ok) {
+      if (native || !sessionId || !result.ok) {
         setNotice({ text: result.text || t(result.ok ? 'workbenchCommandDone' : 'workbenchCommandUnavailable'), error: !result.ok });
       }
     } catch {

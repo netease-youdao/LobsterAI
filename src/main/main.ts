@@ -99,6 +99,7 @@ import {
 import type { BrowserPasskeyRequest } from '../shared/browserWebAccess/passkeys';
 import { normalizeClientBannerPlacement } from '../shared/clientBanner/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import { NATIVE_CHAT_ARGUMENT } from '../shared/computerUse/constants';
 import { CleanupCapabilityKind } from '../shared/contextCleanup/constants';
 import type { ApprovalState } from '../shared/cowork/approval';
 import {
@@ -555,6 +556,7 @@ import {
   resolveDesktopUserDataDirectory,
   resolveDevelopmentLaunchContext,
 } from './libs/developmentProtocolContext';
+import { isWebuiChatEnabled } from './libs/dsh/chatSurface';
 import { createDshAccountConfigSync } from './libs/dsh/dshAccountConfigSync';
 import { createDshAgentRulesProvider } from './libs/dsh/dshAgentRulesTool';
 import {
@@ -16687,6 +16689,7 @@ if (!gotTheLock) {
         sandbox: true,
         webSecurity: true,
         preload: PRELOAD_PATH,
+        additionalArguments: isWebuiChatEnabled() ? [] : [NATIVE_CHAT_ARGUMENT],
         backgroundThrottling: false,
         devTools: isDev,
         spellcheck: false,
@@ -17898,7 +17901,7 @@ if (!gotTheLock) {
 
     // Boot in parallel with renderer cache maintenance. Neither waits on the other.
     getDshBootstrap().hostManager.on('phaseChange', phase => {
-      if (phase === DshHostPhase.Ready) warmDefaultWorkbench();
+      if (phase === DshHostPhase.Ready && isWebuiChatEnabled()) warmDefaultWorkbench();
     });
     if (isWindows && !isAutoLaunched() && !hasRenderedFirstFrame) deferStartupHistory();
     if (!isAuthGateBlocked()) {
@@ -17921,7 +17924,7 @@ if (!gotTheLock) {
     console.log('[Main] initApp: creating window');
     createWindow();
     profiler.measure('createWindow');
-    if (getDshBootstrap().hostManager.isReady()) warmDefaultWorkbench();
+    if (isWebuiChatEnabled() && getDshBootstrap().hostManager.isReady()) warmDefaultWorkbench();
     desktopCompanionManager = new DesktopCompanionManager({
       enginePhase: getDshBootstrap().getEngineStatus().phase,
       authGateBlocked: isAuthGateBlocked(),

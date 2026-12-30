@@ -61,6 +61,43 @@ describe('native DSH plugin registration', () => {
     expect(sanitizePluginSlots(Array.from({ length: 600 }, (_, i) => ({ ...board, id: String(i) })))).toHaveLength(512);
   });
 
+  test('restores only panel display hints with the same account, modules, locale, version and healthy Host', () => {
+    const storage = new Map<string, string>();
+    const scope = { account: 'account-a', locale: 'zh' as const };
+    const options = {
+      kvStorage: {
+        get: (key: string) => storage.get(key) ?? null,
+        set: (key: string, value: string) => { storage.set(key, value); },
+        delete: (key: string) => { storage.delete(key); },
+      },
+      sidebarScope: () => scope,
+    };
+    const before = new SessionExtensionRegistry(options);
+    before.syncPlugins(inventory);
+    before.updateRuntimeCatalog(report);
+    const next = new SessionExtensionRegistry(options);
+    next.syncPlugins({ ...inventory, provisional: true });
+    expect(next.withSidebarSlots([owner])[0].panelId).toBeUndefined();
+    next.syncPlugins(inventory);
+    expect(next.withSidebarSlots([owner])[0].panelId).toBe(board.id);
+    expect(next.withSidebarSlots([owner])[0].sessionCapabilities).toBeUndefined();
+    expect(next.withPluginSlots([owner])[0].panelId).toBeUndefined();
+    expect(next.needsPluginCatalog).toBe(true);
+    scope.account = 'account-b';
+    expect(next.withSidebarSlots([owner])[0].panelId).toBeUndefined();
+    scope.account = 'account-a';
+    next.syncPlugins({ ...inventory, plugins: [{ ...owner, modules: ['other'] }] });
+    expect(next.withSidebarSlots([owner])[0].panelId).toBeUndefined();
+    next.syncPlugins({ ...inventory, runtimeVersion: 'next' });
+    expect(next.withSidebarSlots([owner])[0].panelId).toBeUndefined();
+    next.syncPlugins({ ...inventory, safeMode: true });
+    expect(next.withSidebarSlots([owner])[0].panelId).toBeUndefined();
+    next.syncPlugins(inventory);
+    next.updateRuntimeCatalog({ ...report, pluginSlots: [] });
+    next.resetPluginSlots();
+    expect(next.withSidebarSlots([owner])[0].panelId).toBeUndefined();
+  });
+
   test('handles early discovery, partial session reports, disposal, replacement and recovery mode', () => {
     const onSlotsChanged = vi.fn();
     const registry = new SessionExtensionRegistry({ onSlotsChanged });

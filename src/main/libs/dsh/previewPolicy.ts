@@ -37,12 +37,13 @@ const METHODS = new Set<string>([
 const DRAFT_FIELDS = new Set(['sessionId', 'workspaceId', 'agentPreset']);
 const FORK_FIELDS = new Set(['sessionId', 'atSeq', 'allowMigration']);
 const RENAME_FIELDS = new Set(['sessionId', 'title']);
+const CONTEXT_WATCH_FIELDS = new Set(['sessionId', 'detail', 'recent']);
 // These installed clients use their own authenticated HTTP routes instead of
 // Typert. Keep the list separate from model, credentials and admin APIs.
 const PLUGIN_CONTENT = /^\/api\/(?:dsh-context\/(?:attachment|commands|delta|detail|facts|fleet|heads|history|overview|recom|skills|snapshot|version)|dsh-pdf\/(?:page|thumbnail)|pixverse\/(?:card-template|card-voices|client|showcase|state))$/;
 
 type RequestDetails = Pick<OnBeforeRequestListenerDetails, 'url' | 'method' | 'uploadData'>;
-export function previewRequestAllowed(origin: string, request: RequestDetails): boolean {
+export function previewRequestAllowed(origin: string, request: RequestDetails, currentSession?: () => string | undefined): boolean {
   try {
     const url = new URL(request.url);
     if (url.username || url.password) return false;
@@ -59,6 +60,16 @@ export function previewRequestAllowed(origin: string, request: RequestDetails): 
     }
     if (request.method !== 'POST' || !url.pathname.startsWith('/api/')) return false;
     const route = url.pathname.slice(5);
+    // dsh-context refreshes the visible session's detail and recent-event caches.
+    if (route === 'dsh-context/watch') {
+      const bytes = request.uploadData?.length === 1 ? request.uploadData[0].bytes : undefined;
+      const sessionId = currentSession?.();
+      if (!sessionId || url.search || !bytes || bytes.length > 1024) return false;
+      const watch = JSON.parse(bytes.toString('utf8'));
+      return watch?.sessionId === sessionId && Object.keys(watch).every(key => CONTEXT_WATCH_FIELDS.has(key))
+        && typeof watch.detail === 'boolean' && typeof watch.recent === 'boolean'
+        && (watch.detail || watch.recent);
+    }
     if (route === 'dsh-pdf/rpc' || (route.startsWith('dsh-context/') && PLUGIN_CONTENT.test(url.pathname))) return true;
     if (url.pathname === CardRoute) {
       const bytes = request.uploadData?.length === 1 ? request.uploadData[0].bytes : undefined;

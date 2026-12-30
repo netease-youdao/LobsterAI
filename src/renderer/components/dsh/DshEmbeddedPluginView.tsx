@@ -9,10 +9,11 @@ import {
 } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
-import { type DshEmbeddedPluginTarget } from '@/services/dshHost';
+import { type DshEmbeddedPluginTarget, dshHostService, logWebUi } from '@/services/dshHost';
 import { i18nService } from '@/services/i18n';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
+import { WebUiPhase, WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { validPluginDraft, WorkbenchIpc } from '../../../shared/dshEngine/workbench';
 import { MANAGEMENT_PAGE_TITLE_TEXT } from '../common/managementTypography';
 import { isDismissEscapeEvent } from '../common/modalEscape';
@@ -78,7 +79,9 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   const [confirmedKey, setConfirmedKey] = useState<string | null>(null);
   const [missingKey, setMissingKey] = useState<string | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const expanded = expandedKey === panelKey;
+  const canExpand = !settingsOnly && !dshHostService.nativeChat;
+  const expanded = canExpand && expandedKey === panelKey;
+  const source = expanded ? WebUiSource.Expanded : settingsOnly ? WebUiSource.PluginSettings : WebUiSource.PluginPage;
   const productComposer = !!onDraft;
 
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
@@ -117,7 +120,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
   }, []);
 
   const { initialWebviewUrl, webviewMountKey, isLoadingUrl, loadError, setLoadError, fetchAuthenticatedUrl } =
-    useDshEmbedUrl(base => buildDshEmbeddedPluginUrl(base, latestTargetRef.current));
+    useDshEmbedUrl(base => buildDshEmbeddedPluginUrl(base, latestTargetRef.current), source, plugin.panelId);
 
   const handleWebviewRef = useCallback((node: DshPluginWebviewElement | null) => {
     if (webviewRef.current === node) return;
@@ -279,6 +282,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
       setIsWebviewReady(false);
       setConfirmedKey(null);
       setMissingKey(null);
+      logWebUi(source, WebUiPhase.Reload, plugin.panelId);
       webviewRef.current.reload?.();
       return;
     }
@@ -355,7 +359,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
               role="menu"
               className="absolute right-0 z-30 mt-1.5 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-border bg-surface p-1 shadow-popover"
             >
-              {expanded ? (
+              {canExpand && (expanded ? (
                 <button
                   type="button"
                   role="menuitem"
@@ -388,7 +392,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
                     </span>
                   </span>
                 </button>
-              )}
+              ))}
 
               <button
                 type="button"
@@ -445,7 +449,7 @@ export const DshEmbeddedPluginView: React.FC<DshEmbeddedPluginViewProps> = ({
             {t(settingsOnly ? 'dshPluginsEmbeddedLoadFailed' : 'dshPanelUnavailable')}
             <div className="flex items-center gap-4">
               <button type="button" className="text-action underline" onClick={handleReload}>{t('dshPluginsEmbeddedReload')}</button>
-              {!settingsOnly && <button type="button" className="text-action underline" onClick={() => setExpandedKey(panelKey)}>{t('dshPanelExpand')}</button>}
+              {canExpand && <button type="button" className="text-action underline" onClick={() => setExpandedKey(panelKey)}>{t('dshPanelExpand')}</button>}
             </div>
           </div>
         )}

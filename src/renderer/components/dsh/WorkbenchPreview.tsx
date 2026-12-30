@@ -39,7 +39,7 @@ let warmedKey: string | null = null;
 
 export function WorkbenchOfficeSettings() {
   const { state, changeOffice } = useWorkbenchPreference();
-  if (!state) return null;
+  if (!state || dshHostService.nativeChat) return null;
   return (
     <fieldset className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-secondary">
       <legend className="float-left">{t('workbenchOffice')}</legend>
@@ -78,7 +78,7 @@ const hasPortal = () => hasBlockingModalPortal(document);
 
 export function WorkbenchPreview(props: PreviewProps) {
   const { enabled, key } = useWorkbenchPreference();
-  return enabled ? <ComposerPreview preferenceKey={key} {...props} /> : null;
+  return enabled && !dshHostService.nativeChat ? <ComposerPreview preferenceKey={key} {...props} /> : null;
 }
 
 interface ComposerPreviewProps extends PreviewProps {

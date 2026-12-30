@@ -1,6 +1,6 @@
 import { CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
-import { BuiltinSessionViewId } from '../../../shared/dshEngine/sessionExtensions';
+import { BuiltinSessionViewId, DSH_SESSION_VIEW_PANEL_KIND } from '../../../shared/dshEngine/sessionExtensions';
 import type { CoworkSession } from '../../types/cowork';
 
 export const CoworkSessionViewMode = BuiltinSessionViewId;
@@ -9,7 +9,6 @@ export type CoworkSessionViewMode =
 
 export type DshSessionObservabilityViewId = string;
 
-export const DSH_SESSION_VIEW_PANEL_KIND = 'session-view';
 const SessionMessageType = { Assistant: 'assistant', System: 'system' } as const;
 
 export function buildDshSessionViewTargetKey(sessionId: string, viewId: string): string {

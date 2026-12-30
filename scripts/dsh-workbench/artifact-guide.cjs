@@ -5,7 +5,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { guide, surface, toggle } = require('./artifact-ui.cjs');
+const { checkHomeTools, guide, surface, toggle } = require('./artifact-ui.cjs');
 const { createProfile, launch, until } = require('./desktop.cjs');
 const { startModel } = require('./model.cjs');
 const { button, currentTask, session, waitMounted } = require('./sessions.cjs');
@@ -83,12 +83,7 @@ async function run() {
     const home = page.locator('[data-home-artifact-panel-toggle]');
     await home.click();
     await button(page, '取消固定「新建笔记」').waitFor();
-    await button(page, '新建终端').waitFor();
-    if (hasPlugin) {
-      await button(page, '更多工具').click();
-      await button(page, '固定「上下文」到新标签页').waitFor();
-      await page.keyboard.press('Escape');
-    }
+    await checkHomeTools(page);
     await home.click();
     // The active agent remembers its own folder. Exercise the real picker
     // action, replacing only the OS dialog in this disposable process.

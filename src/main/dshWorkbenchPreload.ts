@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, sharedTexture, webUtils } from 'electron';
 
 import { userAttachmentBlock } from '../shared/cowork/userAttachmentLines';
+import { PLUGIN_PANEL_ARGUMENT } from '../shared/dshEngine/pluginPanel';
 import { sanitizePluginSlots } from '../shared/dshEngine/pluginSlots';
 import {
   RightSidebarSlotIpc,
@@ -86,6 +87,7 @@ if (process.isMainFrame) {
     }, true);
     contextBridge.exposeInMainWorld('lobsterWorkbenchPreview', {
       // Pure display parsing. No local state or filesystem access.
+      pluginPanel: process.argv.includes(PLUGIN_PANEL_ARGUMENT),
       userAttachmentBlock,
       documentLinks: workbenchDocumentLinks,
       unifiedRightbar: process.argv.includes(UNIFIED_RIGHTBAR_ARGUMENT),

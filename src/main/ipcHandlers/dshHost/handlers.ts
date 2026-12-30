@@ -25,6 +25,7 @@ import {
   SessionExtensionIpc,
 } from '../../../shared/dshEngine/sessionExtensions';
 import { t } from '../../i18n';
+import { isWebuiChatEnabled } from '../../libs/dsh/chatSurface';
 import type { DshHostManager } from '../../libs/dsh/dshHostManager';
 import type { DshNodeToolchain } from '../../libs/dsh/dshProfileManager';
 import type {
@@ -307,8 +308,11 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         provisional: !result.hmrAvailable && !safeMode,
       });
       if (result.hmrAvailable && !safeMode) {
-        const pending = registry.needsPluginCatalog && deps.ensurePluginCatalog?.();
-        result.plugins = registry.withPluginSlots(result.plugins);
+        // Inventory reads from the transcript/sidebar must never boot a hidden Chromium client.
+        // Opening the plugin manager or changing a plugin explicitly asks for live slots.
+        const pending = !extensionsOnly && registry.needsPluginCatalog && deps.ensurePluginCatalog?.();
+        result.plugins = extensionsOnly && !isWebuiChatEnabled()
+          ? registry.withSidebarSlots(result.plugins) : registry.withPluginSlots(result.plugins);
         if (pending) {
           for (const plugin of result.plugins) {
             if (!plugin.managed && plugin.enabled) plugin.catalogPending = true;
@@ -429,7 +433,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     };
   });
 
-  ipcMain.handle(SessionExtensionIpc.List, async () => {
+  ipcMain.handle(SessionExtensionIpc.List, async (event, options?: { discoverSidebarTabs?: boolean }) => {
     const manager = deps.getHostManager();
     const registry = deps.getSessionExtensionRegistry?.();
     if (!manager || !registry) {
@@ -445,6 +449,9 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         void runCoalescedExtensionRefresh(manager, status.profileDir, runtimeDir).catch((error) => {
           console.warn('[DSH Host] Failed to refresh session extensions:', error);
         });
+      } else if (options?.discoverSidebarTabs === true && registry.needsPluginCatalog && canReadDesktop(event)) {
+        // The open session guide can request live tabs without a full plugin inventory scan.
+        deps.ensurePluginCatalog?.();
       }
       return { ok: true, catalog: current };
     }

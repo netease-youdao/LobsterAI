@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-import { type BrowserContext, chromium, type Dialog, type Page, type Route } from 'playwright-core';
+import type { BrowserContext, Dialog, Page, Route } from 'playwright-core';
 
 import {
   AgentBrowserNavigation,
@@ -53,6 +53,8 @@ export class ExternalBrowserHost {
   };
 
   private async launch(config: BrowserWebAccessConfig, useSystemProxy: boolean): Promise<BrowserConnection> {
+    // Ordinary chat and the embedded browser never need the external CDP client.
+    const { chromium } = await import('playwright-core');
     if (config.cdpUrl) {
       const browser = await chromium.connectOverCDP(config.cdpUrl, {
         timeout: START_TIMEOUT_MS,

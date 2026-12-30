@@ -24,6 +24,7 @@ import { fitImageSize, readBase64ImageSize } from '../../utils/imageDisplaySize'
 import { formatMessageDateTime } from '../../utils/tokenFormat';
 import { getUserMessageDisplayParts } from '../../utils/userMessageFileAttachments';
 import { ImageEditMessageCard } from '../artifacts/imageEditor/ImageEditMessageCard';
+import { viewAnswer } from '../dsh/viewAnswer';
 import EditIcon from '../icons/EditIcon';
 import GoalIcon from '../icons/GoalIcon';
 import MessageCopyIcon from '../icons/MessageCopyIcon';
@@ -313,6 +314,7 @@ const UserMessageItem: React.FC<{
   const metadata = message.metadata as CoworkMessageMetadata | undefined;
   const imageEdits = useImageEditSnapshots(message, sessionId);
   const isGoalSettingMessage = hasGoalSettingMessageMetadata(metadata);
+  const answer = viewAnswer(message.content, metadata?.requestId, key => i18nService.t(key));
   const { text: displayContent, attachments: extractedFileAttachments, pastedTexts } = useMemo(
     () => getUserMessageDisplayParts(message.content || '', metadata),
     [message.content, metadata],
@@ -564,12 +566,12 @@ const UserMessageItem: React.FC<{
                 {displayContent?.trim() && (
                   <UserMessageCollapsible>
                     <div ref={contentContainerRef} data-cowork-search-message-id={message.id}>
-                      <UserMessageContent
+                      {answer ? <span className="whitespace-pre-wrap break-words">{answer}</span> : <UserMessageContent
                         content={displayContent}
                         className="max-w-none"
                         onImageClick={handleMarkdownImagePreviewOpen}
                         leading={capabilityChips}
-                      />
+                      />}
                     </div>
                   </UserMessageCollapsible>
                 )}

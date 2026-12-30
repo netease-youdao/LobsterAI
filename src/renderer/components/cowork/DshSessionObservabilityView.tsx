@@ -1,10 +1,11 @@
 import { ArrowPathIcon, ArrowTopRightOnSquareIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
-import { SessionViewReadyState } from '../../../shared/dshEngine/sessionExtensions';
+import { BuiltinSessionViewId, SessionViewReadyState } from '../../../shared/dshEngine/sessionExtensions';
+import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { useDshEmbedUrl } from '../dsh/useDshEmbedUrl';
 import {
   buildDshSessionViewHash,
@@ -15,6 +16,7 @@ import { type SessionViewCheck, watchSessionView } from './sessionViewReadiness'
 
 interface DshSessionWebviewElement extends HTMLElement {
   executeJavaScript?: (code: string) => Promise<unknown>;
+  getURL?: () => string;
 }
 
 interface DshWebviewFailLoadEvent extends Event {
@@ -46,7 +48,13 @@ function logViewLoad(message: string) {
   }
 }
 
-export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
+// A trajectory guest is scoped to one binding. Other extension views can
+// continue switching within their own shared client by changing the hash.
+export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = props => (
+  <SessionViewGuest key={props.view === BuiltinSessionViewId.Trajectory ? props.dshSessionId : undefined} {...props} />
+);
+
+const SessionViewGuest: React.FC<DshSessionViewHostProps> = ({
   dshSessionId,
   view,
   visible,
@@ -78,7 +86,7 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
   }, []);
 
   const { initialWebviewUrl, webviewMountKey, isLoadingUrl, loadError, setLoadError, fetchAuthenticatedUrl } =
-    useDshEmbedUrl(base => buildDshSessionViewUrl(base, options));
+    useDshEmbedUrl(base => buildDshSessionViewUrl(base, options), WebUiSource.SessionExtension, view);
 
   const handleWebviewRef = useCallback((node: DshSessionWebviewElement | null) => {
     setIsWebviewReady(false);
@@ -86,7 +94,7 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
     setWebviewNode(node);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!webviewNode) return undefined;
 
     const handleDomReady = () => {
@@ -105,20 +113,24 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
     };
 
     webviewNode.addEventListener('dom-ready', handleDomReady);
+    webviewNode.addEventListener('did-finish-load', handleDomReady);
     webviewNode.addEventListener('did-fail-load', handleFailLoad);
     return () => {
       webviewNode.removeEventListener('dom-ready', handleDomReady);
+      webviewNode.removeEventListener('did-finish-load', handleDomReady);
       webviewNode.removeEventListener('did-fail-load', handleFailLoad);
     };
   }, [setLoadError, webviewNode]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!visible || !isWebviewReady || !webviewNode?.executeJavaScript || loadError) {
       setResult(null);
       return undefined;
     }
-    return watchSessionView(target, hash, webviewNode.executeJavaScript.bind(webviewNode), setResult, logViewLoad);
-  }, [visible, isWebviewReady, webviewNode, loadError, target, hash]);
+    const source = view === BuiltinSessionViewId.Trajectory && initialWebviewUrl
+      ? { node: webviewNode, initialUrl: initialWebviewUrl } : undefined;
+    return watchSessionView(target, hash, webviewNode.executeJavaScript.bind(webviewNode), setResult, logViewLoad, source);
+  }, [visible, isWebviewReady, webviewNode, loadError, target, hash, view, initialWebviewUrl]);
 
   useEffect(() => {
     if (loadError) logViewLoad('status=error');

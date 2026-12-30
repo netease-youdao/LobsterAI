@@ -299,6 +299,3 @@
 
     - id: lobster-right-sidebar
       name: './plugins/right-sidebar/host.mjs'
-
-    - id: client-ui-stats
-      name: '@deepseek-ai/dsh-experimental-client-ui-stats'

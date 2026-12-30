@@ -288,19 +288,31 @@ describe('configService theme persistence', () => {
 });
 
 describe('desktop work details', () => {
-  test('uses standard on old or invalid profiles and retains the selection across restart', async () => {
-    for (const transcriptView of [undefined, 'unknown']) {
-      const { configService, storeData } = await loadConfigServiceWithStoredConfig({
-        ...defaultConfig, transcriptView,
-      } as AppConfig);
-      await configService.init();
-      expect(configService.getConfig().transcriptView).toBe(TranscriptView.Standard);
-      await configService.updateConfig({ transcriptView: TranscriptView.Verbose });
-      await configService.updateConfig({ useSystemProxy: true });
-      const restarted = await loadConfigServiceWithStoredConfig(storeData[CONFIG_KEYS.APP_CONFIG] as AppConfig);
-      await restarted.configService.init();
-      expect(restarted.configService.getConfig().transcriptView).toBe(TranscriptView.Verbose);
-    }
+  test.each([
+    [undefined, TranscriptView.Standard],
+    ['unknown', TranscriptView.Standard],
+    ['compact', TranscriptView.Compact],
+    ['standard', TranscriptView.Standard],
+    ['detailed', TranscriptView.Standard],
+    ['verbose', TranscriptView.Detailed],
+  ] as const)('migrates the stored preference %s to the three desktop choices', async (transcriptView, expected) => {
+    const { configService, storeData } = await loadConfigServiceWithStoredConfig({
+      ...defaultConfig, transcriptView,
+    } as AppConfig);
+    await configService.init();
+    expect(configService.getConfig().transcriptView).toBe(expected);
+    expect(storeData[CONFIG_KEYS.APP_CONFIG]).toMatchObject({ transcriptView: expected });
+  });
+
+  test('defaults to standard and retains the selection across restart', async () => {
+    expect(defaultConfig.transcriptView).toBe(TranscriptView.Standard);
+    const { configService, storeData } = await loadConfigServiceWithStoredConfig(defaultConfig);
+    await configService.init();
+    await configService.updateConfig({ transcriptView: TranscriptView.Detailed });
+    await configService.updateConfig({ useSystemProxy: true });
+    const restarted = await loadConfigServiceWithStoredConfig(storeData[CONFIG_KEYS.APP_CONFIG] as AppConfig);
+    await restarted.configService.init();
+    expect(restarted.configService.getConfig().transcriptView).toBe(TranscriptView.Detailed);
   });
 
   test('a failed save leaves the previously applied presentation in place', async () => {

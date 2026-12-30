@@ -59,6 +59,7 @@ import {
   sortPluginsByDisplayOrder,
 } from './dsh/pluginViewModel';
 import SidebarEngineStatusPill from './dsh/SidebarEngineStatusPill';
+import { setNativeInputPlugins } from './dsh/workbenchPreference';
 import Cog6ToothIcon from './icons/Cog6ToothIcon';
 import ComposeIcon from './icons/ComposeIcon';
 import SidebarAutomationIcon from './icons/SidebarAutomationIcon';
@@ -400,11 +401,12 @@ const Sidebar: React.FC<SidebarProps> = ({
     const loadPlugins = async (broadcastToApp = false) => {
       const current = ++requestId;
       try {
-        const res = await dshHostService.listPlugins({ extensionsOnly: !broadcastToApp });
+        const res = await dshHostService.listPlugins({ extensionsOnly: dshHostService.nativeChat || !broadcastToApp });
         if (!active || current !== requestId) return;
         if (res?.ok) {
           const nextPlugins = res.plugins ?? [];
           setInstalledDshPlugins(nextPlugins);
+          if (dshHostService.nativeChat) setNativeInputPlugins(accountGeneration, nextPlugins);
           if (broadcastToApp) {
             dispatchDshPluginsChanged(nextPlugins);
           }
@@ -425,6 +427,7 @@ const Sidebar: React.FC<SidebarProps> = ({
       if (detail?.plugins) {
         requestId++;
         setInstalledDshPlugins(detail.plugins);
+        if (dshHostService.nativeChat) setNativeInputPlugins(accountGeneration, detail.plugins);
       } else {
         void loadPlugins();
       }
@@ -460,8 +463,9 @@ const Sidebar: React.FC<SidebarProps> = ({
       unsubscribeHostPluginsChanged();
       window.removeEventListener(DSH_PLUGINS_CHANGED_EVENT, handlePluginsChanged);
       window.removeEventListener(DSH_PLUGIN_ORDER_CHANGED_EVENT, handlePluginOrderChanged);
+      if (dshHostService.nativeChat) setNativeInputPlugins(accountGeneration, []);
     };
-  }, []);
+  }, [accountGeneration]);
 
   const sidebarLanguage: 'zh' | 'en' = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
   const orderedDshPlugins = useMemo(

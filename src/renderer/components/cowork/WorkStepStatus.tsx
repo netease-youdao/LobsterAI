@@ -40,7 +40,7 @@ export function WorkStepStatus({
   const showTimer = !showStep || !preparing || waiting;
   const status = override ?? (preparing
     ? i18nService.t(waiting ? 'coworkPreparingEngine' : 'coworkPreparingRequest')
-    : i18nService.t('coworkDeepDiving'));
+    : i18nService.t('coworkProcessing'));
   const label = elapsed < 1000 ? status : i18nService.t('coworkRunElapsed')
     .replace('{status}', status).replace('{duration}', workStepDuration(elapsed));
 
@@ -59,12 +59,9 @@ export function WorkStepStatus({
       <div
         role="status"
         aria-label={status}
-        className={`flex items-center gap-1.5 py-2.5 text-[13px] text-blue-700 dark:text-blue-400
+        className={`py-2.5 text-[13px] text-blue-700 dark:text-blue-400
           ${showTimer ? '' : 'invisible'} ${showStep || hasContent ? 'border-t border-border/60' : ''}`}
       >
-        <svg aria-hidden="true" className="size-[1em] shrink-0" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeLinejoin="round" strokeLinecap="round">
-          <path d="M5 14c0-2 1-4 1-5C3 8 1 6 1 2c3 1 5 0 7 3 2-1 4 1 7 1-1 2-3 3-6 3l-1 5" />
-        </svg>
         <span aria-hidden="true" className="tabular-nums">{label}</span>
       </div>
     </div>

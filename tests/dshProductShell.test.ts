@@ -33,7 +33,7 @@ function fixture(preview = true, observeQuestions = false) {
   const command = { click: vi.fn(), getAttribute: () => 'false' };
   const editor = { focus: vi.fn() };
   const bar = { querySelector: (selector: string) => selector.startsWith('button') ? command : editor };
-  const styles: { textContent: string }[] = [];
+  const styles: { textContent: string; remove: () => void }[] = [];
   interface MockSvgNode {
     tag: string;
     attrs: Record<string, string>;
@@ -128,6 +128,8 @@ function fixture(preview = true, observeQuestions = false) {
   let syncQuestion = () => {};
   const ctx = {
     inject: (names: string[], apply: (scope: unknown) => void) => {
+      // Cordis returns a child Fiber even when the service is still unavailable.
+      if (names.includes('configForms')) return { dispose: vi.fn() };
       if (observeQuestions && names.includes('uiSession')) {
         apply({ uiSession: { pendingInteractions: {
           getSnapshot: () => questions,
@@ -193,7 +195,10 @@ function fixture(preview = true, observeQuestions = false) {
       if (name === 'dragenter') dragenter = fn;
     },
     requestAnimationFrame: (fn: () => void) => setTimeout(fn, 16),
-    removeEventListener: vi.fn(), setTimeout, clearTimeout, location: { origin }, postMessage: post,
+    removeEventListener: vi.fn((name: string, fn: typeof receive) => {
+      if (name === 'message' && receive === fn) receive = () => {};
+    }),
+    setTimeout, clearTimeout, location: { origin }, postMessage: post,
   };
   runInNewContext(client, { window, document, location: window.location, MutationObserver: PanelObserver });
   const send = (id: string, sessionId = '', source = window, nativeInput = !sessionId, unifiedRightbar = false) => receive({
@@ -236,6 +241,22 @@ function fixture(preview = true, observeQuestions = false) {
 describe('DSH product shell client', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
+
+  test('releases the navigation listener and pending session checks when the shell unloads', async () => {
+    const f = fixture();
+    f.send('pending', 'a');
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    f.dispose();
+    expect(f.unlisten).toHaveBeenCalledWith('message', expect.any(Function));
+    expect(f.disconnect).toHaveBeenCalledOnce();
+    expect(f.styles[0].remove).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+
+    f.state.ready = true;
+    f.send('next', 'b');
+    await vi.advanceTimersByTimeAsync(100);
+    expect(f.openSession).not.toHaveBeenCalled();
+  });
 
   test('limits the Better Sidebar file viewer to preview and preserves its read-only pager', () => {
     expect(fixture(false).registerFileViewer).not.toHaveBeenCalled();

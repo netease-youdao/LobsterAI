@@ -1,5 +1,8 @@
+import type { WorkbenchTab } from '@shared/dshEngine/workbench';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSelector } from 'react-redux';
 
+import { dshHostService } from '@/services/dshHost';
 import {
   fetchSessionExtensionCatalog,
   getCachedDshSessionExtensionSettings,
@@ -10,6 +13,7 @@ import {
   subscribeSessionExtensionCatalog,
 } from '@/services/dshSessionExtensions';
 import { i18nService } from '@/services/i18n';
+import type { RootState } from '@/store';
 
 import {
   BuiltinSessionViewId,
@@ -21,8 +25,15 @@ import {
 import {
   computeSessionHeaderExtensionLayout,
   type SessionHeaderExtensionLayout,
+  sessionSidebarTabs,
   togglePinnedSessionView,
 } from './sessionExtensionViewModel';
+import {
+  currentSessionView,
+  selectSessionView,
+  type SessionViewSelection,
+  TRAJECTORY_RETAIN_MS,
+} from './sessionViewRetention';
 
 export interface SessionWorkbenchState {
   open: boolean;
@@ -33,6 +44,7 @@ export interface UseSessionExtensionsOptions {
   sessionId: string | undefined;
   dshSessionId: string | null;
   canOpenWorkbench: boolean;
+  guideOpen: boolean;
   isConversationSearchOpen: boolean;
   isExportingImage: boolean;
 }
@@ -44,10 +56,11 @@ export interface UseSessionExtensionsResult {
   mountedViewId: string | null;
   hasActivatedView: boolean;
   workbenchState: SessionWorkbenchState;
+  sidebarTabs?: WorkbenchTab[];
   setHeaderWidthPx: (width: number | null) => void;
   selectView: (viewId: string) => void;
   togglePin: (viewId: string) => void;
-  openWorkbench: (tabId?: string) => void;
+  openWorkbench: (tabId?: string) => boolean;
   closeWorkbench: () => void;
 }
 
@@ -55,6 +68,7 @@ export function useSessionExtensions({
   sessionId,
   dshSessionId,
   canOpenWorkbench,
+  guideOpen,
   isConversationSearchOpen,
   isExportingImage,
 }: UseSessionExtensionsOptions): UseSessionExtensionsResult {
@@ -68,10 +82,35 @@ export function useSessionExtensions({
     () => getCachedDshSessionExtensionSettings() !== null && getCachedSessionExtensionCatalog() !== null,
   );
   const [headerWidthPx, setHeaderWidthPx] = useState<number | null>(null);
-  const [requestedViewId, setRequestedViewId] = useState<string>(BuiltinSessionViewId.Chat);
+  const nativeChat = dshHostService.nativeChat;
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const permissionPreset = useSelector((state: RootState) => state.cowork.currentSession?.permissionPreset);
+  // A new binding or access change invalidates the guest during render, even on A → B → A.
+  // External read-only sessions can show trajectory without plugin workbench access.
+  const allowTrajectory = nativeChat && settings.enabled && settings.builtinViews.trajectory
+    && !isConversationSearchOpen && !isExportingImage;
+  const trajectory = useMemo(() => allowTrajectory && sessionId && dshSessionId
+    ? { sessionId, dshSessionId, accountGeneration, permissionPreset } : undefined,
+  [allowTrajectory, sessionId, dshSessionId, accountGeneration, permissionPreset]);
+  const [selection, setSelection] = useState<SessionViewSelection>();
+  const selected = currentSessionView(selection, sessionId, trajectory);
+  const requestedViewId = selected?.id ?? BuiltinSessionViewId.Chat;
+  const retained = selected?.id === BuiltinSessionViewId.Chat && selected.trajectory ? selected : undefined;
   const [lastActiveExtensionViewId, setLastActiveExtensionViewId] = useState<string | null>(null);
   const [hasActivatedView, setHasActivatedView] = useState(false);
-  const [workbenchState, setWorkbenchState] = useState<SessionWorkbenchState>({ open: false });
+  const [workbench, setWorkbenchState] = useState<SessionWorkbenchState & { owner?: string }>({ open: false });
+  const workbenchState = workbench.owner === sessionId ? workbench : { open: false };
+
+  useEffect(() => {
+    if (!retained) return;
+    const release = () => setSelection(previous => previous === retained ? undefined : previous);
+    const timer = setTimeout(release, TRAJECTORY_RETAIN_MS);
+    const off = dshHostService.onConnectionChanged(release);
+    return () => {
+      clearTimeout(timer);
+      off();
+    };
+  }, [retained]);
 
   useEffect(() => {
     let active = true;
@@ -139,6 +178,22 @@ export function useSessionExtensions({
   }, []);
 
   const language: 'zh' | 'en' = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
+  const canDiscover = nativeChat && canOpenWorkbench && !!sessionId && !!dshSessionId && isReady;
+  const showSessionTools = canDiscover && guideOpen;
+  const discoverSlots = showSessionTools || (canDiscover && settings.enabled && catalog.needsSessionViewDiscovery);
+  const sidebarTabs = useMemo(() => showSessionTools
+    ? sessionSidebarTabs(catalog, language, key => i18nService.t(key))
+    : undefined, [showSessionTools, catalog, language]);
+
+  // The same client reports conversation views and sidebar tabs. An uncached
+  // plugin can register its views before the user opens the right sidebar.
+  useEffect(() => {
+    if (!discoverSlots || !catalog.pluginsFingerprint || catalog.provisional) return;
+    void window.electron.dshHost.listSessionExtensions({ discoverSidebarTabs: true }).catch(error => {
+      console.warn('[SessionExtensions] Could not discover plugin views', error);
+    });
+  }, [discoverSlots, catalog.pluginsFingerprint, catalog.provisional]);
+
   const layout = useMemo(
     () => computeSessionHeaderExtensionLayout({
       catalog,
@@ -176,21 +231,23 @@ export function useSessionExtensions({
 
   useEffect(() => {
     if (!isReady) return;
-    if (!settings.enabled || !dshSessionId) {
-      setRequestedViewId(BuiltinSessionViewId.Chat);
+    // Forget a removed view so re-enabling its plugin cannot steal focus.
+    if (!settings.enabled || !dshSessionId
+      || (lastActiveExtensionViewId && !layout.allViews.some(view => view.id === lastActiveExtensionViewId))) {
+      setSelection(undefined);
       setHasActivatedView(false);
       setLastActiveExtensionViewId(null);
     }
-  }, [dshSessionId, isReady, settings.enabled]);
+  }, [dshSessionId, isReady, settings.enabled, lastActiveExtensionViewId, layout.allViews]);
 
   useEffect(() => {
-    setRequestedViewId(BuiltinSessionViewId.Chat);
+    setSelection(undefined);
     setWorkbenchState({ open: false });
   }, [sessionId]);
 
   useEffect(() => {
     if (isConversationSearchOpen || isExportingImage) {
-      setRequestedViewId(BuiltinSessionViewId.Chat);
+      setSelection(undefined);
     }
   }, [isConversationSearchOpen, isExportingImage]);
 
@@ -206,8 +263,8 @@ export function useSessionExtensions({
   }, []);
 
   const selectView = useCallback((viewId: string) => {
-    setRequestedViewId(viewId || BuiltinSessionViewId.Chat);
-  }, []);
+    setSelection(previous => selectSessionView(previous, sessionId, viewId || BuiltinSessionViewId.Chat, trajectory));
+  }, [sessionId, trajectory]);
 
   const togglePin = useCallback((viewId: string) => {
     setSettings((prev) => {
@@ -221,9 +278,10 @@ export function useSessionExtensions({
   }, []);
 
   const openWorkbench = useCallback((tabId?: string) => {
-    if (!canOpenWorkbench) return;
-    setWorkbenchState({ open: true, ...(tabId ? { initialTabId: tabId } : {}) });
-  }, [canOpenWorkbench]);
+    if (!canOpenWorkbench || !sessionId || (tabId && !sidebarTabs?.some(tab => tab.id === tabId))) return false;
+    setWorkbenchState({ open: true, owner: sessionId, ...(tabId ? { initialTabId: tabId } : {}) });
+    return true;
+  }, [canOpenWorkbench, sessionId, sidebarTabs]);
 
   const closeWorkbench = useCallback(() => {
     setWorkbenchState({ open: false });
@@ -231,15 +289,16 @@ export function useSessionExtensions({
 
   const mountedViewId = effectiveViewId !== BuiltinSessionViewId.Chat
     ? effectiveViewId
-    : lastActiveExtensionViewId;
+    : retained ? BuiltinSessionViewId.Trajectory : nativeChat ? null : lastActiveExtensionViewId;
 
   return {
     settings,
     layout,
     effectiveViewId,
     mountedViewId,
-    hasActivatedView: hasActivatedView && Boolean(dshSessionId) && settings.enabled && Boolean(mountedViewId),
+    hasActivatedView: (nativeChat || hasActivatedView) && Boolean(dshSessionId) && settings.enabled && Boolean(mountedViewId),
     workbenchState,
+    sidebarTabs,
     setHeaderWidthPx: handleHeaderWidthChange,
     selectView,
     togglePin,

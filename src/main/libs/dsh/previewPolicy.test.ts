@@ -9,6 +9,20 @@ function rpc(method: string, request?: Record<string, unknown>, route = method) 
 }
 
 describe('workbench preview partition', () => {
+  test('allows dsh-context to watch only the confirmed session and supported targets', () => {
+    const watch = { sessionId: 'session-1', detail: true, recent: false };
+    const request = (body: unknown, current?: string) => previewRequestAllowed(origin, {
+      url: origin + '/api/dsh-context/watch', method: 'POST', uploadData: [{ bytes: Buffer.from(JSON.stringify(body)) }],
+    }, () => current);
+    expect(request(watch, watch.sessionId)).toBe(true);
+    expect(request({ ...watch, detail: false, recent: true }, watch.sessionId)).toBe(true);
+    expect(request(watch)).toBe(false);
+    expect(request(watch, 'other-session')).toBe(false);
+    for (const extra of [{ detail: false }, { recent: 1 }, { extra: true }]) {
+      expect(request({ ...watch, ...extra }, watch.sessionId)).toBe(false);
+    }
+  });
+
   test('permits the local UI, the event stream and the native read APIs', () => {
     for (const url of [origin, origin + '/plugins/widget.js', 'ws://127.0.0.1:35123/api/remote.mux']) {
       expect(previewRequestAllowed(origin, { url, method: 'GET' })).toBe(true);

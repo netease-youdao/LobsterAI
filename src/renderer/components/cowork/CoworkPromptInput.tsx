@@ -1611,7 +1611,7 @@ const PromptEditor = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputPro
 
   const commands = useWorkbenchCommands({
     textarea: textareaRef, sessionId, cwd: workingDirectory, agentPreset: dshAgentPreset,
-    value, setValue, enabled: import.meta.env.DEV && isLarge && !draftKeyOverride && !remoteManaged
+    value, setValue, enabled: (import.meta.env.DEV || dshHostService.nativeChat) && isLarge && !draftKeyOverride && !remoteManaged
       && !steerInputActive && !goalInputActive && !voiceInputLocksEditing && !disabled,
     busy: isStreaming || modelChangePending || !!stopPhase,
     hasContext: Boolean(attachments.length || selectedTextSnippets.length),

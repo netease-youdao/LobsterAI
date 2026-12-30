@@ -41,7 +41,6 @@ export interface SessionTelemetryBarProps {
   compactBlockedReason?: string;
   onCompact?: () => void;
   onToggleVisible?: () => void;
-  onOpenStats?: () => void;
   onContextPopoverOpenChange?: (open: boolean) => void;
   density?: SessionTelemetryDensity;
   className?: string;
@@ -165,7 +164,6 @@ interface TelemetryDetailPillProps {
   dialogTitle: string;
   dialogTitleValue?: string;
   dialogHeaderAction?: React.ReactNode;
-  dialogFooter?: React.ReactNode;
   stabilizeWidth?: boolean;
   open: boolean;
   onToggle: () => void;
@@ -186,7 +184,6 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
   dialogTitle,
   dialogTitleValue,
   dialogHeaderAction,
-  dialogFooter,
   stabilizeWidth = false,
   open,
   onToggle,
@@ -395,11 +392,6 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
           <div className="mt-2.5 border-t border-border pt-2.5">
             {children}
           </div>
-          {dialogFooter && (
-            <div className="mt-2.5 border-t border-border pt-2">
-              {dialogFooter}
-            </div>
-          )}
         </div>,
         document.body,
       )}
@@ -419,7 +411,6 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
   compactBlockedReason,
   onCompact,
   onToggleVisible,
-  onOpenStats,
   onContextPopoverOpenChange,
   density = SessionTelemetryDensity.Full,
   className = '',
@@ -518,20 +509,6 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
     </button>
   ) : undefined;
 
-  const statsShortcutFooter = onOpenStats ? (
-    <button
-      type="button"
-      onClick={() => {
-        setOpenMetric(null);
-        onOpenStats();
-      }}
-      className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised"
-    >
-      <span>{i18nService.t('coworkSessionViewStatsShortcut')}</span>
-      <span aria-hidden="true" className="text-secondary">→</span>
-    </button>
-  ) : undefined;
-
   const streamingDot = isStreaming ? (
     <span
       className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary animate-pulse motion-reduce:animate-none"
@@ -568,7 +545,6 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
             dialogTitle={i18nService.t('coworkSessionSpeedDialogTitle')}
             dialogTitleValue={countsText ?? undefined}
             dialogHeaderAction={pinToggleButton}
-            dialogFooter={statsShortcutFooter}
             stabilizeWidth={isStreaming}
             open={openMetric === TelemetryMetricKey.Speed}
             onToggle={() => setOpenMetric(current => (
@@ -690,7 +666,6 @@ export interface SessionFooterRowProps {
   isStreaming?: boolean;
   showTelemetry?: boolean;
   onToggleTelemetryVisible?: () => void;
-  onOpenStats?: () => void;
 }
 
 /**
@@ -705,7 +680,6 @@ export const SessionFooterRow: React.FC<SessionFooterRowProps> = ({
   isStreaming = false,
   showTelemetry = true,
   onToggleTelemetryVisible,
-  onOpenStats,
 }) => {
   const rowRef = useRef<HTMLDivElement | null>(null);
   const [rowWidth, setRowWidth] = useState<number>(0);
@@ -755,7 +729,6 @@ export const SessionFooterRow: React.FC<SessionFooterRowProps> = ({
             visible={showTelemetry}
             showContextUsage={false}
             onToggleVisible={onToggleTelemetryVisible}
-            onOpenStats={onOpenStats}
             density={layout.telemetryDensity}
           />
         </>

@@ -6,6 +6,10 @@
 
 ## 运行
 
+用 `npm run dsh:workbench:e2e -- native-chat` 检查默认桌面会话和 DSH 原版轨迹。无插件时，旧设置中固定的「上下文」「统计」都不应出现。切回对话后释放嵌入页面，保留播放器和草稿。
+
+提供 `WORKBENCH_PLUGIN_SOURCE`（dsh-context、Game Studio、OpenPencil）可验证首次进入会话时的插件注册、上下文和编队原页、插件停用与恢复、画布保存和全局入口。另提供 `WORKBENCH_SAMPLES`（Deep View、中文斜线）可追加表单和命令测试。首页常用区和「更多工具」都应隐藏会话插件。回到原会话打开右栏上下文和游戏墙后保留草稿，不增加任务、消息或模型调用。右栏插件面板从加载到关闭都不应挂载会话正文或输入框。
+
 用 `npm run dsh:workbench:e2e -- todos` 检查任务清单。回环模型分别模拟漏更新、全量勾选、手动停止和模型报错。两轮各读取 64 个临时文件，核对 DSH 原生提醒只在当前轮有未完成清单时送达，并检查重启后的历史展示。
 
 统一右栏专项回归使用 `npm run dsh:workbench:e2e -- unified-artifact`。按下方第一步准备运行时和本机 Vite。测试用独立临时目录创建任务、写入文档并从磁盘读回，检查首页多标签交接、历史恢复、浏览器、侧聊、全屏与分栏，以及保存前关闭确认。可用 `WORKBENCH_ARTIFACT_OUTPUT` 指定截图目录。设置 `WORKBENCH_PLUGIN_SOURCE` 并提供已安装的 `dsh-context` 时，还会检查在同一分栏打开插件。测试结束后删除本轮临时用户目录。
@@ -14,9 +18,15 @@
 
 用 `npm run dsh:workbench:e2e -- artifact-formats` 检查同一历史任务里的文本、代码、JSON、HTML、SVG、PDF、CSV、视频、图片标记、浏览器标注和 Markdown 草稿恢复。同时验证 AgentBrowser 导航、前进后退、刷新与跨任务隔离。使用项目自带图标及本地生成的样例和测试网页。用实际浏览器视图的输入事件验证注释进入会话，确认测试网页无法调用桌面 API。恢复测试仅终止本轮独立的编辑器渲染进程。
 
+视频用例通过 `localfile://` 播放固定的 15 帧 VP8 样片，避免窗口被遮挡时录制出只有文件头的 WebM。测试无需安装 FFmpeg。如需重新生成样片，在仓库根目录运行
+
+```sh
+ffmpeg -f lavfi -i 'color=c=0x197445:s=160x90:r=12:d=1.25' -vf fade=in:0:12 -c:v libvpx -threads 1 -bitexact -an scripts/dsh-workbench/fixtures/preview-vp8.webm
+```
+
 `panels-original` 和 `panels` 对照四个入口的原始 RGBA 像素。截图时临时为每张卡片单独分层，核实位置和尺寸不变，避免面板在窗口中的位置影响抗锯齿。每个场景在同一帧中取出全部入口，由 Playwright 解码原始 PNG，避免 macOS 截图的 ICC 颜色转换导致误报。完整运行还会比较两个布局与装有插件的布局。
 
-用 `npm run dsh:workbench:e2e -- home-tools` 从未发送消息的新建任务开始，检查查看 Shell 列表不写历史、实际终端在所选目录执行命令、草稿保留、首次发送复用会话并更新标题。设置含 `dsh-context` 的 `WORKBENCH_PLUGIN_SOURCE` 后还会从另一个新建任务直接打开原生插件页面。
+用 `npm run dsh:workbench:e2e -- home-tools` 从未发送消息的新建任务开始，检查首页隐藏会话插件、查看 Shell 列表不写历史、实际终端在所选目录执行命令、草稿保留、首次发送复用会话并更新标题。设置含 `dsh-context` 的 `WORKBENCH_PLUGIN_SOURCE` 后还会在该会话打开上下文并核对会话 ID。再从首页用快捷键打开新终端，通过退出码确认键盘输入送达新任务的终端。
 
 用 `npm run dsh:workbench:e2e -- artifact-guide` 比较普通目录、空 Git 仓库和有改动仓库中四个常用入口与终端的位置，验证固定工具、重启、历史任务切换及查看文件差异。提供含 `dsh-context` 的 `WORKBENCH_PLUGIN_SOURCE` 时还会验证插件取消固定和重新固定。
 
@@ -116,7 +126,7 @@ codesign --force --sign - "$WORKBENCH_COUNT_LAB"
 npm run dsh:workbench:e2e -- cua
 ```
 
-开发版中符合条件的桌面会话默认使用 DSH WebUI。「设置 → 插件」保留 Office 并排编辑格式。对照组通过 `LOBSTERAI_WORKBENCH_DISABLE=1` 启动，工作台组直接使用默认行为。仅在隔离测试进程内模拟停用与恢复，检查在途操作和关闭后内存。在配有官方助手的受支持平台上，`npm run electron:dev:dsh` 默认加载官方电脑操作。旧版明确关闭的用户保持关闭。进入「设置 → 插件 → 内置插件 → 电脑操作」切换 `ui-cua.enabled`，或在「管理权限」打开官方 `plugins.item` 页面。关闭不会注册旧 MCP。回退测试可在独立进程中指定 `LOBSTERAI_DSH_CUA=0`。升级 DSH 前先跑 `dsh:runtime:verify`、`dsh:upgrade-check` 和 `dsh:e2e`，再对照同一版本插件的 `full` 报告。复核原生组件和客户端接口后更新工作台允许的运行时版本。
+桌面会话默认使用 LobsterAI 原生界面。传统工作台用例由测试启动器显式设置 `LOBSTERAI_DSH_CHAT=webui`，用于回归兼容路径。「设置 → 插件」保留 Office 并排编辑格式。在兼容路径的对比用例中，对照组通过 `LOBSTERAI_WORKBENCH_DISABLE=1` 启动，工作台组保持启用。仅在隔离测试进程内模拟停用与恢复，检查在途操作和关闭后内存。在配有官方助手的受支持平台上，`npm run electron:dev:dsh` 默认加载官方电脑操作。旧版明确关闭的用户保持关闭。进入「设置 → 插件 → 内置插件 → 电脑操作」切换 `ui-cua.enabled`，或在「管理权限」打开官方 `plugins.item` 页面。关闭不会注册旧 MCP。回退测试可在独立进程中指定 `LOBSTERAI_DSH_CUA=0`。升级 DSH 前先跑 `dsh:runtime:verify`、`dsh:upgrade-check` 和 `dsh:e2e`，再对照同一版本插件的 `full` 报告。复核原生组件和客户端接口后更新工作台允许的运行时版本。
 
 ## 业务回归
 

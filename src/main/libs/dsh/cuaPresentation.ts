@@ -45,7 +45,7 @@ export class CuaPresentation {
   private connection?: Connection;
   private readonly ingress: Ingress;
   private adapter?: { abort: AbortController; result: Promise<{ luid: string | null }> };
-  private target?: (sessionId: string) => WebFrameMain | undefined;
+  private target?: (sessionId: string, rx: string, connectionId?: number) => WebFrameMain | undefined;
 
   constructor(
     private readonly directory: string,
@@ -57,14 +57,16 @@ export class CuaPresentation {
     this.ingress = ingress ?? createRequire(__filename)(path.join(directory, 'shared-texture-ingress.node'));
   }
 
-  bind(target: (sessionId: string) => WebFrameMain | undefined) {
+  bind(target: (sessionId: string, rx: string, connectionId?: number) => WebFrameMain | undefined) {
     this.target = target;
     return () => { if (this.target === target) this.target = undefined; };
   }
 
   owns(sessionId: string, rx?: unknown, id?: unknown) {
-    return !!sessionId && [...this.viewers.values()].some(viewer => viewer.sessionId === sessionId
-      && viewer.streams.some(stream => validId(rx) ? stream.rx === rx : validId(id) && stream.id === id));
+    if (!sessionId || (rx === undefined && id === undefined)
+      || (rx !== undefined && !validId(rx)) || (id !== undefined && !validId(id))) return false;
+    return [...this.viewers.values()].some(viewer => viewer.sessionId === sessionId
+      && viewer.streams.some(stream => (rx === undefined || stream.rx === rx) && (id === undefined || stream.id === id)));
   }
 
   control(pid: number | undefined, message: Record<string, unknown>) {
@@ -168,13 +170,13 @@ export class CuaPresentation {
     };
     let imported: Electron.SharedTextureImported;
     let target: WebFrameMain | undefined;
-    let metadata: { rx: string };
+    let metadata: { rx: string; connectionId?: number };
     connection.pending++;
     try {
       metadata = JSON.parse(event.metadata);
       const owner = validId(metadata?.rx) && [...this.viewers.values()]
         .find(v => v.streams.some(s => s.rx === metadata.rx));
-      if (owner && this.connection === connection) target = this.target?.(owner.sessionId);
+      if (owner && this.connection === connection) target = this.target?.(owner.sessionId, metadata.rx, metadata.connectionId);
       if (!target || connection.pending > MAX_IN_FLIGHT) throw new Error('Inactive presentation');
       imported = this.textures.importSharedTexture({
         textureInfo: {

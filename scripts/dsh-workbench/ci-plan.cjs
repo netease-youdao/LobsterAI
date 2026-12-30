@@ -13,7 +13,7 @@ const WindowsSmoke = Object.freeze({ Sessions: 'windows_sessions', Recovery: 'wi
 // also runs foundation E2E, so it gets less desktop time. Keep comparison
 // pairs together: each baseline belongs to one Electron environment.
 const windowsRegression = Object.freeze({
-  windows_ui: ['sessions', 'conversation-original', 'conversation', 'appearance', 'panels-original', 'panels'],
+  windows_ui: ['sessions', 'native-chat', 'conversation-original', 'conversation', 'appearance', 'panels-original', 'panels'],
   windows_history: ['history-pages', 'daily', 'stability', 'recovery', 'performance-empty'],
   windows_office: ['word', 'office-original', 'office', 'office-recovery', 'documents', 'delivery', 'media', 'rollback'],
   windows_services: ['plugins', 'lifecycle', 'business', 'plan', 'byok', 'accounts', 'companion', 'boundaries'],
@@ -33,6 +33,7 @@ const desktop = [
   'src/main/libs/agentEngine/*[Ww]indows*.ts', 'src/main/migration/legacyOpenClawMigrator*.ts',
   'src/main/ipcHandlers/dshHost/**', 'src/main/dsh*Preload*.ts', 'src/main/desktopCompanion/**',
   'src/main/libs/dsh/*{Desktop,desktop,Workbench,workbench,Windows,cua,preview,userTerminal}*.ts',
+  'src/main/libs/dsh/{chatSurface,nativeCast*}.ts', 'src/renderer/services/nativeCast*.ts', 'src/shared/computerUse/**',
   'src/main/remote/workbenchRemoteContinuation*.ts', 'src/shared/dshEngine/workbench*.ts',
   'src/shared/cowork/userAttachmentLines.ts', 'src/renderer/utils/userMessageFileAttachments*.ts',
   'src/renderer/components/dsh/**', 'src/renderer/components/Sidebar.tsx',

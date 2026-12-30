@@ -25,6 +25,7 @@ import {
   partitionTurnMediaForDisplay,
   partitionVideoArtifactsForDisplay,
   rememberVideoMetadata,
+  singleImagesForLayout,
 } from './inlineVideoLayout';
 
 const makeVideo = (
@@ -81,6 +82,19 @@ const makeImage = (
 describe('inlineVideoLayout', () => {
   beforeEach(() => {
     clearVideoMetadataCache();
+  });
+
+  test('only measures individual pictures, skipping fixed grids across turns', () => {
+    const messages: CoworkMessage[] = [
+      { id: 'u', type: 'user', content: 'make a grid', timestamp: 1 },
+      { id: 'grid', type: 'assistant', content: 'gallery', timestamp: 2 },
+      { id: 'v', type: 'user', content: 'one more', timestamp: 3 },
+      { id: 'single', type: 'assistant', content: 'poster', timestamp: 4 },
+    ];
+    const turns = buildConversationTurns(buildDisplayItems(messages));
+    const gallery = [makeImage('one', 'grid', '1.png'), makeImage('two', 'grid', '2.png')];
+    const poster = makeImage('poster', 'single', '3.png');
+    expect(singleImagesForLayout(turns, [...gallery, poster])).toEqual([poster]);
   });
 
   test('computes single video box dimensions across landscape, square, portrait, and unknown sizes', () => {
@@ -287,6 +301,7 @@ describe('inlineVideoLayout', () => {
     expect(partitioned.primaryVideos.map(v => v.fileName)).toEqual(['generated-video-1.mp4']);
     expect(partitioned.primaryImages).toEqual([]);
     expect(partitioned.secondaryImages.map(img => img.fileName)).toEqual(['generated-image-1.png']);
+    expect(singleImagesForLayout([turn], rawArtifacts)).toEqual([]);
   });
 
   test('folds pre-video keyframe when video tool references it via token and completes via system message', () => {
@@ -356,6 +371,7 @@ describe('inlineVideoLayout', () => {
 
     expect(partitioned.primaryVideos.map(v => v.fileName)).toEqual(['promo.mp4']);
     expect(partitioned.primaryImages.map(img => img.fileName)).toEqual(['poster.png']);
+    expect(singleImagesForLayout([turn], [poster, promo])).toEqual([poster]);
     expect(partitioned.secondaryImages).toEqual([]);
   });
 

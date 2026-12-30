@@ -361,7 +361,7 @@ export function apply(ctx) {
     const isTopLevel = agent.session.header?.origin !== 'subagent';
     const sessionCwd = typeof agent.session.header?.cwd === 'string' ? agent.session.header.cwd : '';
     if (sid && isTopLevel && !bound) {
-      bound = resolveFallbackAgentContextForExternalSession(state, sessionCwd);
+      bound = resolveFallbackAgentContextForExternalSession(state, sessionCwd, process.platform, agent.session.header);
       state.sessionContexts.set(sid, bound);
       state.invalidateSkills?.();
       state.reconcileToolDisclosure?.(sid);

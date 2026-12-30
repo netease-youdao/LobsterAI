@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 
 /**
@@ -189,10 +190,15 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
   };
 }
 
-function normalizeDirPath(raw, platform = process.platform) {
+function normalizeDirPath(raw, platform, resolveLinks) {
   if (typeof raw !== 'string' || !raw.trim()) return '';
   const pathImpl = platform === 'win32' ? path.win32 : path.posix;
-  const trimmed = pathImpl.resolve(raw.trim()).replace(/[\\/]+$/, '');
+  let resolved = pathImpl.resolve(raw.trim());
+  // DSH reports canonical paths, while desktop agents can still use a symlink.
+  if (resolveLinks && platform === process.platform && pathImpl.isAbsolute(raw.trim())) {
+    try { resolved = realpathSync.native(resolved); } catch { /* Offline workspace. */ }
+  }
+  const trimmed = resolveLinks && resolved === pathImpl.parse(resolved).root ? resolved : resolved.replace(/[\\/]+$/, '');
   return platform === 'win32' ? trimmed.toLowerCase() : trimmed;
 }
 
@@ -210,9 +216,11 @@ export function resolveFallbackAgentContextForExternalSession(
   state,
   cwd,
   platform = process.platform,
+  header,
 ) {
   const agents = state?.agents instanceof Map ? state.agents : new Map();
-  const normalizedCwd = normalizeDirPath(cwd, platform);
+  const standalone = header?.origin === 'side' && !header.parentSession && header.isSeeded === false;
+  const normalizedCwd = normalizeDirPath(cwd, platform, standalone);
   const sep = platform === 'win32' ? '\\' : '/';
 
   let matchedSpec = null;
@@ -221,7 +229,7 @@ export function resolveFallbackAgentContextForExternalSession(
   if (normalizedCwd) {
     for (const spec of agents.values()) {
       if (!spec || typeof spec !== 'object' || spec.enabled === false) continue;
-      const specDir = normalizeDirPath(spec.workingDirectory, platform);
+      const specDir = normalizeDirPath(spec.workingDirectory, platform, standalone);
       if (!specDir) continue;
       const prefix = specDir.endsWith(sep) ? specDir : `${specDir}${sep}`;
       if (normalizedCwd !== specDir && !normalizedCwd.startsWith(prefix)) continue;
@@ -235,11 +243,11 @@ export function resolveFallbackAgentContextForExternalSession(
     }
   }
 
-  if (ambiguous) {
-    // Same history bucket as resolveAgentIdForExternalCwd. An explicit
-    // bindSessionContext supplies the real persona and permissions.
+  // Standalone plugin conversations use main even when the active DSH
+  // workspace belongs to a specialist. Never borrow that agent's context.
+  if (ambiguous || (standalone && matchedSpec?.id !== 'main')) {
     return {
-      agentId: 'main', workspaceDir: cwd.trim(), allowedSkillIds: [],
+      agentId: 'main', workspaceDir: typeof cwd === 'string' ? cwd.trim() : '', allowedSkillIds: [],
       permissionPreset: 'read-only', permissionPresetExplicit: true,
       memoryEnabled: false, externalDefaultFallback: true,
     };

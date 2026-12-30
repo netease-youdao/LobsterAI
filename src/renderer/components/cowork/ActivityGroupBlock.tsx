@@ -7,7 +7,6 @@ import { ActivityStepKind } from './constants';
 import { bucketCount, reportConversationBlockAction } from './conversationAnalytics';
 import {
   type ActivityChunkEntry,
-  getActivityCurrentActionText,
   getActivityGroupHeaderLabel,
   getActivityGroupStepKind,
   getActivityGroupSummary,
@@ -43,7 +42,7 @@ const ActivityGroupBlock: React.FC<{
   );
   const entryItems = useMemo(() => entries.map((entry) => entry.item), [entries]);
   const isFolded = transcriptView
-    ? transcriptView !== TranscriptView.Verbose && !(transcriptView === TranscriptView.Detailed && isStreamingTurn)
+    ? transcriptView === TranscriptView.Compact || (transcriptView === TranscriptView.Standard && !isStreamingTurn)
     : !isLiveRun && shouldFoldActivityGroup(entryItems);
   const folded = useMemo(() => (isFolded ? entries : []), [entries, isFolded]);
   const visible = isFolded ? [] : entries;
@@ -132,10 +131,8 @@ const ActivityGroupBlock: React.FC<{
     if (transcriptView && headerKind === ActivityStepKind.Thinking) {
       return i18nService.t(live ? 'coworkAnalyzingRequest' : 'coworkAnalyzedRequest');
     }
-    if (!live) return getActivityGroupHeaderLabel(foldedItems);
-    return transcriptView === TranscriptView.Compact
-      ? getActivityLiveStatusText(lastEntry.item)
-      : getActivityCurrentActionText(lastEntry.item);
+    if (!live) return getActivityGroupHeaderLabel(foldedItems, transcriptView === TranscriptView.Compact);
+    return getActivityLiveStatusText(lastEntry.item);
   };
 
   return (

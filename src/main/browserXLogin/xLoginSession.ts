@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 
-import { type BrowserContext, type CDPSession, chromium, type Dialog, type Page } from 'playwright-core';
+import type { BrowserContext, CDPSession, Dialog, Page } from 'playwright-core';
 
 import {
   type AgentBrowserHostTab,
@@ -176,7 +176,10 @@ export class XLoginSession {
     }
   }
 
-  private launchProfile(headless: boolean): Promise<BrowserContext> {
+  private async launchProfile(headless: boolean, flow?: Flow): Promise<BrowserContext> {
+    const { chromium } = await import('playwright-core');
+    // A pending module load can outlive the login or account that requested it.
+    if (flow && (this.flow !== flow || !this.permitted())) throw new Error('Login cancelled');
     // Preserve Chrome's OS-backed storage across both launches.
     return chromium.launchPersistentContext(this.profilePath, {
       executablePath: ChromeExecutable, headless, chromiumSandbox: true,
@@ -189,7 +192,7 @@ export class XLoginSession {
 
   private async connect(flow: Flow): Promise<void> {
     // Use full Chrome for X, even when the live tab is displayed in LobsterAI.
-    const context = await this.launchProfile(false);
+    const context = await this.launchProfile(false, flow);
     if (this.flow !== flow) return context.close();
     flow.context = context;
     await context.route('**/*', route => {

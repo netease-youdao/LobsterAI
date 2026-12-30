@@ -4,6 +4,7 @@ import {
   BuiltinSessionViewId,
   DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
   DSH_SESSION_EXTENSION_SETTINGS_STORAGE_KEY,
+  RETIRED_STATS_VIEW_ID,
   type SessionExtensionCatalogSnapshot,
   SessionExtensionKind,
   SessionExtensionUiEvent,
@@ -115,12 +116,12 @@ describe('dshSessionExtensions', () => {
     expect(sanitizeDshSessionExtensionSettings(null)).toEqual(DEFAULT_DSH_SESSION_EXTENSION_SETTINGS);
     expect(sanitizeDshSessionExtensionSettings({
       enabled: false,
-      builtinViews: { trajectory: true, stats: 'yes' },
-      pinnedViewIds: ['chat', 'bad id!', 'context', 'context', 'fleet', 'third'],
+      builtinViews: { trajectory: true, stats: true, context: true },
+      pinnedViewIds: ['chat', 'bad id!', RETIRED_STATS_VIEW_ID, 'context', 'context', 'fleet', 'third'],
       alwaysShowWorkbench: true,
     })).toEqual({
       enabled: false,
-      builtinViews: { trajectory: true, stats: false },
+      builtinViews: { trajectory: true },
       pinnedViewIds: ['context', 'fleet'],
       alwaysShowWorkbench: true,
     });
@@ -131,16 +132,16 @@ describe('dshSessionExtensions', () => {
     const migrated = await loadDshSessionExtensionSettings({ legacyDeveloperModeEnabled: true });
     expect(migrated).toEqual({
       enabled: true,
-      builtinViews: { trajectory: true, stats: true },
-      pinnedViewIds: [BuiltinSessionViewId.Trajectory, BuiltinSessionViewId.Stats],
+      builtinViews: { trajectory: true },
+      pinnedViewIds: [BuiltinSessionViewId.Trajectory],
       alwaysShowWorkbench: false,
     });
     expect(env.set).toHaveBeenCalledWith(DSH_SESSION_EXTENSION_SETTINGS_STORAGE_KEY, migrated);
 
-    // Subsequent saves disabling trajectory/stats are never overwritten by the legacy flag.
+    // Subsequent saves disabling trajectory are never overwritten by the legacy flag.
     const disabled = await saveDshSessionExtensionSettings({
       ...migrated,
-      builtinViews: { trajectory: false, stats: false },
+      builtinViews: { trajectory: false },
     });
     expect(env.dispatched[env.dispatched.length - 1]).toEqual({
       type: SessionExtensionUiEvent.SettingsChanged,
@@ -153,11 +154,10 @@ describe('dshSessionExtensions', () => {
     installMockWindow();
     const loaded = await loadDshSessionExtensionSettings({ legacyDeveloperModeEnabled: false });
     expect(loaded).toEqual(DEFAULT_DSH_SESSION_EXTENSION_SETTINGS);
-    expect(hasActiveSessionExtensionOverrides(loaded)).toBe(false);
-    expect(hasActiveSessionExtensionOverrides({
-      ...loaded,
-      builtinViews: { ...loaded.builtinViews, trajectory: true },
-    })).toBe(true);
+    expect(loaded.builtinViews).toEqual({ trajectory: true });
+    expect(hasActiveSessionExtensionOverrides(loaded)).toBe(true);
+    expect(hasActiveSessionExtensionOverrides({ ...loaded, enabled: false })).toBe(false);
+    expect(hasActiveSessionExtensionOverrides({ ...loaded, builtinViews: { trajectory: false } })).toBe(false);
   });
 
   test('persists authoritative settings and catalog to localStorage and ignores provisional downgrades', async () => {
@@ -168,7 +168,7 @@ describe('dshSessionExtensions', () => {
     });
     const savedSettings = await saveDshSessionExtensionSettings({
       enabled: true,
-      builtinViews: { trajectory: true, stats: true },
+      builtinViews: { trajectory: true },
       pinnedViewIds: [BuiltinSessionViewId.Trajectory, 'context'],
       alwaysShowWorkbench: false,
     });
@@ -178,7 +178,9 @@ describe('dshSessionExtensions', () => {
     // Simulate a fresh renderer boot with empty in-memory cache.
     clearSessionExtensionCache();
     expect(getCachedDshSessionExtensionSettings()).toEqual(savedSettings);
-    const hydrated = getCachedSessionExtensionCatalog();
+    // Only the Host can say if dsh-context is still installed after relaunch.
+    expect(getCachedSessionExtensionCatalog()?.items).toEqual([]);
+    const hydrated = await fetchSessionExtensionCatalog();
     expect(hydrated).toEqual(sampleCatalog);
 
     // Same content with a reset monotonic version preserves object identity.
@@ -248,7 +250,7 @@ describe('dshSessionExtensions', () => {
     });
     resolveStoreGet({
       ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
-      pinnedViewIds: [BuiltinSessionViewId.Stats],
+      pinnedViewIds: [RETIRED_STATS_VIEW_ID],
     });
     expect(await slowLoad).toEqual(newer);
     expect(getCachedDshSessionExtensionSettings()).toEqual(newer);

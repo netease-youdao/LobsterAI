@@ -55,6 +55,7 @@ import {
   RecoveryError,
   RecoveryPhase,
 } from '../../../shared/dshEngine/pluginRecovery';
+import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { type CardOverflowMenuItem } from '../common/CardOverflowMenu';
 import ManagementSearchHeader from '../common/ManagementSearchHeader';
 import Modal from '../common/Modal';
@@ -128,7 +129,9 @@ import {
   sidebarPanelCount,
   SidebarPluginPlacement,
 } from './pluginViewModel';
-import { WorkbenchOfficeSettings } from './WorkbenchPreview';
+
+const WorkbenchOfficeSettings = React.lazy(() => import('./WorkbenchPreview')
+  .then(module => ({ default: module.WorkbenchOfficeSettings })));
 
 const NOTICE_AUTO_DISMISS_MS = 3500;
 const HIGHLIGHT_DURATION_MS = 3500;
@@ -567,7 +570,7 @@ export const DshPluginEcosystemView: React.FC<{ openComputerUse?: boolean }> = (
 
   const handleOpenFullDshView = () => {
     setSelectedPluginName(null);
-    void dshHostService.openEcosystemView();
+    void dshHostService.openEcosystemView(WebUiSource.Details);
   };
 
   const handleOpenUpdateModal = (
@@ -878,7 +881,9 @@ export const DshPluginEcosystemView: React.FC<{ openComputerUse?: boolean }> = (
 
   return (
     <div className="space-y-4">
-      <WorkbenchOfficeSettings />
+      {!dshHostService.nativeChat && (
+        <React.Suspense fallback={null}><WorkbenchOfficeSettings /></React.Suspense>
+      )}
       {/* Top Toolbar (aligned with Skills & MCP ManagementSearchHeader) */}
       <div className="relative z-20">
         <ManagementSearchHeader description={t('dshPluginsPageSubtitle')}>
@@ -1018,7 +1023,7 @@ export const DshPluginEcosystemView: React.FC<{ openComputerUse?: boolean }> = (
                   disabled={!hostHealthy}
                   onClick={() => {
                     setMoreMenuOpen(false);
-                    void dshHostService.openEcosystemView();
+                    void dshHostService.openEcosystemView(WebUiSource.Menu);
                   }}
                   className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-foreground transition-colors hover:bg-surface-raised disabled:opacity-50"
                 >
