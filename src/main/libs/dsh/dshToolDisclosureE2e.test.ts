@@ -8,8 +8,11 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
+import { workDirectory } from '../../../../scripts/pptx/delivery';
+import { RemoteApprovalBytes } from '../../../shared/cowork/approval';
 import { DshOpsAction, DshPermissionPreset, DshProgressiveCapability, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
 import { WorkbenchModelSource } from '../../../shared/dshEngine/workbench';
+import { Kind } from '../../../shared/pptCreation/style';
 import { userContextWindowSelection } from '../../../shared/providers/modelContextWindow';
 import { RemoteStore } from '../../remote/remoteStore';
 import { DshHostManager } from './dshHostManager';
@@ -1010,14 +1013,24 @@ test.skipIf(!HAS_DSH_RUNTIME)('the pinned Bash executor rejects a changed direct
   await expect(tool.execute(args, exec)).rejects.toThrow('Bash working directory changed after approval');
 });
 
-test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermissionPreset.ReadOnly])(
-  'real owner host exposes attested write sandbox escalation for mobile approval under %s', async preset => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-approval-'));
-  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-outside-'));
-  const targetFile = path.join(outsideDir, 'lobster_write_probe.md');
-  const content = preset === DshPermissionPreset.ReadOnly
+test.skipIf(!HAS_DSH_RUNTIME).each([
+  { preset: DshPermissionPreset.WorkspaceWrite, ppt: false },
+  { preset: DshPermissionPreset.ReadOnly, ppt: false },
+  { preset: DshPermissionPreset.ReadOnly, ppt: true },
+])('real owner host exposes attested write for mobile approval under $preset (PPT plan: $ppt)', async ({ preset, ppt }) => {
+  const temp = fs.realpathSync(createTempDir('lobsterai-dsh-write-approval-'));
+  const targetFile = ppt
+    ? (await workDirectory(temp)).plan
+    : path.join(createTempDir('lobsterai-dsh-write-outside-'), 'lobster_write_probe.md');
+  const probe = preset === DshPermissionPreset.ReadOnly
     ? '# Sandbox write probe\n\t<section>🧑‍💻 专注计时</section>\n'
     : '# Sandbox write probe\n\nApproved from mobile.\n';
+  const content = ppt
+    ? JSON.stringify({ title: '演示文稿', pages: Array.from({ length: 10 }, (_, i) => ({
+      kind: Kind.Section, title: '第' + (i + 1) + '页', notes: '介绍本页要点。'.repeat(40),
+    })) })
+    : probe;
+  const sandboxPermissions = ppt ? DshPermissionPreset.WorkspaceWrite : DshPermissionPreset.FullAccess;
   const origin = (await startServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(chunk));
@@ -1029,8 +1042,8 @@ test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermi
       sendSseChunks(res, makeToolCallSse('write-call', 'write', {
         file_path: targetFile,
         content,
-        sandbox_permissions: 'danger-full-access',
-        justification: 'Write probe file outside workspace',
+        sandbox_permissions: sandboxPermissions,
+        justification: ppt ? 'Write presentation plan' : 'Write probe file outside workspace',
       }));
     });
   })).origin;
@@ -1092,7 +1105,7 @@ test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermi
       coworkSessionId: 'cw',
       toolName: 'write',
       fsArgumentsAttested: true,
-      args: { file_path: targetFile, content, sandbox_permissions: 'danger-full-access' },
+      args: { file_path: targetFile, content, sandbox_permissions: sandboxPermissions },
     });
     const owner = { userId: 'test-owner', scopeKey: 'personal' };
     const records = new Map<string, unknown>();
@@ -1125,7 +1138,11 @@ test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermi
     const approval = decisions.approvals.getState(requestId)!;
     expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
     expect(approval.summary).toContain(targetFile);
-    expect(approval.summary).toContain('# Sandbox write probe');
+    expect(approval.summary).toContain(ppt ? '演示文稿' : '# Sandbox write probe');
+    if (ppt) {
+      expect(Buffer.byteLength(approval.summary)).toBeLessThanOrEqual(RemoteApprovalBytes.LegacySummary);
+      expect(approval.summary).not.toContain('第10页');
+    }
     const result = await decisions.submitApproval(
       requestId,
       { behavior: 'allow' },
@@ -1145,7 +1162,5 @@ test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermi
     expect(fs.readFileSync(targetFile, 'utf8')).toBe(content);
   } finally {
     await manager.stop();
-    fs.rmSync(outsideDir, { recursive: true, force: true });
-    fs.rmSync(temp, { recursive: true, force: true });
   }
 }, 40_000);

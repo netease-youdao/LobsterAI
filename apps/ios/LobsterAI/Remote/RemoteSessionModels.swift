@@ -6333,6 +6333,12 @@ struct RemoteSessionSnapshot: Decodable, Equatable {
     let pendingQuestions: [RemoteQuestion]?
     let questionsNextCursor: String?
     let serverTime: String
+
+    /// A fresh snapshot starts a new pending list. Later pages are fetched via
+    /// approvalsNextCursor. Keep terminal versions to fence delayed pending events.
+    func mergedApprovals(previous: [RemoteApproval]) -> [RemoteApproval] {
+        RemoteSessionMerge.approvals(previous, incoming: pendingApprovals, replacingPending: true)
+    }
 }
 
 struct RemoteSessionReadView: Decodable, Equatable {
@@ -6495,7 +6501,7 @@ struct RemoteSessionCache: Equatable {
             session: previous.map { $0.session.merged(with: snapshot.session) } ?? snapshot.session,
             messages: RemoteSessionMerge.messages([], incoming: snapshot.messages.items),
             tools: snapshot.tools,
-            approvals: RemoteSessionMerge.approvals(previous?.approvals ?? [], incoming: snapshot.pendingApprovals),
+            approvals: snapshot.mergedApprovals(previous: previous?.approvals ?? []),
             questions: snapshot.pendingQuestions ?? [],
             messageTombstones: [:],
             messagesBeforeCursor: snapshot.messages.beforeCursor,

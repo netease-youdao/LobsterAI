@@ -1242,9 +1242,12 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
                         log: AppLog.remote, type: .error, unreadableApprovals
                     )
                 }
-                cache.approvals = RemoteSessionMerge.approvals(
-                    storedApprovals, incoming: snapshot.pendingApprovals
-                )
+                cache.approvals = snapshot.mergedApprovals(previous: storedApprovals)
+                let removed = storedApprovals.count - cache.approvals.count
+                if removed > 0 {
+                    os_log("Remote snapshot pruned cached approvals; net_removed=%{public}d",
+                           log: AppLog.remote, type: .debug, removed)
+                }
                 let previous = try self.existingCacheGeneration(
                     sessionId: snapshot.session.sessionId, scope: scope
                 )
