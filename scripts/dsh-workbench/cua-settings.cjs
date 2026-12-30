@@ -60,6 +60,7 @@ async function verifyToggle({ desktop, relaunch, step, model, capture }) {
   const change = async (d, before) => {
     const { card, toggle } = await openCard(d);
     assert.equal(await toggle.getAttribute('aria-checked'), String(before));
+    assert.equal(await card.locator('[data-cua-preview-issue]').count(), 0);
     await toggle.click();
     await until(async () => await toggle.isEnabled() && (await toggle.getAttribute('aria-checked')) !== String(before),
       'confirmed live toggle');
@@ -120,6 +121,22 @@ async function verifyToggle({ desktop, relaunch, step, model, capture }) {
     assert(keyboard.includes('pressKey('));
     assert(repeated.includes('already present'));
     return { first: first.length, keyboard: keyboard.length, repeated: repeated.length, fullRules: true };
+  });
+  await step('A6 · 单独停用预览仍可管理电脑操作，设置页明确说明原因', async () => {
+    const previous = process.env.LOBSTERAI_DSH_CAST;
+    try {
+      process.env.LOBSTERAI_DSH_CAST = '0';
+      const disabled = await relaunch(null, { cua: true });
+      const { card, toggle } = await openCard(disabled);
+      assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+      assert.match(await card.locator('[data-cua-preview-issue]').innerText(), /关闭实时预览/);
+      assert.equal(await button(card, '管理权限').count(), 1);
+      await capture(disabled.page, 'builtin-preview-disabled');
+      await closeCard(disabled);
+    } finally {
+      if (previous === undefined) delete process.env.LOBSTERAI_DSH_CAST;
+      else process.env.LOBSTERAI_DSH_CAST = previous;
+    }
   });
 }
 

@@ -16,6 +16,7 @@ __pycache__/
 vendor/openclaw-runtime/
 vendor/openclaw-plugins/
 vendor/dsh-runtime/
+vendor/dsh-cua/
 vendor/dsh-dist/
 vendor/darkline/
 

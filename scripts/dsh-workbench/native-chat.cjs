@@ -46,7 +46,7 @@ async function selectSessionView(page, name) {
 
 // Electron guests are separate WebContents. Observe the actual request body,
 // excluding plugin discovery in the same partition and leaving its routes alone.
-async function watchTrajectoryRequests(app, sessionId) {
+async function watchViewRequests(app, sessionId) {
   const { DSH_ECOSYSTEM_PARTITION } = require('../../dist-electron/shared/dshEngine/hostConstants.js');
   return app.evaluateHandle(({ session }, { partition, sessionId }) => {
     const web = session.fromPartition(partition).webRequest;
@@ -54,7 +54,7 @@ async function watchTrajectoryRequests(app, sessionId) {
     web.onBeforeSendHeaders({ urls: ['http://127.0.0.1/api/session/list', 'http://127.0.0.1/api/session/create'] },
       (request, done) => {
         const id = request.webContentsId;
-        const counts = calls.get(id) ?? { lists: 0, unscoped: 0, creates: 0 };
+        const counts = calls.get(id) ?? { lists: 0, unscoped: 0, creates: 0, withSubagents: 0 };
         calls.set(id, counts);
         if (request.url.endsWith('/create')) counts.creates++;
         else {
@@ -63,15 +63,16 @@ async function watchTrajectoryRequests(app, sessionId) {
             const body = Buffer.concat(request.uploadData.map(part => part.bytes));
             const args = JSON.parse(body.toString()).payload.args;
             if (args._request?.lobsterSessionId !== sessionId) counts.unscoped++;
+            if (args._request?.lobsterIncludeSubagents === true) counts.withSubagents++;
           } catch {
             counts.unscoped++;
           }
         }
         done({});
       });
-    return id => {
+    return ids => {
       web.onBeforeSendHeaders(null);
-      return calls.get(id);
+      return ids.map(id => calls.get(id));
     };
   }, { partition: DSH_ECOSYSTEM_PARTITION, sessionId });
 }
@@ -229,14 +230,33 @@ async function verifyNativeChat({ desktop, model, profile, step, capture, relaun
     const views = [['trajectory', '轨迹']];
     if (hasContext) views.push(['context', '上下文'], ['fleet', '编队']);
     const counts = {};
-    const requests = await watchTrajectoryRequests(desktop.app, session);
+    const requests = await watchViewRequests(desktop.app, session);
     let trajectoryId;
+    let contextId;
+    let contextStart;
     for (const [view, name] of views) {
       await until(async () => (await registered()).some(item => item.id === view), 'registered ' + view);
+      let warmId;
+      if (view === 'trajectory' && hasContext) {
+        const tab = page.locator('[data-session-extension-bar]').getByRole('tab', { name, exact: true });
+        await tab.hover();
+        const warm = page.locator('[data-session-observability-view="trajectory"][aria-hidden="true"] webview');
+        await warm.waitFor({ state: 'attached' });
+        warmId = await until(() => warm.evaluate(async node => {
+          try {
+            const ready = await node.executeJavaScript(`location.hash.includes('prewarm=1')
+              && !!window.__DSH_BOOT__ && !document.documentElement.dataset.lobsterEmbedTarget
+              && !document.querySelector('[data-conversation-variant="main"][data-conversation-session]')`);
+            return ready && node.getWebContentsId();
+          } catch { return false; }
+        }), 'prewarm without opening a conversation');
+        assert.equal(await input().inputValue(), draft);
+      }
       await selectSessionView(page, name);
       const guest = page.locator('[data-session-observability-view="' + view + '"] webview:visible');
       await guest.waitFor({ timeout: 20_000 });
       const id = await guest.evaluate(node => node.getWebContentsId());
+      if (warmId) assert.equal(id, warmId, 'Click must reuse the prepared page');
       const content = await until(async () => {
         const box = await guest.boundingBox();
         const state = await desktop.app.evaluate(({ webContents }, id) => webContents.fromId(id).executeJavaScript(`({
@@ -290,22 +310,55 @@ async function verifyNativeChat({ desktop, model, profile, step, capture, relaun
         assert.equal(reopened.started, state.started, 'Retained guest reloaded its document');
         assert.equal(reopened.target, content.target);
         assert(reopened.rows >= 2);
-        counts.trajectoryRequests = await requests.evaluate((stop, id) => stop(id), trajectoryId);
-        await requests.dispose();
-        assert(counts.trajectoryRequests?.lists > 0, 'Expected a session list request from the trajectory guest');
-        assert.equal(counts.trajectoryRequests.unscoped, 0, 'Trajectory requested a full or unrelated session list');
-        assert.equal(counts.trajectoryRequests.creates, 0, 'Trajectory requested a new DSH session');
         counts.trajectoryReused = true;
       } else {
         assert.notEqual(id, trajectoryId);
-        assert(await guest.evaluate(node => node.executeJavaScript('window.lobsterTrajectorySessionId === undefined')));
+        const scoped = await guest.evaluate(node => node.executeJavaScript(`({
+          trajectory: !!window.lobsterTrajectorySessionId, session: window.lobsterContextSessionId,
+          started: performance.timeOrigin, modules: window.__DSH_BOOT__?.entries.map(row => row.id),
+        })`));
+        assert(!scoped.trajectory && scoped.session === session);
+        assert(scoped.modules.includes('dsh-context'));
+        assert(!scoped.modules.some(key => key !== 'dsh-context' && Object.hasOwn(profile.versions, key)));
+        contextId ??= id;
+        contextStart ??= scoped.started;
+        assert.equal(id, contextId);
+        assert.equal(scoped.started, contextStart);
       }
     }
     assert.deepEqual((await registered()).map(item => [item.id, item.builtin]),
       views.map(([id]) => [id, id === 'trajectory']));
     await selectSessionView(page, '对话');
-    if (hasContext) await page.locator('[data-session-observability-view]').waitFor({ state: 'detached' });
-    else await page.locator('[data-session-observability-view="trajectory"] webview').waitFor({ state: 'hidden' });
+    await page.locator('[data-session-observability-view][aria-hidden="false"]').waitFor({ state: 'detached' });
+    if (hasContext) {
+      const contextActive = () => desktop.app.evaluate(({ webContents }, id) =>
+        webContents.fromId(id).executeJavaScript(`!document.documentElement.hasAttribute('data-lobster-embed-paused')
+          && document.body.innerText.includes('上下文统计')`), contextId);
+      await until(() => desktop.app.evaluate(({ webContents }, id) =>
+        webContents.fromId(id).executeJavaScript(`document.documentElement.hasAttribute('data-lobster-embed-paused')
+          && !/Agent 网络|多 Agent 编队/.test(document.body.innerText)`), contextId), 'paused fleet effects');
+      for (const [view, name, expected] of [['context', '上下文', contextId], ['trajectory', '轨迹', trajectoryId]]) {
+        await selectSessionView(page, name);
+        const guest = page.locator('[data-session-observability-view="' + view + '"] webview:visible');
+        await guest.waitFor();
+        assert.equal(await guest.evaluate(node => node.getWebContentsId()), expected);
+        assert.equal(await guest.evaluate(node => node.executeJavaScript('document.documentElement.dataset.lobsterEmbedTarget')),
+          'session-view:' + session + ':' + view);
+        if (view === 'context') await until(contextActive, 'visible context after resume');
+      }
+      counts.contextReused = true;
+      await selectSessionView(page, '对话');
+    }
+    const guests = hasContext ? [trajectoryId, contextId] : [trajectoryId];
+    const observed = await requests.evaluate((stop, ids) => stop(ids), guests);
+    await requests.dispose();
+    for (const [index, result] of observed.entries()) {
+      assert(result?.lists > 0, 'Expected a session list request from the embedded view');
+      assert.equal(result.unscoped, 0, 'A view requested a full or unrelated session list');
+      assert.equal(result.creates, 0, 'A view created a new DSH session');
+      assert.equal(result.withSubagents, index ? result.lists : 0);
+      counts[index ? 'contextRequests' : 'trajectoryRequests'] = result;
+    }
     assert(await player.evaluate(node => node.isConnected));
     await player.dispose();
     assert.equal(await input().inputValue(), draft);
@@ -339,6 +392,7 @@ async function verifyNativeChat({ desktop, model, profile, step, capture, relaun
     await until(async () => (await input().inputValue()) === '', 'command completion', 10_000);
     assert.equal(before, model.calls.length);
     assert(!native());
+    assert.equal(await page.locator('[data-session-observability-view][aria-hidden="false"]').count(), 0);
     await capture(page, 'native-command');
     const draft = '调整游戏说明';
     await input().fill(draft);

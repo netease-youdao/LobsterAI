@@ -114,6 +114,22 @@ describe('SessionExtensionRegistry', () => {
     }
   });
 
+  test('restores the owner of cached Context views only while their plugin is active', () => {
+    const kvStorage = createMemoryKv();
+    const registry = new SessionExtensionRegistry({ kvStorage });
+    const plugin = { ...contextPlugin, sessionCapabilities: undefined, modules: [DSH_CONTEXT_PLUGIN], activeRowCount: 1 };
+    const options = { runtimeVersion: '0.4.0-rc.2', safeMode: false, plugins: [plugin] };
+    registry.syncPlugins(options);
+    registry.updateRuntimeCatalog({
+      views: Object.values(DshContextViewId).map(id => ({ id, label: id, order: 20 })),
+      hasTabsInfo: true, tabs: [],
+    });
+    const cold = new SessionExtensionRegistry({ kvStorage });
+    const restored = cold.syncPlugins(options).items.filter(item => !item.builtin);
+    expect(restored.map(item => item.pluginName)).toEqual([DSH_CONTEXT_PLUGIN, DSH_CONTEXT_PLUGIN]);
+    expect(cold.syncPlugins({ ...options, plugins: [] }).items.filter(item => !item.builtin)).toEqual([]);
+  });
+
   test('requires dsh-context ownership when the client reports slot modules', () => {
     const registry = new SessionExtensionRegistry();
     const other = 'other-plugin';

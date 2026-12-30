@@ -9,21 +9,28 @@ export const CuaTarget = {
 } as const;
 export const CUA_RESOURCE = 'dsh-cua';
 export const CUA_MANIFEST = 'dshCuaTransport';
-// The npm runtime includes the capture companion but omits the three Desktop
-// transport addons. The signed 0.4.0-rc.1 and 0.3.0-rc.5 Desktop inputs
-// remain pinned. The rc.2 receiver still uses protocol 2.
-const LEGACY_FILES = {
+// The npm runtime only provides the capture companion. Pin whole signed
+// Desktop releases, never a mix of addons that happen to speak protocol 2.
+export const CUA_DESKTOP_NATIVE = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar.unpacked/lib/native/darwin-arm64';
+const RC5_FILES = {
   'frame-forwarding.json': '803e6f35b9c0c7aba86b82585f3bb831587f48bce8d4d67fe0baa6895dcbd32d',
   'frame-forwarding.node': 'b63e887a8f619365f2fb1bc47470282ab214a0d4b3028630fef978b924855c7b',
   'shared-texture-hop.node': '37711126df3d0d2a556b09f880f17623b3f31a596352df06aa817e195013b5e3',
   'shared-texture-ingress.node': 'd7c41686e3774a07c0645a78ef6753bfdbf50159b02cb3bf5e852933b369b012',
 };
 
-const FILES = {
+const RC1_FILES = {
   'frame-forwarding.json': '803e6f35b9c0c7aba86b82585f3bb831587f48bce8d4d67fe0baa6895dcbd32d',
   'frame-forwarding.node': '7052a6d0dc3363012f1c06311ba215ab6c4f83564320df7df0b31e1884bc21a3',
   'shared-texture-hop.node': 'e915f476647426bd1d388cfef13bb35d348733f93c5093275bc60705a6de690b',
   'shared-texture-ingress.node': 'e278abb3fa2a107c213283814bc4badaf5547f79b064a166cb1d61033f66ea0c',
+};
+
+const FILES = {
+  'frame-forwarding.json': '803e6f35b9c0c7aba86b82585f3bb831587f48bce8d4d67fe0baa6895dcbd32d',
+  'frame-forwarding.node': '66501c03f10a14f258d63662db893ea958edf81d843c79cc213a686c350b3c6d',
+  'shared-texture-hop.node': 'efca9bf7e9f0e56d7fcd9bccc79f005a024294fe5c3ed5da02226d5df3ed0bda',
+  'shared-texture-ingress.node': '8557a533d94b2d6413300970f3bc34b72ab51f6d3b4ed99a26800b14780eae45',
 };
 
 export interface CuaManifest {
@@ -54,7 +61,26 @@ export function verifyCuaTransport(directory: string, manifest: CuaManifest, tar
   return names;
 }
 
-interface CuaPaths { native?: string }
+export function pinnedCuaDirectory(root: string) {
+  return path.join(root, 'vendor', CUA_RESOURCE, VERSION, CuaTarget.AppleSilicon);
+}
+
+export function verifyPinnedCuaTransport(directory: string, version: string, allowLegacy = false): CuaManifest {
+  // Never trust a manifest from the development cache to bless its own code.
+  let failure: unknown;
+  for (const files of allowLegacy ? [FILES, RC1_FILES, RC5_FILES] : [FILES]) {
+    const manifest = { version: VERSION, target: CuaTarget.AppleSilicon, files };
+    try {
+      verifyCuaTransport(directory, manifest, manifest.target, version);
+      return manifest;
+    } catch (error) {
+      failure ??= error;
+    }
+  }
+  throw failure;
+}
+
+export interface CuaPaths { native?: string; invalidTransport?: boolean }
 
 function checkCuaHost(bundle: string) {
   const transport = fs.statSync(path.join(bundle, 'plugins', 'cua-transport.mjs'));
@@ -131,20 +157,20 @@ export function prepareCuaExperiment(root: string, bundle: string): CuaPaths {
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
   if (pkg.dsh?.version !== VERSION) throw new Error('[DshCua] Revalidate the Desktop transport for this DSH version');
   const source = process.env.LOBSTERAI_DSH_CUA_TRANSPORT;
-  const native = source || '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar.unpacked/lib/native/darwin-arm64';
-  if (!source && (TARGET !== CuaTarget.AppleSilicon || !fs.existsSync(native))) return {};
-  const manifest = source
-    ? JSON.parse(fs.readFileSync(path.join(source, 'manifest.json'), 'utf8'))
-    : { version: VERSION, target: CuaTarget.AppleSilicon, files: FILES };
-  try {
+  const pinned = pinnedCuaDirectory(root);
+  const native = source || (fs.existsSync(pinned) ? pinned : CUA_DESKTOP_NATIVE);
+  if (source) {
+    const manifest = JSON.parse(fs.readFileSync(path.join(source, 'manifest.json'), 'utf8'));
     verifyCuaTransport(native, manifest, TARGET, pkg.dsh.version);
-  } catch (error) {
-    if (source) throw error;
+  } else {
+    if (TARGET !== CuaTarget.AppleSilicon || !fs.existsSync(native)) return {};
     try {
-      verifyCuaTransport(native, { ...manifest, files: LEGACY_FILES }, TARGET, pkg.dsh.version);
-    } catch {
+      // Keep the two older, explicitly approved Desktop inputs for existing
+      // installations. Only the current release can populate the fixed cache.
+      verifyPinnedCuaTransport(native, pkg.dsh.version, native === CUA_DESKTOP_NATIVE);
+    } catch (error) {
       console.warn('[DshCua] Using bundled provider without optional preview', error);
-      return {};
+      return { invalidTransport: true };
     }
   }
   checkCuaHost(bundle);

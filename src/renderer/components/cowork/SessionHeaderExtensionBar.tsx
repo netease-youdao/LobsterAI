@@ -21,6 +21,7 @@ import type { SessionWorkbenchState } from './useSessionExtensions';
 const POPOVER_DESIRED_WIDTH = 272;
 const POPOVER_ESTIMATED_HEIGHT = 200;
 const POPOVER_GAP_PX = 6;
+const VIEW_INTENT_DELAY_MS = 120;
 const SESSION_HEADER_LEFT_SELECTOR = '[data-session-header-left="true"]';
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
@@ -31,6 +32,7 @@ export interface SessionHeaderExtensionBarProps {
   workbenchState: SessionWorkbenchState;
   onHeaderWidthChange: (width: number | null) => void;
   onSelectView: (viewId: string) => void;
+  onPrepareView?: (viewId: string) => void;
   onTogglePin: (viewId: string) => void;
   onCloseWorkbench: () => void;
 }
@@ -42,6 +44,7 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
   workbenchState,
   onHeaderWidthChange,
   onSelectView,
+  onPrepareView,
   onTogglePin,
   onCloseWorkbench,
 }) => {
@@ -53,6 +56,19 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
   const backdropRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const wasInitiallyRenderedRef = useRef(layout.shouldRender);
+  const intentTimer = useRef<ReturnType<typeof setTimeout>>();
+  const cancelIntent = useCallback(() => clearTimeout(intentTimer.current), []);
+  useIsomorphicLayoutEffect(() => cancelIntent,
+    [sessionId, menuOpen, layout.shouldRender, onPrepareView, cancelIntent]);
+
+  const intentHandlers = (id: string) => {
+    const prepare = () => {
+      cancelIntent();
+      if (!onPrepareView || id === layout.effectiveViewId) return;
+      intentTimer.current = setTimeout(() => onPrepareView(id), VIEW_INTENT_DELAY_MS);
+    };
+    return { onMouseEnter: prepare, onMouseLeave: cancelIntent, onFocus: prepare, onBlur: cancelIntent };
+  };
 
   useEffect(() => {
     setMenuOpen(false);
@@ -136,9 +152,10 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
   }, [menuOpen, updatePlacement]);
 
   const handleSelectView = useCallback((viewId: string) => {
+    cancelIntent();
     setMenuOpen(false);
     onSelectView(viewId);
-  }, [onSelectView]);
+  }, [cancelIntent, onSelectView]);
 
   const handleBackdropPointerDown = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -258,6 +275,7 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
                   role="tab"
                   aria-selected={view.active}
                   title={view.label}
+                  {...intentHandlers(view.id)}
                   onClick={() => handleSelectView(view.id)}
                   className={`inline-flex h-7 items-center justify-center rounded-lg px-2.5 text-xs font-medium transition-colors ${
                     view.active
@@ -336,6 +354,7 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
                       type="button"
                       role="menuitemradio"
                       aria-checked={view.active}
+                      {...intentHandlers(view.id)}
                       onClick={() => handleSelectView(view.id)}
                       className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-foreground"
                     >

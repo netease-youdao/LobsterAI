@@ -1,6 +1,14 @@
+export const CuaPreviewIssue = {
+  Missing: 'missing',
+  Invalid: 'invalid',
+  Disabled: 'disabled',
+} as const;
+export type CuaPreviewIssue = typeof CuaPreviewIssue[keyof typeof CuaPreviewIssue];
+
 export interface BuiltinComputerUse {
   enabled: boolean;
   writable: boolean;
+  previewIssue?: CuaPreviewIssue;
 }
 
 // Only the signed product window can receive desktop frames. Auxiliary windows
