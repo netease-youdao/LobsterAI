@@ -395,6 +395,15 @@ class RemoteSessionReadStateTest {
         assertFalse(readable(started, reply.copy(createdAt = "2026-10-26T23:59:59Z")))
     }
 
+    @Test fun fullPageNeedsSameRunEvidenceAndUsesTheDisplayedTieBreak() {
+        val reply = message("b").copy(runId = null)
+        val user = message("a").copy(role = "user")
+        assertFalse(displayed(listOf(reply)))
+        assertFalse(displayed(listOf(user.copy(runId = "old"), reply)))
+        assertTrue(displayed(listOf(user, reply)))
+        assertFalse(displayed(listOf(reply, user.copy(id = "c"))))
+    }
+
     @Test fun partialViewCanAcknowledgeOnlyTheVerifiedVisibleReply() {
         val reply = message()
         fun canRead(messages: List<RemoteMessageItem>, foreground: Boolean = true) =
@@ -588,4 +597,23 @@ class RemoteSessionReadStateTest {
         assertTrue(events.none { it.fields.contains("private-scope") })
     }
 
+
+    @Test fun delayedActivityCannotErasePendingReadOrCreateAnotherDotForTheSameRun() {
+        val state = state()
+        val original = session()
+        state.observe(original)
+        state.observe(original, read = true)
+        val saved = state.entries.getValue("s")
+        assertTrue(saved.pendingRead)
+        for (status in listOf("running", "waiting_local", "reconciling")) {
+            assertNull(state.observe(session(status = status, seq = "11", version = "3").copy(controlVersion = "3")))
+            assertEquals(saved, state.entries["s"])
+        }
+        val next = session(run = "next", seq = "12").copy(controlVersion = "4")
+        state.observe(next)
+        assertNull(state.receive(saved.receipt!!, allowEarly = true))
+        assertEquals(setOf("s"), state.unreadIDs)
+        assertNull(state.observe(original, read = true))
+        assertTrue(state.entries.getValue("s").unread)
+    }
 }

@@ -11,13 +11,20 @@ enum RemoteDecimalString {
     }
 }
 struct Context { let scope = "account" }
-struct Session { let sessionId: String }
+struct Session { let sessionId: String; let deviceId = "desktop" }
+struct DeferredCatalog { var sessions: [Session] }
+enum RemoteCommandDate {
+    static func date(_ value: String) -> Date? { ISO8601DateFormatter().date(from: value) }
+}
 typealias RemoteSessionSummary = Session
 struct Detail { let session: Session }
 final class Store {
     var deleted: [String] = []
     var deletedRequests: [String] = []
-    func deleteSession(sessionId: String, scope: String) { deleted.append(sessionId) }
+    func deleteSession(sessionId: String, scope: String, confirmed: Bool) {
+        check(confirmed, "server deletion requires a tombstone")
+        deleted.append(sessionId)
+    }
     func deleteSessionDeletion(requestId: String, scope: String) { deletedRequests.append(requestId) }
     func updateSessionDeletion(_ record: RemotePendingSessionDeletion, scope: String, completion: (() -> Void)?) {}
 }
@@ -55,7 +62,19 @@ final class Harness {
     var loadingDrawerAgentIDs: Set<String> = ["main"]
     var drawerAgentCursors: [String: String] = [:]
     var drawerAgentErrors: [String: String] = [:]
+    var deletionPollInFlight = false
+    var deletionPollGeneration = 0
+    var deletionReconcileQueued = false
+    var deletionReview: RemoteSessionDeletionOperation?
+    var recentRequestInFlight = false
+    var deferredCatalog: DeferredCatalog? = DeferredCatalog(sessions: [Session(sessionId: "a"), Session(sessionId: "b")])
+    var cachedRecentOverflow = [Session(sessionId: "a")]
+    var listGeneration = 0
+    var listRequestInFlight = true
+    var isLoadingList = true
     var recentGeneration = 0
+    func removeSessionFromRecentCache(_ id: String) {}
+    func reviewDeletion(_ operation: RemoteSessionDeletionOperation) { deletionReview = operation }
     var recentRefreshQueued = false
     var isLoadingRecentSessions = false
     var context: Context? = Context()
@@ -104,7 +123,7 @@ do {
     check(h.deletionFeedback.messages.count == 1, "polling must not repeat the blocked toast")
     h.reportDeletionError("other", sessionId: "b")
     check(h.deletionFeedback.messages.count == 1, "error leaked into another session")
-    h.handleDeletionActionResult(.failure(NSError(domain: "test", code: 1)), sessionId: "a", context: context)
+    h.handleDeletionActionResult(.failure(NSError(domain: "test", code: 1)), expected: operation("blocked"), context: context)
     check(h.deletionFeedback.messages.count == 2 && !h.closed, "failure must toast and remain in detail")
 }
 do {
@@ -255,3 +274,24 @@ do {
     check(h.deletionFeedback.messages == ["删除请求已受理，电脑将自动执行，无需在电脑上确认。"], "timeout must inform user deletion continues in background")
 }
 print("Zombie cleanup, terminal failures, and timeout release passed.")
+
+do {
+    let h = Harness()
+    h.handleDeletedSession("a")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    check(h.closed && h.store.deleted == ["a"], "desktop deletion must close the active task")
+    check(h.sessions.map(\.sessionId) == ["b"] && h.deferredCatalog?.sessions.map(\.sessionId) == ["b"],
+          "deferred catalog must not restore a deleted task")
+    check(h.cachedRecentOverflow.isEmpty && h.listGeneration > 0 && !h.listRequestInFlight && !h.isLoadingList,
+          "cached overflow and in-flight catalog must not restore a deleted task")
+}
+do {
+    let h = Harness()
+    h.applyDeletionOperation(operation("queued"), pending: nil, context: context)
+    h.handleDeletedSession("a")
+    h.deletionPollInFlight = true
+    h.handleDeletionActionResult(.success(operation("cancelled", version: "2")), expected: operation("queued"), context: context)
+    check(!h.closed && h.store.deleted.isEmpty && h.forgotten.isEmpty, "withdrawal preserves detail and read state")
+    check(!h.deletionPollInFlight && h.deletionPollGeneration > 0, "withdrawal supersedes an older poll")
+}
+print("Deletion regression passed for desktop removal, deferred pages and withdrawal after a delayed read.")

@@ -382,7 +382,18 @@ class RemoteActivityPresentationTest {
             assertEquals(state != "future", notice?.informational)
             assertNull(RemoteActivityPresentation.conversationStatusNotice(session("r1", state), emptyList(), emptyList(), emptyList(), awaitingNewRun = true))
         }
-        for (state in listOf("starting", "running", "succeeded", "cancelling", "reconciling")) {
+        val succeeded = session("r1", "succeeded")
+        for (rows in listOf(emptyList(), listOf(message(emptyList(), "streaming")),
+            listOf(message(listOf(RemoteContentBlock("thinking", "plan", null)))))) {
+            assertEquals("执行已结束，正在取回结果", RemoteActivityPresentation.conversationStatusNotice(
+                succeeded, rows, emptyList(), emptyList())?.title)
+        }
+        val answer = message(listOf(RemoteContentBlock("markdown", "done", null)))
+        assertNull(RemoteActivityPresentation.conversationStatusNotice(succeeded, listOf(answer), emptyList(), emptyList()))
+        assertFalse(RemoteDetailRefreshPolicy.needsFinalReply(succeeded,
+            listOf(answer.copy(contentState = "desktop_only", blocks = emptyList()))))
+        assertTrue(RemoteDetailRefreshPolicy.terminalDelays.sum() > 120_000)
+        for (state in listOf("starting", "running", "cancelling", "reconciling")) {
             assertNull(RemoteActivityPresentation.conversationStatusNotice(session("r1", state), emptyList(), emptyList(), emptyList()))
         }
         val historical = session(null, "idle").copy(runStatus = null, runPresence = RemoteRunPresence.EXPLICIT_NULL, localStatus = "running")

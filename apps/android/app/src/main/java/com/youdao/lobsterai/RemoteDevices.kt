@@ -42,7 +42,12 @@ internal data class RemoteDesktop(
     val lastSeenAt: String? = null,
     val platform: String? = null,
     val appVersion: String? = null,
+    val grantedPermissions: Set<String> = emptySet(),
+    val metadataVersion: String? = null,
+    val historySummary: RemoteHistorySummary? = null,
 ) {
+    val canReviewHistory get() = remoteEnabled && grantActive && hasReadAccess && blockReason == null
+    val visibleHistorySummary get() = historySummary?.takeIf { canReviewHistory }
     val platformLabel: String? get() = when (platform?.trim()?.lowercase()) {
         "darwin", "macos", "osx", "mac" -> "macOS"
         "win32", "windows", "win" -> "Windows"
@@ -73,7 +78,7 @@ internal fun desktopReadNotice(device: RemoteDesktop?, errorCode: Int?): Pair<St
     device?.blockReason == "DEVICE_RETIRED" -> "电脑已移除" to "该电脑已从账号中移除，无法继续加载未同步的消息。"
     device?.remoteEnabled == false || device?.blockReason == "REMOTE_DISABLED" ->
         "电脑已关闭远程控制" to "该任务记录暂未同步。请在电脑端开启远程控制后重新查看。"
-    device?.connectionStatus == "offline" || errorCode == 47001 ->
+    device?.connectionStatus == "offline" ->
         "电脑已离线" to "该任务记录暂未同步。在电脑上打开 LobsterAI 并保持联网，上线后将自动加载。"
     else -> null
 }
@@ -266,6 +271,9 @@ internal data class RemoteSessionSummary(
     val isForked: Boolean = false,
     val lastReadRunId: String? = null,
     val permissionPreset: String? = null,
+    val historyCoverage: RemoteHistoryCoverage? = null,
+    val historyState: String? = null,
+    val historyReason: String? = null,
 ) {
     val displayTitle: String
         get() = title.ifBlank { L10n.source("未命名会话") }
@@ -296,6 +304,9 @@ internal data class RemoteSessionDeletionOperation(
     val canConfirm: Boolean,
     val completedAt: String?,
     val retryAfterMs: Int?,
+    val confirmation: RemoteDeletionConfirmation? = null,
+    val displayTitle: String? = null,
+    val deviceName: String? = null,
 )
 
 internal object RemoteDeviceSelection {
@@ -312,15 +323,30 @@ internal object RemoteDeviceSelection {
         }
     }
 
-    fun homeExecutionDevice(current: String?, devices: List<RemoteDesktop>): RemoteDesktop? {
-        val selectedId = resolvedDeviceId(current, devices)
-        return devices.firstOrNull { it.id == selectedId && it.availableForHomeTask }
+    // A refresh can revoke access or temporarily omit the chosen computer. Its draft
+    // must not silently move to another readable computer, even one with the same name.
+    fun homeTarget(current: String?, devices: List<RemoteDesktop>, pinned: Boolean): String? =
+        if (current != null && pinned) current else resolvedDeviceId(current, devices)
+
+    // Discovery chooses a default via homeTarget. A send can only use the published selection.
+    fun homeExecutionDevice(current: String?, devices: List<RemoteDesktop>): RemoteDesktop? =
+        devices.firstOrNull { it.id == current && it.availableForHomeTask }
+
+    // The picker and the drawer must distinguish the same computers even after
+    // a connection change reorders them. Do not expose the underlying device IDs.
+    fun label(device: RemoteDesktop, devices: List<RemoteDesktop>): String {
+        val name = device.displayName.compactDrawerDeviceName()
+        val matching = devices.filter { it.hasReadAccess == device.hasReadAccess &&
+            it.displayName.compactDrawerDeviceName().equals(name, ignoreCase = true) }
+        if (matching.size < 2) return device.displayName
+        val index = matching.map { it.id }.sorted().indexOf(device.id)
+        return if (index < 0) device.displayName else "#${index + 1} · ${device.displayName}"
     }
 
     fun filterOptions(devices: List<RemoteDesktop>, sessions: List<RemoteSessionSummary>): List<Pair<String, String>> {
         val names = mutableMapOf<String, String>()
-        devices.filter { it.hasReadAccess }.forEach { names[it.id] = it.displayName }
-        sessions.forEach { names[it.deviceId] = it.deviceName }
+        devices.filter { it.hasReadAccess }.forEach { names[it.id] = label(it, devices) }
+        if (devices.isEmpty()) sessions.forEach { names[it.deviceId] = it.deviceName }
         return names.toList().sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.second })
     }
 
@@ -375,7 +401,7 @@ internal data class RemoteContentBlock(
     val reason: String? = null,
     val displayStatus: String? = null,
     val displayMode: String? = null,
-    // Set only on UI placeholders resolved from a live manifest.
+    // UI references derived from the manifest must recheck ownership before opening.
     val artifactReplyMessageIds: Set<String>? = null,
 ) {
     val isDesktopQuote: Boolean get() = type == "text" && blockId?.startsWith("quote_") == true
@@ -442,6 +468,11 @@ internal data class RemoteMessagePage(
     val questions: List<RemoteQuestion> = emptyList(),
     val questionsNextCursor: String? = null,
     val approvalsNextCursor: String? = null,
+    // Independent of the persisted WS replay position, including on older pages.
+    val historySeq: String? = snapshotSeq,
+    val orderChanged: Boolean = false,
+    val checkpoint: RemoteHistoryCheckpoint? = null,
+    val historyBody: JSONObject? = null,
 )
 internal data class RemoteReadViewVersion(
     val readSeq: String,
@@ -584,6 +615,7 @@ internal data class RemoteCommandResult(
     val acceptedAt: String? = null, val updatedAt: String? = null,
     val executionTarget: RemoteExecutionTarget? = null,
     val inputVersionConflict: Boolean = false,
+    val catalogConflict: Boolean = false,
 )
 internal data class RemoteExecutionTarget(
     val agentId: String?,
@@ -619,6 +651,9 @@ internal object RemoteCommandParser {
             status = data.requiredStringValue("status"),
             statusVersion = data.requiredStringValue("statusVersion"),
             error = data.optJSONObject("error")?.stringOrNull("message"),
+            catalogConflict = data.optJSONObject("error")?.let {
+                RemoteInputConflict.refreshCatalog(it.optInt("code"), it.optString("reason"))
+            } == true,
             inputVersionConflict = data.optJSONObject("error")?.let {
                 it.optInt("code") == RemoteInputConflict.CODE || it.optString("reason") == RemoteInputConflict.REASON
             } == true,
@@ -641,7 +676,7 @@ internal object RemoteLogPath {
     private val identifierCollections = setOf("agents", "agent-settings-operations",
         "devices", "access-requests", "grants", "sessions", "commands",
         "messages", "tools", "approvals", "runs", "input-assets",
-        "input-preparations", "artifacts", "artifact-uploads",
+        "input-preparations", "artifacts", "artifact-uploads", "session-deletions", "session-deletion-requests",
     )
     private val staticDeviceRoutes = setOf("register")
 
@@ -676,7 +711,12 @@ internal class RemoteApiException(
     val retryable: Boolean? = null,
     val limitKind: String? = null,
 ) : Exception(message) {
+    fun withRetryAfter(header: String?) = RemoteApiException(httpStatus, code, message.orEmpty(),
+        reasonDetail, maxOf(retryAfterMs ?: 0, RemoteRetryAfter.millis(header) ?: 0), reason, retryable, limitKind)
+
     val isSyncTargetChanged: Boolean get() = httpStatus == 409 && code == 47039
+    val isReadThrottled: Boolean get() = httpStatus == 429 || code == 47011 ||
+        (httpStatus == 503 && (code == 47003 || code == -1))
 }
 
 internal object RemoteApiErrorPresentation {
@@ -691,9 +731,11 @@ internal object RemoteApiErrorPresentation {
     }
 }
 
+internal class RemoteStaleSnapshot : Exception()
+
 internal object RemoteCachePolicy {
     fun mayShowAfter(error: Throwable): Boolean =
-        error is java.io.IOException || error is RemoteApiException &&
+        error is RemoteStaleSnapshot || error is java.io.IOException || error is RemoteApiException &&
             (error.httpStatus == 408 || error.httpStatus == 429 || error.httpStatus >= 500 ||
                 error.code == 47014)
 
@@ -702,15 +744,78 @@ internal object RemoteCachePolicy {
 }
 
 internal object RemoteCommandSubmissionPolicy {
+    private val terminal = setOf("applied", "expired", "rejected")
+    private val serverStates = terminal + setOf("queued", "accepted", "received", "reconciling")
+
+    fun needsReceipt(status: String, sessionId: String?, runId: String?): Boolean =
+        status !in terminal || status == "applied" && (sessionId.isNullOrBlank() || runId.isNullOrBlank())
+
+    // A preparation error can race a successful bind. Keep it pending until a definitive receipt.
+    fun merge(previous: RemoteCommandResult, incoming: RemoteCommandResult): RemoteCommandResult? {
+        if (incoming.status !in serverStates || previous.id != incoming.id ||
+            previous.sessionId != null && incoming.sessionId != null && previous.sessionId != incoming.sessionId ||
+            previous.runId != null && incoming.runId != null && previous.runId != incoming.runId) return null
+        val order = RemoteSessionReadState.compare(incoming.statusVersion, previous.statusVersion) ?: return null
+        val status = if (incoming.status == "rejected" && incoming.error == "PREPARATION_FAILED")
+            "reconciling" else incoming.status
+        if (order < 0 || previous.status in terminal && status != previous.status ||
+            previous.status == "received" && status == "accepted") return null
+        return incoming.copy(
+            status = status,
+            sessionId = incoming.sessionId ?: previous.sessionId,
+            runId = incoming.runId ?: previous.runId,
+            acceptedAt = previous.acceptedAt ?: incoming.acceptedAt,
+            updatedAt = incoming.updatedAt ?: previous.updatedAt,
+        )
+    }
+
+    /** A timeout, preparation race or missing row must never trigger another POST. */
+    fun submitOnce(
+        commandId: String, sessionId: String?, requireCurrent: () -> Unit, observe: (RemoteCommandResult?) -> Unit,
+        submit: () -> RemoteCommandResult, lookup: (String) -> RemoteCommandResult, sleep: (Long) -> Unit = Thread::sleep,
+    ): RemoteCommandResult {
+        val original = RemoteCommandResult(commandId, "submitting", "0", null, sessionId)
+        requireCurrent()
+        val post = runCatching { checkNotNull(merge(original, submit())) { "命令回执身份不匹配" } }
+        val failure = post.exceptionOrNull()
+        if (failure != null && !shouldReconcile(failure)) throw failure
+        var latest = post.getOrNull()
+        observe(latest)
+        if (latest != null && !shouldReconcile(latest)) return latest
+
+        var minimumDelay = (failure as? RemoteApiException)?.retryAfterMs?.toLong() ?: 0L
+        for (delayMs in longArrayOf(250, 500, 750, 1_000, 1_500, 2_000)) {
+            requireCurrent()
+            if (minimumDelay > 6_000L) break
+            sleep(maxOf(delayMs, minimumDelay))
+            requireCurrent()
+            minimumDelay = 0
+            val queried = try {
+                lookup(commandId)
+            } catch (error: Exception) {
+                if (!shouldReconcile(error)) break
+                minimumDelay = (error as? RemoteApiException)?.retryAfterMs?.toLong() ?: 0L
+                continue
+            }
+            requireCurrent()
+            val receipt = merge(latest ?: original, queried) ?: continue
+            observe(receipt)
+            latest = receipt
+            if (!shouldReconcile(receipt) || receipt.status == "applied") return receipt
+        }
+        return latest ?: throw checkNotNull(failure)
+    }
+
     fun shouldReconcile(error: Throwable): Boolean =
-        error !is RemoteApiException || error.httpStatus >= 500 || error.code == 47011
+        error !is RemoteApiException || error.httpStatus >= 500 || error.httpStatus == 408 ||
+            error.isReadThrottled || error.code == 47043 || isMissing(error)
 
     fun isMissing(error: Throwable): Boolean =
-        error is RemoteApiException && error.httpStatus == 404 && error.code != 47000
+        error is RemoteApiException && error.httpStatus == 404 && error.code == 47016
 
     fun shouldReconcile(result: RemoteCommandResult): Boolean =
         (result.sessionId == null && result.status !in setOf("rejected", "expired")) ||
-            result.status == "rejected" && result.error == "PREPARATION_FAILED"
+            result.status in setOf("rejected", "reconciling") && result.error == "PREPARATION_FAILED"
 }
 
 /** Minimal Android counterpart of iOS RemoteAuthService + RemoteDeviceService. */
@@ -724,6 +829,9 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         page
     })
     private val catalogRequestGate = RemoteCatalogRequestGate()
+    private val commandReads = RemoteCommandReadGate()
+    private val settingsReads = agentSettingsReads()
+    private val deviceReads = RemoteDeviceReads()
     private val environmentScope = AppConfiguration.capture()
     private val app = context.applicationContext
     private val sessionCache = RemoteSessionCache(app)
@@ -777,12 +885,16 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     private var activeOwner: String? = null
     private var cacheOwnerId: String? = null
     private var cacheScope: String? = null
+    @Volatile private var deletionScope: String? = null
+    val commandScope: String? get() = deletionScope
+    override val settingsReadScope: String? get() = commandScope
     internal val activityTimingNamespace: String? get() = cacheScope
     private var syncTarget: RemoteSyncTarget? = null
     private val cacheLock = Any()
     private var cacheGeneration = 0
     private var catalogRefreshSerial = 0
     private var recentCatalogRefreshSerial = 0
+    private val agentCatalogRequests = mutableMapOf<String, Any>()
     private val restrictedCacheDevices = mutableSetOf<String>()
     @Volatile private var identityEpoch = 0
     override val connectionEpoch: Int get() = identityEpoch
@@ -795,9 +907,11 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     private val readRoute = RemoteReadRoute()
     val readRouteGeneration: Int get() = readRoute.generation
     private var projectionVersion: Int = 1
-    private var serverClockOffsetMs: Long? = null
+    private val clock = RemoteServerClock { android.os.SystemClock.elapsedRealtime() }
+    private val connectionLock = Any()
+    @Volatile private var connectionSerial = 0L
     private val protocolGate = RemoteProtocolGate()
-    val hasServerClock: Boolean get() = serverClockOffsetMs != null
+    val hasServerClock: Boolean get() = clock.now() != null
     override val isReady: Boolean get() = AppConfiguration.capture() === environmentScope && accessToken != null && deviceCredential != null
 
     fun clearSession() = resetSession(null)
@@ -806,6 +920,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         settingsConversation.clear()
         synchronized(cacheLock) {
             identityEpoch++
+            deletionScope = null
             readRoute.reset()
             cacheGeneration++
             sessionReadScope = null
@@ -827,12 +942,18 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         accessRequestIds.clear()
         connectionOperationIds.clear()
         controlCapabilities = null
-        serverClockOffsetMs = null
+        clock.clear()
         protocolGate.clearForIdentityChange()
     }
 
     fun load(owner: LoginUser, session: AuthSession, automaticAccessSuppressedDeviceIds: Set<String> = emptySet()): RemoteDesktopSnapshot {
-        connect(owner, session, mayRetrySyncTarget = true)
+        val serial = connectionSerial
+        synchronized(connectionLock) {
+            if (serial == connectionSerial || !isReady || activeOwner != owner.ownerId) {
+                connect(owner, session, mayRetrySyncTarget = true)
+                connectionSerial++
+            }
+        }
         return devicesWithAutoAccess(automaticAccessSuppressedDeviceIds)
     }
 
@@ -850,6 +971,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         authenticationUser = owner
         authenticationSession = session
         val initialToken = authenticate(owner, session)
+        if (connectionEpoch != expectedEpoch) throw java.util.concurrent.CancellationException("Connection changed")
         accessToken = initialToken
         val capability = request("GET", "/api/remote/v1/capabilities", null, initialToken, null, null,
             headers = RemoteSessionReads.headers)
@@ -918,11 +1040,12 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         Log.i("LobsterRemote", "Capabilities negotiated projection=$projectionVersion questions=${"question_response_v1" in capabilityNames} connection_v2=${connectionPolicy?.available == true}")
         updateServerClock(capability.nullableString("serverTime"))
 
+        if (connectionEpoch != expectedEpoch) throw java.util.concurrent.CancellationException("Connection changed")
         val identity = identityStore.getOrCreate(owner.ownerId)
         val registrationPath = if ("device_connection_management_v2" in capabilityNames &&
             connectionPolicy?.available == true) "/api/remote/v2/devices/register"
         else "/api/remote/v1/devices/register"
-        val registration = post(registrationPath, JSONObject().apply {
+        val registrationBody = JSONObject().apply {
             put("installationId", identity.installationId)
             put("deviceKey", identity.deviceKey)
             put("kind", "mobile")
@@ -930,7 +1053,12 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             put("platform", "android")
             put("appVersion", BuildConfig.VERSION_NAME)
             put("protocolVersion", 1)
-        }, token = token)
+        }
+        val registration = RemoteRegistration.coalesce(listOf(baseUrl.host, registrationPath, owner.ownerId,
+            identity.installationId, discoveredSyncTarget, LoginGateway.sessionGeneration(), projectionVersion)) {
+            if (connectionEpoch != expectedEpoch) throw java.util.concurrent.CancellationException("Connection changed")
+            post(registrationPath, registrationBody, token = token)
+        }
         val registeredSyncTarget = try {
             RemoteSyncTargetPolicy.verify(discoveredSyncTarget, registration.optJSONObject("syncTarget"))
         } catch (error: IllegalStateException) {
@@ -973,6 +1101,10 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             if (connectionEpoch != expectedEpoch) throw java.util.concurrent.CancellationException("Connection changed")
             if (cacheScope != negotiatedCacheScope) backgroundActivity.forget()
             cacheScope = negotiatedCacheScope
+            // Projection upgrades do not change the issuer of an outstanding deletion.
+            deletionScope = sha256(JSONArray(listOf(baseUrl.host, userId, scopeKey, mobileId,
+                registeredSyncTarget.version, registeredSyncTarget.dataSpaceId, registeredSyncTarget.dataGeneration))
+                .toString().toByteArray())
             cacheOwnerId = owner.ownerId
             accessToken = token
             syncTarget = registeredSyncTarget
@@ -1204,6 +1336,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         val query = buildList {
             add("limit=${limit.coerceIn(1, 100)}")
             if (includeReadState) add("readState=1")
+            if (historyNegotiated) add("historyCoverage=1")
             if (deviceId != null) add("deviceId=${encode(deviceId)}")
             if (deviceId != null && agentId != null) add("agentId=${encode(agentId)}")
             if (cursor != null) add("cursor=${encode(cursor)}")
@@ -1217,7 +1350,17 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             get("/api/remote/v1/sessions?$query", accessToken ?: token, credential)
         }
         val array = data.optJSONArray("items") ?: error("会话列表响应缺少 items")
-        val items = (0 until array.length()).map { parseSession(array.getJSONObject(it), includeReadState) }
+        val sanitized = JSONArray()
+        // Read usage once for this page, rather than one SQLite query per row.
+        val usage = runCatching { expectedScope?.let { sessionCache.catalogUsage(it, array) } }.getOrNull().orEmpty()
+        val items = RemoteCatalogRows.decode(array, deviceId, agentId, sanitized) {
+            parseSession(it, includeReadState, usage[it.optString("sessionId")])
+        }
+        val damaged = items.size != array.length()
+        if (damaged) {
+            Log.w("LobsterRemote", "Catalog isolated invalid rows count=${array.length() - items.size}")
+            data.put("items", sanitized)
+        }
         val nextCursor = data.nullableString("nextCursor")
         if (cursor == null) {
             synchronized(cacheLock) {
@@ -1228,19 +1371,23 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                     val key = catalogCacheKey(expectedScope, deviceId, agentId) + if (recent) "|recent" else ""
                     val previousItems = runCatching {
                         sessionCache.catalog(key)?.optJSONArray("items")?.let { prev ->
-                            (0 until prev.length()).mapNotNull { prev.optJSONObject(it)?.let(::parseSession) }
+                            RemoteCatalogRows.decode(prev, deviceId, agentId) {
+                                parseSession(it, includeReadState = false, cachedUsage = null)
+                            }
                         }
                     }.getOrNull().orEmpty()
                     val currentIds = items.mapTo(mutableSetOf()) { it.id }
                     val oldestCurrentInstant = items.mapNotNull { RemoteSessionReadState.instant(it.updatedAt) }.minOrNull()
+                    val missing = mutableSetOf<String>()
                     for (prev in previousItems) {
-                        if (prev.id in currentIds) continue
+                        if (damaged || prev.id in currentIds) continue
                         val prevInstant = RemoteSessionReadState.instant(prev.updatedAt)
                         val removedFromWindow = nextCursor == null ||
                             (oldestCurrentInstant != null && prevInstant != null && prevInstant.isAfter(oldestCurrentInstant))
-                        if (removedFromWindow) {
-                            runCatching { sessionCache.deleteSession(expectedScope, prev.id) }
-                        }
+                        if (removedFromWindow) missing += prev.id
+                    }
+                    runCatching { sessionCache.deleteSessions(expectedScope, missing) }.onFailure {
+                        Log.w("LobsterRenderer", "Session cache cleanup failed type=${it.javaClass.simpleName}")
                     }
                     runCatching { sessionCache.saveCatalog(key, data) }.onFailure {
                         Log.w("LobsterRenderer", "Session catalog cache write failed recent=$recent type=${it.javaClass.simpleName}")
@@ -1264,13 +1411,14 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         check(cacheOwnerId == ownerId)
         val scope = cacheScope ?: return@synchronized null
         sessionCache.searchSummary(scope, sessionId)
-            ?.let(::parseSession)?.takeIf { it.deviceId !in restrictedCacheDevices }
+            ?.let { runCatching { parseSearchSummary(it) }.getOrNull() }
+            ?.takeIf { it.id == sessionId && it.deviceId !in restrictedCacheDevices }
     }
 
     fun localTaskSearch(ownerId: String, query: String): List<RemoteSessionSummary> = synchronized(cacheLock) {
         check(cacheOwnerId == ownerId) { "本地任务暂不可用，请稍后重试" }
         val scope = cacheScope ?: return@synchronized emptyList()
-        val items = sessionCache.searchSummaries(scope).map(::parseSession)
+        val items = sessionCache.searchSummaries(scope).mapNotNull { runCatching { parseSearchSummary(it) }.getOrNull() }
             .filter { it.deviceId !in restrictedCacheDevices }
         RemoteTaskSearchPolicy.select(items, query)
     }
@@ -1291,7 +1439,9 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     fun cachedDrawerSessions(ownerId: String, deviceId: String): List<RemoteSessionSummary> = synchronized(cacheLock) {
         if (cacheOwnerId != ownerId || deviceId in restrictedCacheDevices) return@synchronized emptyList()
         val scope = cacheScope ?: return@synchronized emptyList()
-        sessionCache.searchSummaries(scope).map(::parseSession).filter { it.deviceId == deviceId }
+        sessionCache.searchSummaries(scope, deviceId)
+            .mapNotNull { runCatching { parseSearchSummary(it) }.getOrNull() }
+            .filter { it.deviceId == deviceId }
     }
 
     override fun cachedAgentCatalog(deviceId: String): RemoteAgentCatalog? = synchronized(cacheLock) {
@@ -1328,18 +1478,35 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     private fun cachedSessions(scope: String, deviceId: String?, agentId: String?, recent: Boolean = false): RemoteSessionPage? =
         runCatching { sessionCache.catalog(catalogCacheKey(scope, deviceId, agentId) + if (recent) "|recent" else "")?.let { data ->
             val array = data.optJSONArray("items") ?: return@let null
-            RemoteSessionPage((0 until array.length()).map { parseSession(array.getJSONObject(it)) },
-                data.nullableString("nextCursor"))
+            val usage = runCatching { sessionCache.catalogUsage(scope, array) }.getOrNull().orEmpty()
+            RemoteSessionPage(RemoteCatalogRows.decode(array, deviceId, agentId) {
+                parseSession(it, includeReadState = false, cachedUsage = usage[it.optString("sessionId")])
+            }, data.nullableString("nextCursor"))
         } }.getOrNull()
 
     override fun agentSettingsCapabilities(deviceId: String, agentId: String): JSONObject {
-        check(isReady) { "CONNECTION_NOT_READY" }
-        val capability = get("/api/remote/v1/capabilities", checkNotNull(accessToken), checkNotNull(deviceCredential))
-        val names = capability.getJSONArray("capabilities")
-        check((0 until names.length()).any { names.optString(it) == "agent_settings_v1" }) { "SERVER_SETTINGS_UNAVAILABLE" }
-        check(RemoteSyncTarget.parse(capability.optJSONObject("syncTarget")) == syncTarget) { "CONNECTION_NOT_READY" }
-        return get("/api/remote/v1/devices/${encode(deviceId)}/agents/${encode(agentId)}/settings-capabilities",
-            checkNotNull(accessToken), checkNotNull(deviceCredential))
+        val epoch = connectionEpoch
+        val owner = activeOwner
+        val scope = settingsReadScope
+        val credential = checkNotNull(deviceCredential) { "CONNECTION_NOT_READY" }
+        val target = checkNotNull(syncTarget?.takeIf { it.isValid }) { "CONNECTION_NOT_READY" }
+        val token = checkNotNull(accessToken) { "CONNECTION_NOT_READY" }
+        fun requireCurrent() {
+            synchronized(cacheLock) {
+                check(isReady && epoch == connectionEpoch && owner == activeOwner &&
+                    scope == settingsReadScope && credential == deviceCredential && target == syncTarget) { "CONNECTION_NOT_READY" }
+            }
+        }
+        fun read(path: String) = request("GET", path, null, token, credential, null,
+            pinnedTarget = target, requireReadConnection = ::requireCurrent)
+        val path = "/api/remote/v1/devices/${encode(deviceId)}/agents/${encode(agentId)}/settings-capabilities"
+        requireCurrent()
+        try {
+            return settingsReads.read(epoch, "$scope|$path") {
+                readAgentSettingsCapabilities(target, ::requireCurrent,
+                    server = { read("/api/remote/v1/capabilities") }, settings = { read(path) })
+            }
+        } finally { requireCurrent() }
     }
     override fun agentSettingsModels(deviceId: String): List<RemoteModelCatalogItem> = parseModels(
         get("/api/remote/v1/devices/${encode(deviceId)}/models", checkNotNull(accessToken), checkNotNull(deviceCredential)),
@@ -1351,49 +1518,31 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     override fun agentSettingsOperation(id: String): JSONObject = get("/api/remote/v1/agent-settings-operations/${encode(id)}",
         checkNotNull(accessToken), checkNotNull(deviceCredential))
 
-    fun requestSessionDeletion(
-        session: RemoteSessionSummary,
-        requestId: String,
-        action: String,
-    ): RemoteSessionDeletionOperation {
-        val guardValue = checkNotNull(session.deletionGuard) { "删除保护信息不可用，请刷新后重试" }
-        val controlVersion = checkNotNull(session.controlVersion) { "会话控制版本不可用，请刷新后重试" }
-        val data = post(
-            "/api/remote/v1/sessions/${encode(session.id)}/deletions",
-            JSONObject().apply {
-                put("requestId", requestId)
-                put("deviceId", session.deviceId)
-                put("expectedControlVersion", controlVersion)
-                put("expectedDeletionGuard", guardValue.version)
-                put("expectedRunId", guardValue.runId ?: JSONObject.NULL)
-                put("action", action)
+    fun deletionInbox(onTerminal: (RemoteSessionDeletionOperation) -> Unit): RemoteDeletionInbox? {
+        val scope = deletionScope ?: return null
+        val epoch = connectionEpoch
+        val credential = deviceCredential ?: return null
+        if (controlCapabilities?.capabilities?.contains("session_delete_v1") != true) return null
+        val preferences = app.getSharedPreferences("remote_deletions_$scope", Context.MODE_PRIVATE)
+        fun checkIdentity() {
+            if (!isReady || epoch != connectionEpoch || scope != deletionScope || credential != deviceCredential)
+                throw java.util.concurrent.CancellationException("Connection changed")
+        }
+        return RemoteDeletionInbox(
+            epoch, ::serverNow, ::checkIdentity,
+            load = { preferences.all.values.filterIsInstance<String>() },
+            save = { id, record ->
+                checkIdentity()
+                check(preferences.edit().putString(id, record).commit()) { "删除请求保存失败，请稍后重试。" }
             },
-            checkNotNull(accessToken) { "远程登录已失效，请刷新会话" },
-            checkNotNull(deviceCredential) { "手机尚未登记，请刷新会话" },
-        )
-        return parseSessionDeletion(data)
-    }
-
-    fun fetchSessionDeletion(operationId: String): RemoteSessionDeletionOperation = parseSessionDeletion(get(
-        "/api/remote/v1/session-deletions/${encode(operationId)}",
-        checkNotNull(accessToken) { "远程登录已失效，请刷新会话" },
-        checkNotNull(deviceCredential) { "手机尚未登记，请刷新会话" },
-    ))
-
-    private fun parseSessionDeletion(data: JSONObject): RemoteSessionDeletionOperation {
-        return RemoteSessionDeletionOperation(
-            operationId = data.requiredString("operationId"),
-            sessionId = data.requiredString("sessionId"),
-            deviceId = data.requiredString("deviceId"),
-            deletionVersion = data.requiredString("deletionVersion"),
-            stateVersion = data.requiredString("stateVersion"),
-            state = data.requiredString("state"),
-            reason = data.nullableString("reason"),
-            action = data.requiredString("action"),
-            canWithdraw = data.optBoolean("canWithdraw"),
-            canConfirm = data.optBoolean("canConfirm"),
-            completedAt = data.nullableString("completedAt"),
-            retryAfterMs = data.optInt("retryAfterMs").takeIf { data.has("retryAfterMs") && !data.isNull("retryAfterMs") },
+            exchange = { path, body ->
+                checkIdentity()
+                val result = request(if (body == null) "GET" else "POST", "/api/remote/v1/$path", body,
+                    checkNotNull(accessToken), credential, null, requireReadConnection = ::checkIdentity)
+                checkIdentity()
+                result
+            },
+            onTerminal = onTerminal,
         )
     }
 
@@ -1407,6 +1556,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
 
     /** Re-reads authoritative device connection state without re-registering the phone. */
     fun devices(): RemoteDesktopSnapshot {
+        val serial = deviceReads.begin()
         val expectedEpoch = connectionEpoch
         val expectedScope = cacheScope
         val result = fetchPages(
@@ -1417,23 +1567,29 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             // A previous account's delayed device list must not delete the current read queue.
             if (expectedEpoch != connectionEpoch || expectedScope != cacheScope)
                 throw java.util.concurrent.CancellationException("Device connection changed")
-            result.items.filter { it.hasReadAccess }.forEach { restrictedCacheDevices.remove(it.id) }
+            val latest = deviceReads.finish(expectedEpoch, serial, result)
+            latest.items.filter { it.hasReadAccess }.forEach { restrictedCacheDevices.remove(it.id) }
             cacheScope?.let { scope ->
-                result.items.filterNot { it.hasReadAccess }.forEach {
+                latest.items.filterNot { it.hasReadAccess }.forEach {
                     backgroundActivity.forget(deviceId = it.id)
                     sessionReads.forget(scope, deviceId = it.id)
                 }
             }
+            return latest
         }
-        return result
     }
+
+    private val historyNegotiated get() = projectionVersion >= 4 &&
+        "history_coverage_v1" in controlCapabilities?.capabilities.orEmpty()
+    private val historyAnchor get() = if (historyNegotiated) "&historyAnchor=1" else ""
 
     fun snapshot(sessionId: String, expectedDeviceId: String? = null): RemoteMessagePage {
         val expectedScope = cacheScope
         val storageEpoch = RemoteConversationMaintenance.epoch
         val expectedGeneration = synchronized(cacheLock) { cacheGeneration }
-        val data = sessionGet(sessionId, "snapshot?messageLimit=50")
+        val data = sessionGet(sessionId, "snapshot?messageLimit=50$historyAnchor")
         val seq = data.requiredString("snapshotSeq")
+        check(RemoteSessionReadState.decimal(seq) != null) { "会话读取序号无效" }
         val messages = parseMessagePage(data.optJSONObject("messages") ?: error("会话快照缺少 messages"))
         val page = messages.copy(
             session = data.optJSONObject("session")?.let(::parseSession),
@@ -1443,6 +1599,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             approvals = parseApprovals(data.optJSONArray("pendingApprovals") ?: data.optJSONArray("approvals")),
             approvalsNextCursor = data.nullableString("approvalsNextCursor"),
             snapshotSeq = seq,
+            historySeq = seq,
             questions = parseQuestions(data.optJSONArray("pendingQuestions")),
             questionsNextCursor = data.nullableString("questionsNextCursor"),
         )
@@ -1454,9 +1611,11 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         val persisted = synchronized(cacheLock) {
             expectedScope != null && expectedScope == cacheScope &&
                 expectedGeneration == cacheGeneration && deviceId != null &&
-                deviceId !in restrictedCacheDevices && runCatching {
-                    sessionCache.saveSnapshot(expectedScope, sessionId, deviceId, seq, data, storageEpoch)
-                }.getOrDefault(false)
+                deviceId !in restrictedCacheDevices && run {
+                    // The offline head is never sufficient to resume. Keep signed history cursors encrypted.
+                    data.optJSONObject("messages")?.remove("beforeCursor")
+                    commitHead(expectedScope, sessionId, deviceId, seq, data, storageEpoch)
+                }
         }
         synchronized(cacheLock) {
             if (expectedScope != null && expectedScope == cacheScope && expectedGeneration == cacheGeneration &&
@@ -1467,6 +1626,17 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             }
         }
         return page.copy(snapshotSeq = seq.takeIf { persisted })
+    }
+
+    // A rejected transaction (older head or invalidated storage epoch) cannot update
+    // observers or the UI. A storage failure still permits a server-verified online view.
+    private fun commitHead(scope: String, sessionId: String, deviceId: String, seq: String,
+                           body: JSONObject, epoch: Long): Boolean {
+        val committed = runCatching {
+            sessionCache.saveSnapshot(scope, sessionId, deviceId, seq, body, epoch)
+        }.getOrNull()
+        if (committed == false) throw RemoteStaleSnapshot()
+        return committed == true
     }
 
     fun readView(sessionId: String, expectedDeviceId: String, beforeCursor: String? = null,
@@ -1496,6 +1666,64 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         check(identityEpoch == epoch) { "会话身份已更新" }
         if (readRoute.generation != route) throw RemoteReadBaselineRequired()
         return result.copy(routeGeneration = route)
+    }
+
+    fun prepareHistory(device: RemoteDesktop, page: RemoteMessagePage, version: RemoteReadViewVersion?,
+                       resume: Boolean): RemoteHistoryCheckpoint? {
+        val session = page.session ?: return null
+        val (scope, generation) = synchronized(cacheLock) {
+            if (!isReady || device.id in restrictedCacheDevices) return null
+            (cacheScope ?: return null) to cacheGeneration
+        }
+        val start = RemoteHistoryCheckpoint.start(scope, device, page, version, generation,
+            RemoteConversationMaintenance.epoch) ?: return null
+        return runCatching {
+            val records = sessionCache.history(scope, session.id, device.id, start, resume)
+            start.restore(records, { position, bytes -> RemoteHistoryCipher.decrypt(start.key, position, bytes) },
+                ::parseMessagePage)
+        }.getOrElse {
+            runCatching { sessionCache.clearHistory(start.key) }
+            start
+        }
+    }
+
+    fun readHistory(sessionId: String, deviceId: String, cursor: String, generation: Int?,
+                    checkpoint: RemoteHistoryCheckpoint?): RemoteReadViewResult {
+        fun valid(c: RemoteHistoryCheckpoint) = synchronized(cacheLock) {
+            c.generation == cacheGeneration && c.epoch == RemoteConversationMaintenance.epoch &&
+                deviceId !in restrictedCacheDevices && c.next == cursor && isReady
+        }
+        fun restart(): Nothing {
+            checkpoint?.let { runCatching { sessionCache.clearHistory(it.key) } }
+            throw RemoteReadBaselineRequired()
+        }
+        if (checkpoint != null && !valid(checkpoint)) restart()
+        val result = try {
+            readView(sessionId, deviceId, beforeCursor = cursor, expectedReadGeneration = generation)
+        } catch (failure: RemoteApiException) {
+            if (checkpoint != null && (failure.code in setOf(47008, 47015) ||
+                checkpoint.restored.isNotEmpty() && failure.httpStatus in setOf(400, 410))) restart()
+            throw failure
+        }
+        if (checkpoint == null || result.isPartial) return result
+        if (!valid(checkpoint) || !checkpoint.sameBaseline(result.version)) restart()
+        val page = result.page
+        val prefix = checkpoint.restored
+        if (prefix.isNotEmpty() && (!checkpoint.accepts(page) ||
+            page.beforeCursor != null && prefix.any { it.beforeCursor == page.beforeCursor })) restart()
+        val next = checkpoint.advance(page)
+        val persisted = runCatching {
+            if (next == null || page.historyBody == null) {
+                sessionCache.clearHistory(checkpoint.key)
+                false
+            } else {
+                val encrypted = RemoteHistoryCipher.encrypt(checkpoint, page.historyBody)
+                sessionCache.appendHistory(checkpoint, encrypted)
+            }
+        }.getOrDefault(false)
+        // Signed cursor accepted under the live grant and snapshot. Only now expose the cached prefix.
+        return result.copy(page = page.copy(items = if (prefix.isEmpty()) page.items else
+            prefix.flatMap { it.items } + page.items, checkpoint = next.takeIf { persisted }, historyBody = null))
     }
 
     private fun legacyReadView(sessionId: String, expectedDeviceId: String, beforeCursor: String? = null,
@@ -1534,6 +1762,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         val credential = checkNotNull(deviceCredential) { "手机尚未登记，请刷新会话" }
         val query = buildList {
             add("messageLimit=50")
+            if (historyNegotiated) add("historyAnchor=1")
             beforeCursor?.takeIf(String::isNotBlank)?.let { add("beforeCursor=${encode(it)}") }
             toolsCursor?.takeIf(String::isNotBlank)?.let { add("toolsCursor=${encode(it)}") }
             approvalsCursor?.takeIf(String::isNotBlank)?.let { add("approvalsCursor=${encode(it)}") }
@@ -1563,12 +1792,15 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         val parsedQuestions = parseQuestions(decisions.optJSONArray("questions"))
         val state = RemoteReadViewState(if (session == null) "unavailable" else data.optString("sessionState"),
             control.optString("state"), decisions.optString("state"), data.optString("displayState"))
-        val persisted = if (state.complete && beforeCursor == null && toolsCursor == null &&
-            approvalsCursor == null && questionsCursor == null) {
+        val head = beforeCursor == null && toolsCursor == null && approvalsCursor == null && questionsCursor == null
+        if (head && !state.complete && (RemoteSessionReadState.compare(seq, cachedSeq(sessionId)) ?: 0) < 0) {
+            throw RemoteStaleSnapshot()
+        }
+        val persisted = if (state.complete && head) {
             val normalized = JSONObject().apply {
                 put("snapshotSeq", seq)
                 put("session", data.getJSONObject("session"))
-                put("messages", data.getJSONObject("messages"))
+                put("messages", data.getJSONObject("messages").apply { remove("beforeCursor") })
                 put("tools", tools.optJSONArray("items") ?: JSONArray())
                 put("toolsNextCursor", tools.opt("nextCursor"))
                 put("pendingApprovals", decisions.optJSONArray("approvals") ?: JSONArray())
@@ -1577,9 +1809,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             }
             synchronized(cacheLock) {
                 scope != null && scope == cacheScope && cacheGenerationAtStart == cacheGeneration &&
-                    expectedDeviceId !in restrictedCacheDevices && runCatching {
-                        sessionCache.saveSnapshot(scope, sessionId, expectedDeviceId, seq, normalized, storageEpoch)
-                    }.getOrDefault(false)
+                    expectedDeviceId !in restrictedCacheDevices &&
+                    commitHead(scope, sessionId, expectedDeviceId, seq, normalized, storageEpoch)
             }
         } else false
         synchronized(cacheLock) {
@@ -1599,6 +1830,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 questions = parsedQuestions,
                 questionsNextCursor = decisions.nullableString("questionsNextCursor"),
                 snapshotSeq = seq.takeIf { persisted },
+                historySeq = seq,
+                historyBody = if (beforeCursor != null) data.optJSONObject("messages") else null,
                 serverTime = serverTime,
             ),
             state = state,
@@ -1617,6 +1850,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 toolsNextCursor = data.nullableString("toolsNextCursor"),
                 approvals = parseApprovals(data.optJSONArray("pendingApprovals") ?: data.optJSONArray("approvals"), legacyCache = true),
                 snapshotSeq = data.requiredString("snapshotSeq"),
+                historySeq = data.requiredString("snapshotSeq"),
                 questions = parseQuestions(data.optJSONArray("pendingQuestions")),
                 questionsNextCursor = data.nullableString("questionsNextCursor"))
         } }.getOrNull()
@@ -1692,7 +1926,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         check(data.optInt("projectionVersion", projectionVersion) == projectionVersion) {
             "WebSocket 投影版本不匹配"
         }
-        check(Instant.parse(data.requiredString("expiresAt")).isAfter(Instant.now())) {
+        check(Instant.parse(data.requiredString("expiresAt")).isAfter(serverNow())) {
             "WebSocket 票据已过期"
         }
         val raw = data.requiredString("wsUrl")
@@ -1713,8 +1947,12 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         }.joinToString("&")
         val data = sessionGet(sessionId, "artifacts?$query")
         val items = data.optJSONArray("items") ?: error("产物列表响应缺少 items")
-        return RemoteArtifactPage((0 until items.length()).map { parseArtifact(items.getJSONObject(it)) },
-            data.nullableString("nextCursor"), data.requiredString("snapshotRevision"))
+        val valid = (0 until items.length()).mapNotNull { index ->
+            val row = items.optJSONObject(index) ?: return@mapNotNull null
+            if (row.opt("sessionId") != sessionId || row.opt("artifactId") !is String) return@mapNotNull null
+            runCatching { parseArtifact(row) }.getOrNull()
+        }
+        return RemoteArtifactPage(valid, data.nullableString("nextCursor"), data.requiredString("snapshotRevision"))
     }
 
     fun artifact(sessionId: String, artifactId: String, version: String? = null): RemoteArtifact {
@@ -1767,9 +2005,17 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         }
     }
 
-    private fun parseSession(item: JSONObject): RemoteSessionSummary = parseSession(item, includeReadState = false)
+    // Rows from search_sessions already contain the reconciled usage for their own scope.
+    private fun parseSearchSummary(item: JSONObject): RemoteSessionSummary =
+        parseSession(item, includeReadState = false, cachedUsage = null)
 
-    private fun parseSession(item: JSONObject, includeReadState: Boolean): RemoteSessionSummary {
+    private fun parseSession(item: JSONObject): RemoteSessionSummary = parseSession(item, includeReadState = false,
+        cachedUsage = runCatching {
+            cacheScope?.let { sessionCache.searchSummary(it, item.requiredString("sessionId")) }
+                ?.let { RemoteTaskCredits.task(it.optJSONObject("taskUsage")) }
+        }.getOrNull())
+
+    private fun parseSession(item: JSONObject, includeReadState: Boolean, cachedUsage: String?): RemoteSessionSummary {
         val runPresence = RemoteRunPresence.parse(item)
         val wireTitle = item.nullableString("title") ?: "未命名会话"
         val isForked = wireTitle.startsWith(FORK_TITLE_PREFIX)
@@ -1791,15 +2037,13 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             latestSeq = item.nullableString("latestSeq"),
             localStatus = item.nullableString("localStatus"),
             runPresence = runPresence,
-            taskUsage = RemoteTaskCredits.newer(
-                runCatching {
-                    cacheScope?.let { scope -> sessionCache.searchSummary(scope, item.requiredString("sessionId")) }
-                        ?.let { RemoteTaskCredits.task(it.optJSONObject("taskUsage")) }
-                }.getOrNull(),
-                RemoteTaskCredits.task(item.optJSONObject("taskUsage"))),
+            taskUsage = RemoteTaskCredits.newer(cachedUsage, RemoteTaskCredits.task(item.optJSONObject("taskUsage"))),
             runErrorMessage = item.optJSONObject("run")?.optJSONObject("error")?.nullableString("message"),
             controlVersion = item.nullableString("controlVersion"),
             permissionPreset = item.nullableString("permissionPreset"),
+            historyCoverage = RemoteHistoryCoverage.parse(item.optJSONObject("historyCoverage")),
+            historyState = item.optJSONObject("historyCoverage")?.nullableString("state"),
+            historyReason = item.optJSONObject("historyCoverage")?.nullableString("reasonCode"),
             deviceHostName = item.nullableString("deviceHostName"),
             agentId = item.optJSONObject("agent")?.nullableString("agentId"),
             agentName = item.optJSONObject("agent")?.nullableString("name"),
@@ -1851,11 +2095,13 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         },
         item.opt("originalAvailable") == false && item.optJSONObject("previewOnly") != null,
         messageId = item.nullableString("messageId"),
+        originalAvailable = item.opt("originalAvailable") != false,
     )
 
     fun olderMessages(sessionId: String, beforeCursor: String): RemoteMessagePage {
         val encodedCursor = java.net.URLEncoder.encode(beforeCursor, "UTF-8")
-        return parseMessagePage(sessionGet(sessionId, "messages?limit=50&beforeCursor=$encodedCursor"))
+        val messages = sessionGet(sessionId, "messages?limit=50&beforeCursor=$encodedCursor$historyAnchor")
+        return parseMessagePage(messages).copy(historyBody = messages)
     }
 
     fun messageDetail(sessionId: String, messageId: String, minRevision: String): RemoteMessageDetail {
@@ -1955,27 +2201,15 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         return RemoteToolPage(parseTools(data.optJSONArray("items")), data.nullableString("nextCursor"))
     }
 
-    fun updateServerClock(value: String?) {
-        val server = value?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: return
-        serverClockOffsetMs = server - System.currentTimeMillis()
-    }
+    fun updateServerClock(value: String?) = clock.observe(value)
 
-    fun serverNow(): Instant = Instant.now().plusMillis(serverClockOffsetMs ?: 0L)
+    fun serverNow(): Instant = clock.now() ?: Instant.now()
 
-    fun sendExpiration(lifetimeSeconds: Long = RemotePendingSend.SEND_LIFETIME_SECONDS): String {
-        val offset = checkNotNull(serverClockOffsetMs) { "服务器时间尚未同步，请稍后重试" }
-        return Instant.ofEpochMilli(System.currentTimeMillis() + offset + lifetimeSeconds * 1_000).toString()
-    }
-
-    fun canRetrySend(request: JSONObject): Boolean {
-        val offset = serverClockOffsetMs ?: return false
-        val expires = request.optString("expiresAt").let {
-            runCatching { Instant.parse(it).toEpochMilli() }.getOrNull()
-        } ?: return false
-        return System.currentTimeMillis() + offset + 2_000 < expires
-    }
+    fun sendExpiration(lifetimeSeconds: Long = RemotePendingSend.SEND_LIFETIME_SECONDS): String =
+        checkNotNull(clock.now()) { "服务器时间尚未同步，请稍后重试" }.plusSeconds(lifetimeSeconds).toString()
 
     fun sendMessage(request: JSONObject, attribution: TaskAttribution? = null): RemoteCommandResult {
+        val epoch = identityEpoch
         val token = checkNotNull(accessToken) { "远程登录已失效，请刷新电脑列表" }
         val credential = checkNotNull(deviceCredential) { "手机尚未登记，请刷新电脑列表" }
         val version = request.optString("expectedControlVersion").takeIf { request.has("expectedControlVersion") }
@@ -1983,10 +2217,10 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         val body = if (path == "/api/remote/v1/commands") request else JSONObject(RemoteCancellationPolicy.body(
             request.getString("commandId"), request.getString("deviceId"),
             request.getJSONObject("payload").getString("runId"), checkNotNull(version), request.getString("expiresAt")))
-        val epoch = identityEpoch
         val submitsTurn = request.optString("type") in setOf("create_session", "send_message")
-        settingsConversation.submitted(request)
         synchronized(cacheLock) {
+            check(epoch == identityEpoch) { "会话身份已更新" }
+            settingsConversation.submitted(request)
             if (submitsTurn) {
                 backgroundActivity.submitted(request.getString("commandId"), request.getString("deviceId"),
                     request.nullableString("sessionId"), version)
@@ -1994,9 +2228,16 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         }
         return try {
             parseCommand(post(path, body, token, credential, attribution = attribution.takeIf { submitsTurn }), path).also {
+                check(it.id == request.getString("commandId") && epoch == identityEpoch &&
+                    (it.sessionId == null || !request.has("sessionId") || it.sessionId == request.optString("sessionId"))) {
+                    "命令回执身份不匹配"
+                }
                 synchronized(cacheLock) { if (identityEpoch == epoch) { backgroundActivity.command(it); settingsConversation.observe(it) } }
             }
         } catch (error: Exception) {
+            if (error is RemoteApiException && error.isReadThrottled) {
+                commandReads.throttled(epoch, request.getString("commandId"), error)
+            }
             if (!RemoteCommandSubmissionPolicy.shouldReconcile(error)) synchronized(cacheLock) {
                 if (identityEpoch == epoch) backgroundActivity.abandon(request.optString("commandId"))
             }
@@ -2008,54 +2249,16 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     fun sendMessageReconciled(request: JSONObject, attribution: TaskAttribution? = null,
         observe: (RemoteCommandResult?) -> Unit = {}): RemoteCommandResult {
         val commandId = request.requiredString("commandId")
-        var postFailure: Throwable? = null
-        var latest = try {
-            sendMessage(request, attribution)
-        } catch (error: Throwable) {
-            if (!RemoteCommandSubmissionPolicy.shouldReconcile(error)) throw error
-            postFailure = error
-            Log.w("LobsterRemote", "Command POST uncertain; reconciling id=$commandId", error)
-            null
+        val originalEpoch = connectionEpoch
+        val originalScope = checkNotNull(commandScope)
+        fun requireCurrent() {
+            if (originalEpoch != connectionEpoch || originalScope != commandScope || !isReady)
+                throw java.util.concurrent.CancellationException("Connection changed")
         }
-        observe(latest)
-        if (latest != null && !RemoteCommandSubmissionPolicy.shouldReconcile(latest)) return latest
-
-        var missing = false
-        val delays = longArrayOf(250, 500, 750, 1_000, 1_500, 2_000)
-        for (delayMs in delays) {
-            Thread.sleep(delayMs)
-            val queried = try {
-                command(commandId)
-            } catch (error: Throwable) {
-                missing = missing || RemoteCommandSubmissionPolicy.isMissing(error)
-                continue
-            }
-            observe(queried)
-            latest = queried
-            val preparationRace = queried.status == "rejected" && queried.error == "PREPARATION_FAILED"
-            if (!preparationRace && !RemoteCommandSubmissionPolicy.shouldReconcile(queried)) return queried
-            if (queried.sessionId != null || queried.status == "applied") return queried
-        }
-
-        if (postFailure != null && missing && canRetrySend(request)) {
-            Log.w("LobsterRemote", "Command missing after uncertain POST; retrying id=$commandId")
-            val retried = try {
-                sendMessage(request, attribution)
-            } catch (_: Throwable) {
-                null
-            }
-            observe(retried)
-            if (retried != null && !RemoteCommandSubmissionPolicy.shouldReconcile(retried)) return retried
-            latest = retried ?: latest
-            repeat(3) { attempt ->
-                Thread.sleep(500L * (attempt + 1))
-                val queried = runCatching { command(commandId) }.getOrNull() ?: return@repeat
-                observe(queried)
-                latest = queried
-                if (queried.sessionId != null || queried.status == "applied") return queried
-            }
-        }
-        return latest ?: throw checkNotNull(postFailure)
+        return RemoteCommandSubmissionPolicy.submitOnce(
+            commandId, request.nullableString("sessionId"), ::requireCurrent, observe,
+            submit = { sendMessage(request, attribution) }, lookup = ::command,
+        )
     }
 
     fun homeMetadata(device: RemoteDesktop, includeAgents: Boolean = true): RemoteHomeMetadata {
@@ -2075,20 +2278,26 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         return RemoteHomeMetadata(agents, input, models)
     }
 
-    fun agentCatalog(device: RemoteDesktop): RemoteAgentCatalog? {
+    fun agentCatalog(device: RemoteDesktop, reportRevocation: Boolean = false): RemoteAgentCatalog? {
         val server = controlCapabilities ?: return null
         if ("agent_catalog_v1" !in server.capabilities ||
             "agent_catalog_v1" !in device.capabilities || !device.hasReadAccess) return null
         val token = checkNotNull(accessToken) { "远程登录已失效，请刷新电脑列表" }
         val credential = checkNotNull(deviceCredential) { "手机尚未登记，请刷新电脑列表" }
         val scope = cacheScope
-        val generation = synchronized(cacheLock) { cacheGeneration }
-        return runCatching {
+        val request = Any()
+        val generation = synchronized(cacheLock) {
+            agentCatalogRequests[device.id] = request
+            cacheGeneration
+        }
+        return try {
             val data = get("/api/remote/v1/devices/${encode(device.id)}/agents", token, credential)
             val catalog = parseAgents(data)
             synchronized(cacheLock) {
-                if (scope != null && scope == cacheScope && generation == cacheGeneration &&
-                    device.id !in restrictedCacheDevices) {
+                if (scope == null || scope != cacheScope || generation != cacheGeneration ||
+                    credential != deviceCredential || device.id in restrictedCacheDevices) return null
+                if (agentCatalogRequests[device.id] !== request) return cachedAgentCatalog(device.id)
+                if (catalog.syncStatus != "partial") {
                     val agentsKey = catalogCacheKey(scope, device.id, null) + "|agents"
                     if (catalog.syncStatus == "ready") {
                         val previous = runCatching { sessionCache.catalog(agentsKey)?.let(::parseAgents) }.getOrNull()
@@ -2102,7 +2311,15 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                 }
             }
             catalog
-        }.getOrNull()
+        } catch (error: Exception) {
+            if (error is java.util.concurrent.CancellationException ||
+                reportRevocation && RemoteCachePolicy.accessRevoked(error)) throw error
+            null
+        } finally {
+            synchronized(cacheLock) {
+                if (agentCatalogRequests[device.id] === request) agentCatalogRequests.remove(device.id)
+            }
+        }
     }
 
     fun createSessionV1(
@@ -2428,12 +2645,15 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     }
 
     fun command(commandId: String): RemoteCommandResult {
+        val epoch = identityEpoch
         val token = checkNotNull(accessToken) { "远程登录已失效，请刷新电脑列表" }
         val credential = checkNotNull(deviceCredential) { "手机尚未登记，请刷新电脑列表" }
         val encodedId = java.net.URLEncoder.encode(commandId, "UTF-8").replace("+", "%20")
         val path = "/api/remote/v1/commands/$encodedId"
-        val epoch = identityEpoch
-        return parseCommand(get(path, token, credential), path).also {
+        return commandReads.read(epoch, commandId) {
+            parseCommand(get(path, token, credential), path)
+        }.also {
+            check(it.id == commandId && epoch == identityEpoch) { "命令回执身份不匹配" }
             synchronized(cacheLock) { if (identityEpoch == epoch) { backgroundActivity.command(it); settingsConversation.observe(it) } }
         }
     }
@@ -2459,10 +2679,11 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         commandId: String = UUID.randomUUID().toString().lowercase(),
     ): RemoteCommandResult {
         require(decision in setOf("approve", "deny"))
+        val expiry = clock.decisionExpiry(approval.expiresAt)
         val request = JSONObject().apply {
             put("commandId", commandId); put("type", "approval_response")
             put("deviceId", session.deviceId); put("sessionId", session.id)
-            put("expiresAt", sendExpiration(30))
+            put("expiresAt", expiry.toString())
             put("payload", JSONObject().apply {
                 put("runId", approval.runId)
                 put("approvalId", approval.id); put("approvalVersion", approval.version)
@@ -2488,13 +2709,12 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         commandId: String = UUID.randomUUID().toString().lowercase(),
     ): RemoteCommandResult {
         require(question.accepts(action, answers))
-        val commandExpiry = Instant.parse(sendExpiration(30))
-        val questionExpiry = Instant.parse(question.expiresAt)
+        val expiry = clock.decisionExpiry(question.expiresAt)
         Log.i("LobsterRemote", "Question response prepared action=$action item_count=${question.items.size}")
         val request = JSONObject().apply {
             put("commandId", commandId); put("type", "question_response")
             put("deviceId", session.deviceId); put("sessionId", session.id)
-            put("expiresAt", minOf(commandExpiry, questionExpiry).toString())
+            put("expiresAt", expiry.toString())
             put("payload", JSONObject().apply {
                 put("runId", question.runId); put("questionId", question.id)
                 put("questionVersion", question.version); put("operationDigest", question.operationDigest)
@@ -2520,31 +2740,24 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     }
 
     private fun parseAgents(data: JSONObject): RemoteAgentCatalog {
-        val items = data.optJSONArray("items")
-        return RemoteAgentCatalog(
-            defaultAgentId = data.nullableString("defaultAgentId") ?: "main",
-            syncStatus = data.optString("syncStatus", "pending"),
-            items = (0 until (items?.length() ?: 0)).mapNotNull { index ->
-                items?.optJSONObject(index)?.let { item ->
-                    val defaultInput = item.optJSONObject("defaultInput")
-                    RemoteAgentCatalogItem(
-                        id = item.requiredString("agentId"),
-                        name = item.nullableString("name") ?: "未命名 Agent",
-                        icon = item.nullableString("icon"),
-                        kind = item.nullableString("kind") ?: "owned",
-                        version = item.agentVersionString() ?: error("远程服务响应缺少 version"),
-                        enabled = item.optBoolean("enabled"),
-                        workspaceAvailable = item.optBoolean("workspaceAvailable"),
-                        defaultWorkspaceId = item.nullableString("defaultWorkspaceId"),
-                        unavailableReason = item.nullableString("unavailableReason"),
-                        defaultModelLabel = item.nullableString("defaultModelLabel"),
-                        defaultModelRef = defaultInput?.nullableString("modelRef"),
-                        defaultModelVersion = defaultInput?.nullableString("modelVersion"),
-                        defaultThinking = defaultInput?.nullableString("thinkingLevel"),
-                    )
-                }
-            },
-        )
+        return RemoteCatalogRows.agents(data) { item ->
+            val defaultInput = item.optJSONObject("defaultInput")
+            RemoteAgentCatalogItem(
+                id = item.requiredString("agentId"),
+                name = item.nullableString("name") ?: "未命名 Agent",
+                icon = item.nullableString("icon"),
+                kind = item.nullableString("kind") ?: "owned",
+                version = item.agentVersionString() ?: error("远程服务响应缺少 version"),
+                enabled = item.optBoolean("enabled"),
+                workspaceAvailable = item.optBoolean("workspaceAvailable"),
+                defaultWorkspaceId = item.nullableString("defaultWorkspaceId"),
+                unavailableReason = item.nullableString("unavailableReason"),
+                defaultModelLabel = item.nullableString("defaultModelLabel"),
+                defaultModelRef = defaultInput?.nullableString("modelRef"),
+                defaultModelVersion = defaultInput?.nullableString("modelVersion"),
+                defaultThinking = defaultInput?.nullableString("thinkingLevel"),
+            )
+        }
     }
 
     private fun parseModels(data: JSONObject): List<RemoteModelCatalogItem> =
@@ -2625,6 +2838,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         val array = data.optJSONArray("items") ?: error("消息列表响应缺少 items")
         val items = (0 until array.length()).map { parseMessage(array.getJSONObject(it)) }
         return RemoteMessagePage(items, data.nullableString("beforeCursor"),
+            historySeq = data.nullableString("readSeq"),
+            orderChanged = data.optBoolean("orderChanged"),
             tools = parseTools(data.optJSONArray("tools")),
             toolsNextCursor = data.nullableString("toolsNextCursor"))
     }
@@ -2632,10 +2847,13 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     private fun parseTools(array: org.json.JSONArray?): List<RemoteToolState> =
         (0 until (array?.length() ?: 0)).mapNotNull { index ->
             array?.optJSONObject(index)?.let { item ->
+                val toolId = (item.opt("toolCallId") as? String)?.takeIf(String::isNotBlank) ?: return@let null
+                val revision = item.nullableString("revision") ?: return@let null
+                if (RemoteSessionReadState.decimal(revision) == null) return@let null
                 RemoteToolState(
-                    id = item.requiredString("toolCallId"),
+                    id = toolId,
                     runId = item.nullableString("runId"),
-                    revision = item.requiredString("revision"),
+                    revision = revision,
                     name = item.nullableString("name").orEmpty(),
                     status = item.nullableString("status").orEmpty(),
                     summary = item.nullableString("summary").orEmpty(),
@@ -2706,14 +2924,10 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         val rawBlocks = item.optJSONArray("blocks")
         val blocks = (0 until (rawBlocks?.length() ?: 0)).mapNotNull { index ->
             rawBlocks?.optJSONObject(index)?.let { block ->
-                val reference = block.optJSONObject("contentRef")?.let { ref ->
-                    RemoteReplyContentReference(
-                        contentId = ref.requiredString("contentId"),
-                        version = ref.requiredString("version"),
-                        sizeBytes = ref.requiredString("sizeBytes"),
-                        sha256 = ref.requiredString("sha256"),
-                        format = ref.requiredString("format"),
-                    )
+                val reference = RemoteReplyContentAssembly.parseReference(block.opt("contentRef"))
+                // Quarantine a broken optional reference, not the neighboring final answer.
+                if (!block.isNull("contentRef") && reference == null) {
+                    return@let RemoteContentBlock("notice", "部分内容暂时无法读取，请刷新重试。", null)
                 }
                 RemoteContentBlock(
                     type = block.optString("type"),
@@ -2769,6 +2983,41 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         return LoginGateway.businessAccessToken(app, owner, session).also { environmentScope.requireCurrent() }
     }
 
+    private fun parseDesktop(item: JSONObject): RemoteDesktop {
+        val grant = item.optJSONObject("grant")
+        val permissions = grant?.optJSONArray("permissions")
+        val capabilities = item.optJSONArray("capabilities")
+        return RemoteDesktop(
+            id = item.requiredString("deviceId"),
+            name = item.optString("name"),
+            hostName = item.nullableString("hostName"),
+            instanceLabel = item.nullableString("instanceLabel"),
+            connectionStatus = item.optString("connectionStatus", "unknown"),
+            blockReason = item.nullableString("connectionBlockReason"),
+            remoteEnabled = item.optBoolean("remoteEnabled"),
+            grantActive = grant?.optString("status") == "active",
+            hasReadAccess = grant?.optString("status") == "active" &&
+                (0 until (permissions?.length() ?: 0)).any { permissions?.optString(it) == "sessions:read" },
+            hasControlAccess = grant?.optString("status") == "active" &&
+                (0 until (permissions?.length() ?: 0)).any { permissions?.optString(it) == "sessions:control" },
+            grantId = grant?.nullableString("grantId"),
+            grantedPermissions = (0 until (permissions?.length() ?: 0)).mapNotNull {
+                permissions?.optString(it)?.takeIf(String::isNotBlank)
+            }.toSet(),
+            protocolVersion = item.optInt("protocolVersion"),
+            capabilities = (0 until (capabilities?.length() ?: 0)).mapNotNull {
+                capabilities?.optString(it)?.takeIf(String::isNotBlank)
+            }.toSet(),
+            syncStatus = item.optString("syncStatus"),
+            lastSeenAt = item.nullableString("lastSeenAt"),
+            platform = item.nullableString("platform"),
+            appVersion = item.nullableString("appVersion"),
+            metadataVersion = RemoteSessionReadState.decimal(item.nullableString("metadataVersion")),
+            historySummary = RemoteHistorySummary.parse(item.optJSONObject("historySummary"))
+                ?.takeIf { item.optString("registrationStatus") == "active" },
+        )
+    }
+
     private fun fetchPages(token: String, credential: String): RemoteDesktopSnapshot {
         val items = mutableListOf<RemoteDesktop>()
         val seen = mutableSetOf<String>()
@@ -2777,36 +3026,12 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         repeat(20) {
             val query = if (cursor == null) "?kind=desktop&limit=100" else
                 "?kind=desktop&limit=100&cursor=${java.net.URLEncoder.encode(cursor, "UTF-8")}"
-            val page = get("/api/remote/v1/devices$query", token, credential)
+            val coverage = if (historyNegotiated) "&historyCoverage=1" else ""
+            val page = get("/api/remote/v1/devices$query$coverage", token, credential)
             val array = page.optJSONArray("items") ?: error("电脑列表响应缺少 items")
             for (index in 0 until array.length()) {
                 val item = array.getJSONObject(index)
-                val grant = item.optJSONObject("grant")
-                val permissions = grant?.optJSONArray("permissions")
-                val capabilities = item.optJSONArray("capabilities")
-                items += RemoteDesktop(
-                    id = item.requiredString("deviceId"),
-                    name = item.optString("name"),
-                    hostName = item.nullableString("hostName"),
-                    instanceLabel = item.nullableString("instanceLabel"),
-                    connectionStatus = item.optString("connectionStatus", "unknown"),
-                    blockReason = item.nullableString("connectionBlockReason"),
-                    remoteEnabled = item.optBoolean("remoteEnabled"),
-                    grantActive = grant?.optString("status") == "active",
-                    hasReadAccess = grant?.optString("status") == "active" &&
-                        (0 until (permissions?.length() ?: 0)).any { permissions?.optString(it) == "sessions:read" },
-                    hasControlAccess = grant?.optString("status") == "active" &&
-                        (0 until (permissions?.length() ?: 0)).any { permissions?.optString(it) == "sessions:control" },
-                    grantId = grant?.nullableString("grantId"),
-                    protocolVersion = item.optInt("protocolVersion"),
-                    capabilities = (0 until (capabilities?.length() ?: 0)).mapNotNull {
-                        capabilities?.optString(it)?.takeIf(String::isNotBlank)
-                    }.toSet(),
-                    syncStatus = item.optString("syncStatus"),
-                    lastSeenAt = item.nullableString("lastSeenAt"),
-                    platform = item.nullableString("platform"),
-                    appVersion = item.nullableString("appVersion"),
-                )
+                items += parseDesktop(item)
             }
             val quota = page.optJSONObject("quota")
             onlineSlots = quota?.optInt("onlineSlotsUsed")?.takeIf { quota.has("onlineSlotsUsed") && !quota.isNull("onlineSlotsUsed") }
@@ -2971,7 +3196,7 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
     private fun request(method: String, path: String, body: JSONObject?, token: String?,
                         credential: String?, cookie: String?,
                         headers: Map<String, String> = emptyMap(), attribution: TaskAttribution? = null,
-                        requireReadConnection: (() -> Unit)? = null): JSONObject {
+                        pinnedTarget: RemoteSyncTarget? = null, requireReadConnection: (() -> Unit)? = null): JSONObject {
         environmentScope.requireCurrent()
         requireReadConnection?.invoke()
         val owner = authenticationUser
@@ -2999,13 +3224,13 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             val id = if (current != null && identityEpoch == stamp) attribution?.installationId(environmentScope, owner?.ownerId) else null
             val requestHeaders = if (id == null) headers else headers + (AndroidAttribution.INSTALLATION_HEADER to id)
             requireReadConnection?.invoke()
-            performRequest(method, path, body, current, credential, cookie, requestHeaders)
+            performRequest(method, path, body, current, credential, cookie, requestHeaders, pinnedTarget)
         }
     }
 
     private fun performRequest(method: String, path: String, body: JSONObject?, token: String?,
                         credential: String?, cookie: String?,
-                        headers: Map<String, String> = emptyMap()): JSONObject {
+                        headers: Map<String, String>, pinnedTarget: RemoteSyncTarget?): JSONObject {
         require(path.startsWith("/api/") && !path.contains(".."))
         check(credential == null || !protocolGate.isBlocked) {
             "远控环境版本未就绪，请更新服务端和桌面端后重试"
@@ -3025,12 +3250,13 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             if (credential != null) connection.setRequestProperty("X-Remote-Device-Credential", credential)
             if (path == "/api/remote/v1/capabilities") {
                 connection.setRequestProperty("X-Remote-Automation-History", "automation_history_v1")
+                connection.setRequestProperty("X-Remote-History", "history_coverage_v1")
             }
             if (cookie != null) connection.setRequestProperty("Cookie", cookie)
             if (projectionVersion > 1 && credential != null) {
                 connection.setRequestProperty("X-Remote-Projection-Version", projectionVersion.toString())
             }
-            if (credential != null) applySyncTargetHeaders(connection)
+            if (credential != null) applySyncTargetHeaders(connection, pinnedTarget ?: syncTarget)
             if (body != null) {
                 connection.doOutput = true
                 connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -3060,7 +3286,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
                     "HTTP payload decoding failed path=${RemoteLogPath.redacted(path)} bytes=${bytes.size} " +
                         "reason=${error.javaClass.simpleName}",
                 )
-                if (status == 429) throw RemoteApiException(429, -1, "请求频繁，请稍后重试",
+                if (status == 429 || status == 503 || status == 500 && pinnedTarget != null) throw RemoteApiException(status, -1,
+                    if (status == 429) "请求频繁，请稍后重试" else "服务尚未就绪，请稍后重试。",
                     retryAfterMs = RemoteRetryAfter.millis(connection.getHeaderField("Retry-After")))
                 if (status == 408 || status == 504) {
                     throw RemoteTimeoutResponseException(status, error)
@@ -3071,10 +3298,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
             if (status !in 200..299 || code != 0) {
                 Log.w("LobsterRemote", "HTTP request rejected path=${RemoteLogPath.redacted(path)} status=$status code=$code")
                 val failure = apiException(status, envelope, "远程服务请求失败（HTTP $status，code $code）")
-                if (status == 429) throw RemoteApiException(status, failure.code, failure.message.orEmpty(),
-                    failure.reasonDetail, maxOf(failure.retryAfterMs ?: 0,
-                        RemoteRetryAfter.millis(connection.getHeaderField("Retry-After")) ?: 0),
-                    failure.reason, failure.retryable, failure.limitKind)
+                if (failure.isReadThrottled || pinnedTarget != null && status in 500..599)
+                    throw failure.withRetryAfter(connection.getHeaderField("Retry-After"))
                 throw failure
             }
             return envelope.optJSONObject("data") ?: run {
@@ -3159,8 +3384,8 @@ internal class RemoteDevicesClient(context: Context) : AgentSettingsClient {
         }
     }
 
-    private fun applySyncTargetHeaders(connection: HttpURLConnection) {
-        val target = checkNotNull(syncTarget) { "服务数据身份校验失败，请稍后重试。" }
+    private fun applySyncTargetHeaders(connection: HttpURLConnection, expected: RemoteSyncTarget? = syncTarget) {
+        val target = checkNotNull(expected) { "服务数据身份校验失败，请稍后重试。" }
         RemoteSyncTargetHeaders.protected(emptyMap(), target).forEach(connection::setRequestProperty)
     }
 
@@ -3228,13 +3453,28 @@ private data class RemoteMobileIdentity(val installationId: String, val deviceKe
 private class RemoteMobileIdentityStore(context: Context) {
     private val prefs = context.getSharedPreferences("remote_mobile_identity_v2_${AppConfiguration.environment.name}", Context.MODE_PRIVATE)
 
-    fun getOrCreate(owner: String): RemoteMobileIdentity {
+    private companion object {
+        val identityLock = Any()
+    }
+
+    fun getOrCreate(owner: String): RemoteMobileIdentity = synchronized(identityLock) {
+        try {
+            readOrCreate(owner)
+        } catch (failure: Exception) {
+            throw IllegalStateException("手机设备身份暂时不可用，请解锁手机后重试。", failure)
+        }
+    }
+
+    private fun readOrCreate(owner: String): RemoteMobileIdentity {
         val slot = MessageDigest.getInstance("SHA-256").digest(owner.toByteArray()).joinToString("") {
             "%02x".format(it.toInt() and 0xff)
         }
         prefs.getString(slot, null)?.let { encrypted ->
             val json = JSONObject(decrypt(encrypted))
-            return RemoteMobileIdentity(json.getString("installationId"), json.getString("deviceKey"))
+            val id = json.getString("installationId")
+            val secret = json.getString("deviceKey")
+            require(UUID.fromString(id).toString().equals(id, ignoreCase = true) && secret.isNotBlank())
+            return RemoteMobileIdentity(id, secret)
         }
         val randomBytes = ByteArray(32).also { SecureRandom().nextBytes(it) }
         val identity = RemoteMobileIdentity(
@@ -3257,13 +3497,14 @@ private class RemoteMobileIdentityStore(context: Context) {
         val bytes = Base64.decode(value, Base64.NO_WRAP)
         require(bytes.size > 12) { "手机设备身份损坏" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        cipher.init(Cipher.DECRYPT_MODE, key(create = false), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
         return String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), Charsets.UTF_8)
     }
 
-    private fun key(): SecretKey {
+    private fun key(create: Boolean = true): SecretKey {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey("lobster_remote_mobile_v1", null) as? SecretKey)?.let { return it }
+        check(create && prefs.all.isEmpty()) { "手机设备身份暂时不可用，请解锁手机后重试。" }
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
             init(KeyGenParameterSpec.Builder("lobster_remote_mobile_v1",
                 KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)

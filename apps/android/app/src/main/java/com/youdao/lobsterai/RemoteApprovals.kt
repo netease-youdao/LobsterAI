@@ -95,9 +95,10 @@ internal object RemoteApprovalPolicy {
         "finished" -> if (approval.resolution.confirmedDecision == "approve") "已允许" else "已拒绝"
         "idle" -> when {
             approval.requiresLocalAction -> "请在电脑处理"
-            approval.runId != currentRunId || approval.expiresAt?.let {
-                runCatching { Instant.parse(it).isAfter(now) }.getOrDefault(false)
-            } != true -> "审批已失效"
+            approval.runId != currentRunId -> "审批已失效"
+            approval.expiresAt?.let { runCatching { Instant.parse(it).isAfter(now) }.getOrNull() } == false ->
+                "已过期，等待电脑更新"
+            approval.expiresAt == null || runCatching { Instant.parse(approval.expiresAt) }.isFailure -> "审批已失效"
             else -> "当前环境暂不支持手机审批"
         }
         else -> "当前环境暂不支持手机审批"

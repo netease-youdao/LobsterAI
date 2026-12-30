@@ -238,7 +238,7 @@ struct RemoteSessionsView: View {
                         session: session,
                         isCompletedUnread: viewModel.completedUnreadSessionIDs.contains(session.sessionId),
                         isFailedUnread: viewModel.failedUnreadSessionIDs.contains(session.sessionId),
-                        connectionStatus: viewModel.isNetworkAvailable ? viewModel.connectionStatus(for: session.deviceId) : "unknown"
+                        connectionStatus: viewModel.isNetworkAvailable ? viewModel.presentationConnectionStatus(for: session.deviceId) : "unknown"
                     )
                     Button(action: { openSession(session) }) { row }
                     .buttonStyle(RemoteSessionListButtonStyle(target: .computer(session), cornerRadius: 16, preview: AnyView(row)))
@@ -649,6 +649,55 @@ private struct RemoteSessionCreateComposer: View {
             )
         }
         return started
+    }
+}
+
+/// A definitive rejection is only editable as a draft. Restoring it never performs a POST.
+struct RemoteRejectedDraftBanner: View {
+    @ObservedObject var viewModel: RemoteSessionsViewModel
+    let deviceId: String
+    let sessionId: String?
+    @Binding var text: String
+    @Binding var attachments: [HomeAttachment]
+    @State private var restoring: RemoteInputRecoveryRecord?
+    @State private var failed = false
+
+    var body: some View {
+        if let draft = viewModel.rejectedDraft(deviceId: deviceId, sessionId: sessionId) {
+            let available = draft.canRestoreDraft(text: text, hasAttachments: !attachments.isEmpty)
+            HStack(spacing: 12) {
+                Text(failed ? L10n.source("附件安全副本缺失或内容已变化，请重新选择附件。")
+                     : L10n.text(available ? "remote.draft.saved" : "remote.draft.occupied"))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(L10n.text("remote.draft.restore")) { restoring = draft }
+                    .disabled(!available)
+                Button(L10n.text("remote.draft.discard")) { viewModel.removeRejectedDraft(draft) }
+            }
+            .lobsterFont(.caption)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .disabled(restoring != nil || viewModel.isSubmittingCommand)
+            .task(id: restoring?.draftId) {
+                guard let record = restoring else { return }
+                defer { restoring = nil }
+                let files = await Task.detached(priority: .userInitiated) {
+                    record.attachments.compactMap { item -> HomeAttachment? in
+                        guard let attachment = try? item.attachment(), let path = attachment.stagedFilePath,
+                              let copy = try? ComposerFileCopy(copying: URL(fileURLWithPath: path)) else { return nil }
+                        return .file(id: UUID(), url: copy.url, name: item.fileName,
+                                     mimeType: item.mimeType, ownedFile: copy)
+                    }
+                }.value
+                guard !Task.isCancelled, !viewModel.isSubmittingCommand,
+                      viewModel.rejectedDraft(deviceId: deviceId, sessionId: sessionId) == record,
+                      record.canRestoreDraft(text: text, hasAttachments: !attachments.isEmpty) else { return }
+                text = record.request.input.text
+                attachments = files
+                if sessionId != nil { viewModel.persistDetailDraft() }
+                failed = files.count != record.attachments.count
+                if !failed { viewModel.removeRejectedDraft(record) }
+            }
+        }
     }
 }
 
@@ -1082,6 +1131,8 @@ private struct RemoteAutofocusTextField: UIViewRepresentable {
 }
 
 struct RemoteDeleteSessionDialog: View {
+    var cancelTitle = L10n.source("取消")
+    var canConfirm = true
     var message = L10n.source("将同步删除手机和电脑上的任务记录，电脑中的文件会保留。")
     let isRunning: Bool
     let isSubmitting: Bool
@@ -1117,7 +1168,7 @@ struct RemoteDeleteSessionDialog: View {
 
                 HStack(spacing: 12) {
                     Button(action: cancel) {
-                        Text(L10n.source("取消"))
+                        Text(cancelTitle)
                             .lobsterFont(.buttonLabel)
                             .foregroundColor(LobsterTheme.Colors.primaryText)
                             .frame(maxWidth: .infinity).frame(height: 52)
@@ -1134,7 +1185,7 @@ struct RemoteDeleteSessionDialog: View {
                             .background(LobsterTheme.Colors.notification).cornerRadius(12)
                     }
                     .buttonStyle(PlainButtonStyle())
-                    .disabled(isSubmitting)
+                    .disabled(isSubmitting || !canConfirm)
                 }
             }
             .padding(24)
@@ -1265,6 +1316,8 @@ private struct RemoteConversationDetail: View {
     @State private var attachmentErrorMessage: String?
     @State private var isPreparingAttachments = false
     @State private var previewImage: UIImage?
+    @State private var galleryLoading: UUID?
+    @State private var expandedResponses = Set<String>()
     @State private var optimisticContinuation: RemoteOptimisticContinuation?
     @State private var resendRefresh: AnyCancellable?
     @State private var continuationRefreshKey: String?
@@ -1299,10 +1352,11 @@ private struct RemoteConversationDetail: View {
 
     private var desktopUnavailableReason: RemoteSessionDesktopUnavailableReason? {
         guard !isOptimisticCreate else { return nil }
-        return viewModel.desktopUnavailableReason(
+        let reason = viewModel.desktopUnavailableReason(
             for: currentSession.deviceId,
             errorCode: viewModel.detailErrorCode
         )
+        return reason?.presented(connectionStatus: viewModel.presentationConnectionStatus(for: currentSession.deviceId))
     }
 
     private var showsDesktopUnavailableState: Bool {
@@ -1437,6 +1491,28 @@ private struct RemoteConversationDetail: View {
                     value: isActive && (isArtifactListPresented || artifactPresentation != nil || isRenamePresented || isDeleteConfirmationPresented))
         .onChange(of: isReadContentVisible) { visible in
             viewModel.setReadVisibility(sessionID: session.sessionId, visible: visible)
+        }
+        .onChange(of: matchingDetail?.session.sessionId) { id in
+            if id != session.sessionId {
+                galleryLoading = nil
+                artifactPresentation = nil
+                previewImage = nil
+                expandedResponses.removeAll()
+            }
+        }
+        .onChange(of: viewModel.supportsArtifactDownload(for: currentSession)) { allowed in
+            if !allowed {
+                galleryLoading = nil
+                artifactPresentation = nil
+                previewImage = nil
+            }
+        }
+        .onChange(of: viewModel.supportsInputAttachmentDownload(for: currentSession)) { allowed in
+            if !allowed {
+                galleryLoading = nil
+                if artifactPresentation?.galleryKey?.first == "attachment" { artifactPresentation = nil }
+                previewImage = nil
+            }
         }
         .onChange(of: pendingQuestion?.questionId) { _ in
             syncPendingQuestionPresentation(pendingQuestion)
@@ -1633,7 +1709,7 @@ private struct RemoteConversationDetail: View {
         viewModel.detailSynchronizationState.waitingMessage(
             noProgressSeconds: max(0, activityNow - activityProgressAt),
             networkAvailable: viewModel.isNetworkAvailable,
-            desktopOffline: viewModel.connectionStatus(for: currentSession.deviceId) == "offline"
+            desktopOffline: viewModel.presentationConnectionStatus(for: currentSession.deviceId) == "offline"
         )
     }
     private var activityInterruptionMessage: String? {
@@ -1644,7 +1720,7 @@ private struct RemoteConversationDetail: View {
             return message
         }
         guard awaitsActivityUpdate else { return nil }
-        let status = viewModel.connectionStatus(for: currentSession.deviceId)
+        let status = viewModel.presentationConnectionStatus(for: currentSession.deviceId)
         return RemoteActivityPresentation.interruptionMessage(
             networkAvailable: viewModel.isNetworkAvailable,
             syncInterrupted: viewModel.detailSynchronizationState == .interrupted
@@ -2259,13 +2335,95 @@ private struct RemoteConversationDetail: View {
         }
     }
 
-    @ViewBuilder private var filePreviewOverlay: some View {
+    @ViewBuilder private func galleryControls(_ item: ConversationArtifactPreviewItem) -> some View {
+        if item.descriptor.previewMode == .image, let key = item.galleryKey,
+           let cache = matchingDetail, cache.session.sessionId == currentSession.sessionId {
+            let images = RemoteConversationImage.pages(cache.messages,
+                allowsAttachments: viewModel.supportsInputAttachmentDownload(for: cache.session),
+                allowsArtifacts: viewModel.supportsArtifactDownload(for: cache.session))
+            if images.count > 1, let index = images.firstIndex(where: { $0.id == key }) {
+                HStack(spacing: 10) {
+                    Button {
+                        if index > 0 { openGalleryImage(images[index - 1], replacing: item) }
+                    } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
+                    .disabled(index == 0)
+                    if galleryLoading == item.id { ProgressView() }
+                    else { Text(verbatim: "\(index + 1) / \(images.count)").monospacedDigit() }
+                    Button {
+                        if index + 1 < images.count { openGalleryImage(images[index + 1], replacing: item) }
+                    } label: { Image(systemName: "chevron.right").frame(width: 44, height: 44) }
+                    .disabled(index == images.count - 1)
+                }
+                .disabled(galleryLoading == item.id)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.bottom, 14)
+            }
+        }
+    }
+
+    private func stepGallery(_ step: Int, from item: ConversationArtifactPreviewItem) {
+        guard let key = item.galleryKey, let cache = matchingDetail else { return }
+        let pages = RemoteConversationImage.pages(cache.messages,
+            allowsAttachments: viewModel.supportsInputAttachmentDownload(for: cache.session),
+            allowsArtifacts: viewModel.supportsArtifactDownload(for: cache.session))
+        guard let index = pages.firstIndex(where: { $0.id == key }),
+              pages.indices.contains(index + step) else { return }
+        openGalleryImage(pages[index + step], replacing: item)
+    }
+
+    private func openGalleryImage(_ page: RemoteConversationImage, replacing item: ConversationArtifactPreviewItem) {
+        guard isActive, galleryLoading != item.id, artifactPresentation?.id == item.id else { return }
+        let sessionId = currentSession.sessionId
+        galleryLoading = item.id
+        let complete: (Result<ConversationArtifactPreviewItem, Error>) -> Void = { result in
+            guard galleryLoading == item.id, artifactPresentation?.id == item.id else { return }
+            galleryLoading = nil
+            guard let current = viewModel.detail, current.session.sessionId == sessionId,
+                  RemoteConversationImage.pages(current.messages,
+                    allowsAttachments: viewModel.supportsInputAttachmentDownload(for: current.session),
+                    allowsArtifacts: viewModel.supportsArtifactDownload(for: current.session)).contains(page)
+            else { return }
+            switch result {
+            case .success(var next):
+                guard next.descriptor.previewMode == .image else { return }
+                next.galleryKey = page.id
+                artifactPresentation = next
+            case .failure(let error): showCommandToast(error.localizedDescription)
+            }
+        }
+        if page.block.type == "attachment" {
+            viewModel.openInputAttachment(page.block, sessionId: sessionId, messageId: page.messageId) { result in
+                complete(result.map { .init(url: $0, name: page.block.name ?? $0.lastPathComponent,
+                                            mimeType: page.block.mimeType, sizeBytes: page.block.sizeBytes.flatMap(Int64.init)) })
+            }
+        } else {
+            viewModel.openArtifact(page.block, sessionId: sessionId, purpose: .preview) { result in
+                complete(result.map(ConversationArtifactPreviewItem.init(file:)))
+            }
+        }
+    }
+
+    private var filePreviewOverlay: some View {
+        ZStack { filePreviewContent }
+            .onChange(of: viewModel.recheckingFileAccess) { checking in
+                guard checking else { return }
+                galleryLoading = nil
+                artifactPresentation = nil
+                previewImage = nil
+                previewExport = nil
+                isArtifactListPresented = false
+            }
+    }
+
+    @ViewBuilder private var filePreviewContent: some View {
         if let item = artifactPresentation {
             ConversationArtifactPreviewPush(item: item, isInteractive: isActive) {
                 guard artifactPresentation?.id == item.id else { return }
                 artifactPresentation = nil
             }
             .id(item.id)
+            .environment(\.conversationGalleryStep, { stepGallery($0, from: item) })
+            .overlay(alignment: .bottom) { galleryControls(item) }
             .transition(.asymmetric(insertion: reduceMotion ? .identity : .move(edge: .trailing), removal: .identity))
             .zIndex(80)
         }
@@ -2354,8 +2512,8 @@ private struct RemoteConversationDetail: View {
 
             Spacer(minLength: 4)
 
-            ConversationMenuButton(disabled: viewModel.deletionPrompt(for: session.sessionId) != nil,
-                                   action: presentSessionMenu)
+            ConversationMenuButton(disabled: viewModel.deletionPrompt(for: session.sessionId) != nil
+                && viewModel.reviewableDeletion(for: session.sessionId) == nil, action: presentSessionMenu)
         }
         .padding(.horizontal, LobsterTheme.Spacing.large)
         .padding(.top, 6)
@@ -2421,7 +2579,7 @@ private struct RemoteConversationDetail: View {
             (run != nil && $0.runId == run?.runId) || ($0.runId == nil && toolIDs.contains($0.toolCallId))
         }
         let interrupted = !viewModel.isNetworkAvailable
-            || viewModel.connectionStatus(for: currentSession.deviceId) == "offline"
+            || viewModel.presentationConnectionStatus(for: currentSession.deviceId) == "offline"
             || !allowsLiveActivity
             || viewModel.detailSynchronizationState == .interrupted
         let isStopping = viewModel.isStoppingCurrentRun
@@ -2505,11 +2663,16 @@ private struct RemoteConversationDetail: View {
                     }
                 },
                 canShowArtifacts: !isOptimisticCreate,
-                canDelete: !isOptimisticCreate && viewModel.deletionAccess(for: currentSession) == .available,
+                canDelete: !isOptimisticCreate && (viewModel.deletionAccess(for: currentSession) == .available
+                    || viewModel.reviewableDeletion(for: currentSession.sessionId) != nil),
                 dismiss: { isSessionMenuPresented = false },
                 delete: {
                     isSessionMenuPresented = false
-                    isDeleteConfirmationPresented = true
+                    if let operation = viewModel.reviewableDeletion(for: currentSession.sessionId) {
+                        viewModel.reviewDeletion(operation)
+                    } else {
+                        isDeleteConfirmationPresented = true
+                    }
                 }
             )
         }
@@ -2566,7 +2729,7 @@ private struct RemoteConversationDetail: View {
 
     @ViewBuilder
     private func earlierHistoryNotice(_ cache: RemoteSessionCache) -> some View {
-        let online = viewModel.connectionStatus(for: cache.session.deviceId)
+        let online = viewModel.presentationConnectionStatus(for: cache.session.deviceId)
         let current = viewModel.isNetworkAvailable && !viewModel.isShowingCachedData && !viewModel.isShowingPartialData
         let earlier = cache.messagesBeforeCursor?.isEmpty == false
         if let coverage = cache.session.historyCoverage,
@@ -2578,6 +2741,13 @@ private struct RemoteConversationDetail: View {
                     .lobsterFont(.caption)
                     .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
                     .fixedSize(horizontal: false, vertical: true)
+                if let date = coverage.progressDate() {
+                    Text(L10n.text("history.progress.lastUpdate", date.formatted(
+                        .dateTime.month().day().hour().minute().locale(L10n.locale)
+                    )))
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                }
                 if !earlier && current && online == "online" && coverage.state == .syncing && !viewModel.isLoadingHistory {
                     Button(L10n.text("history.progress.request"), action: viewModel.requestEarlierHistory)
                         .lobsterFont(.caption)
@@ -2596,6 +2766,7 @@ private struct RemoteConversationDetail: View {
         let supportsCredits = viewModel.supportsTaskCredits(on: cache.session.deviceId)
         let credits = supportsCredits ? RemoteTurnUsagePlacement.byAssistantID(cache.messages) : [:]
         let entries = conversationEntries(cache)
+        let foldable = foldableResponses(entries)
         let lastTranscriptEntry = entries.last(where: { $0.firstOrdinal != nil })
         let statusNotice = conversationStatusNotice
         let stoppedMessage = viewModel.isStoppingCurrentRun ? nil : stoppedFooterMessage(statusNotice, entries: entries,
@@ -2623,11 +2794,30 @@ private struct RemoteConversationDetail: View {
                     .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
             }
             ForEach(entries) { entry in
-                conversationEntry(entry, latestUser: latestUser, credits: credits,
-                                  followingNotice: entry.id == lastTranscriptEntry?.id ? statusNotice : nil,
-                                  followedByFooter: stoppedMessage != nil && entry.id == lastTranscriptEntry?.id)
+                if let prompt = foldable[entry.id] {
+                    RemoteResponseToggle(prompt: prompt, expanded: expandedResponses.contains(entry.id)) {
+                        if !expandedResponses.insert(entry.id).inserted { expandedResponses.remove(entry.id) }
+                    }
+                    .remoteConversationRow(top: 10, bottom: 10)
+                }
+                if foldable[entry.id] == nil || expandedResponses.contains(entry.id) {
+                    conversationEntry(entry, latestUser: latestUser, credits: credits,
+                                      followingNotice: entry.id == lastTranscriptEntry?.id ? statusNotice : nil,
+                                      followedByFooter: stoppedMessage != nil && entry.id == lastTranscriptEntry?.id)
+                }
             }
-            if entries.isEmpty, cache.messages.isEmpty, cache.tools.isEmpty,
+            if viewModel.finalReplyPending, !showsContinuationProgress, matchingOptimisticContinuation == nil {
+                if viewModel.finalReplyCheckExpired {
+                    Button(L10n.text("remote.delivery.retry"), action: viewModel.retryDetail)
+                        .remoteConversationRow(top: 8, bottom: 8)
+                } else {
+                    Text(L10n.text("remote.delivery.pending"))
+                        .lobsterFont(.secondaryBody)
+                        .foregroundColor(LobsterTheme.Colors.secondaryText)
+                        .remoteConversationRow(top: 8, bottom: 8)
+                }
+            }
+            if entries.isEmpty, cache.messages.isEmpty, cache.tools.isEmpty, !viewModel.finalReplyPending,
                pendingQuestion == nil, pendingApprovals.isEmpty,
                matchingOptimisticCreate == nil, matchingOptimisticContinuation == nil,
                displayedPendingCommands(for: cache.session.sessionId).isEmpty,
@@ -3015,12 +3205,19 @@ private struct RemoteConversationDetail: View {
     ) -> some View {
         let name = attachment.name.map { WrappedVideoFile.messageCardName($0, key: videoHistoryKey(attachment, messageId)) }
         if attachment.mimeType?.hasPrefix("image/") == true,
-           let image = viewModel.attachmentImage(for: attachment) {
-            Button(action: { previewImage = image }) {
+           let image = viewModel.attachmentImage(for: attachment, messageId: messageId) {
+            Button(action: {
+                if attachment.version != nil && viewModel.supportsInputAttachmentDownload(for: currentSession) {
+                    presentInputAttachment(attachment, messageId: messageId)
+                } else { previewImage = image }
+            }) {
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: 240, maxHeight: 260)
+                    .overlay(alignment: .bottomLeading) {
+                        if attachment.mimeType?.lowercased() == "image/gif" { ConversationGIFBadge() }
+                    }
                     .cornerRadius(10)
             }
             .buttonStyle(PlainButtonStyle())
@@ -3083,7 +3280,7 @@ private struct RemoteConversationDetail: View {
                     label
                 }
             }
-            .task(id: attachment) {
+            .task(id: viewModel.recheckingFileAccess ? nil : attachment) {
                 viewModel.loadAttachmentImage(
                     attachment,
                     sessionId: currentSession.sessionId,
@@ -3153,24 +3350,6 @@ private struct RemoteConversationDetail: View {
         }
     }
 
-    private func deliverableStatusOverride(
-        for artifact: RemoteContentBlock,
-        manifest: RemoteArtifact? = nil
-    ) -> String? {
-        let nonReadyManifestAvailability = manifest?.availability == "ready" ? nil : manifest?.availability
-        let effectiveAvailability = (artifact.availability == "ready"
-            ? artifact.availability
-            : (nonReadyManifestAvailability ?? artifact.availability))?.lowercased()
-        if effectiveAvailability == "missing" { return L10n.text("artifact.status.missing") }
-        let normalizedReason = (manifest?.reason ?? artifact.reason)?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if effectiveAvailability != "ready"
-            && (normalizedReason == "upload_failed" || normalizedReason == "storage_unavailable") {
-            return L10n.text("artifact.status.syncUnavailable")
-        }
-        return nil
-    }
-
     private func resolvedManifest(for artifact: RemoteContentBlock) -> RemoteArtifact? {
         RemoteArtifact.matchingManifest(
             for: artifact,
@@ -3225,7 +3404,7 @@ private struct RemoteConversationDetail: View {
                 reason: effectiveReason,
                 syncState: manifest?.syncState
             ),
-            statusText: promoted != nil ? nil : deliverableStatusOverride(for: artifact, manifest: manifest),
+            statusText: RemoteConversationArtifacts.statusText(availability: effectiveAvailability, reason: effectiveReason),
             canOpen: canOpen,
             transferState: transferState,
             thumbnailKey: thumbnailKey,
@@ -3400,7 +3579,9 @@ private struct RemoteConversationDetail: View {
             analytics.finish(result, success: "ready")
             switch result {
             case .success(let file):
-                presentPreview(ConversationArtifactPreviewItem(file: file), source: "message_artifact")
+                var item = ConversationArtifactPreviewItem(file: file)
+                if !latest || block.referenceMode != "pinned" { item.galleryKey = RemoteConversationImage.key(block) }
+                presentPreview(item, source: "message_artifact")
             case .failure(let error): showCommandToast(error.localizedDescription)
             }
         }
@@ -3419,9 +3600,12 @@ private struct RemoteConversationDetail: View {
             "Remote input attachment preview requested",
             log: AppLog.renderer, type: .info
         )
+        let sessionId = currentSession.sessionId
         viewModel.openInputAttachment(
-            attachment, sessionId: currentSession.sessionId, messageId: messageId
+            attachment, sessionId: sessionId, messageId: messageId
         ) { result in
+            guard let current = viewModel.detail, current.session.sessionId == sessionId,
+                  viewModel.supportsInputAttachmentDownload(for: current.session) else { return }
             switch result {
             case .success(let url):
                 presentPreview(
@@ -3429,7 +3613,8 @@ private struct RemoteConversationDetail: View {
                     name: attachment.name,
                     mimeType: attachment.mimeType,
                     sizeBytes: attachment.sizeBytes.flatMap(Int64.init),
-                    videoHistoryKey: videoHistoryKey(attachment, messageId), source: "input_attachment"
+                    videoHistoryKey: videoHistoryKey(attachment, messageId), source: "input_attachment",
+                    galleryKey: RemoteConversationImage.key(attachment)
                 )
             case .failure(let error): showCommandToast(error.localizedDescription)
             }
@@ -3441,10 +3626,13 @@ private struct RemoteConversationDetail: View {
         name: String?,
         mimeType: String? = nil,
         sizeBytes: Int64? = nil,
-        videoHistoryKey: String? = nil, source: String
+        videoHistoryKey: String? = nil, source: String, galleryKey: [String]? = nil
     ) {
         let resolvedName = RemoteHTMLPreview.isBundleEntry(url) ? url.lastPathComponent : (name ?? url.lastPathComponent)
-        presentPreview(.init(url: url, name: resolvedName, mimeType: mimeType, sizeBytes: sizeBytes, videoHistoryKey: videoHistoryKey), source: source)
+        var item = ConversationArtifactPreviewItem(url: url, name: resolvedName, mimeType: mimeType,
+            sizeBytes: sizeBytes, videoHistoryKey: videoHistoryKey)
+        item.galleryKey = galleryKey
+        presentPreview(item, source: source)
     }
 
     private func presentPreview(_ item: ConversationArtifactPreviewItem, source: String) {
@@ -3493,17 +3681,18 @@ private struct RemoteConversationDetail: View {
         if !viewModel.isNetworkAvailable {
             return L10n.text("conversation.composer.locked.networkOffline")
         }
-        let status = viewModel.connectionStatus(for: currentSession.deviceId)
+        if let device = currentDevice, !device.remoteEnabled || device.connectionBlockReason == "REMOTE_DISABLED" {
+            return L10n.text("conversation.composer.locked.remoteDisabled")
+        }
+        let status = viewModel.presentationConnectionStatus(for: currentSession.deviceId)
         if status == "offline" {
             return L10n.text("conversation.composer.locked.offline")
         }
-        if let device = currentDevice {
-            if !device.remoteEnabled || device.connectionBlockReason == "REMOTE_DISABLED" {
-                return L10n.text("conversation.composer.locked.remoteDisabled")
-            }
-            if device.isSyncOnly {
-                return L10n.text("conversation.composer.locked.syncOnly")
-            }
+        if status == "unknown", currentDevice?.connectionStatus == "offline" {
+            return L10n.source("连接状态未知")
+        }
+        if currentDevice?.isSyncOnly == true {
+            return L10n.text("conversation.composer.locked.syncOnly")
         }
         return nil
     }
@@ -3545,6 +3734,9 @@ private struct RemoteConversationDetail: View {
                     .frame(maxWidth: .infinity)
                     .padding(.bottom, 4)
             }
+            RemoteRejectedDraftBanner(viewModel: viewModel, deviceId: currentSession.deviceId,
+                                      sessionId: currentSession.sessionId, text: $viewModel.detailDraftText,
+                                      attachments: $attachments)
             TaskComposer(
                 draft: $viewModel.detailDraftText,
                 placeholder: L10n.text("home.input.placeholder"),
@@ -3655,7 +3847,7 @@ private struct RemoteConversationDetail: View {
                 .padding(.horizontal, 20)
             )
         }
-        let status = viewModel.connectionStatus(for: currentSession.deviceId)
+        let status = viewModel.presentationConnectionStatus(for: currentSession.deviceId)
         if status == "offline" {
             let hasDraft = !viewModel.detailDraftText.isEmpty || !attachments.isEmpty
             let statusLabel = hasDraft ? L10n.source("电脑离线，草稿会保留") : L10n.source("电脑离线")
@@ -3832,7 +4024,7 @@ private struct RemoteConversationDetail: View {
         let name = (device?.displayName ?? currentSession.deviceName)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let title = name.isEmpty ? L10n.source("未命名电脑") : name
-        let status = viewModel.connectionStatus(for: currentSession.deviceId)
+        let status = viewModel.presentationConnectionStatus(for: currentSession.deviceId)
         let statusTitle = L10n.source(status == "online" ? "在线"
             : status == "offline" ? "电脑离线" : "连接状态未知")
 
@@ -4238,7 +4430,8 @@ private struct RemoteConversationDetail: View {
             attachments.removeAll { attachmentIds.contains($0.id) }
         }
         func rollbackSubmission() {
-            guard optimisticContinuation?.id == submission.id else { return }
+            guard isMounted, viewModel.navigationSessionId == submission.sessionId,
+                  optimisticContinuation?.id == submission.id else { return }
             optimisticContinuation = nil
             continuationRefreshKey = nil
             if !submittedAttachments.isEmpty {
@@ -4264,7 +4457,8 @@ private struct RemoteConversationDetail: View {
             },
             onError: { message in
                 rollbackSubmission()
-                guard self.viewModel.inputVersionConflict == nil else { return }
+                guard self.isMounted, self.viewModel.navigationSessionId == submission.sessionId,
+                      self.viewModel.inputVersionConflict == nil else { return }
                 self.reportAttachmentError(title: L10n.source("消息未发送"), message: message)
             }
         )
@@ -4712,12 +4906,35 @@ private struct RemoteConversationDetail: View {
     private func isToolOnly(_ message: RemoteMessage) -> Bool {
         !message.blocks.isEmpty && message.blocks.allSatisfy { $0.type == "tool" }
     }
+    private func foldableResponses(_ entries: [RemoteConversationEntry]) -> [String: String] {
+        var result: [String: String] = [:]
+        var newer = 0
+        var candidate: String?
+        for entry in entries.reversed() {
+            switch entry {
+            case .response(let items, let files):
+                candidate = files.isEmpty && RemoteResponseFolding.canFold(items, newerReplies: newer) ? entry.id : nil
+                newer += 1
+            case .message(.message(let question), _) where question.role == "user":
+                if let candidate { result[candidate] = String(question.preview.prefix(70)) }
+                candidate = nil
+            case .modelChange: break
+            default: candidate = nil
+            }
+        }
+        return result
+    }
+
     private func conversationEntries(_ cache: RemoteSessionCache) -> [RemoteConversationEntry] {
         let responseID = matchingOptimisticContinuation?.placementResponseMessageID(in: cache.messages)
         let displayedMessages = matchingOptimisticContinuation?.messagesForDisplay(cache.messages) ?? cache.messages
         let groupedMessages = RemoteActivityTimingStore.groups(displayedMessages, startingResponseAt: responseID)
+        let manifests = RemoteConversationArtifacts.manifestsByMessage(
+            viewModel.supportsArtifactDownload(for: cache.session) ? viewModel.artifacts : [],
+            sessionId: cache.session.sessionId
+        )
         let entries = groupedMessages.map { items -> RemoteConversationEntry in
-            let artifacts = RemoteConversationArtifacts.blocks(in: items)
+            let artifacts = RemoteConversationArtifacts.blocks(in: items, manifestsByMessage: manifests)
             // Keep the response row and its expansion state stable as thinking
             // fragments are appended to the same assistant response.
             let isUser: Bool
@@ -5337,6 +5554,25 @@ struct ConversationArtifactListSheet: View {
 private struct RemoteArtifactExport: Identifiable {
     let id = UUID()
     let url: URL
+}
+
+private struct RemoteResponseToggle: View {
+    @Environment(\.remoteProcessExpansionChanged) private var expansionChanged
+    let prompt: String
+    let expanded: Bool
+    let toggle: () -> Void
+
+    var body: some View {
+        Button {
+            expansionChanged(!expanded)
+            toggle()
+        } label: {
+            Label {
+                Text(verbatim: L10n.text(expanded ? "remote.reply.collapse" : "remote.reply.expand") + "  " + prompt)
+                    .lineLimit(1).lobsterFont(.secondaryBody)
+            } icon: { Image(systemName: expanded ? "chevron.up" : "chevron.down") }
+        }
+    }
 }
 
 private enum RemoteConversationEntry: Identifiable {
@@ -9689,8 +9925,7 @@ private struct DesktopHistorySheet: View {
     @Binding var drafts: [String: RunQuestionDraft]
     let openSession: (RemoteSessionSummary) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var items: [DesktopHistoryPage.Item] = []
-    @State private var cursor: String?
+    @State private var history = DesktopHistoryPage.Pagination()
     @State private var busy = false
     @State private var failed = false
 
@@ -9703,7 +9938,7 @@ private struct DesktopHistorySheet: View {
                         Text(L10n.text("automationHistory.read")).foregroundColor(.secondary)
                     }
                 }
-                ForEach(items) { item in
+                ForEach(history.items) { item in
                     VStack(alignment: .leading, spacing: 8) {
                         Text(verbatim: item.title).font(.headline)
                         Text(verbatim: RemoteSessionLabels.messageTime(item.occurredAt) + " · " + item.status.title)
@@ -9729,9 +9964,9 @@ private struct DesktopHistorySheet: View {
                 } else if failed {
                     Text(L10n.text("automationHistory.error"))
                     Button(L10n.text("automationHistory.retry"), action: load)
-                } else if cursor != nil {
+                } else if history.cursor != nil {
                     Button(L10n.text("automationHistory.more"), action: load)
-                } else if items.isEmpty {
+                } else if history.items.isEmpty {
                     Text(L10n.text("automationHistory.empty"))
                 }
             }
@@ -9744,19 +9979,20 @@ private struct DesktopHistorySheet: View {
             }
         }
         .navigationViewStyle(.stack)
-        .onAppear { if items.isEmpty { load() } }
+        .onAppear { if history.isInitial { load() } }
     }
 
     private func load() {
         guard !busy else { return }
         busy = true
         failed = false
-        model.loadDesktopHistory(device: device.deviceId, kind: kind, cursor: cursor) { result in
+        let requested = history.cursor
+        model.loadDesktopHistory(device: device.deviceId, kind: kind, cursor: requested) { result in
+            guard history.cursor == requested else { return }
             busy = false
             switch result {
             case .success(let page):
-                items = page.merged(with: items, kind: kind)
-                cursor = page.nextCursor
+                failed = !history.append(page, after: requested, kind: kind)
             case .failure:
                 failed = true
             }

@@ -72,9 +72,15 @@ final class RemoteCommandService {
         }
     }
 
+    enum Submission {
+        case new
+        case resumeUnsent
+        case receiptOnly
+    }
+
     func submit(
         _ request: RemoteCommandRequest, maxTextBytes: Int, scope: RemoteOwnerScope,
-        user: LoginUser, localDevice: RemoteLocalDeviceIdentity,
+        user: LoginUser, localDevice: RemoteLocalDeviceIdentity, mode: Submission = .new,
         completion: @escaping (Result<RemotePendingCommand, Error>) -> Void
     ) {
         guard Self.isValid(request, maxTextBytes: maxTextBytes) else {
@@ -86,7 +92,7 @@ final class RemoteCommandService {
             return
         }
         coalesce(commandId: request.commandId, body: body, scope: scope, completion: completion) { done in
-            submitOnce(request, body: body, scope: scope,
+            submitOnce(request, body: body, mode: mode, scope: scope,
                        user: user, localDevice: localDevice, completion: done)
         }
     }
@@ -104,14 +110,17 @@ final class RemoteCommandService {
     private func submitOnce(
         _ request: RemoteCommandRequest,
         body: Data,
+        mode: Submission,
         scope: RemoteOwnerScope,
         user: LoginUser,
         localDevice: RemoteLocalDeviceIdentity,
         completion: @escaping (Result<RemotePendingCommand, Error>) -> Void
     ) {
+        // A recovered draft with an ID but no journal entry may already have
+        // reached the server. Only an existing untouched queue row proves otherwise.
         let pending = RemotePendingCommand(
             request: request, requestBody: body, bodyHash: RemoteCommandCodec.hash(body),
-            status: .queuedLocal, response: nil, firstSubmittedAt: nil,
+            status: mode == .new ? .queuedLocal : .reconciling, response: nil, firstSubmittedAt: nil,
             nextReconcileAt: nil, updatedAt: Date()
         )
         let expectedGeneration = generation
@@ -121,11 +130,14 @@ final class RemoteCommandService {
             case .failure(let error): completion(.failure(error))
             case .success(let persisted) where persisted.status.isTerminal:
                 completion(.success(persisted))
-            case .success(let persisted) where persisted.firstSubmittedAt != nil:
+            case .success(let persisted) where persisted.firstSubmittedAt != nil
+                || persisted.response != nil || persisted.status != .queuedLocal:
                 self.reconcileOnce(
                     persisted, scope: scope, user: user, localDevice: localDevice,
                     completion: completion
                 )
+            case .success where mode == .receiptOnly:
+                completion(.failure(RemoteCommandServiceError.bootstrapIncomplete))
             case .success(let persisted):
                 var fields: [RLogField: String] = [.commandID: request.commandId, .commandType: request.type.rawValue,
                     .conversationState: request.sessionId == nil ? "new" : "continue"]
@@ -155,7 +167,10 @@ final class RemoteCommandService {
         localDevice: RemoteLocalDeviceIdentity,
         completion: @escaping (Result<RemotePendingCommand, Error>) -> Void
     ) {
-        guard !pending.status.isTerminal else { completion(.success(pending)); return }
+        guard !pending.status.isTerminal, pending.status != .queuedLocal,
+              pending.nextReconcileAt.map({ $0 <= Date() }) ?? true else {
+            completion(.success(pending)); return
+        }
         authenticated(
             user: user, localDevice: localDevice, generation: generation,
             operation: { [weak self] token, credential, syncTarget, mayRefresh, done in
@@ -192,20 +207,31 @@ final class RemoteCommandService {
                     remaining -= 1
                     if remaining == 0 { completion(.success(recovered)) }
                 }
-                for (index, command) in commands.enumerated() {
-                    self.reconcile(command, scope: scope, user: user, localDevice: localDevice) { [weak self] result in
-                        guard let self, self.generation == expectedGeneration else { return }
+                var next = 0
+                weak var service = self
+                func advance() {
+                    guard let service, service.generation == expectedGeneration, next < commands.count else { return }
+                    let index = next
+                    next += 1
+                    let command = commands[index]
+                    service.reconcile(command, scope: scope, user: user, localDevice: localDevice) { [weak service] result in
+                        guard let self = service, self.generation == expectedGeneration else { return }
                         if case .success(let value) = result {
                             receive(index, value)
+                            advance()
                         } else {
                             // Publish the persisted rejection, never a stale submitting snapshot.
-                            self.store.loadCommand(commandId: command.commandId, scope: scope) { latest in
+                            self.store.loadCommand(commandId: command.commandId, scope: scope) { [weak self] latest in
+                                guard let self, self.generation == expectedGeneration else { return }
                                 if case .success(let value?) = latest { receive(index, value) }
                                 else { receive(index, command) }
+                                advance()
                             }
                         }
                     }
                 }
+                // Leave capacity for interactive control and foreground reads.
+                for _ in 0..<min(3, commands.count) { advance() }
             }
         }
     }
@@ -215,28 +241,29 @@ final class RemoteCommandService {
         localDevice: RemoteLocalDeviceIdentity,
         completion: @escaping (Result<RemotePendingCommand, Error>) -> Void
     ) {
-        var submitting = pending
-        submitting.status = .submitting
-        submitting.firstSubmittedAt = pending.firstSubmittedAt ?? Date()
-        submitting.updatedAt = Date()
         let expectedGeneration = generation
-        store.updateCommand(submitting, scope: scope) { [weak self] result in
-            guard let self, self.generation == expectedGeneration else { return }
-            if case .failure(let error) = result {
-                completion(.failure(error)); return
-            }
-            self.authenticated(
-                user: user, localDevice: localDevice, generation: self.generation,
-                operation: { [weak self] token, credential, syncTarget, mayRefresh, done in
-                    self?.performPost(
-                        submitting, scope: scope, user: user, token: token,
-                        credential: credential, syncTarget: syncTarget,
-                        mayRefresh: mayRefresh,
-                        queryAfterUncertainFailure: true, completion: done
-                    )
-                }, completion: completion
-            )
-        }
+        // Until authentication succeeds this is still a draft, never an uncertain POST.
+        authenticated(user: user, localDevice: localDevice, generation: expectedGeneration,
+            operation: { [weak self] token, credential, syncTarget, mayRefresh, done in
+                guard let self, self.generation == expectedGeneration else { return }
+                var submitting = pending
+                submitting.status = .submitting
+                submitting.firstSubmittedAt = Date()
+                submitting.updatedAt = Date()
+                self.store.updateCommand(submitting, scope: scope) { [weak self] result in
+                    guard let self, self.generation == expectedGeneration else { return }
+                    switch result {
+                    case .failure(let error): done(.failure(error))
+                    case .success(let committed) where committed.status == .submitting && committed.response == nil:
+                        self.performPost(
+                            committed, scope: scope, user: user, token: token,
+                            credential: credential, syncTarget: syncTarget,
+                            mayRefresh: mayRefresh, queryAfterUncertainFailure: true, completion: done
+                        )
+                    case .success(let committed): done(.success(committed))
+                    }
+                }
+            }, completion: completion)
     }
 
     private func authenticated(
@@ -314,15 +341,21 @@ final class RemoteCommandService {
                         )
                     }
                 }
+            case .failure(let error) where Self.shouldDeferRead(error):
+                self.deferRead(pending, error: error, scope: scope, completion: completion)
             case .failure(let error) where queryAfterUncertainFailure && Self.isUncertain(error):
                 var reconciling = pending
                 reconciling.status = .reconciling
                 reconciling.nextReconcileAt = Date().addingTimeInterval(1)
                 reconciling.updatedAt = Date()
-                self.store.updateCommand(reconciling, scope: scope) { [weak self] _ in
+                self.store.updateCommand(reconciling, scope: scope) { [weak self] saved in
                     guard let self, self.generation == currentGeneration else { return }
+                    guard case .success(let committed) = saved else {
+                        completion(.success(reconciling)); return
+                    }
+                    if committed.status.isTerminal { completion(.success(committed)); return }
                     self.performQuery(
-                        reconciling, scope: scope, user: user, token: token,
+                        committed, scope: scope, user: user, token: token,
                         credential: credential, syncTarget: syncTarget,
                         mayRefresh: mayRefresh,
                         resubmitIfMissing: true
@@ -350,7 +383,13 @@ final class RemoteCommandService {
                 var rejected = pending
                 rejected.status = .rejected
                 rejected.updatedAt = Date()
-                self.store.updateCommand(rejected, scope: scope) { _ in completion(.failure(error)) }
+                self.store.updateCommand(rejected, scope: scope) { result in
+                    if case .success(let stored) = result, stored.response != nil {
+                        completion(.success(stored))
+                    } else {
+                        completion(.failure(error))
+                    }
+                }
             }
         }
         if let task = task { tasks.append(task) }
@@ -377,8 +416,7 @@ final class RemoteCommandService {
             switch result {
             case .success(let response):
                 self.persist(response, into: pending, scope: scope, completion: completion)
-            case .failure(let error) where resubmitIfMissing && Self.isMissing(error)
-                && pending.firstSubmittedAt.map({ Date().timeIntervalSince($0) <= 86_400 }) == true:
+            case .failure(let error) where resubmitIfMissing && Self.canRetryStop(pending, after: error):
                 self.performPost(
                     pending, scope: scope, user: user, token: token, credential: credential,
                     syncTarget: syncTarget, mayRefresh: mayRefresh,
@@ -399,10 +437,25 @@ final class RemoteCommandService {
                         )
                     }
                 }
+            case .failure(let error) where Self.shouldDeferRead(error) || Self.isMissing(error):
+                self.deferRead(pending, error: error, scope: scope, completion: completion)
             case .failure(let error): completion(.failure(error))
             }
         }
         if let task = task { tasks.append(task) }
+    }
+
+    private func deferRead(
+        _ pending: RemotePendingCommand, error: RemoteAPIError, scope: RemoteOwnerScope,
+        completion: @escaping Completion
+    ) {
+        var deferred = pending
+        if pending.response == nil { deferred.status = .reconciling }
+        let wait = max(Self.isMissing(error) ? 15.0 : 2.0, Double(error.retryAfterMs ?? 0) / 1_000)
+        deferred.nextReconcileAt = Date().addingTimeInterval(wait)
+        store.updateCommand(deferred, scope: scope) { result in
+            completion(result.mapError { $0 as Error })
+        }
     }
 
     private func persist(
@@ -410,17 +463,21 @@ final class RemoteCommandService {
         scope: RemoteOwnerScope,
         completion: @escaping (Result<RemotePendingCommand, Error>) -> Void
     ) {
+        guard RemoteCommandReducer.matches(response, request: pending.request) else {
+            deferRead(pending, error: .invalidResponse, scope: scope, completion: completion)
+            return
+        }
         let updated = RemoteCommandReducer.merge(response, into: pending)
         let expectedGeneration = generation
         DiagnosticLog.record("command_state command=\(pending.commandId) status=\(updated.status.rawValue)", category: .remote)
         store.updateCommand(updated, scope: scope) { [weak self] result in
             switch result {
-            case .success:
-                if self?.generation == expectedGeneration, updated.status != pending.status {
+            case .success(let committed):
+                if self?.generation == expectedGeneration, committed.status != pending.status {
                     AppAnalytics.record(.command, [.commandID: pending.commandId, .operationID: pending.commandId, .commandType: pending.request.type.rawValue,
-                        .stage: "state", .commandStatus: updated.status.rawValue])
+                        .stage: "state", .commandStatus: committed.status.rawValue])
                 }
-                completion(.success(updated))
+                completion(.success(committed))
             case .failure(let error): completion(.failure(error))
             }
         }
@@ -517,15 +574,33 @@ final class RemoteCommandService {
     private static func isUncertain(_ error: RemoteAPIError) -> Bool {
         switch error {
         case .transport, .invalidResponse, .responseTooLarge, .decoding: return true
-        case .server(let status, _, _, _): return status >= 500
+        case .server(let status, _, _, _): return status >= 500 || status == 408
         default: return false
         }
     }
 
+    private static func shouldDeferRead(_ error: RemoteAPIError) -> Bool {
+        guard case .server(let status, let code, _, _) = error else { return false }
+        return status == 429 || (status == 503 && code == 47003)
+    }
+
     private static func isMissing(_ error: RemoteAPIError) -> Bool {
-        if case .server(let status, let code, _, _) = error {
-            return status == 404 && code != 47000
-        }
+        if case .server(404, 47016, _, _) = error { return true }
         return false
+    }
+
+    // A missing receipt never proves that a launch, approval or message was not executed.
+    // Retain only the original, unacknowledged and still valid stop intent.
+    static func canRetryStop(_ pending: RemotePendingCommand, after error: RemoteAPIError,
+                             now: Date = Date()) -> Bool {
+        guard isMissing(error), pending.request.type == .cancelRun,
+              pending.status == .submitting, pending.response == nil,
+              let submitted = pending.firstSubmittedAt,
+              (0..<25).contains(now.timeIntervalSince(submitted)),
+              let expiry = RemoteCommandDate.date(pending.request.expiresAt), expiry > now,
+              RemoteCommandCodec.hash(pending.requestBody) == pending.bodyHash,
+              (try? JSONDecoder().decode(RemoteCommandRequest.self, from: pending.requestBody)) == pending.request
+        else { return false }
+        return true
     }
 }

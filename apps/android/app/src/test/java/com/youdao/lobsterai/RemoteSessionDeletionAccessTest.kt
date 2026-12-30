@@ -50,6 +50,9 @@ class RemoteSessionDeletionAccessTest {
             check(server = capabilities.copy(sessionDeletion = null)) to RemoteSessionDeletionAccess.SERVICE_DISABLED,
             check(server = capabilities.copy(sessionDeletion = RemoteSessionDeletionAvailability(false, "DELETION_DISABLED"))) to RemoteSessionDeletionAccess.SERVICE_DISABLED,
             check(desktop = null) to RemoteSessionDeletionAccess.DEVICE_UNAVAILABLE,
+            check(desktop = device.copy(id = "other")) to RemoteSessionDeletionAccess.DEVICE_UNAVAILABLE,
+            check(desktop = device.copy(grantActive = false)) to RemoteSessionDeletionAccess.CONTROL_DENIED,
+            check(desktop = device.copy(hasReadAccess = false)) to RemoteSessionDeletionAccess.CONTROL_DENIED,
             check(desktop = device.copy(capabilities = emptySet())) to RemoteSessionDeletionAccess.DEVICE_UNSUPPORTED,
             check(desktop = device.copy(hasControlAccess = false)) to RemoteSessionDeletionAccess.CONTROL_DENIED,
         )

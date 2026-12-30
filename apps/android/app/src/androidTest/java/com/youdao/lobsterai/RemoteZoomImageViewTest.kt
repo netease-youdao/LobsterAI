@@ -10,6 +10,36 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class RemoteZoomImageViewTest {
+    @Test fun legacyOpaqueFramesDecodeAndDetachWithoutStartingPlayback() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val bytes = "GIF89a".toByteArray() + byteArrayOf(1, 0, 1, 0, -128, 0, 0, 0, 0, 0, -1, -1, -1,
+            44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0,
+            44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 76, 1, 0, 59)
+        val animation = checkNotNull(RemoteLegacyGif.decode(context.resources, bytes.inputStream()))
+        assertEquals(2, animation.numberOfFrames)
+        fun pixel(index: Int) = (animation.getFrame(index) as android.graphics.drawable.BitmapDrawable)
+            .bitmap.getPixel(0, 0)
+        assertEquals(android.graphics.Color.BLACK, pixel(0))
+        assertEquals(android.graphics.Color.WHITE, pixel(1))
+        assertNull(RemoteLegacyGif.decode(context.resources, bytes.copyOf(19).inputStream()))
+        var checks = 0
+        val cancelled = runCatching {
+            RemoteLegacyGif.decode(context.resources, bytes.inputStream()) {
+                if (++checks == 4) throw kotlinx.coroutines.CancellationException()
+            }
+        }
+        assertTrue(cancelled.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+        instrumentation.runOnMainSync {
+            val view = RemoteZoomImageView(context)
+            view.showDrawable(animation)
+            assertFalse(animation.isRunning)
+            view.releaseBitmap()
+            assertFalse(animation.isRunning)
+            assertNull(view.drawable)
+        }
+    }
+
     @Test fun realTouchDoubleTapPinchResizeAndRelease() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {

@@ -61,7 +61,7 @@ struct RemoteAgentSettingsContainerView: View {
             onDetailPresentationChanged: onDetailPresentationChanged,
             close: close
         )
-        .id(context.id)
+        .id([owner, viewModel.settingsScopeKey ?? "", context.id])
         .onAppear { RemoteSyncDiagnostics.record("settings_view appeared") }
         .onDisappear { RemoteSyncDiagnostics.record("settings_view disappeared") }
     }
@@ -293,7 +293,7 @@ struct AgentSettingsView: View {
             }
         }
         // The catalog can still describe the model from before the confirmed save.
-        guard store.refreshingSavedSection != .model, let entry = catalogEntry else { return nil }
+        guard store.unavailableAgentMessage == nil, store.refreshingSavedSection != .model, let entry = catalogEntry else { return nil }
         if let ref = entry.defaultInput?.modelRef, let version = entry.defaultInput?.modelVersion,
            let matched = models.first(where: { $0.modelRef == ref && $0.version == version }) {
             return AgentSettingsModelPreview(
@@ -345,7 +345,8 @@ struct AgentSettingsView: View {
     }
 
     private var overviewStatusVisible: Bool {
-        !showsDetail && (store.isSaving || (directLaunchSection != nil && store.isLoading) || store.saveMessage != nil)
+        !showsDetail && (store.isSaving || (directLaunchSection != nil && store.isLoading)
+            || store.saveMessage != nil || store.unavailableAgentMessage != nil)
     }
 
     private func overview(width: CGFloat) -> some View {
@@ -535,7 +536,7 @@ struct AgentSettingsView: View {
                             .foregroundColor(LobsterTheme.Colors.primaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                } else if let saveMessage = store.saveMessage {
+                } else if let saveMessage = store.saveMessage ?? store.unavailableAgentMessage {
                     HStack(alignment: .center, spacing: 10) {
                         if saveMessage == L10n.source("设置已保存") {
                             LobsterIcon(.checkCircleFilled, size: 16)
@@ -558,8 +559,8 @@ struct AgentSettingsView: View {
                             .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if store.canRetrySavedRefresh || store.saveNeedsCheck {
-                        Button(action: retryLastDirectSection) {
+                    if store.canRetrySavedRefresh || store.saveNeedsCheck || store.unavailableAgentMessage != nil {
+                        Button(action: store.unavailableAgentMessage == nil ? retryLastDirectSection : startPrefetch) {
                             Text(L10n.source("重新检查"))
                                 .lobsterFont(size: 14, weight: .semibold)
                                 .foregroundColor(LobsterTheme.Colors.primaryActionText)

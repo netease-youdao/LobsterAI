@@ -40,7 +40,9 @@ internal object RemoteConversationArtifacts {
         return messages.flatMap { message ->
             if (message.role == "user") return@flatMap emptyList()
             message.blocks.filter { block ->
-                val identity = block.artifactId ?: block.blockId
+                val identity = block.artifactId?.let { id ->
+                    if (block.referenceMode == "pinned") "$id:${block.artifactVersion}" else id
+                } ?: block.blockId
                     ?: listOf(block.name, block.artifactVersion, block.assetId).joinToString(":")
                 block.type == "artifact" && seen.add(identity)
             }
@@ -49,6 +51,12 @@ internal object RemoteConversationArtifacts {
 }
 
 internal object RemoteConversationTimeline {
+    /** Only long earlier turns fold. The user question and deliverables remain in the transcript. */
+    fun earlierLongTurns(entries: List<RemoteConversationEntry>): Set<String> =
+        entries.filterIsInstance<RemoteConversationEntry.Response>().dropLast(2).filter { turn ->
+            turn.values.sumOf { maxOf(it.body.length, it.blocks.sumOf { block -> block.text?.length ?: 0 }) } >= 3_000
+        }.mapTo(hashSetOf()) { it.key }
+
     fun isVisible(message: RemoteMessageItem): Boolean =
         !isLegacyUpgradePlaceholder(message) &&
             (message.isReference || message.blocks.isEmpty() || message.blocks.any { it.type != "tool" })

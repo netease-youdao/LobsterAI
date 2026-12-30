@@ -289,7 +289,8 @@ struct RemoteDeviceSwitcher: View {
     private func deviceRow(_ device: RemoteDesktopDevice) -> some View {
         let state = viewModel.presentationState(for: device)
         let isHealthyOnlineState = state == .available || state == .syncing || state == .stale
-        let isOnlineReady = device.isAvailableForHomeTask && isHealthyOnlineState
+        let name = device.selectionName(in: viewModel.devices)
+        let isOnlineReady = viewModel.canStartTask(on: device) && isHealthyOnlineState
         let isSyncError = device.connectionStatus == "online" && device.hasReadAccess && state == .syncError
         let isOnlineConnected = device.connectionStatus == "online" && device.hasReadAccess && !device.isSyncOnly
             && state != .remoteDisabled
@@ -313,7 +314,7 @@ struct RemoteDeviceSwitcher: View {
                     }
                 }
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(device.displayName)
+                    Text(verbatim: name)
                         .lobsterFont(size: 15, weight: .semibold)
                         .foregroundColor(LobsterTheme.Colors.titleText)
                         .lineLimit(sizeCategory.isAccessibilityCategory ? nil : 2)
@@ -349,7 +350,7 @@ struct RemoteDeviceSwitcher: View {
         .buttonStyle(DeviceSwitcherPressStyle())
         .disabled(!selectable)
         .opacity(selectable ? 1 : 0.55)
-        .accessibilityLabel(Text(device.displayName))
+        .accessibilityLabel(Text(verbatim: name))
         .accessibilityValue(Text(status))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("deviceSwitcher.device.\(device.id)")
@@ -357,7 +358,7 @@ struct RemoteDeviceSwitcher: View {
 
     private func switcherStatusText(for device: RemoteDesktopDevice, state: RemoteDesktopPresentationState) -> String {
         guard device.hasReadAccess else { return state.title }
-        if device.isAvailableForHomeTask && (state == .available || state == .syncing || state == .stale) {
+        if viewModel.canStartTask(on: device) && (state == .available || state == .syncing || state == .stale) {
             return L10n.source("在线")
         }
         if device.connectionStatus == "online" && device.isSyncOnly {
@@ -367,7 +368,7 @@ struct RemoteDeviceSwitcher: View {
         }
         switch state {
         case .available, .syncing, .stale:
-            return device.isAvailableForHomeTask
+            return viewModel.canStartTask(on: device)
                 ? L10n.source("在线")
                 : L10n.text("deviceSwitcher.status.readOnlyHistory")
         case .syncError:

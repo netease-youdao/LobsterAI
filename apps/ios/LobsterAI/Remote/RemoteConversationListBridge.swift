@@ -541,7 +541,7 @@ struct RemoteConversationListBridge: UIViewRepresentable {
 
         private func startBottomAnimation() {
             guard bottomDisplayLink == nil else { return }
-            previousFrameTime = 0
+            previousFrameTime = CACurrentMediaTime()
             let link = CADisplayLink(target: FrameTarget(self), selector: #selector(FrameTarget.tick(_:)))
             bottomDisplayLink = link
             link.add(to: .main, forMode: .common)
@@ -563,10 +563,13 @@ struct RemoteConversationListBridge: UIViewRepresentable {
             let bottom = max(-list.adjustedContentInset.top,
                 list.contentSize.height - list.bounds.height + list.adjustedContentInset.bottom)
             let distance = bottom - list.contentOffset.y
-            let elapsed = previousFrameTime == 0 ? link.duration : link.timestamp - previousFrameTime
-            previousFrameTime = link.timestamp
-            let finished = abs(distance) <= 0.5 || reduceMotionEnabled()
-            let fraction = CGFloat(1 - exp(-min(elapsed, 0.05) / 0.045))
+            // Slow Markdown layout can delay even the first frame. Once that
+            // frame misses the animation budget, settle while we still own follow.
+            let now = CACurrentMediaTime()
+            let elapsed = max(0, now - previousFrameTime)
+            previousFrameTime = now
+            let finished = abs(distance) <= 0.5 || elapsed > 0.16 || reduceMotionEnabled()
+            let fraction = CGFloat(1 - exp(-elapsed / 0.045))
             let next = finished ? bottom : list.contentOffset.y + distance * fraction
             list.setContentOffset(CGPoint(x: list.contentOffset.x, y: next), animated: false)
             if finished { stopBottomAnimation() }

@@ -27,16 +27,15 @@ class RemoteBackgroundSyncService : Service() {
     }
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == STOP) { finish("user_stop"); return START_NOT_STICKY }
-        val next = pending
-        if (next == null || !next.valid() || !next.client.backgroundActivity.hasWork.value ||
-            next.deadline <= android.os.SystemClock.elapsedRealtime()) {
-            if (pending === next) pending = null
-            finish("no_work"); return START_NOT_STICKY
+        if (intent?.action == STOP) {
+            pending = null
+            if (!startQueued) finish("user_stop")
+            return START_NOT_STICKY
         }
-        if (request === next) return START_NOT_STICKY
-        if (request != null) release()
-        request = next
+        // Even if onResume cancelled the work before dispatch, Android still requires
+        // the startForegroundService call to be acknowledged before we can stop.
+        startQueued = false
+        val next = pending
         RemoteUnreadNotifications.channels(this)
         val stop = android.app.PendingIntent.getService(this, 1, Intent(this, javaClass).setAction(STOP),
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE)
@@ -50,8 +49,17 @@ class RemoteBackgroundSyncService : Service() {
             else startForeground(RemoteUnreadNotifications.SYNC_ID, notification)
         } catch (error: RuntimeException) {
             Log.w("LobsterRenderer", "background_sync start_failed type=${error.javaClass.simpleName}")
+            pending = null
             finish("start_failed"); return START_NOT_STICKY
         }
+        if (next == null || !next.valid() || !next.client.backgroundActivity.hasWork.value ||
+            next.deadline <= android.os.SystemClock.elapsedRealtime()) {
+            if (pending === next) pending = null
+            finish("no_work"); return START_NOT_STICKY
+        }
+        if (request === next) return START_NOT_STICKY
+        if (request != null) release()
+        request = next
         Log.i("LobsterRenderer", "background_sync started timeout_ms=${RemoteBackgroundActivity.TIMEOUT_MS}")
         handler.postDelayed(timeout, (next.deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0))
         scope.launch {
@@ -99,6 +107,9 @@ class RemoteBackgroundSyncService : Service() {
                 }
                 for (command in pendingCommands) {
                     if (!value.valid()) break
+                    val result = command.result
+                    if (result != null && !RemoteCommandSubmissionPolicy.needsReceipt(
+                            result.status, command.sessionId, result.runId)) continue
                     try { withContext(Dispatchers.IO) { value.client.command(command.id) } }
                     catch (cancelled: CancellationException) { throw cancelled }
                     catch (error: Exception) { Log.w("LobsterRenderer", "background_sync command_failed type=${error.javaClass.simpleName}") }
@@ -149,15 +160,23 @@ class RemoteBackgroundSyncService : Service() {
             val background = kotlinx.coroutines.flow.MutableStateFlow(false)
             fun valid() = pending === this && client.isReady && client.connectionEpoch == epoch
         }
+        // The OS start is still outstanding even when the original owner has gone away.
+        private var startQueued = false
         private var pending: Request? = null
         private var activeService: RemoteBackgroundSyncService? = null
         internal fun begin(context: Context, client: RemoteDevicesClient) {
             if (pending != null || !client.isReady || !client.backgroundActivity.hasWork.value) return
+            // Starting without this manifest permission can kill the process after startForeground throws.
+            if (Build.VERSION.SDK_INT >= 28 && context.checkSelfPermission(android.Manifest.permission.FOREGROUND_SERVICE) !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED) return
             pending = Request(client, client.connectionEpoch)
+            if (startQueued) return
+            startQueued = true
             try {
                 val intent = Intent(context, RemoteBackgroundSyncService::class.java)
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
             } catch (error: RuntimeException) {
+                startQueued = false
                 pending = null
                 Log.w("LobsterRenderer", "background_sync unavailable type=${error.javaClass.simpleName}")
             }
@@ -167,7 +186,8 @@ class RemoteBackgroundSyncService : Service() {
         @android.annotation.SuppressLint("ImplicitSamInstance")
         fun cancel(context: Context) {
             pending = null
-            // Foreground startup must not race the asynchronous Service.onDestroy callback.
+            // The queued start will acknowledge the OS and observe the cleared request.
+            if (startQueued) return
             activeService?.finish("foreground_or_owner_disposed")
             context.stopService(Intent(context, RemoteBackgroundSyncService::class.java))
         }

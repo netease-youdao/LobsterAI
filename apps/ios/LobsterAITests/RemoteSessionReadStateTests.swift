@@ -704,6 +704,46 @@ final class RemoteSessionReadStateTests: XCTestCase {
         XCTAssertEqual(state.unreadIDs, ["s"])
     }
 
+    func testInvalidMetadataDoesNotMaskRepairedReplyOrGrantAccessToStepLinks() throws {
+        let old = try session(status: "succeeded", version: "5", finished: "2026-10-27T01:00:00Z")
+        var state = RemoteSessionReadState(baseline: baseline)
+        _ = state.observe(old, read: false)
+        XCTAssertEqual(state.unreadIDs, ["s"])
+        let limits = RemoteReplyContentValidator.Limits(server: nil)
+        let hash = RemoteCommandCodec.hash(Data("ready".utf8))
+        func reference(_ contentId: String) -> RemoteReplyContentReference {
+            RemoteReplyContentReference(contentId: contentId, version: "1", sizeBytes: "5", sha256: hash, format: "text")
+        }
+        let candidates = ["bad/0", "bad/1", "bad/2", "bad/3", "valid"].map(reference)
+        let usable = candidates.filter { RemoteReplyContentValidator.validatesReference($0, limits: limits) }
+        XCTAssertEqual(usable, [reference("valid")])
+        let source = "[result](file:///private/report.pdf)"
+        let restricted = RemoteMarkdownArtifactLinkContext(entries: [
+            .init(id: "report", fileName: "report.pdf", availability: .ready, canOpen: false)
+        ])
+        let links = RemoteMarkdownLinkProcessor.protect(source, context: restricted)
+        let display = links.restore(in: links.markdown)
+        XCTAssertFalse(display.contains("file:///"))
+        XCTAssertFalse(display.contains("data-artifact-id"))
+        let block: [String: Any] = ["type": "markdown", "contentRef": try JSONSerialization.jsonObject(
+            with: JSONEncoder().encode(try XCTUnwrap(usable.first)))]
+        let raw: [String: Any] = ["messageId": "answer", "ordinal": "5", "revision": "2", "runId": "r1",
+            "role": "assistant", "status": "complete", "createdAt": "2026-10-27T01:00:00Z",
+            "contentState": "complete", "preview": "result", "blocks": [block]]
+        let answer = try JSONDecoder().decode(RemoteMessage.self, from: JSONSerialization.data(withJSONObject: raw))
+        let cache = RemoteSessionCache(session: old, messages: [.message(answer)], tools: [], approvals: [],
+            messageTombstones: [:], messagesBeforeCursor: nil, toolsNextCursor: nil,
+            approvalsNextCursor: nil, lastAppliedSeq: "5", cacheGeneration: 1)
+        XCTAssertFalse(RemoteSessionReadState.canMarkDisplayed(cache, visible: true, foreground: true, partial: false))
+        XCTAssertTrue(RemoteSessionReadState.canMarkDisplayed(cache, visible: true, foreground: true, partial: false,
+                                                              contentIsLoaded: { usable.contains($0) }))
+        _ = state.observe(old, read: true)
+        XCTAssertTrue(state.unreadIDs.isEmpty)
+        _ = state.observe(try session(run: "r2", status: "succeeded", version: "6"), read: false)
+        XCTAssertNil(state.observe(old, read: true))
+        XCTAssertEqual(state.unreadIDs, ["s"])
+    }
+
     func testStaleCacheCannotClearNewRunOrRestoreAnOldDot() throws {
         var state = RemoteSessionReadState(baseline: baseline)
         let old = try session(status: "succeeded", finished: "2026-10-27T01:00:00Z")
@@ -883,6 +923,7 @@ final class RemoteSessionReadStateTests: XCTestCase {
         XCTAssertEqual(policy.delay(version: ["s", "10"], retryAfterMs: 2000, activeInterval: 6), 6)
         XCTAssertEqual(policy.delay(version: ["s", "10"], retryAfterMs: 8000, activeInterval: 6), 8)
         XCTAssertEqual(policy.delay(version: ["s", "11"], retryAfterMs: 3000), 3)
+        XCTAssertEqual(policy.delay(version: ["s", "12"], retryAfterMs: 92_000, activeInterval: 6), 92)
     }
 
     func testOnlyVisibleForegroundCompleteResultCanBeAcknowledged() throws {
@@ -928,6 +969,8 @@ final class RemoteSessionReadStateTests: XCTestCase {
         XCTAssertTrue(legacyReady(), "Latest user message identifies the successful run")
         cache.messages = [legacyItem]
         XCTAssertFalse(legacyReady(), "Run attribution is missing")
+        XCTAssertFalse(ready(), "A full snapshot still needs run attribution")
+        XCTAssertTrue(RemoteTerminalDelivery.needsReply(cache))
         cache.session = try session(run: nil, status: "succeeded", version: "2")
         XCTAssertFalse(legacyReady(), "Omitted run is ambiguous")
         cache.session.hasExplicitNullRun = true
@@ -1008,6 +1051,10 @@ final class RemoteSessionReadStateTests: XCTestCase {
                 approvalsNextCursor: nil, lastAppliedSeq: "2", cacheGeneration: 1)
         }
         let referenceCache = try cache(type: "markdown", referenced: true)
+        XCTAssertFalse(RemoteTerminalDelivery.needsReply(referenceCache))
+        XCTAssertTrue(RemoteTerminalDelivery.needsReply(try cache(type: "thinking")))
+        XCTAssertTrue(RemoteTerminalDelivery.needsReply(try cache(type: "text", status: "streaming")))
+        XCTAssertFalse(RemoteTerminalDelivery.needsReply(try cache(type: "markdown")))
         XCTAssertFalse(RemoteSessionReadState.canMarkDisplayed(referenceCache, visible: true, foreground: true, partial: false))
         XCTAssertTrue(RemoteSessionReadState.canMarkDisplayed(referenceCache, visible: true, foreground: true, partial: false, contentIsLoaded: { _ in true }))
         for type in ["thinking", "tool_input", "tool_output"] {

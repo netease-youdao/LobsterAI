@@ -21,7 +21,7 @@ import androidx.compose.ui.unit.dp
 internal fun RemoteSessionDeleteConfirmation(
     session: RemoteSessionSummary, busy: Boolean, onDismiss: () -> Unit, onDelete: () -> Unit, message: String? = null,
 ) {
-    val isRunning = session.runStatus in setOf("queued", "running", "cancelling")
+    val isRunning = session.deletionAction() == "stop_and_delete"
     LobsterDialog(
         onDismissRequest = { if (!busy) onDismiss() },
     ) {

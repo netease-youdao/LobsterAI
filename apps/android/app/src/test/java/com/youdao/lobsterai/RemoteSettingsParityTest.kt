@@ -6,6 +6,31 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class RemoteSettingsParityTest {
+    @Test fun settingsFailuresRequireDifferentActionsWithoutExposingServiceInternals() = runBlocking {
+        val titles = listOf(503 to 47200, 409 to 47017, 403 to 47201, 403 to 47202).map { (http, code) ->
+            val error = RemoteApiException(http, code, "private detail")
+            val reason = RemoteAgentSettingsValidation.failureReason(error)
+            assertFalse(RemoteAgentSettingsValidation.failureMessage(reason).contains("private detail"))
+            RemoteAgentSettingsValidation.failureTitle(reason)
+        }
+        assertEquals(listOf("设置同步暂时不可用", "电脑端暂不支持设置同步", "需要电脑端授权", "设置访问权限已失效"), titles)
+        assertEquals("设置同步尚未开放", RemoteAgentSettingsValidation.failureTitle("SERVER_SETTINGS_UNAVAILABLE"))
+        assertEquals("设置同步暂时不可用", RemoteAgentSettingsValidation.failureTitle("SETTINGS_UNAVAILABLE"))
+        assertEquals(RemoteAgentSettingsValidation.failureMessage("SETTINGS_TEMPORARILY_UNAVAILABLE"),
+            RemoteAgentSettingsValidation.failureMessage("SETTINGS_UNAVAILABLE"))
+        val unavailable = RemoteApiException(503, -1, "temporary", reason = "SETTINGS_UNAVAILABLE")
+        assertEquals("SETTINGS_TEMPORARILY_UNAVAILABLE", RemoteAgentSettingsValidation.failureReason(unavailable))
+        var calls = 0
+        val result = runCatching {
+            awaitAgentSettingsCapabilities("d", "main", "identity", listOf(1, 1), validConnection = { true }) {
+                calls++
+                throw RemoteApiException(403, 47202, "revoked")
+            }
+        }
+        assertTrue(result.isFailure)
+        assertEquals(1, calls)
+    }
+
     private fun caps(readable: Boolean = true) = JSONObject("""{"schemaVersion":1,"deviceId":"d","agentId":"main","supported":true,"online":true,"binding":{"id":"b","version":"1","accountEpoch":"1"},"sections":{"identity":{"readable":$readable,"conversationEditable":true,"readReason":"LOCAL_AUTHORIZATION_REQUIRED"}}}""")
     @Test fun bindingWaitsAndThenReadsWithoutManualAuthorization() = runBlocking {
         var calls = 0

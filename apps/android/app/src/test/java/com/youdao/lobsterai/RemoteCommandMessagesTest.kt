@@ -32,7 +32,7 @@ class RemoteCommandMessagesTest {
             47001 to "电脑当前离线，请上线后重试。",
             47002 to "远程控制授权已失效。",
             47003 to "电脑当前尚未准备好。",
-            47004 to "任务仍在运行，请稍后再试。",
+            47004 to "正在核对会话状态，请稍后刷新。",
             47005 to "会话状态已变化，请确认最新内容后再次提交。",
             47006 to "命令一致性校验失败，请重新发起操作。",
             47007 to "该审批已处理或内容已变化。",
@@ -43,6 +43,14 @@ class RemoteCommandMessagesTest {
         }
     }
 
+    @Test fun unknownFileWriteOutcomeRequestsVerificationWithoutExposingDiagnosticsOrAskingToResend() {
+        val pending = RemoteApiException(503, 47060, "存储服务繁忙", "WRITE_OUTCOME_UNKNOWN",
+            reason = "PRIVATE_INPUT_STORAGE_UNAVAILABLE", retryable = false)
+        assertEquals("上次文件写入结果待确认，请核对上传状态。", RemoteCommandMessages.forError(pending))
+        assertEquals("私有附件存储暂不可用", RemoteCommandMessages.forError(
+            RemoteApiException(503, 47060, "私有附件存储暂不可用", reason = "PRIVATE_INPUT_STORAGE_UNAVAILABLE")))
+    }
+
     @Test fun unknownCodeUsesIosReasonDetailBeforeServerMessage() {
         assertEquals("更多上下文", RemoteCommandMessages.forError(
             RemoteApiException(409, 47019, "服务端原文", "更多上下文")))
@@ -50,8 +58,16 @@ class RemoteCommandMessagesTest {
             RemoteApiException(409, 47019, "服务端原文")))
     }
 
-    @Test fun previousLocalRejectionIsMigratedToIosCopy() {
-        assertEquals("任务仍在运行，请稍后再试。",
+    @Test fun unconfirmedStartIsNotPresentedAsRunningOrOffline() {
+        assertEquals("同步服务繁忙，请稍后重试。", RemoteCommandMessages.forError(
+            RemoteApiException(503, 47003, "busy", limitKind = "database_admission")))
+        assertEquals("同步服务繁忙，请稍后重试。", RemoteCommandMessages.forError(
+            RemoteApiException(429, 47011, "busy", limitKind = "database_admission")))
+        assertEquals("任务仍在运行，请稍后再试。", RemoteCommandMessages.forError(
+            RemoteApiException(409, 47004, "会话正在执行，请等待本轮结束")))
+        assertEquals("正在等待电脑确认上一轮执行结果，请稍后刷新。", RemoteCommandMessages.forError(
+            RemoteApiException(409, 47004, "会话有尚未核对的启动命令")))
+        assertEquals("正在等待电脑确认上一轮执行结果，请稍后刷新。",
             RemoteCommandMessages.forLegacyLocalFailure("会话有尚未核对的启动命令"))
     }
 

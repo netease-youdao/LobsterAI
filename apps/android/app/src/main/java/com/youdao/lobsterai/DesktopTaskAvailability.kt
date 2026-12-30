@@ -34,10 +34,15 @@ internal enum class DesktopTaskAvailability(val title: String, val placeholder: 
     }
 }
 
-internal fun conversationLockedMessage(device: RemoteDesktop?, online: Boolean): String? = when {
+internal fun conversationLockedMessage(device: RemoteDesktop?, online: Boolean, confirming: Boolean = false): String? = when {
     !online -> "网络未连接，无法继续对话"
-    device?.connectionStatus == "offline" -> "设备离线，无法继续对话"
-    device?.remoteEnabled == false || device?.blockReason == "REMOTE_DISABLED" -> "电脑端已关闭远控，无法继续对话"
-    device?.isSyncOnly == true -> "未开启远程控制，无法继续对话"
+    device == null -> null
+    device.blockReason == "DEVICE_RETIRED" -> "电脑已移除"
+    !device.remoteEnabled || device.blockReason == "REMOTE_DISABLED" -> "电脑端已关闭远控，无法继续对话"
+    device.blockReason != null -> "当前电脑暂不可用"
+    confirming -> "正在确认电脑连接状态"
+    device.connectionStatus == "offline" -> "设备离线，无法继续对话"
+    !device.isOnline -> "连接状态未知"
+    device.isSyncOnly -> "未开启远程控制，无法继续对话"
     else -> null
 }

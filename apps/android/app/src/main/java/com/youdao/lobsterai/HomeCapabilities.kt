@@ -213,7 +213,8 @@ private fun HomeCaseCategoryTabs(category: HomeCapability, change: (HomeCapabili
 
 @Composable
 internal fun HomeComposerContext(device: RemoteDesktop?, cloud: Boolean, availability: DesktopTaskAvailability?, canChooseAgent: Boolean, name: String?,
-    agentIcon: String?, isMainAgent: Boolean, language: AppLanguage, openTarget: () -> Unit, openAgent: () -> Unit) {
+    agentIcon: String?, isMainAgent: Boolean, language: AppLanguage, openTarget: () -> Unit,
+    devices: List<RemoteDesktop>, openAgent: () -> Unit) {
     val tertiary = if (isLobsterInDarkTheme()) LobsterColors.DarkTertiaryText else LobsterColors.TertiaryText
     BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
         val agentMaxWidth = maxWidth / 2
@@ -222,7 +223,7 @@ internal fun HomeComposerContext(device: RemoteDesktop?, cloud: Boolean, availab
                 .padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 ExecutionLocationIndicator(cloud, device?.isOnline, 14.dp, supportingIconColor())
-                Text(if (cloud) L10n.source("云端运行", language) else device?.displayName?.compactDrawerDeviceName()?.takeIf { it.isNotBlank() } ?: L10n.source("连接电脑", language),
+                Text(if (cloud) L10n.source("云端运行", language) else device?.let { RemoteDeviceSelection.label(it, devices) }?.compactDrawerDeviceName()?.takeIf { it.isNotBlank() } ?: L10n.source("连接电脑", language),
                     Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = LobsterTypography.SecondaryBody, fontSize = 13.sp, fontWeight = FontWeight.Medium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -252,6 +253,10 @@ internal fun HomeComposerContext(device: RemoteDesktop?, cloud: Boolean, availab
             }
         }
     }
+    val fileScope = RemoteHomeSubmissionPolicy.fileScope(cloud, device, availability)
+    if (fileScope != null) Text(L10n.source(fileScope, language),
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+        color = tertiary, style = LobsterTypography.Caption)
 }
 
 @Composable

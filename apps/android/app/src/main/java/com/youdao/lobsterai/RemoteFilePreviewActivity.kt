@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
@@ -463,22 +462,15 @@ internal class RemoteFilePreviewActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun ImagePreview(uri: Uri, mime: String) {
         var failed by remember(uri) { mutableStateOf(false) }
-        val bitmap by produceState<Bitmap?>(initialValue = null, uri) {
+        val drawable by produceState<android.graphics.drawable.Drawable?>(initialValue = null, uri) {
             value = withContext(Dispatchers.IO) {
-                runCatching {
-                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                    contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
-                    val sample = RemoteImageDecodePolicy.sampleSize(bounds.outWidth, bounds.outHeight)
-                    val options = BitmapFactory.Options().apply { inSampleSize = sample }
-                    checkNotNull(contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) })
-                }.onFailure {
-                    Log.w("LobsterPreview", "Image decode failed type=${it.javaClass.simpleName}")
-                }.getOrNull()
+                runCatching { RemoteGallery.decode(this@RemoteFilePreviewActivity, uri) }
+                    .onFailure { Log.w("LobsterPreview", "Image decode failed type=${it.javaClass.simpleName}") }.getOrNull()
             }
             failed = value == null
         }
         when {
-            bitmap != null -> RemoteZoomableImage(checkNotNull(bitmap), wording("图片预览", "Image preview"), Modifier.fillMaxSize())
+            drawable != null -> RemoteZoomableDrawable(checkNotNull(drawable), wording("图片预览", "Image preview"), Modifier.fillMaxSize())
             failed -> PreviewError(uri, mime)
             else -> LoadingPreview()
         }

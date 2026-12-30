@@ -46,8 +46,11 @@ internal data class AutomationHistoryEntry(
 }
 
 internal data class AutomationHistoryPage(val items: List<AutomationHistoryEntry>, val next: String?) {
-    fun append(page: AutomationHistoryPage) =
-        AutomationHistoryPage((items + page.items).distinctBy { it.id }, page.next)
+    fun append(page: AutomationHistoryPage, requestedCursor: String?): AutomationHistoryPage {
+        // A late first page cannot advance a different cursor or reopen a completed walk.
+        if (requestedCursor != next || next == null && items.isNotEmpty()) return this
+        return AutomationHistoryPage((items + page.items).distinctBy { it.id }, page.next)
+    }
 
     companion object {
         fun decode(data: JSONObject, kind: AutomationKind): AutomationHistoryPage {
@@ -97,9 +100,11 @@ internal fun AutomationHistoryButtons(device: RemoteDesktop, client: RemoteDevic
     val scope = rememberCoroutineScope()
     val namespace = client.activityTimingNamespace
     fun current() = client.connectionEpoch == epoch && namespace == client.activityTimingNamespace && client.historyReadable
-    val links = remember { mutableStateMapOf<String, String>() }
-    var sending by remember { mutableStateOf<String?>(null) }
-    var pending by remember { mutableStateOf<String?>(null) }
+    // Keep drafts and their request IDs across same-account reconnects. Links,
+    // pending UI and pagination must be rebuilt from this connection's first page.
+    val links = remember(epoch, kind) { mutableStateMapOf<String, String>() }
+    var sending by remember(epoch, kind) { mutableStateOf<String?>(null) }
+    var pending by remember(epoch, kind) { mutableStateOf<String?>(null) }
     fun submit(item: AutomationHistoryEntry) {
         if (sending != null || !current()) return
         val existing = item.linkedSession ?: links[item.id]
@@ -147,17 +152,20 @@ internal fun AutomationHistoryButtons(device: RemoteDesktop, client: RemoteDevic
             }
         }
     }
-    var page by remember { mutableStateOf(AutomationHistoryPage(emptyList(), null)) }
-    var request by remember { mutableIntStateOf(0) }
-    var busy by remember { mutableStateOf(true) }
-    var failed by remember { mutableStateOf(false) }
-    LaunchedEffect(request, epoch) {
+    var page by remember(epoch, kind) { mutableStateOf(AutomationHistoryPage(emptyList(), null)) }
+    var request by remember(epoch, kind) { mutableIntStateOf(0) }
+    var busy by remember(epoch, kind) { mutableStateOf(true) }
+    var failed by remember(epoch, kind) { mutableStateOf(false) }
+    LaunchedEffect(request, epoch, kind) {
         busy = true
         failed = false
+        val cursor = page.next
         try {
-            val next = runInterruptible(Dispatchers.IO) { client.automationHistory(device.id, kind, page.next) }
-            if (client.connectionEpoch == epoch && client.historyReadable) page = page.append(next)
-            else selection = null
+            val next = runInterruptible(Dispatchers.IO) {
+                check(current())
+                client.automationHistory(device.id, kind, cursor)
+            }
+            if (current()) page = page.append(next, cursor)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

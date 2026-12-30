@@ -41,7 +41,7 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
     val filtered = filter.source != TaskSource.ALL || standaloneAgent != null
     val colors = drawerPalette()
     val view = LocalView.current
-    val deviceName = devices.find { it.id == filter.deviceId }?.displayName?.compactDrawerDeviceName()
+    val deviceName = devices.find { it.id == filter.deviceId }?.let { RemoteDeviceSelection.label(it, devices).compactDrawerDeviceName() }
     val showsFilter = (devices.isNotEmpty() && hasCloud) || devices.size > 1
     val label = when {
         standaloneAgent != null -> standaloneAgent
@@ -88,7 +88,7 @@ internal fun DrawerFilterHeader(filter: DrawerSourceFilter, devices: List<Remote
                     if (hasCloud) add(DrawerSourceFilter() to L10n.source("全部"))
                     if (hasCloud) add(DrawerSourceFilter(TaskSource.CLOUD) to L10n.source("云端"))
                     if (devices.size > 1) add(DrawerSourceFilter(TaskSource.DESKTOP) to L10n.source("全部电脑"))
-                    devices.forEach { add(DrawerSourceFilter(TaskSource.DESKTOP, it.id) to if (devices.size == 1) L10n.source("电脑") else it.displayName.compactDrawerDeviceName()) }
+                    devices.forEach { add(DrawerSourceFilter(TaskSource.DESKTOP, it.id) to if (devices.size == 1) L10n.source("电脑") else RemoteDeviceSelection.label(it, devices).compactDrawerDeviceName()) }
                 }
                 choices.forEach { (choice, title) ->
                     val resetsFilter = !hasCloud && choice.source == TaskSource.DESKTOP && choice.deviceId == null

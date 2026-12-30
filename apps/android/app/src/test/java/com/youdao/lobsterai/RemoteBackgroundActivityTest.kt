@@ -10,6 +10,30 @@ class RemoteBackgroundActivityTest {
     private fun result(status: String = "applied", runId: String? = "r") =
         RemoteCommandResult("cmd", status, "2", null, "s", runId)
 
+    @Test fun matchingVersionedRunRepairsExplicitNullWithoutAnExtraCommand() {
+        val state = RemoteBackgroundActivity()
+        val reads = RemoteSessionReadState(java.time.Instant.EPOCH)
+        val missing = session().copy(runId = null, runStatus = null, runStatusVersion = null,
+            runPresence = RemoteRunPresence.EXPLICIT_NULL, localStatus = "running")
+        val done = session(status = "succeeded", version = "2")
+        state.submitted("cmd", "d", "s", "2")
+        state.command(result())
+        state.observe(listOf(missing, done.copy(runId = "unrelated"), done.copy(runStatusVersion = null)))
+        assertTrue(state.hasWork.value)
+        assertNull(state.drawerActivity.value["s"]?.session?.runId)
+        reads.observe(missing)
+        repeat(3) {
+            state.observe(listOf(done, missing))
+            reads.observe(done)
+            reads.observe(missing)
+            assertFalse(state.hasWork.value)
+            assertTrue(state.pendingCommands().isEmpty())
+            assertEquals(done, state.drawerActivity.value["s"]?.session)
+            assertEquals("r", reads.entries["s"]?.runId)
+            assertEquals(setOf("s"), reads.unreadIDs)
+        }
+    }
+
     @Test fun repeatedReceiptDoesNotExtendDisplayAndEnrichedReceiptIsAccepted() {
         val state = RemoteBackgroundActivity()
         state.submitted("cmd", "d", "s", "1")
@@ -161,6 +185,8 @@ class RemoteBackgroundActivityTest {
         assertTrue(state.hasWork.value)
         state.observe(listOf(session(status = "succeeded", version = "4")))
         state.observe(listOf(session(version = "4")))
+        assertFalse(state.hasWork.value)
+        state.observe(listOf(session(version = "5").copy(controlVersion = "3", latestSeq = "11")))
         assertFalse(state.hasWork.value)
         state.observe(listOf(session(version = "5").copy(controlVersion = "1")))
         assertFalse(state.hasWork.value)

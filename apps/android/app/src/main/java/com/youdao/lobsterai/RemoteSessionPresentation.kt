@@ -56,11 +56,16 @@ internal data class RemoteSessionStatusPresentation(val title: String, val tone:
 
 /** Display repair stays silent. Other read waits share the delayed task-status notice. */
 internal enum class RemoteDetailReadWait {
-    INITIAL_IMPORT, DISPLAY_REPAIR, VERIFYING_STATE;
+    INITIAL_IMPORT, INPUT_CONTEXT, DISPLAY_REPAIR, VERIFYING_STATE;
 
     fun message(networkAvailable: Boolean, noProgressSeconds: Long, desktopOffline: Boolean): String? {
-        return RemoteActivityPresentation.projectionWaitingMessage(
-            this != DISPLAY_REPAIR, networkAvailable, noProgressSeconds, desktopOffline)
+        val fallback = RemoteActivityPresentation.projectionWaitingMessage(
+            this != DISPLAY_REPAIR, networkAvailable, noProgressSeconds, desktopOffline) ?: return null
+        return when (this) {
+            INITIAL_IMPORT -> "电脑正在同步历史消息，草稿已保留。"
+            INPUT_CONTEXT -> "正在核对输入设置，草稿已保留。"
+            else -> fallback
+        }
     }
 
     companion object {
@@ -69,6 +74,7 @@ internal enum class RemoteDetailReadWait {
             if (error.reason != "SYNC_IN_PROGRESS") return VERIFYING_STATE
             return when (error.reasonDetail) {
                 "INITIAL_IMPORT" -> INITIAL_IMPORT
+                "INPUT_CONTEXT_UNAVAILABLE" -> INPUT_CONTEXT
                 "DISPLAY_REPAIR_DEFERRED" -> DISPLAY_REPAIR
                 else -> VERIFYING_STATE
             }

@@ -123,4 +123,32 @@ class RemoteSendPolicyTest {
             id = id, ordinal = ordinal, revision = "1", role = "user", body = "",
             isReference = false, runId = runId, commandId = commandId,
         )
+
+    @Test fun appliedWithoutProjectionCannotRetireOnReferenceOrPriorRun() {
+        val pending = RemotePendingSend("c", "session", "continue", "{}", status = "applied", statusVersion = "3")
+        val old = message("old", "9", "r1")
+        val current = message("new", "10", "r2", "c")
+        val rows = listOf(old, current)
+        assertEquals(true, RemoteRunControlResolver.commandRunIsNewerThanProjection(
+            pending, current, session.copy(runId = "r1"), rows))
+        assertEquals(true, RemoteRunControlResolver.commandRunIsNewerThanProjection(
+            pending, current.copy(isReference = true), session.copy(runId = "r2"), rows))
+        assertEquals(true, RemoteRunControlResolver.commandRunIsNewerThanProjection(
+            pending, current.copy(runId = null), session.copy(runId = "r1"), rows))
+        assertEquals(false, RemoteRunControlResolver.commandRunIsNewerThanProjection(
+            pending, current, session.copy(runId = "r2"), rows))
+        assertEquals("上一条消息仍在确认中", RemoteSendPolicy.unavailableReason(session, device, capabilities, pending))
+        assertEquals("上一条消息仍在确认中", RemoteSendPolicy.unavailableReason(session.copy(runId = "r1"),
+            device, capabilities, pending.copy(runId = "r2")))
+    }
+
+    @Test fun waitingReasonsDifferAndTimeoutIsTerminal() {
+        for ((status, reason) in mapOf("waiting_approval" to "任务正在等待确认", "waiting_local" to "等待电脑确认",
+            "reconciling" to "正在核对任务状态，请稍候。")) {
+            assertEquals(reason, RemoteSendPolicy.unavailableReason(session, device, capabilities, null, status))
+        }
+        val terminal = session.copy(runId = "r", runStatus = "timed_out")
+        assertNull(RemoteRunControlResolver.currentRun(terminal, null))
+        assertNull(RemoteSendPolicy.unavailableReason(terminal, device, capabilities, null))
+    }
 }

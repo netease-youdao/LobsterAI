@@ -44,6 +44,9 @@ internal class RemoteImageTransform {
 }
 
 internal object RemoteImageDecodePolicy {
+    fun playAnimation(resumed: Boolean, attached: Boolean, shown: Boolean, windowVisible: Boolean) =
+        resumed && attached && shown && windowVisible
+
     // At most ~16 MiB ARGB pixels for a single file preview, before GPU overhead.
     fun sampleSize(width: Int, height: Int): Int {
         require(width > 0 && height > 0) { "Invalid image dimensions" }

@@ -2,27 +2,27 @@ package com.youdao.lobsterai
 
 /** Snapshot refresh keeps explicitly paged older history and full reference bodies. */
 internal object RemoteMessageMerge {
-    fun snapshot(current: List<RemoteMessageItem>, page: RemoteMessagePage, preserveHistory: Boolean = true): List<RemoteMessageItem> {
+    fun snapshot(current: List<RemoteMessageItem>, page: RemoteMessagePage, preserveHistory: Boolean = true,
+                 headVerified: Boolean = false): List<RemoteMessageItem> {
+        // A raw sequence without a committed replay position is not sufficient evidence
+        // to delete existing rows. The detail may still verify it against its in-memory head.
+        if (!headVerified && current.isNotEmpty() && page.historySeq != null && page.snapshotSeq == null) return current
         val incoming = page.items
         if (incoming.isEmpty()) return if (preserveHistory && !page.beforeCursor.isNullOrBlank()) current else emptyList()
-        val firstOrdinal = firstByDisplayOrdinal(incoming)!!
-        val boundary = firstOrdinal.displayOrdinal ?: firstOrdinal.ordinal
-        val older = if (!preserveHistory || page.beforeCursor.isNullOrBlank()) emptyList() else current.filter {
-            numericOrder(it.displayOrdinal ?: it.ordinal, boundary) == -1
-        }
-        return merge(older + current.filter { old -> incoming.any { it.id == old.id } }, incoming, preferIncoming = true)
+        if (!preserveHistory) return merge(emptyList(), incoming)
+        val boundary = incoming.minWithOrNull(messageOrder)!!
+        val ids = incoming.mapTo(hashSetOf()) { it.id }
+        val retained = current.filter { it.id in ids ||
+            (!page.beforeCursor.isNullOrBlank() && messageOrder.compare(it, boundary) < 0) }
+        return merge(retained, incoming, preferIncoming = true)
     }
 
     fun hasContinuousHistory(
         current: List<RemoteMessageItem>, page: RemoteMessagePage, historyLoaded: Boolean,
     ): Boolean {
         if (!historyLoaded || page.beforeCursor.isNullOrBlank()) return false
-        val boundary = firstByDisplayOrdinal(page.items) ?: return false
-        return current.any { it.id == boundary.id }
-    }
-
-    private fun firstByDisplayOrdinal(items: List<RemoteMessageItem>) = items.reduceOrNull { best, next ->
-        if (compareDecimal(next.displayOrdinal ?: next.ordinal, best.displayOrdinal ?: best.ordinal) < 0) next else best
+        val boundary = page.items.minWithOrNull(messageOrder) ?: return false
+        return current.any { it.id == boundary.id && messageOrder.compare(it, boundary) == 0 }
     }
 
     fun history(current: List<RemoteMessageItem>, page: RemoteMessagePage): List<RemoteMessageItem> =
@@ -38,6 +38,8 @@ internal object RemoteMessageMerge {
         incoming.forEach { item ->
             val previous = byId[item.id]
             val revision = previous?.let { numericOrder(item.revision, it.revision) }
+            if (revision == 0 && item.status == "streaming" && previous != null &&
+                previous.status.isNotBlank() && previous.status != "streaming") return@forEach
             if (previous == null || revision == 1 || (revision == 0 &&
                 ((!item.isReference && previous.isReference) || (preferIncoming && item.isReference == previous.isReference)))) {
                 byId[item.id] = item
@@ -47,8 +49,7 @@ internal object RemoteMessageMerge {
     }
 
     val messageOrder = compareBy<RemoteMessageItem, String>(::compareDecimal) { it.displayOrdinal ?: it.ordinal }
-        .thenComparator { a, b -> compareDecimal(a.ordinal, b.ordinal) }
-        .thenBy { it.isReference || it.role != "user" }
+        // The server cursor uses (effective display ordinal, business id), never role or creation order.
         .thenBy { it.id }
 
     private fun compareDecimal(a: String, b: String): Int {

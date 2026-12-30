@@ -44,6 +44,21 @@ final class RemoteBootstrapCoordinator: ObservableObject {
     private let projectionStore: RemoteProjectionCacheStoring
     private var generation = 0
     private var activeOwnerKey: String?
+    private var blockedOwnerKeys = Set<String>()
+
+    func requiresRegistration(for user: LoginUser) -> Bool {
+        blockedOwnerKeys.contains(RemoteAuthService.ownerKey(for: user))
+    }
+
+    func registerAgain(for user: LoginUser) {
+        let owner = RemoteAuthService.ownerKey(for: user)
+        guard activeOwnerKey == owner, blockedOwnerKeys.contains(owner) else { return }
+        do {
+            try credentials.resetLocalDevice(for: owner)
+            blockedOwnerKeys.remove(owner)
+            synchronize(for: user, force: true)
+        } catch { fail(error) }
+    }
 
     init(
         api: RemoteAPIClient = .shared,
@@ -74,6 +89,10 @@ final class RemoteBootstrapCoordinator: ObservableObject {
         generation += 1
         let currentGeneration = generation
         activeOwnerKey = ownerKey
+        if blockedOwnerKeys.contains(ownerKey) {
+            state = .failed(L10n.text("remote.identity.review"))
+            return
+        }
         bootstrapStartedAt = ProcessInfo.processInfo.systemUptime
         stageStartedAt = bootstrapStartedAt
         RemoteSyncDiagnostics.record("bootstrap_start generation=\(currentGeneration) force=\(force)")
@@ -142,7 +161,6 @@ final class RemoteBootstrapCoordinator: ObservableObject {
                     capabilities: capabilities,
                     ownerKey: ownerKey,
                     generation: generation,
-                    mayResetIdentity: true,
                     mayRetrySyncTarget: mayRetrySyncTarget
                 )
             case .failure(let error) where mayRefresh && error.isUnauthorized:
@@ -175,7 +193,6 @@ final class RemoteBootstrapCoordinator: ObservableObject {
         capabilities: RemoteCapabilities,
         ownerKey: String,
         generation: Int,
-        mayResetIdentity: Bool,
         mayRetrySyncTarget: Bool
     ) {
         let localDevice: RemoteLocalDeviceIdentity
@@ -267,22 +284,8 @@ final class RemoteBootstrapCoordinator: ObservableObject {
                 } catch {
                     self.fail(error)
                 }
-            case .failure(let error) where mayResetIdentity && error.requiresNewDeviceIdentity:
-                do {
-                    try self.credentials.resetLocalDevice(for: ownerKey)
-                    os_log("Remote device identity reset after credential rejection", log: AppLog.remote, type: .info)
-                    self.registerDevice(
-                        token: token,
-                        user: user,
-                        capabilities: capabilities,
-                        ownerKey: ownerKey,
-                        generation: generation,
-                        mayResetIdentity: false,
-                        mayRetrySyncTarget: mayRetrySyncTarget
-                    )
-                } catch {
-                    self.fail(error)
-                }
+            case .failure(let error) where error.requiresNewDeviceIdentity:
+                self.fail(RemoteCredentialError.identityMismatch)
             case .failure(let error):
                 self.fail(error)
             }
@@ -294,6 +297,9 @@ final class RemoteBootstrapCoordinator: ObservableObject {
     }
 
     private func fail(_ error: Error) {
+        if case RemoteCredentialError.identityMismatch = error, let owner = activeOwnerKey {
+            blockedOwnerKeys.insert(owner)
+        }
         state = .failed(
             (error as? LocalizedError)?.errorDescription
                 ?? L10n.source("服务尚未就绪，请稍后重试。")

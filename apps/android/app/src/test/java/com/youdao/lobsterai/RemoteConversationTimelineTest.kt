@@ -6,6 +6,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RemoteConversationTimelineTest {
+    @Test fun onlyEarlierLongRepliesCanFoldAndPinnedImagesRemainOrderedByTurn() {
+        val image = RemoteContentBlock("artifact", null, "output.gif", artifactId = "shared",
+            referenceMode = "pinned", availability = "ready")
+        val replies = (1..3).map { n ->
+            RemoteConversationEntry.Response(listOf(RemoteMessageItem("a$n", "$n", "1", "assistant", "x".repeat(3000),
+                false, blocks = listOf(image.copy(artifactVersion = "$n")), runId = "r$n")))
+        }
+        assertEquals(setOf("response:a1"), RemoteConversationTimeline.earlierLongTurns(replies))
+        assertEquals(listOf("1", "2", "3"), RemoteGallery.images(replies, "session", emptyList()).map { it.artifactVersion })
+        val unavailable = replies.first().values.single().copy(blocks = listOf(image.copy(availability = "missing")))
+        assertTrue(RemoteGallery.images(listOf(RemoteConversationEntry.Response(listOf(unavailable))),
+            "session", emptyList()).isEmpty())
+    }
+
     @Test fun quoteStylingRequiresAnExplicitTextBlock() {
         for (heading in listOf("引用原文", "Quoted text")) {
             val text = "$heading\nLine one\nLine two"

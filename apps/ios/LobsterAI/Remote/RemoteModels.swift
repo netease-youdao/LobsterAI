@@ -235,6 +235,15 @@ struct RemoteLocalDeviceIdentity: Codable {
     let installationId: String
     let deviceKey: String
     var registration: RemoteDeviceRegistration?
+    // Optional for existing installations. Once paired, Keychain data alone
+    // cannot restore the previous device after app data was removed.
+    var installMarker: String? = nil
+
+    func matchesInstallation(_ marker: String?) -> Bool {
+        guard !installationId.isEmpty, !deviceKey.isEmpty else { return false }
+        guard let installMarker else { return true }
+        return !installMarker.isEmpty && marker == installMarker
+    }
 
     var credentialHeader: String? {
         guard let registration = registration else { return nil }

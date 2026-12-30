@@ -63,6 +63,8 @@ internal object RemoteActivityPresentation {
     ): RemoteRunFailureNotice? {
         if (awaitingNewRun) return null
         runFailureNotice(session, messages)?.let { return it }
+        if (RemoteDetailRefreshPolicy.needsFinalReply(session, messages)) return RemoteRunFailureNotice(
+            "执行已结束，正在取回结果", "如果结果仍未显示，请下拉刷新或在电脑查看。", true, session.runId)
         val hasAction = approvals.any { ownsPendingDecision(session, it.runId) && it.pendingForDisplay } ||
             questions.any { ownsPendingDecision(session, it.runId) && it.pendingForDisplay }
         return when (session.statusPresentation?.title) {
@@ -155,10 +157,12 @@ internal object RemoteActivityPresentation {
     fun showsStreamingIndicator(message: RemoteMessageItem, session: RemoteSessionSummary,
                                 latestUser: RemoteMessageItem? = null,
                                 continuation: RemoteOptimisticContinuation? = null): Boolean =
-        continuation?.isPreviousResponse(message) != true && message.status == "streaming" && !isSuperseded(message, latestUser) && !(message.runId != null && message.runId == session.runId &&
-            session.runStatus in terminalRunStatuses)
+        continuation?.isPreviousResponse(message) != true && message.status == "streaming" && !isSuperseded(message, latestUser) && !(session.runStatus in terminalRunStatuses &&
+            session.runId != null && (message.runId == session.runId ||
+                message.runId == null && latestUser?.runId == session.runId))
 
     private val terminalRunStatuses = setOf("succeeded", "failed", "cancelled", "interrupted", "timed_out")
+    fun isTerminal(status: String?) = status in terminalRunStatuses
     private val terminalToolStatuses = setOf("succeeded", "failed", "cancelled", "interrupted")
 
     private fun isWorkBlock(block: RemoteContentBlock): Boolean =
@@ -182,7 +186,7 @@ internal object RemoteActivityPresentation {
                  latestUser: RemoteMessageItem? = null,
                  continuation: RemoteOptimisticContinuation? = null): Boolean {
         val current = messages.filterNot { isSuperseded(it, latestUser) || continuation?.isPreviousResponse(it) == true }
-        if (current.any { showsStreamingIndicator(it, session) }) return true
+        if (current.any { showsStreamingIndicator(it, session, latestUser, continuation) }) return true
         val runIds = current.mapNotNullTo(mutableSetOf()) { it.runId }
         return session.runId in runIds && session.runStatus !in terminalRunStatuses
     }

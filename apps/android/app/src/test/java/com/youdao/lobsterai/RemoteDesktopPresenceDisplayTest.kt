@@ -82,4 +82,34 @@ class RemoteDesktopPresenceDisplayTest {
         assertEquals("offline", state.status(offline))
         assertEquals("offline", RemoteDesktopPresenceDisplay().status(offline))
     }
+
+    @Test fun listAndDetailIgnoreOneToThreeSecondDropsAndRequireANewOfflineSample() {
+        for (gap in listOf(1_000L, 2_000L, 3_000L)) {
+            val available = online.copy(hasControlAccess = true, protocolVersion = 1, capabilities = setOf("session.create"))
+            val missing = available.copy(connectionStatus = "offline")
+            val initial = RemoteDesktopPresenceDisplay().update(listOf(available), 0)
+            val pending = initial.update(listOf(missing), 1_000)
+            assertTrue(pending.needsConfirmation)
+            assertFalse(missing.availableForHomeTask)
+            assertEquals("正在确认电脑连接状态", conversationLockedMessage(missing, true, true))
+            val recovered = pending.update(listOf(available), 1_000 + gap)
+            assertFalse(recovered.needsConfirmation)
+            assertEquals("online", recovered.status(available))
+            assertNull(conversationLockedMessage(available, true))
+            assertEquals("online", pending.expire(5_000).status(missing))
+            assertEquals("unknown", pending.expire(13_000).status(missing))
+            assertEquals("offline", pending.update(listOf(missing), 5_000).status(missing))
+        }
+    }
+
+    @Test fun historyNoticesDistinguishSyncDelayFromUnavailabilityAndNeverPromiseControlWithoutIt() {
+        assertEquals("可正常发任务，最新记录可能稍后同步", RemoteDesktopVisualState.STALE.historyNotice(true))
+        assertEquals("电脑端最新记录可能稍后同步", RemoteDesktopVisualState.STALE.historyNotice(false))
+        assertEquals("仍可发任务，记录暂未更新", RemoteDesktopVisualState.SYNC_ERROR.historyNotice(true))
+        assertEquals("电脑端最近记录暂未更新", RemoteDesktopVisualState.SYNC_ERROR.historyNotice(false))
+        assertEquals("仍可发任务，请刷新查看历史同步进度", RemoteDesktopVisualState.SYNC_UNKNOWN.historyNotice(true))
+        assertEquals("请刷新查看历史同步进度", RemoteDesktopVisualState.SYNC_UNKNOWN.historyNotice(false))
+        for (state in listOf(RemoteDesktopVisualState.OFFLINE_AUTHORIZED, RemoteDesktopVisualState.OFFLINE,
+            RemoteDesktopVisualState.UNAVAILABLE, RemoteDesktopVisualState.NEEDS_ACCESS)) assertNull(state.historyNotice(true))
+    }
 }

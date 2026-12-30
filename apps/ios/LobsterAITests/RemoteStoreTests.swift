@@ -470,6 +470,74 @@ final class RemoteStoreTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(session.historyCoverage).requiresEarlierRead(appliedSeq: original.latestSeq, loaded: current.messages.count))
     }
 
+    func testLegacyHistoryPositionRequiresCommittedRowsAndMatchingSnapshotAfterRestart() throws {
+        let suite = "history-recheck." + UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let owner = RemoteOwnerScope(userId: "history", scopeKey: "personal", mobileDeviceId: "phone")
+        let grant = RemoteDeviceGrant(grantId: "grant", status: "active", permissions: ["sessions:read"])
+        let head = try historySnapshot(ids: ["4", "5"], cursor: "opaque-first")
+        let changedHead = try historySnapshot(ids: ["4", "6"], cursor: "opaque-first")
+        let check = try XCTUnwrap(RemoteHistoryRecheck(scope: owner, grant: grant, snapshot: head, projection: .v4))
+        let store = makeStore()
+        let complete = expectation(description: "commit and reload legacy cursor")
+        store.replaceSessionSnapshot(head, scope: owner) { result in
+            guard case .success(var cache) = result else { XCTFail(); complete.fulfill(); return }
+            cache.messages.insert(self.historyItem("3"), at: 0)
+            cache.messagesBeforeCursor = "opaque-next"
+            XCTAssertFalse(check.canResume(cache, defaults: prefs))
+            store.persistSessionCache(cache, scope: owner) { result in
+                guard case .success = result else { XCTFail(); complete.fulfill(); return }
+                check.recordCommittedPage(cache, pageSeq: head.snapshotSeq, defaults: prefs)
+                let reopened = self.makeStore()
+                reopened.loadSessionCache(sessionId: head.session.sessionId, scope: owner) { result in
+                    defer { complete.fulfill(); _ = reopened }
+                    guard case .success(let loaded?) = result,
+                          let prefs = UserDefaults(suiteName: suite),
+                          let resumed = RemoteHistoryRecheck(scope: owner, grant: grant, snapshot: head, projection: .v4) else {
+                        return XCTFail()
+                    }
+                    XCTAssertEqual(loaded.messagesBeforeCursor, "opaque-next")
+                    XCTAssertTrue(resumed.canResume(loaded, defaults: prefs))
+                    XCTAssertFalse(RemoteHistoryRecheck(scope: owner, grant: grant, snapshot: changedHead, projection: .v4)!.canResume(loaded, defaults: prefs))
+                    var missing = loaded
+                    missing.messages.removeFirst()
+                    XCTAssertFalse(resumed.canResume(missing, defaults: prefs))
+                    var stale = loaded
+                    stale.lastAppliedSeq = "11"
+                    XCTAssertFalse(resumed.canResume(stale, defaults: prefs))
+                    let other = RemoteOwnerScope(userId: "history", scopeKey: "personal", mobileDeviceId: "other")
+                    let newGrant = RemoteDeviceGrant(grantId: "new", status: "active", permissions: ["sessions:read"])
+                    XCTAssertFalse(RemoteHistoryRecheck(scope: other, grant: grant, snapshot: head, projection: .v4)!.canResume(loaded, defaults: prefs))
+                    XCTAssertFalse(RemoteHistoryRecheck(scope: owner, grant: newGrant, snapshot: head, projection: .v4)!.canResume(loaded, defaults: prefs))
+                    XCTAssertFalse(RemoteHistoryRecheck(scope: owner, grant: grant, snapshot: head, projection: .v5)!.canResume(loaded, defaults: prefs))
+                    XCTAssertNil(RemoteHistoryRecheck(scope: owner, grant: nil, snapshot: head, projection: .v4))
+                    XCTAssertFalse(String(describing: prefs.persistentDomain(forName: suite)).contains("opaque-next"))
+                    resumed.recordCommittedPage(loaded, pageSeq: "11", defaults: prefs)
+                    XCTAssertFalse(resumed.canResume(loaded, defaults: prefs))
+                }
+            }
+        }
+        wait(for: [complete], timeout: 6)
+    }
+
+    func testLegacyHistoryReopensOnSequenceAdvanceOrResumeWithoutLosingExistingRows() throws {
+        let session = try RemoteSessionModelsTests.snapshot().session
+        let old = RemoteSessionCache(session: session, messages: [historyItem("1"), historyItem("50")],
+            tools: [], approvals: [], messageTombstones: ["deleted": "4"], messagesBeforeCursor: nil,
+            toolsNextCursor: nil, approvalsNextCursor: nil, lastAppliedSeq: "10", cacheGeneration: 1)
+        for (seq, resume, expected) in [("10", false, nil), ("10", true, "fresh"), ("11", false, "fresh")] {
+            var latest = old
+            latest.lastAppliedSeq = seq
+            latest.messagesBeforeCursor = "fresh"
+            latest.messages = [historyItem("50")]
+            latest.retainEarlierHistory(from: old.historyBaseline(revalidating: resume, freshCursor: "fresh", coverage: nil))
+            XCTAssertEqual(latest.messages.map(\.id), ["1", "50"])
+            XCTAssertEqual(latest.messagesBeforeCursor, expected)
+            XCTAssertEqual(latest.messageTombstones["deleted"], "4")
+        }
+    }
+
     func testHistoryRetentionRepairsDisjointWindowAndRespectsCompleteSnapshot() throws {
         let session = try RemoteSessionModelsTests.snapshot().session
         let previous = RemoteSessionCache(
@@ -619,14 +687,112 @@ final class RemoteStoreTests: XCTestCase {
             ordinal: id, displayOrdinal: nil, revision: "1", preview: "history"))
     }
 
-    private func historySnapshot(ids: [String], cursor: String?) throws -> RemoteSessionSnapshot {
+    private func historySnapshot(ids: [String], cursor: String?, seq: String? = nil) throws -> RemoteSessionSnapshot {
         let base = try RemoteSessionModelsTests.snapshot()
         return RemoteSessionSnapshot(
-            session: base.session, snapshotSeq: base.snapshotSeq,
+            session: base.session, snapshotSeq: seq ?? base.snapshotSeq,
             messages: .init(items: ids.map(historyItem), beforeCursor: cursor),
             tools: [], toolsNextCursor: nil, pendingApprovals: [], approvalsNextCursor: nil,
             pendingQuestions: nil, questionsNextCursor: nil, serverTime: base.serverTime
         )
+    }
+
+    func testLateSnapshotCannotEraseARecoveredReplyAfterReopen() throws {
+        let scope = RemoteOwnerScope(userId: "history", scopeKey: "personal", mobileDeviceId: "phone")
+        let old = try historySnapshot(ids: ["1", "2"], cursor: nil, seq: "4")
+        let waiting = try historySnapshot(ids: ["1", "2", "3"], cursor: nil, seq: "7")
+        let complete = try historySnapshot(ids: ["1", "2", "3", "4"], cursor: "earlier", seq: "8")
+        func write(_ snapshot: RemoteSessionSnapshot, preserving previous: RemoteSessionCache? = nil)
+            throws -> RemoteSessionCache {
+            let store = makeStore()
+            let done = expectation(description: "write snapshot")
+            var stored: Result<RemoteSessionCache, RemoteStoreError>?
+            store.replaceSessionSnapshot(snapshot, scope: scope, preservingHistoryFrom: previous) {
+                stored = $0
+                done.fulfill()
+            }
+            withExtendedLifetime(store) { wait(for: [done], timeout: 3) }
+            return try XCTUnwrap(stored).get()
+        }
+        _ = try write(old)
+        let partial = try write(waiting)
+        _ = try write(complete)
+        let current = try write(complete)
+        for late in [waiting, old] {
+            XCTAssertThrowsError(try write(late, preserving: late.snapshotSeq == "7" ? current : nil)) {
+                guard case RemoteStoreError.staleSnapshot = $0 else { return XCTFail("Unexpected error \($0)") }
+            }
+        }
+        let store = makeStore()
+        let rejected = expectation(description: "late history page rejected")
+        store.persistSessionCache(partial, scope: scope) { result in
+            defer { rejected.fulfill() }
+            guard case .failure(.staleSnapshot) = result else { return XCTFail("Stale cache replaced current") }
+        }
+        let loaded = expectation(description: "reply and cursor unchanged")
+        store.loadSessionCache(sessionId: complete.session.sessionId, scope: scope) { result in
+            XCTAssertEqual(try? result.get(), current)
+            loaded.fulfill()
+        }
+        wait(for: [rejected, loaded], timeout: 3)
+        store.deleteSession(sessionId: complete.session.sessionId, scope: scope)
+        let reset = expectation(description: "new local baseline")
+        store.replaceSessionSnapshot(old, scope: scope) { result in
+            XCTAssertEqual(try? result.get().lastAppliedSeq, "4")
+            reset.fulfill()
+        }
+        wait(for: [reset], timeout: 3)
+    }
+
+    func testOnlyConfirmedDeletionRejectsLateSnapshotsSummariesAndHistoryAfterRestart() throws {
+        let scope = RemoteOwnerScope(userId: "history", scopeKey: "personal", mobileDeviceId: "phone")
+        let other = RemoteOwnerScope(userId: "other", scopeKey: "personal", mobileDeviceId: "phone")
+        let value = try historySnapshot(ids: ["1", "2"], cursor: nil, seq: "4")
+        let sessionId = value.session.sessionId
+        let store = makeStore()
+        let ready = expectation(description: "cache populated")
+        var saved: RemoteSessionCache?
+        store.replaceSessionSnapshot(value, scope: scope) { saved = try? $0.get(); ready.fulfill() }
+        wait(for: [ready], timeout: 3)
+        let history = try XCTUnwrap(saved)
+        let removed = expectation(description: "confirmed deletion")
+        store.deleteSession(sessionId: sessionId, scope: scope, confirmed: true)
+        store.loadSessionCache(sessionId: sessionId, scope: scope) { result in
+            guard case .success(nil) = result else { return XCTFail("Deletion was not atomic") }
+            removed.fulfill()
+        }
+        wait(for: [removed], timeout: 3)
+
+        let reopened = makeStore()
+        let callbacks = expectation(description: "blocked stale reads and retained other owner")
+        callbacks.expectedFulfillmentCount = 4
+        reopened.prepareProjection(.v5, scope: scope) { _ in }
+        reopened.replaceSessionCatalog([value.session], scope: scope, replacingFirstPage: true, startingRank: 0)
+        reopened.saveSessionSummaries([value.session], scope: scope)
+        reopened.persistSessionCache(history, scope: scope) { result in
+            defer { callbacks.fulfill() }
+            guard case .failure(.staleSnapshot) = result else { return XCTFail("History restored deleted task") }
+        }
+        reopened.replaceSessionSnapshot(value, scope: scope) { result in
+            defer { callbacks.fulfill() }
+            guard case .failure(.staleSnapshot) = result else { return XCTFail("Snapshot restored deleted task") }
+        }
+        reopened.loadSessionSummary(sessionId: sessionId, scope: scope) { result in
+            defer { callbacks.fulfill() }
+            guard case .success(nil) = result else { return XCTFail("Old catalog restored deleted task") }
+        }
+        reopened.replaceSessionSnapshot(value, scope: other) { result in
+            XCTAssertEqual(try? result.get().session.sessionId, sessionId)
+            callbacks.fulfill()
+        }
+        wait(for: [callbacks], timeout: 3)
+    }
+
+    func testSnapshotSequenceWithoutIntegerTruncation() {
+        XCTAssertFalse(RemoteSessionCache.acceptsRead("9007199254740992", after: "9007199254740993"))
+        XCTAssertFalse(RemoteSessionCache.acceptsRead("unknown", after: "7"))
+        XCTAssertTrue(RemoteSessionCache.acceptsRead("100", after: "99"))
+        XCTAssertTrue(RemoteSessionCache.acceptsRead("8", after: "8"))
     }
 
     func testSessionEventPersistsTombstoneAndWaterlineAtomically() throws {
@@ -668,6 +834,193 @@ final class RemoteStoreTests: XCTestCase {
             loaded.fulfill()
         }
         wait(for: [loaded], timeout: 1)
+    }
+
+    func testDamagedCatalogRowsAreSkippedAcrossSearchPagesAndHealedWithoutCrossingDeviceOrOwner() throws {
+        let scope = RemoteOwnerScope(userId: "one", scopeKey: "personal", mobileDeviceId: "phone")
+        let other = RemoteOwnerScope(userId: "two", scopeKey: "personal", mobileDeviceId: "phone")
+        let base = try RemoteSessionModelsTests.snapshot().session
+        let data = try JSONEncoder().encode(base)
+        let items = try (0..<7).map { index -> RemoteSessionSummary in
+            var payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            payload["sessionId"] = "catalog-\(index)"
+            payload["title"] = "Find \(index)"
+            return try JSONDecoder().decode(RemoteSessionSummary.self, from: JSONSerialization.data(withJSONObject: payload))
+        }
+        var store: RemoteStore? = makeStore()
+        let ready = expectation(description: "seed")
+        ready.expectedFulfillmentCount = 2
+        for owner in [scope,other] {
+            store?.replaceSessionCatalog(items, scope: owner, replacingFirstPage: true, startingRank: 0) {
+                Self.assertSuccess($0); ready.fulfill()
+            }
+        }
+        wait(for: [ready], timeout: 3)
+        store = nil
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(directoryURL.appendingPathComponent("remote-v1.sqlite").path, &db), SQLITE_OK)
+        let damaged = """
+        UPDATE remote_sessions SET payload = X'80' WHERE namespace='\(scope.namespaceKey)' AND session_id='catalog-0';
+        UPDATE remote_sessions SET payload = CAST('{"title":"Find 1","updatedAt":"z"}' AS BLOB)
+            WHERE namespace='\(scope.namespaceKey)' AND session_id='catalog-1';
+        UPDATE remote_sessions SET payload = (SELECT payload FROM remote_sessions WHERE session_id='catalog-4' LIMIT 1)
+            WHERE namespace='\(scope.namespaceKey)' AND session_id='catalog-2';
+        UPDATE remote_sessions SET payload = CAST(json_set(CAST(payload AS TEXT),'$.deviceId','wrong') AS BLOB)
+            WHERE namespace='\(scope.namespaceKey)' AND session_id='catalog-3';
+        """
+        XCTAssertEqual(sqlite3_exec(db, damaged, nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        let reopened = makeStore()
+        func check(_ owner: RemoteOwnerScope, expected: [RemoteSessionSummary]) {
+            let loaded = expectation(description: "read catalog")
+            reopened.loadSessionCatalog(scope: owner) {
+                XCTAssertEqual(try? $0.get().map(\.sessionId), expected.map(\.sessionId)); loaded.fulfill()
+            }
+            wait(for: [loaded], timeout: 3)
+        }
+        check(scope, expected: Array(items.suffix(3)))
+        check(other, expected: items)
+        for offset in [0, 2] {
+            let found = expectation(description: "ranked search")
+            reopened.searchLocalSessions(scope: scope, query: "find", limit: 2, offset: offset) {
+                XCTAssertEqual(try? $0.get().map(\.sessionId), items.dropFirst(4 + offset).prefix(2).map(\.sessionId))
+                found.fulfill()
+            }
+            wait(for: [found], timeout: 3)
+        }
+        let isolated = expectation(description: "summary identity")
+        reopened.loadSessionSummary(sessionId: "catalog-2", scope: scope) {
+            XCTAssertNil(try? $0.get()); isolated.fulfill()
+        }
+        wait(for: [isolated], timeout: 3)
+        let repaired = expectation(description: "fresh response")
+        reopened.replaceSessionCatalog(items, scope: scope, replacingFirstPage: true, startingRank: 0) {
+            Self.assertSuccess($0); repaired.fulfill()
+        }
+        wait(for: [repaired], timeout: 3)
+        check(scope, expected: items)
+    }
+
+    func testRecoverySkipsFullCorruptPageAndPrioritizesSentCommandOverUntouchedDrafts() throws {
+        let scope = RemoteOwnerScope(userId: "one", scopeKey: "personal", mobileDeviceId: "phone")
+        let store = makeStore()
+        let seeded = expectation(description: "damaged page, unsent drafts, then receipt")
+        seeded.expectedFulfillmentCount = 201
+        var pending: RemotePendingCommand?
+        for i in 0...200 {
+            let request = RemoteCommandRequest.sendMessage(deviceId: "desktop", sessionId: "s1", controlVersion: "7",
+                text: "continue", expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(30)))
+            let body = try RemoteCommandCodec.encode(request)
+            let draft = (100..<200).contains(i)
+            let value = RemotePendingCommand(request: request, requestBody: body, bodyHash: RemoteCommandCodec.hash(body),
+                status: draft ? .queuedLocal : .submitting, response: nil, firstSubmittedAt: draft ? nil : Date(),
+                nextReconcileAt: nil, updatedAt: Date(timeIntervalSince1970: Double(i)))
+            pending = value
+            store.persistCommand(value, scope: scope) { _ in seeded.fulfill() }
+        }
+        wait(for: [seeded], timeout: 10)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(directoryURL.appendingPathComponent("remote-v1.sqlite").path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE remote_pending_commands SET request_body=X'00' WHERE updated_at < 100", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        let recovered = expectation(description: "sent first")
+        store.loadUnresolvedCommands(scope: scope) {
+            let rows = try? $0.get()
+            XCTAssertEqual(rows?.count, 100)
+            XCTAssertEqual(rows?.first?.commandId, pending?.commandId)
+            XCTAssertTrue(rows?.dropFirst().allSatisfy { $0.status == .queuedLocal } == true)
+            recovered.fulfill()
+        }
+        wait(for: [recovered], timeout: 3)
+    }
+
+    func testReconcileOnlyCommandCannotAcquireAnExecutionPermitFromAStaleDraft() throws {
+        let scope = RemoteOwnerScope(userId: "one", scopeKey: "personal", mobileDeviceId: "phone")
+        let store = makeStore()
+        let request = RemoteCommandRequest.sendMessage(deviceId: "desktop", sessionId: "s1", controlVersion: "7",
+            text: "continue", expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(30)))
+        let body = try RemoteCommandCodec.encode(request)
+        var pending = RemotePendingCommand(request: request, requestBody: body, bodyHash: RemoteCommandCodec.hash(body),
+            status: .reconciling, response: nil, firstSubmittedAt: nil, nextReconcileAt: nil, updatedAt: Date())
+        let denied = expectation(description: "no resubmit")
+        store.persistCommand(pending, scope: scope) { _ in
+            pending.status = .submitting
+            pending.firstSubmittedAt = Date()
+            store.updateCommand(pending, scope: scope) { result in
+                if case .failure(.commandConflict) = result {} else { XCTFail("Expected command conflict") }
+                denied.fulfill()
+            }
+        }
+        wait(for: [denied], timeout: 3)
+    }
+
+    func testDelayedUserProjectionClearsOnlySubmittedDraftAndKeepsNextTurnAfterRestart() throws {
+        let scope = RemoteOwnerScope(userId: "one", scopeKey: "personal", mobileDeviceId: "phone")
+        let date = Date()
+        let request = RemoteCommandRequest.sendMessage(
+            deviceId: "desktop", sessionId: "s1", controlVersion: "7", text: "first",
+            expiresAt: RemoteCommandDate.string(date.addingTimeInterval(30))
+        )
+        let body = try RemoteCommandCodec.encode(request)
+        let command = RemotePendingCommand(request: request, requestBody: body,
+            bodyHash: RemoteCommandCodec.hash(body), status: .applied, response: nil,
+            firstSubmittedAt: date, nextReconcileAt: nil, updatedAt: date.addingTimeInterval(10))
+        for (text, offset, expected) in [
+            (" first ", -2.0, nil), ("new input", -1, "new input"), ("first", 1, "first"), ("next", 2, "next")
+        ] {
+            let store = makeStore()
+            let draft = RemoteDraft(deviceId: "desktop", sessionKey: "s1", text: text, updatedAt: date.addingTimeInterval(offset))
+            let loaded = expectation(description: "draft after late projection")
+            store.saveDraft(draft, scope: scope) { Self.assertSuccess($0) }
+            store.deleteSubmittedDraft(for: command, text: "first", scope: scope)
+            store.loadDraft(deviceId: draft.deviceId, sessionKey: draft.sessionKey, scope: scope) {
+                if case .failure(let error) = $0 { XCTFail("Draft read failed \(error)") }
+                XCTAssertEqual(try? $0.get()?.text, expected)
+                loaded.fulfill()
+            }
+            wait(for: [loaded], timeout: 5)
+        }
+        let reopened = makeStore()
+        let reloaded = expectation(description: "next turn still present")
+        reopened.loadDraft(deviceId: "desktop", sessionKey: "s1", scope: scope) {
+            XCTAssertEqual(try? $0.get()?.text, "next")
+            reloaded.fulfill()
+        }
+        wait(for: [reloaded], timeout: 5)
+    }
+
+    func testCorruptCommandIsIsolatedWithoutErasingItsEvidenceOrBlockingOtherReceipts() throws {
+        let store = makeStore()
+        let scope = RemoteOwnerScope(userId: "owner", scopeKey: "personal", mobileDeviceId: "phone")
+        var ids: [String] = []
+        let persisted = expectation(description: "store independent commands")
+        persisted.expectedFulfillmentCount = 2
+        for _ in 0..<2 {
+            let request = RemoteCommandRequest.sendMessage(deviceId: "desktop", sessionId: "s1", controlVersion: "7",
+                text: "continue", expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(30)))
+            let body = try RemoteCommandCodec.encode(request)
+            ids.append(request.commandId)
+            let value = RemotePendingCommand(request: request, requestBody: body, bodyHash: RemoteCommandCodec.hash(body),
+                status: .submitting, response: nil, firstSubmittedAt: Date(), nextReconcileAt: nil, updatedAt: Date())
+            store.persistCommand(value, scope: scope) { _ in persisted.fulfill() }
+        }
+        wait(for: [persisted], timeout: 3)
+        let url = directoryURL.appendingPathComponent("remote-v1.sqlite")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(url.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, "UPDATE remote_pending_commands SET request_body = X'00' WHERE command_id = '\(ids[0])'", nil, nil, nil), SQLITE_OK)
+        let recovered = expectation(description: "intact command")
+        store.loadUnresolvedCommands(scope: scope) { result in
+            XCTAssertEqual(try? result.get().map(\.commandId), [ids[1]])
+            recovered.fulfill()
+        }
+        wait(for: [recovered], timeout: 3)
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM remote_pending_commands WHERE status='submitting' AND request_body=X'00'", -1, &statement, nil), SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(statement, 0), 1)
     }
 
     func testCommandAndDraftRoundTripPreserveOriginalRequestBytes() throws {
@@ -757,6 +1110,34 @@ final class RemoteStoreTests: XCTestCase {
             }
         }
         wait(for: [loaded], timeout: 1)
+
+        // A 47004 cannot be replayed. A restarted composer must still be able to
+        // restore text and validated staged files without clobbering newer edits.
+        var submitting = record
+        submitting.command = .preparedSendMessage(
+            deviceId: record.deviceId, sessionId: record.sessionKey, controlVersion: "3", inputVersion: "4",
+            preparationId: request.preparationId, inputDigest: "hash", expiresAt: RemoteCommandDate.string(Date()))
+        let rejected = submitting.rejectedDraft()
+        let restored = expectation(description: "rejected draft survives restart")
+        store.saveInputRecovery(rejected, scope: owner) { result in
+            Self.assertSuccess(result)
+            store.loadInputRecoveries(scope: owner) { records in
+                defer { restored.fulfill() }
+                guard let draft = try? records.get().first else { return XCTFail("Missing rejected input") }
+                XCTAssertNil(draft.command)
+                XCTAssertNil(draft.preparation)
+                XCTAssertTrue(draft.matchesComposer(deviceId: "desktop_1", sessionId: "session_1"))
+                XCTAssertFalse(draft.matchesComposer(deviceId: "desktop_2", sessionId: "session_1"))
+                XCTAssertFalse(draft.matchesComposer(deviceId: "desktop_1", sessionId: "session_2"))
+                XCTAssertFalse(draft.matchesComposer(deviceId: "desktop_1", sessionId: nil))
+                XCTAssertFalse(draft.canRestoreDraft(text: "new input", hasAttachments: false))
+                XCTAssertFalse(draft.canRestoreDraft(text: "", hasAttachments: true))
+                XCTAssertTrue(draft.canRestoreDraft(text: "", hasAttachments: false))
+                XCTAssertEqual(draft.request.input.text, "hello")
+                XCTAssertEqual(try? draft.attachments.first?.attachment().sha256, attachment.sha256)
+            }
+        }
+        wait(for: [restored], timeout: 2)
 
         store.deleteInputRecovery(draftId: record.draftId, scope: owner, cleanupFiles: true)
         let deleted = expectation(description: "recovery deleted")

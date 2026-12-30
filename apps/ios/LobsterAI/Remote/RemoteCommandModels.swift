@@ -485,33 +485,54 @@ enum RemoteCommandCodec {
 }
 
 enum RemoteCommandReducer {
+    static func matches(_ receipt: RemoteCommand, request: RemoteCommandRequest) -> Bool {
+        receipt.commandId == request.commandId && receipt.deviceId == request.deviceId
+            && receipt.type == request.type
+            && (request.sessionId == nil || receipt.sessionId == request.sessionId)
+            && (request.payload.runId == nil || receipt.runId == request.payload.runId)
+            && RemoteDecimalString.normalized(receipt.statusVersion) != nil
+    }
+
+    private static func advances(_ old: RemoteCommand, to new: RemoteCommand) -> Bool {
+        guard !old.isTerminal,
+              old.sessionId == nil || old.sessionId == new.sessionId,
+              old.runId == nil || old.runId == new.runId else { return false }
+        return RemoteDecimalString.compare(old.statusVersion, new.statusVersion) == .orderedAscending
+    }
+
     static func mergeLocal(_ incoming: RemotePendingCommand,
                            into current: RemotePendingCommand?) -> RemotePendingCommand {
         guard let current else { return incoming }
-        guard incoming.commandId == current.commandId else { return current }
+        guard incoming.commandId == current.commandId, incoming.requestBody == current.requestBody,
+              incoming.bodyHash == current.bodyHash else { return current }
+        if let receipt = incoming.response, !matches(receipt, request: current.request) { return current }
         // Server receipts outrank local guesses; stale local snapshots must not
         // erase a confirmed result, while a real receipt can resolve a local rejection.
         if let old = current.response {
-            guard let new = incoming.response else { return current }
-            if RemoteDecimalString.compare(old.statusVersion, new.statusVersion) != .orderedAscending {
+            guard let new = incoming.response, advances(old, to: new) else {
+                // A retry deadline is independent of the receipt version.
+                if !old.isTerminal, incoming.response == old,
+                   let date = incoming.nextReconcileAt, date > (current.nextReconcileAt ?? .distantPast) {
+                    var deferred = current
+                    deferred.nextReconcileAt = date
+                    return deferred
+                }
                 return current
             }
-            if old.isTerminal && !new.isTerminal { return current }
-        } else if incoming.response == nil && current.status.isTerminal && !incoming.status.isTerminal {
+        } else if incoming.response == nil && (current.status.isTerminal ||
+                  (current.firstSubmittedAt != nil && incoming.firstSubmittedAt == nil)) {
             return current
         }
-        return incoming
+        var result = incoming
+        result.firstSubmittedAt = current.firstSubmittedAt ?? incoming.firstSubmittedAt
+        return result
     }
 
     static func merge(_ incoming: RemoteCommand, into current: RemotePendingCommand) -> RemotePendingCommand {
-        guard incoming.commandId == current.commandId else { return current }
-        if let existing = current.response {
-            guard RemoteDecimalString.compare(existing.statusVersion, incoming.statusVersion) == .orderedAscending else {
-                return current
-            }
-            if existing.isTerminal && !incoming.isTerminal { return current }
-        }
+        guard matches(incoming, request: current.request) else { return current }
+        if let existing = current.response, !advances(existing, to: incoming) { return current }
         var updated = current
+        updated.nextReconcileAt = nil
         updated.response = incoming
         updated.status = RemoteLocalCommandStatus(rawValue: incoming.status) ?? .reconciling
         updated.updatedAt = RemoteCommandDate.date(incoming.updatedAt) ?? Date()
@@ -531,9 +552,9 @@ struct RemoteServerClock {
         localNow.addingTimeInterval(offset)
     }
 
-    func expiration(for type: RemoteCommandType, now localNow: Date = Date()) -> String {
+    func expiration(for type: RemoteCommandType, now localNow: Date = Date(), noLaterThan deadline: Date? = nil) -> String {
         let lifetime: TimeInterval = (type == .cancelRun || type == .approvalResponse || type == .questionResponse || type == .setPermissionPreset) ? 30 : 60
-        return RemoteCommandDate.string(now(localNow: localNow).addingTimeInterval(lifetime))
+        return RemoteCommandDate.string(min(deadline ?? .distantFuture, now(localNow: localNow).addingTimeInterval(lifetime)))
     }
 }
 

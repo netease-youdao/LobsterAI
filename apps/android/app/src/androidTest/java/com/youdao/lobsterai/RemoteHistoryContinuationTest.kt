@@ -1,6 +1,5 @@
 package com.youdao.lobsterai
 
-import android.content.Intent
 import android.os.SystemClock
 import androidx.compose.runtime.MutableState
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -30,8 +29,7 @@ class RemoteHistoryContinuationTest {
     private fun pager(a: MainActivity) = field("remoteHistoryPagination").get(a) as RemoteHistoryPagination
 
     private fun fixture(block: (MainActivity) -> Unit) {
-        val a = inst.startActivitySync(Intent(inst.targetContext, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val a = foregroundUiTestActivity()
         try {
             SystemClock.sleep(400)
             main {
@@ -128,17 +126,17 @@ class RemoteHistoryContinuationTest {
     @Test fun partialThenFullSnapshotMustFillTheGapEvenAfterEarlierHistoryWasComplete() = fixture { a ->
         val applySnapshot = MainActivity::class.java.getDeclaredMethod("applyRemoteMessageSnapshot",
             RemoteMessagePage::class.java, Boolean::class.javaPrimitiveType,
-            Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+            Boolean::class.javaPrimitiveType, RemoteReadViewVersion::class.java).apply { isAccessible = true }
         fun message(n: Int) = RemoteMessageItem("m$n", "$n", "1", "assistant", "message $n", false)
         main {
             set(a, "remoteMessages", (1..50).map(::message))
             set(a, "remoteMessagesCursor", null)
             field("remoteHistoryLoaded").setBoolean(a, true)
             pager(a).snapshot(null, false)
-            val recent = RemoteMessagePage((101..150).map(::message), "100")
-            applySnapshot.invoke(a, recent, true, false)
+            val recent = RemoteMessagePage((101..150).map(::message), "100", snapshotSeq = "150")
+            assertEquals(true, applySnapshot.invoke(a, recent, true, false, null))
             assertEquals(100, (state(a, "remoteMessages") as List<*>).size)
-            applySnapshot.invoke(a, recent, false, false)
+            assertEquals(true, applySnapshot.invoke(a, recent, false, false, null))
             assertEquals("The complete snapshot must repair the unobserved middle range", "100",
                 state(a, "remoteMessagesCursor"))
             assertEquals("100", pager(a).cursor)

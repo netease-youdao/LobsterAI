@@ -31,7 +31,11 @@ internal class RemoteCatalogRequestGate(
                     nextRequestAt = now() + 200L
                     return result
                 } catch (error: RemoteApiException) {
-                    if (error.httpStatus != 429) throw error
+                    if (!error.isReadThrottled) throw error
+                    if (error.retryable == false) {
+                        nextRequestAt = now() + (error.retryAfterMs?.toLong() ?: 0L)
+                        throw error
+                    }
                     // Keep cooldown after retry exhaustion so the next caller cannot restart a storm.
                     nextRequestAt = now() + maxOf(error.retryAfterMs?.toLong() ?: 0L, 2_000L shl retries)
                     if (retries++ >= 3) throw error

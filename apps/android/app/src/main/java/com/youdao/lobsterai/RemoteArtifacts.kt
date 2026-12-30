@@ -16,6 +16,7 @@ internal data class RemoteArtifactVersion(
     val compatiblePreview: RemoteCompatiblePreview? = null,
     val isPreviewOnly: Boolean = false,
     val messageId: String? = null,
+    val originalAvailable: Boolean = true,
 ) {
     val validatedSize: Long? get() = sizeBytes.takeIf { it.matches(Regex("^[1-9][0-9]*$")) }
         ?.toLongOrNull()?.takeIf { it in 1..256L * 1024 * 1024 }
@@ -147,12 +148,35 @@ internal object RemoteArtifactPolicy {
             }
     }
 
+    private val retryableFailures = setOf("file_transfer_busy", "final_snapshot_unavailable")
+    private val transientReasons = setOf("", "upload_pending", "sync_pending") + retryableFailures
+
+    fun needsManifestRefresh(block: RemoteContentBlock, sessionId: String, manifests: List<RemoteArtifact>): Boolean {
+        val reason = block.reason.orEmpty().trim().lowercase()
+        if (block.type != "artifact" || block.availability == "ready" || reason !in transientReasons ||
+            block.referenceMode == "pinned" && reason in retryableFailures) return false
+        val manifest = matchingManifest(block, sessionId, manifests) ?: return true
+        return manifest.availability != "ready" && manifest.reason.orEmpty().trim().lowercase() in transientReasons
+    }
+
+    private fun verifiedOriginal(manifest: RemoteArtifact, latest: RemoteArtifactVersion): Boolean =
+        manifest.syncState == "synced" && manifest.pendingVersion == null &&
+            manifest.id.isNotBlank() && latest.assetId.isNotBlank() && latest.originalAvailable && !latest.isPreviewOnly &&
+            manifest.latestVersion == latest.version && (RemoteSessionReadState.compare(latest.version, "0") ?: 0) > 0 &&
+            (RemoteSessionReadState.compare(latest.assetVersion, "0") ?: 0) > 0 && downloadable(manifest, latest)
+
     fun resolve(block: RemoteContentBlock, manifest: RemoteArtifact?, messageIds: Set<String>): RemoteContentBlock {
         if (manifest == null) return block
         val latest = manifest.latest
         val ready = block.availability == "ready"
-        if (ready && block.referenceMode == "pinned" && block.artifactVersion != latest?.version) return block
-        val promoted = !ready && block.reason.orEmpty().trim().lowercase() in setOf("", "upload_pending", "sync_pending") &&
+        if (block.referenceMode == "pinned" && block.artifactVersion != latest?.version) return block
+        val reason = block.reason.orEmpty().trim().lowercase()
+        // A busy transfer or failed snapshot can be retried on desktop without another artifact.changed.
+        // A manifest alone must never upgrade a restricted, pinned or unrelated file.
+        val recoveredSnapshot = reason in retryableFailures && block.availability == "desktop_only" &&
+            block.referenceMode != "pinned" && !block.artifactId.isNullOrBlank() &&
+            manifest.localArtifactId == block.artifactId && latest != null && verifiedOriginal(manifest, latest)
+        val promoted = !ready && (recoveredSnapshot || reason in setOf("", "upload_pending", "sync_pending")) &&
             manifest.availability == "ready" && !latest?.messageId.isNullOrEmpty() && latest?.messageId in messageIds
         return block.copy(
             availability = when {
@@ -168,7 +192,7 @@ internal object RemoteArtifactPolicy {
             artifactId = if (promoted) manifest.id else block.artifactId,
             artifactVersion = if (promoted) latest?.version else block.artifactVersion,
             artifactReplyMessageIds = if (promoted) messageIds else block.artifactReplyMessageIds,
-            referenceMode = if (promoted) "latest" else block.referenceMode,
+            referenceMode = if (promoted && block.referenceMode != "pinned") "latest" else block.referenceMode,
             name = (if (promoted) latest?.fileName else null) ?: block.name ?: latest?.fileName ?: manifest.name,
             sizeBytes = (if (promoted) latest?.validatedSize?.toString() else null) ?: block.sizeBytes ?: latest?.validatedSize?.toString(),
             mimeType = (if (promoted) latest?.mimeType else null) ?: block.mimeType ?: latest?.mimeType,
@@ -195,24 +219,63 @@ internal object RemoteArtifactPolicy {
             if (index == files.size) files.add(file)
             else if (files[index].artifactReplyMessageIds != null) files[index] = file
         }
+        // A manifest can arrive before the desktop publishes the updated message. Only
+        // its exact owning reply may borrow a card. Any explicit reference takes priority.
+        if (blocks.isEmpty() && sessionId.isNotBlank() && messageIds.isNotEmpty()) {
+            val represented = hashSetOf<String>()
+            for (manifest in manifests) {
+                val latest = manifest.latest ?: continue
+                val owner = latest.messageId?.takeIf { it.isNotBlank() && it in messageIds } ?: continue
+                if (manifest.sessionId != sessionId || !verifiedOriginal(manifest, latest) ||
+                    !represented.add(manifest.id)) continue
+                files.add(RemoteContentBlock("artifact", null, latest.fileName ?: manifest.name,
+                    artifactId = manifest.id, artifactVersion = latest.version, referenceMode = "pinned",
+                    assetId = latest.assetId, assetVersion = latest.assetVersion, mimeType = latest.mimeType,
+                    sizeBytes = latest.sizeBytes, availability = "ready", artifactReplyMessageIds = setOf(owner)))
+            }
+        }
         return files
+    }
+
+    /** A session manifest can outlive an edited branch. Bind local links only to messages still displayed. */
+    fun markdownLinks(
+        blocks: List<RemoteContentBlock>, sessionId: String, manifests: List<RemoteArtifact>,
+        replyIds: Set<String>, visibleIds: Set<String>,
+    ): List<RemoteContentBlock> {
+        val reserved = mutableSetOf<String>()
+        val explicit = blocks.map { block ->
+            val manifest = matchingManifest(block, sessionId, manifests)
+            manifest?.id?.let(reserved::add)
+            block.artifactId?.let(reserved::add)
+            resolve(block, manifest, replyIds).copy(name = block.name)
+        }
+        val verified = resolveForReply(emptyList(), sessionId, manifests, visibleIds + replyIds)
+            .filterNot { it.artifactId in reserved }
+        val (current, previous) = verified.partition { it.artifactReplyMessageIds?.any(replyIds::contains) == true }
+        val local = explicit + current.filter { link -> explicit.none { it.name.equals(link.name, true) } }
+        return local + previous.filter { link -> local.none { it.name.equals(link.name, true) } }
     }
 
     fun versionForBlock(block: RemoteContentBlock, artifact: RemoteArtifact): RemoteArtifactVersion? {
         val requested = RemoteArtifactPresentation.requestedVersion(block.artifactVersion, block.referenceMode)
-        return artifact.selected(requested)?.takeIf { version ->
-            block.artifactReplyMessageIds?.let { version.messageId in it } != false
+        if (block.referenceMode == "pinned" && requested.isNullOrBlank()) return null
+        val version = artifact.selected(requested) ?: return null
+        if (block.artifactReplyMessageIds?.let { version.messageId !in it } == true) return null
+        if (requested != null) {
+            if (block.assetId != null && block.assetId != version.assetId) return null
+            if ((block.assetId != null || block.assetVersion != null) && block.assetVersion != version.assetVersion) return null
         }
+        return version
     }
 
     fun enabled(server: RemoteControlCapabilities, desktop: RemoteDesktop): Boolean =
-        server.projectionVersion >= 4 && server.artifactDownload && desktop.hasReadAccess &&
+        server.projectionVersion >= 4 && server.artifactDownload && desktop.grantActive && desktop.hasReadAccess &&
             "file_sync_v1" in server.capabilities && "artifact_versions_v1" in server.capabilities &&
             "file_sync_v1" in desktop.capabilities
 
     fun downloadable(artifact: RemoteArtifact, version: RemoteArtifactVersion): Boolean =
         artifact.availability == "ready" && artifact.pendingVersion != version.version &&
-            version.validatedSize != null && version.hasValidDigest
+            (version.originalAvailable || version.isPreviewOnly) && version.validatedSize != null && version.hasValidDigest
 
     fun merge(current: List<RemoteArtifact>, incoming: List<RemoteArtifact>): List<RemoteArtifact> {
         val values = current.associateBy { it.id }.toMutableMap()
@@ -245,10 +308,32 @@ internal object RemoteArtifactPresentation {
         return "$value $unit"
     }
 
+    private val temporaryFailures = setOf("upload_failed", "storage_unavailable",
+        "nos_private_storage_unavailable", "file_inspection_unavailable", "file_limit_service_unavailable")
+
+    fun temporaryFailure(reason: String?): Boolean = reason?.trim()?.lowercase() in temporaryFailures
+
+    fun previewStatus(version: RemoteArtifactVersion, name: String): String? = when {
+        version.isPreviewOnly -> "仅预览副本"
+        !version.originalAvailable -> "暂不可用"
+        RemoteFilePreviewKind.resolve(version.fileName ?: name, version.mimeType, version.previewKind) ==
+            RemoteFilePreviewKind.EXTERNAL -> "已同步，需用其他应用打开"
+        else -> null
+    }
+
     fun manifestStatus(artifact: RemoteArtifact, sizeLabel: String): String {
         artifact.latest?.let { version ->
+            if (artifact.pendingVersion == null && artifact.availability == "ready") {
+                previewStatus(version, artifact.name)?.let { return it }
+            }
             val current = "版本 ${version.version} · $sizeLabel"
             return artifact.pendingVersion?.let { "$current · 新版本 $it 正在同步" } ?: current
+        }
+        displayState(artifact.availability, artifact.reason, artifact.syncState).let { state ->
+            if (state == DisplayState.Unavailable && temporaryFailure(artifact.reason)) return "同步暂不可用"
+            if (state in setOf(DisplayState.Format, DisplayState.Invalid, DisplayState.Limit,
+                    DisplayState.Busy, DisplayState.Missing, DisplayState.NotSynced, DisplayState.SourceChanged))
+                return checkNotNull(state.subtitle)
         }
         return when (artifact.syncState) {
             "blocked" -> "文件同步受限"
@@ -259,6 +344,11 @@ internal object RemoteArtifactPresentation {
 
     enum class DisplayState(val subtitle: String?, val feedback: String) {
         Ready(null, "该文件当前不可打开"),
+        Format("文件格式不支持同步", "此格式无法同步，请在电脑转换格式后重试。"),
+        Invalid("文件内容校验失败", "请在电脑检查文件内容与扩展名是否一致。"),
+        Limit("文件超出同步限制", "文件大小、数量或存储配额已达限制，请在电脑查看。"),
+        SourceChanged("电脑文件已变化", "电脑上的文件已变化，请在电脑确认原版本。"),
+        Busy("文件传输繁忙", "正在等待文件传输，请稍后刷新。"),
         NotSynced("尚未同步到手机", "文件尚未同步到手机，可先在电脑查看。"),
         Syncing("正在同步到云端", "文件正在同步，请稍后重试"),
         DesktopOnly("请在电脑查看", "该文件仅可在电脑端查看"),
@@ -274,6 +364,16 @@ internal object RemoteArtifactPresentation {
             state == "ready" -> DisplayState.Ready
             state == "missing" -> DisplayState.Missing
             state == "deleted" -> DisplayState.Unavailable
+            cause == "file_missing" -> DisplayState.Missing
+            cause in temporaryFailures -> DisplayState.Unavailable
+            cause == "file_type_not_allowed" -> DisplayState.Format
+            cause == "file_content_invalid" -> DisplayState.Invalid
+            cause == "file_source_changed" -> DisplayState.SourceChanged
+            cause == "file_transfer_busy" -> DisplayState.Busy
+            cause == "final_snapshot_unavailable" -> DisplayState.NotSynced
+            cause in setOf("file_too_large", "artifact_count_limit", "task_file_quota_exceeded",
+                "account_file_quota_exceeded", "account_file_count_limit", "upload_daily_quota_exceeded",
+                "unbound_file_quota_exceeded") -> DisplayState.Limit
             cause == "upload_pending" || cause == "sync_pending" -> DisplayState.Syncing
             cause == null && sync in setOf("pending", "uploading", "validating") -> DisplayState.Syncing
             state == "desktop_only" && cause == null && sync == null -> DisplayState.NotSynced
@@ -283,7 +383,9 @@ internal object RemoteArtifactPresentation {
     }
 
     fun metadataReadable(artifactId: String?, artifactVersion: String?, referenceMode: String?): Boolean =
-        artifactId != null && (referenceMode != "pinned" || artifactVersion != null)
+        !artifactId.isNullOrBlank() && artifactId.none { it == '/' || it == '\\' || it.isISOControl() } &&
+            artifactId != "." && artifactId != ".." &&
+            (referenceMode != "pinned" || (RemoteSessionReadState.compare(artifactVersion, "0") ?: 0) > 0)
 
     fun requestedVersion(artifactVersion: String?, referenceMode: String?): String? =
         artifactVersion.takeIf { referenceMode == "pinned" }

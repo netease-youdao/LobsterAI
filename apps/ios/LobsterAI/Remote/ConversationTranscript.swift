@@ -1,4 +1,5 @@
 import AVKit
+import ImageIO
 import Photos
 import QuickLook
 import SwiftUI
@@ -244,8 +245,9 @@ struct ConversationTranscript<Rows: View>: View {
                     scrollToBottomRequest: scrollToBottomRequest, bottomLayoutRequest: bottomLayoutRequest,
                     loadHistory: beginHistoryLoad, readingHistoryChanged: { reading in
                         isReadingHistory = reading
-                        if reading { generation &+= 1 }
+                        if reading { generation &+= 1 } else { releaseHistoryAnchor() }
                     }, scrollInteraction: interaction, verticalDragBegan: {
+                        releaseHistoryAnchor()
                         if startsInHistory { resolvedEntry = true; onHistoryInteraction?() }
                         dismissConversationKeyboard()
                     },
@@ -255,7 +257,10 @@ struct ConversationTranscript<Rows: View>: View {
                     onInitialLayoutMutated: { revealCoordinator.markLayoutMutated() }
                 ))
                 .environment(\.remoteProcessExpansionChanged, { expanded in
-                    if expanded { generation &+= 1 }
+                    if expanded {
+                        historyAnchor = nil
+                        generation &+= 1
+                    }
                     interaction.setProcessExpanded(expanded)
                 })
                 .simultaneousGesture(TapGesture().onEnded { dismissConversationKeyboard() })
@@ -295,29 +300,16 @@ struct ConversationTranscript<Rows: View>: View {
                         onInitialReveal?()
                     }
                 }
-                .onChange(of: initialEntryID) { _ in locateInitialEntry(proxy) }
+                .onChange(of: initialEntryID) { _ in
+                    releaseHistoryAnchor()
+                    locateInitialEntry(proxy)
+                }
                 .onChange(of: startsInHistory) { searching in
                     if !searching { returnToLatest() }
                 }
                 .onChange(of: snapshotToken) { _ in scheduleBottomLayout() }
                 .onChange(of: layoutRevision) { _ in scheduleBottomLayout() }
-                .onChange(of: firstEntryID) { _ in
-                    guard let historyAnchor, let row = rowForAnchor(historyAnchor) else { return }
-                    let stamp = generation
-                    // A grouped response can acquire a different row ID after prepending.
-                    DispatchQueue.main.async {
-                        guard generation == stamp else { return }
-                        var transaction = Transaction()
-                        transaction.disablesAnimations = true
-                        withTransaction(transaction) { proxy.scrollTo(row, anchor: .top) }
-                    }
-                }
-                .onChange(of: isLoadingHistory) { loading in
-                    if !loading {
-                        let stamp = generation
-                        DispatchQueue.main.async { if generation == stamp { historyAnchor = nil } }
-                    }
-                }
+                .onChange(of: firstEntryID) { _ in restoreHistoryAnchor(proxy) }
                 .onDisappear {
                     generation &+= 1
                     historyAnchor = nil
@@ -344,6 +336,31 @@ struct ConversationTranscript<Rows: View>: View {
         isReadingHistory = true
         generation &+= 1
         return true
+    }
+
+    // Rechecks can prepend another page after the pull spinner stops. The
+    // user's next navigation, not the end of a request, releases this anchor.
+    private func releaseHistoryAnchor() {
+        guard historyAnchor != nil else { return }
+        generation &+= 1
+        historyAnchor = nil
+    }
+
+    private func restoreHistoryAnchor(_ proxy: ScrollViewProxy) {
+        guard isReadingHistory, let historyAnchor else { return }
+        generation &+= 1
+        guard let row = rowForAnchor(historyAnchor) else {
+            self.historyAnchor = nil
+            return
+        }
+        let stamp = generation
+        // A grouped response can acquire a different row ID after prepending.
+        DispatchQueue.main.async {
+            guard generation == stamp, isReadingHistory, self.historyAnchor == historyAnchor else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { proxy.scrollTo(row, anchor: .top) }
+        }
     }
 
     private func locateInitialEntry(_ proxy: ScrollViewProxy) {
@@ -784,6 +801,8 @@ struct ConversationDeliverableItem: Identifiable, Equatable {
         switch availability {
         case .ready:
             return descriptor.subtitle(sizeBytes: sizeBytes)
+        case .deliveryLimit, .transferBusy, .syncUnavailable, .sourceChanged:
+            return descriptor.subtitle(statusText: availability.linkFeedback)
         case .desktopOnly:
             return descriptor.subtitle(statusText: L10n.text("artifact.status.desktopOnly"))
         case .notSynced:
@@ -1067,6 +1086,13 @@ struct ConversationInlineImageGallery: View {
     }
 }
 
+struct ConversationGIFBadge: View {
+    var body: some View {
+        Text(verbatim: "GIF").font(.caption.bold()).foregroundColor(.white)
+            .padding(4).background(Color.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 4)).padding(6)
+    }
+}
+
 private struct ConversationInlineImageTile: View {
     let item: ConversationDeliverableItem
     let isSingle: Bool
@@ -1124,6 +1150,9 @@ private struct ConversationInlineImageTile: View {
                                     .clipped()
                             }
                             .aspectRatio(1, contentMode: .fit)
+                        }
+                        if item.mimeType?.lowercased() == "image/gif" || item.fileName.lowercased().hasSuffix(".gif") {
+                            ConversationGIFBadge().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                         }
                         if hiddenOverlayCount > 0 {
                             Color.black.opacity(0.45)
@@ -2027,8 +2056,20 @@ private struct ArtifactSandboxedHTMLWebView: UIViewRepresentable {
 }
 
 /// Smooth pinch-to-zoom & double-tap image viewer for image artifacts.
+private struct ConversationGalleryStepKey: EnvironmentKey {
+    static let defaultValue: ((Int) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var conversationGalleryStep: ((Int) -> Void)? {
+        get { self[ConversationGalleryStepKey.self] }
+        set { self[ConversationGalleryStepKey.self] = newValue }
+    }
+}
+
 private struct ArtifactZoomableImageView: UIViewRepresentable {
     let fileURL: URL
+    @Environment(\.conversationGalleryStep) private var step
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -2041,7 +2082,7 @@ private struct ArtifactZoomableImageView: UIViewRepresentable {
         scroll.backgroundColor = .clear
         scroll.delegate = context.coordinator
 
-        let imageView = UIImageView(image: UIImage(contentsOfFile: fileURL.path))
+        let imageView = UIImageView()
         imageView.contentMode = .scaleAspectFit
         imageView.translatesAutoresizingMaskIntoConstraints = false
         scroll.addSubview(imageView)
@@ -2055,6 +2096,16 @@ private struct ArtifactZoomableImageView: UIViewRepresentable {
         ])
         context.coordinator.imageView = imageView
         context.coordinator.scrollView = scroll
+        context.coordinator.step = step
+        if step != nil {
+            for direction in [UISwipeGestureRecognizer.Direction.left, .right] {
+                let swipe = UISwipeGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.swipe(_:)))
+                swipe.direction = direction
+                swipe.delegate = context.coordinator
+                scroll.addGestureRecognizer(swipe)
+            }
+        }
+        context.coordinator.show(fileURL)
 
         let doubleTap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
@@ -2062,9 +2113,73 @@ private struct ArtifactZoomableImageView: UIViewRepresentable {
         return scroll
     }
 
-    func updateUIView(_ scrollView: UIScrollView, context: Context) {}
+    func updateUIView(_ scrollView: UIScrollView, context: Context) {
+        context.coordinator.step = step
+        context.coordinator.show(fileURL)
+    }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate {
+    static func dismantleUIView(_ uiView: UIScrollView, coordinator: Coordinator) {
+        coordinator.step = nil
+        coordinator.clear()
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        var step: ((Int) -> Void)?
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let scrollView, scrollView.zoomScale <= scrollView.minimumZoomScale else { return false }
+            // Preserve the navigation strip and leave magnified images to the scroll view.
+            return touch.location(in: scrollView).x >= 28
+        }
+
+        @objc func swipe(_ gesture: UISwipeGestureRecognizer) {
+            guard let scrollView, scrollView.zoomScale <= scrollView.minimumZoomScale else { return }
+            step?(gesture.direction == .left ? 1 : -1)
+        }
+
+        private var animation: Task<Void, Never>?
+        private var currentURL: URL?
+
+        func clear() {
+            animation?.cancel()
+            animation = nil
+            currentURL = nil
+            imageView?.image = nil
+        }
+
+        // Downsample the initial frame too, without retaining a full-size image on the main thread.
+        func show(_ url: URL) {
+            guard url != currentURL else { return }
+            clear()
+            currentURL = url
+            scrollView?.setZoomScale(1, animated: false)
+            let reduceMotion = UIAccessibility.isReduceMotionEnabled
+            animation = Task.detached(priority: .userInitiated) { [weak self] in
+                guard url.isFileURL, let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return }
+                let gifSource = CGImageSourceGetType(source) as String? == "com.compuserve.gif"
+                let count = gifSource && !reduceMotion ? CGImageSourceGetCount(source) : 1
+                guard count > 0 else { return }
+                var index = 0
+                while !Task.isCancelled {
+                    let options: [CFString: Any] = [kCGImageSourceShouldCache: false,
+                        kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: gifSource ? 1536 : 3072]
+                    guard let frame = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary) else { return }
+                    let props = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+                    let gif = props?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+                    let delay = (gif?[kCGImagePropertyGIFUnclampedDelayTime] ?? gif?[kCGImagePropertyGIFDelayTime]) as? Double ?? 0.1
+                    await MainActor.run { [weak self] in
+                        if !Task.isCancelled, self?.currentURL == url { self?.imageView?.image = UIImage(cgImage: frame) }
+                    }
+                    guard count > 1 else { return }
+                    try? await Task.sleep(nanoseconds: UInt64(min(60, max(0.02, delay)) * 1_000_000_000))
+                    index = (index + 1) % count
+                }
+            }
+        }
+
+        deinit { animation?.cancel() }
+
         weak var imageView: UIImageView?
         weak var scrollView: UIScrollView?
 

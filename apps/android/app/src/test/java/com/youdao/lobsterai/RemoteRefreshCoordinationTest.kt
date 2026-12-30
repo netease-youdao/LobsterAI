@@ -31,6 +31,38 @@ class RemoteRefreshCoordinationTest {
         }
     }
 
+    @Test fun appliedRefreshDropsRepeatedReceiptsAndRechecksScopeAndThrottleAfterTheOldRead() {
+        val clock = Clock()
+        val pending = RemotePendingSend("command", key.sessionId, "question", "{}", status = "received")
+        val applied = pending.copy(status = "applied", runId = "run")
+        var current = true
+        fun queued(previous: RemotePendingSend, next: RemotePendingSend) =
+            clock.gate.appliedRefresh(key, previous, next) { current }
+        val due = requireNotNull(queued(pending, applied))
+        assertTrue(due())
+        assertNull(queued(pending, pending))
+        assertNull(queued(applied, applied))
+        assertNull(queued(pending, applied.copy(id = "other")))
+        assertNull(queued(pending, applied.copy(scope = "other")))
+        assertNull(queued(pending.copy(sessionId = "other"), applied.copy(sessionId = "other")))
+        assertNotNull(queued(applied.copy(runId = null), applied))
+        current = false
+        assertFalse(due())
+        current = true
+        val limited = RemoteApiException(429, 47011, "busy", retryAfterMs = 12_000)
+        var reads = 0
+        val delay = clock.gate.rateLimitDelay(key, limited, true)
+        clock.gate.wait(key, delay) { reads++ }
+        repeat(100) { assertFalse(due()) }
+        assertEquals(1, clock.tasks.size)
+        clock.advance(11_999)
+        assertEquals(0, reads)
+        clock.advance(1)
+        assertEquals(1, reads)
+        clock.gate.rateLimitDelay(key, RemoteApiException(429, 47011, "busy", retryable = false), true)
+        assertFalse(due())
+    }
+
     @Test fun throttledRefreshRespectsServerDelayAndStopsAfterThreeRetries() {
         val clock = Clock()
         var reads = 0
@@ -91,6 +123,14 @@ class RemoteRefreshCoordinationTest {
             assertNull(gate.rateLimitDelay(key, failure, hasLiveContent = true))
             gate.resetRateLimit()
         }
+    }
+
+    @Test fun staleReadsBackOffUntilRecoveryOrNewDetail() {
+        val gate = Clock().gate
+        assertEquals(listOf(1000, 2000, 4000, 8000, 16000, 32000, 32000), List(7) { gate.staleDelay(key) })
+        gate.resetPartial()
+        assertEquals(1000, gate.staleDelay(key))
+        assertEquals(1000, gate.staleDelay(key.copy(sessionId = "other")))
     }
 
     @Test fun unchangedPartialViewsBackOffAndNewVersionsReset() {
@@ -222,5 +262,85 @@ class RemoteRefreshCoordinationTest {
         assertTrue(RemoteCatalogRefreshPlan.hint("", "agents").full)
         assertTrue(RemoteCatalogRefreshPlan.hint("a", "future-resource").full)
         assertTrue(RemoteCatalogRefreshPlan.hint("a", "agents").merged(RemoteCatalogRefreshPlan(full = true)).full)
+    }
+
+    @Test fun coldReadRespectsGatewayCooldownWithoutRestartingOnEveryHint() {
+        val clock = Clock()
+        val gateway = RemoteApiException(503, -1, "gateway", retryAfterMs = 15_000)
+        val limited = RemoteApiException(429, 47011, "busy", retryAfterMs = 1_000)
+        assertEquals(15_000, clock.gate.rateLimitDelay(key, gateway, false))
+        assertEquals(4_000, clock.gate.rateLimitDelay(key, limited, false))
+        assertEquals(15_000, clock.gate.rateLimitDelay(key, gateway, false))
+        assertNull(clock.gate.rateLimitDelay(key, limited, false))
+        assertTrue(clock.gate.requiresManualRetry(key))
+    }
+
+    @Test fun receiptChecksHonorSharedCooldownAndDoNotBlockOtherCommandsOrConnections() {
+        var now = 0L
+        var calls = 0
+        val gate = RemoteCommandReadGate { now }
+        val ok = RemoteCommandResult("c", "applied", "3", null, "s", "r")
+        fun failure(status: Int, code: Int, ms: Int) = runCatching {
+            gate.read(1, "c") { calls++; throw RemoteApiException(status, code, "busy", retryAfterMs = ms) }
+        }.exceptionOrNull() as RemoteApiException
+        failure(429, 47011, 9_000)
+        now += 1_000
+        repeat(100) { assertEquals(8_000, failure(429, 47011, 1).retryAfterMs) }
+        assertEquals(1, calls)
+        assertEquals(ok, gate.read(2, "c") { ok })
+        assertEquals(ok.copy(id = "d"), gate.read(1, "d") { ok.copy(id = "d") })
+        now += 8_000
+        failure(503, 47003, 1)
+        assertEquals(4_000, failure(503, 47003, 1).retryAfterMs)
+        assertEquals(2, calls)
+        now += 4_000
+        assertEquals(ok, gate.read(1, "c") { ok })
+    }
+
+    @Test fun delayedSameNameDevicePageCannotRestoreRevokedAccessOrStaleVersion() {
+        val a = RemoteDesktop("a", "Mac", null, null, "online", null, true,
+            true, true, true, protocolVersion = 1, capabilities = setOf("session.continue"), appVersion = "12.9")
+        val b = a.copy(id = "b")
+        val original = RemoteDesktopSnapshot(listOf(a, b), 2)
+        val current = RemoteDesktopSnapshot(listOf(a.copy(appVersion = "12.11", metadataVersion = "3"), b.copy(
+            grantActive = false, hasReadAccess = false, hasControlAccess = false)), 2)
+        val ledger = RemoteDeviceReads()
+        val oldRequest = ledger.begin()
+        assertSame(current, ledger.finish(1, ledger.begin(), current))
+        val latest = ledger.finish(1, oldRequest, original)
+        assertSame(current, latest)
+        assertFalse(latest.items.single { it.id == "b" }.hasReadAccess)
+        assertEquals("12.11", latest.items.single { it.id == "a" }.appVersion)
+        val stale = ledger.finish(1, ledger.begin(), original.copy(
+            items = listOf(a.copy(metadataVersion = "2", hasReadAccess = false, remoteEnabled = false))))
+        assertEquals("12.11", stale.items.single().appVersion)
+        assertFalse(stale.items.single().hasReadAccess)
+        assertFalse(stale.items.single().remoteEnabled)
+        assertSame(original, ledger.finish(2, ledger.begin(), original))
+    }
+
+    @Test fun postCooldownAppliesBeforeFirstReceiptQuery() {
+        var now = 10L
+        val gate = RemoteCommandReadGate { now }
+        val receipt = RemoteCommandResult("c", "accepted", "1", null, "s")
+        gate.throttled(1, "c", RemoteApiException(429, 47011, "busy", retryAfterMs = 15_000))
+        now += 4_000
+        val blocked = runCatching { gate.read(1,"c") { error("unexpected network call") } }
+        assertEquals(11_000, (blocked.exceptionOrNull() as RemoteApiException).retryAfterMs)
+        now += 11_000
+        assertEquals(receipt, gate.read(1, "c") { receipt })
+    }
+
+    @Test fun repeatedMissingHistoryBacksOffButNewReasonOrSessionRestartsPromptly() {
+        val gate = Clock().gate
+        val wait = RemoteDetailReadWait.INITIAL_IMPORT
+        val delays = List(9) { gate.projectionDelay(key, wait, 2_000) }
+        assertEquals(listOf(2_000, 2_000, 2_000, 2_000, 4_000, 8_000, 16_000, 16_000, 16_000), delays)
+        assertEquals(31_000, gate.projectionDelay(key, wait, 31_000))
+        assertEquals(2_000, gate.projectionDelay(key, RemoteDetailReadWait.INPUT_CONTEXT, 2_000))
+        repeat(7) { gate.projectionDelay(key, wait, 2_000) }
+        assertEquals(2_000, gate.projectionDelay(key.copy(sessionId = "other"), wait, 2_000))
+        gate.resetPartial()
+        assertEquals(1_000, gate.projectionDelay(key, wait, null))
     }
 }

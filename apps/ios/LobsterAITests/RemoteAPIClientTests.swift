@@ -989,6 +989,81 @@ final class RemoteAPIClientTests: XCTestCase {
         wait(for: [completed], timeout: 1)
     }
 
+    private static let attachmentFilePolicy = Data("""
+        {"code":0,"message":"success","data":{"policyVersion":"7","features":{"inputUpload":true,"desktopInputSync":false,"artifactPublish":false,"artifactDownload":false},"types":[{"category":"text","extensions":["txt"],"maxFileBytes":"10","inputAllowed":true,"artifactAutoSync":true}],"limits":{"partBytes":"3","maxInputCount":10,"maxInputBytes":"20","maxImageBytes":"10","maxImageFrameBytes":"20","maxTaskArtifactCount":20,"maxTaskArtifactBytes":"100","maxAccountStoredBytes":"1000","maxAccountAssetCount":20,"maxUnboundBytes":"100","dailyUploadBytes":"100","dailyDownloadBytes":"100"},"usage":{"storedBytes":"0","reservedBytes":"0","uploadRemainingBytes":"100","downloadRemainingBytes":"100"},"resetAt":"2026-09-16T00:00:00+08:00","serverTime":"2026-09-15T08:00:00Z"}}
+        """.utf8)
+
+    func testInputStorageMessagesDoNotExposePrivateReasons() throws {
+        for (code, reason, detail, key) in [
+            (47060, "PRIVATE_INPUT_STORAGE_UNAVAILABLE", "WRITE_OUTCOME_UNKNOWN", "remote.delivery.inputUnconfirmed"),
+            (47060, "PRIVATE_INPUT_STORAGE_UNAVAILABLE", "", "remote.delivery.inputUnavailable"),
+            (47100, "NOS_PRIVATE_STORAGE_UNAVAILABLE", "", "artifact.status.syncUnavailable"),
+            (47100, "FILE_SOURCE_CHANGED", "", "remote.delivery.sourceChanged")
+        ] {
+            let details = try JSONDecoder().decode(RemoteErrorDetails.self, from: Data("""
+            {"reason":"\(reason)","reasonDetail":"\(detail)","retryable":true}
+            """.utf8))
+            let error = RemoteAPIError.server(status: 503, code: code, message: "private-file-path", details: details)
+            XCTAssertEqual(error.errorDescription, L10n.text(key))
+            XCTAssertEqual(details.reasonDetail, detail)
+        }
+    }
+
+    func testUnknownInputWriteChecksOnlyOriginalAssetWithoutResending() throws {
+        for scenario in ["create", "unconfirmed", "regressed", "unrelated"] {
+            let completed = expectation(description: scenario)
+            let content = Data("abcde".utf8)
+            let hash = RemoteCommandCodec.hash(content)
+            let failure = Data(#"{"code":47060,"message":"private-file-path","data":{"reason":"PRIVATE_INPUT_STORAGE_UNAVAILABLE","reasonDetail":"WRITE_OUTCOME_UNKNOWN","retryable":true}}"#.utf8)
+            var paths: [String] = []
+            RemoteURLProtocolStub.install { request in
+                let path = try XCTUnwrap(request.url?.path)
+                paths.append("\(request.httpMethod ?? "") \(path)")
+                switch (request.httpMethod, path) {
+                case ("GET", "/api/remote/v1/file-policy"):
+                    return .init(statusCode: 200, data: Self.attachmentFilePolicy)
+                case ("POST", "/api/remote/v1/devices/desktop/input-assets"):
+                    if scenario == "create" { return .init(statusCode: 503, data: failure) }
+                    return .init(statusCode: 200, data: Self.assetEnvelope(hash: hash, status: "uploading", completedParts: [1]))
+                case ("PUT", "/api/remote/v1/input-assets/asset/parts/2"):
+                    return .init(statusCode: 503, data: failure)
+                case ("GET", "/api/remote/v1/input-assets/asset"):
+                    let parts = scenario == "regressed" ? [2] : scenario == "unrelated" ? [1, 2] : [1]
+                    return .init(statusCode: 200, data: Self.assetEnvelope(
+                        hash: hash, status: "uploading", completedParts: parts, assetId: scenario == "unrelated" ? "other" : "asset"
+                    ))
+                default:
+                    XCTFail("Unexpected retransmission or completion")
+                    throw URLError(.badURL)
+                }
+            }
+            let service = RemoteSessionService(api: makeClient(), auth: RemoteAuthStub())
+            service.configureProjection(.v2)
+            let attachment = try RemoteUploadAttachment.stage(
+                fileName: "notes.txt", mimeType: "text/plain", data: content, intent: .file
+            )
+            defer { attachment.cleanup() }
+            let recovery = try RemoteInputRecoveryAttachment(
+                uploadRequestId: "11111111-1111-4111-8111-111111111111", attachment: attachment
+            )
+            service.uploadInputAttachments(
+                deviceId: "desktop", draftId: "draft", attachments: [attachment],
+                recovery: [recovery], user: RemoteTestFixture.user, localDevice: RemoteTestFixture.localDevice,
+                progress: { _, _ in }
+            ) { result in
+                defer { completed.fulfill() }
+                guard case .failure(let error) = result else { XCTFail("Expected unknown write"); return }
+                XCTAssertEqual((error as? RemoteAPIError)?.errorDescription, L10n.text("remote.delivery.inputUnconfirmed"))
+                var expected = ["GET /api/remote/v1/file-policy", "POST /api/remote/v1/devices/desktop/input-assets"]
+                if scenario != "create" {
+                    expected += ["PUT /api/remote/v1/input-assets/asset/parts/2", "GET /api/remote/v1/input-assets/asset"]
+                }
+                XCTAssertEqual(paths, expected)
+            }
+            wait(for: [completed], timeout: 2)
+        }
+    }
+
     func testInputAttachmentUploadUsesFixedRecoveryIdentityPolicyChunksAndCompletes() throws {
         let completed = expectation(description: "attachment upload completed")
         let content = Data("abcde".utf8)
@@ -999,9 +1074,7 @@ final class RemoteAPIClientTests: XCTestCase {
             paths.append("\(request.httpMethod ?? "") \(path)")
             switch (request.httpMethod, path) {
             case ("GET", "/api/remote/v1/file-policy"):
-                return .init(statusCode: 200, data: Data("""
-                {"code":0,"message":"success","data":{"policyVersion":"7","features":{"inputUpload":true,"desktopInputSync":false,"artifactPublish":false,"artifactDownload":false},"types":[{"category":"text","extensions":["txt"],"maxFileBytes":"10","inputAllowed":true,"artifactAutoSync":true}],"limits":{"partBytes":"3","maxInputCount":10,"maxInputBytes":"20","maxImageBytes":"10","maxImageFrameBytes":"20","maxTaskArtifactCount":20,"maxTaskArtifactBytes":"100","maxAccountStoredBytes":"1000","maxAccountAssetCount":20,"maxUnboundBytes":"100","dailyUploadBytes":"100","dailyDownloadBytes":"100"},"usage":{"storedBytes":"0","reservedBytes":"0","uploadRemainingBytes":"100","downloadRemainingBytes":"100"},"resetAt":"2026-09-16T00:00:00+08:00","serverTime":"2026-09-15T08:00:00Z"}}
-                """.utf8))
+                return .init(statusCode: 200, data: Self.attachmentFilePolicy)
             case ("POST", "/api/remote/v1/devices/desktop/input-assets"):
                 XCTAssertEqual(request.value(forHTTPHeaderField: "X-Remote-File-Policy-Version"), "7")
                 let body = try RemoteURLProtocolStub.bodyData(for: request)
@@ -1071,9 +1144,7 @@ final class RemoteAPIClientTests: XCTestCase {
             paths.append("\(request.httpMethod ?? "") \(path)")
             switch (request.httpMethod, path) {
             case ("GET", "/api/remote/v1/file-policy"):
-                return .init(statusCode: 200, data: Data("""
-                {"code":0,"message":"success","data":{"policyVersion":"7","features":{"inputUpload":true,"desktopInputSync":false,"artifactPublish":false,"artifactDownload":false},"types":[{"category":"text","extensions":["txt"],"maxFileBytes":"10","inputAllowed":true,"artifactAutoSync":true}],"limits":{"partBytes":"3","maxInputCount":10,"maxInputBytes":"20","maxImageBytes":"10","maxImageFrameBytes":"20","maxTaskArtifactCount":20,"maxTaskArtifactBytes":"100","maxAccountStoredBytes":"1000","maxAccountAssetCount":20,"maxUnboundBytes":"100","dailyUploadBytes":"100","dailyDownloadBytes":"100"},"usage":{"storedBytes":"0","reservedBytes":"0","uploadRemainingBytes":"100","downloadRemainingBytes":"100"},"resetAt":"2026-09-16T00:00:00+08:00","serverTime":"2026-09-15T08:00:00Z"}}
-                """.utf8))
+                return .init(statusCode: 200, data: Self.attachmentFilePolicy)
             case ("GET", "/api/remote/v1/input-assets/asset"):
                 return .init(statusCode: 200, data: Self.assetEnvelope(
                     hash: wholeHash, status: "uploading", completedParts: [1]
@@ -1242,6 +1313,19 @@ final class RemoteAPIClientTests: XCTestCase {
         wait(for: [done], timeout: 5)
     }
 
+    // Unhosted WebKit views can be suspended before the first navigation
+    // finishes in a simulator test process without an application window.
+    @MainActor
+    private func showHTMLReader(_ web: WKWebView) -> UIWindow {
+        let window = UIWindow(frame: web.frame)
+        let controller = UIViewController()
+        controller.view = web
+        window.rootViewController = controller
+        window.isHidden = false
+        return window
+    }
+
+    @MainActor
     func testPinnedHTMLBundleDownloadsRendersAndExportsOriginal() throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1337,6 +1421,8 @@ final class RemoteAPIClientTests: XCTestCase {
         let origin = RemoteHTMLPreviewOrigin(entry: entry)
         origin.register(in: config)
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        let window = showHTMLReader(web)
+        defer { window.isHidden = true }
         let loaded = expectation(description: "WebKit finished local HTML")
         let observer = web.observe(\.isLoading, options: [.new]) { _, change in
             if change.newValue == false { loaded.fulfill() }
@@ -1386,7 +1472,8 @@ final class RemoteAPIClientTests: XCTestCase {
         wait(for: [json], timeout: 5)
     }
 
-    func testHTMLPreviewResolvesLocalBaseAndRejectsRemoteBase() throws {
+    @MainActor
+    func testHTMLPreviewResolvesLocalBaseAndRejectsRemoteBase() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1403,12 +1490,14 @@ final class RemoteAPIClientTests: XCTestCase {
             let origin = RemoteHTMLPreviewOrigin(entry: entry)
             origin.register(in: config)
             let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            let window = showHTMLReader(web)
+            defer { window.isHidden = true }
             let loaded = expectation(description: "WebKit resolved the base URL")
             let observer = web.observe(\.isLoading, options: [.new]) { _, change in
                 if change.newValue == false { loaded.fulfill() }
             }
             web.load(URLRequest(url: origin.entryURL))
-            wait(for: [loaded], timeout: 15)
+            await fulfillment(of: [loaded], timeout: 15)
             observer.invalidate()
             guard !web.isLoading else { return }
             let checked = expectation(description: "only local stylesheets resolve")
@@ -1418,7 +1507,7 @@ final class RemoteAPIClientTests: XCTestCase {
                                                     local ? "rgb(12, 34, 56)" : "rgb(65, 43, 21)"])
                 checked.fulfill()
             }
-            wait(for: [checked], timeout: 5)
+            await fulfillment(of: [checked], timeout: 5)
         }
     }
 
@@ -1701,6 +1790,60 @@ final class RemoteAPIClientTests: XCTestCase {
                 XCTAssertThrowsError(try unpack())
             }
         }
+    }
+
+    func testCancellingFileReadsStopsBothTransportsButKeepsDeviceRecheckAndAllowsNewReads() {
+        let session = RemoteURLProtocolStub.session()
+        let client = RemoteAPIClient(baseURL: URL(string: "https://remote.test")!, session: session)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let files = RemoteArtifactFileStore(rootURL: root)
+        let service = RemoteSessionService(api: client, auth: RemoteAuthStub(), artifactFiles: files)
+        service.configureProjection(.v4)
+        let user = RemoteTestFixture.user
+        let device = RemoteTestFixture.localDevice
+        let scope = RemoteOwnerScope(userId: "owner", scopeKey: "personal", mobileDeviceId: "phone")
+        defer { service.invalidate(); files.clear(scope: scope); session.invalidateAndCancel() }
+        let fixture = Self.artifactFixture(content: Data("held".utf8))
+        let started = expectation(description: "both file requests in flight")
+        started.expectedFulfillmentCount = 2
+        let devices = expectation(description: "device recheck still completes")
+        let renewed = expectation(description: "new file request succeeds")
+        let stale = expectation(description: "cancelled progress and completion stay silent")
+        stale.isInverted = true
+        RemoteURLProtocolStub.install { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            if request.url?.lastPathComponent == "devices" {
+                return .init(statusCode: 200, data: RemoteTestFixture.listJSON(items: []), delay: 0.1)
+            }
+            if request.url?.path.contains("/renewed/") == true {
+                return .init(statusCode: 200, data: Data("new".utf8))
+            }
+            started.fulfill()
+            return .init(statusCode: 200, data: Data("held".utf8), delay: 10)
+        }
+        service.fetchInputAttachmentPreview(assetId: "held", sessionId: "session", messageId: "message",
+            user: user, localDevice: device) { _ in stale.fulfill() }
+        service.downloadArtifact(sessionId: "session", artifact: fixture.artifact, version: fixture.version,
+            scope: scope, user: user, localDevice: device, progress: { _, _ in stale.fulfill() }) { _ in stale.fulfill() }
+        wait(for: [started], timeout: 3)
+        service.fetchDevices(user: user, localDevice: device) { result in
+            XCTAssertEqual(try? result.get().items.count, 0)
+            devices.fulfill()
+        }
+        service.cancelFileReads()
+        let checked = expectation(description: "no active binary tasks")
+        session.getAllTasks { tasks in
+            XCTAssertFalse(tasks.contains { $0.currentRequest?.url?.lastPathComponent == "content" && $0.state == .running })
+            checked.fulfill()
+        }
+        wait(for: [checked], timeout: 2)
+        service.fetchInputAttachmentPreview(assetId: "renewed", sessionId: "session", messageId: "message",
+            user: user, localDevice: device) { result in
+            XCTAssertEqual(try? result.get(), Data("new".utf8))
+            renewed.fulfill()
+        }
+        wait(for: [devices, renewed], timeout: 3)
+        wait(for: [stale], timeout: 0.1)
     }
 
     func testArtifactDownloadAccepts200AndVerifiesDigest() throws {
@@ -2234,19 +2377,41 @@ final class RemoteAPIClientTests: XCTestCase {
         wait(for: [done], timeout: 2)
     }
 
+    func testSettingsDiscoveryPreservesRetryAfterOnTransientServerFailure() {
+        for (status, body, expected) in [(500, "Unavailable", 7_000),
+                (503, #"{"code":47200,"data":{"retryAfterMs":12000}}"#, 12_000)] {
+            let done = expectation(description: "cooldown")
+            RemoteURLProtocolStub.install { _ in
+                .init(statusCode: status, data: Data(body.utf8), headers: ["Retry-After": "7"])
+            }
+            makeClient().get(path: "/api/remote/v1/capabilities", accessToken: "token") {
+                (result: Result<RemoteCapabilities, RemoteAPIError>) in
+                defer { done.fulfill() }
+                guard case .failure(let error) = result else { return XCTFail("Expected an error") }
+                XCTAssertEqual(error.retryAfterMs, expected)
+            }
+            wait(for: [done], timeout: 2)
+        }
+    }
+
     func testSettingsRefreshRechecksServerCapabilityAfterRollout() throws {
         var checks = 0
         var settingsCalls = 0
         let target = RemoteTestFixture.syncTarget
+        var generation: String?
+        var names = "[]"
         RemoteURLProtocolStub.install { request in
+            XCTAssertEqual(request.httpMethod, "GET")
             if request.url?.path == "/api/remote/v1/capabilities" {
                 checks += 1
-                let names = checks == 1 ? "[]" : "[\"agent_settings_v1\"]"
+                let targetJSON = generation.map {
+                    #"{"version":1,"dataSpaceId":"\#(target.dataSpaceId)","dataGeneration":"\#($0)"}"#
+                } ?? "null"
                 let json = """
                 {"code":0,"data":{"enabled":true,"protocolVersions":[1],"capabilities":\(names),
                 "features":{"sessionRead":true,"sessionControl":true,"remoteApproval":false,"textInput":true,"fileUpload":false,"artifactDownload":false,"cloudExecution":false},
                 "limits":{"desktopLimitScope":"owner","maxRegisteredDesktops":10,"maxOnlineDesktops":5,"reconnectSlotRetentionSeconds":30,"maxSessionSubscriptions":5,"maxTextBytes":1000,"maxWsFrameBytes":65536,"maxRemoteMessageBytes":524288,"maxHttpResponseBytes":1048576,"maxPageSize":100,"heartbeatIntervalSeconds":25,"heartbeatTimeoutSeconds":75,"reconcileIntervalSeconds":45,"eventRetentionDays":7},
-                "syncTarget":{"version":1,"dataSpaceId":"\(target.dataSpaceId)","dataGeneration":"\(target.dataGeneration)"},"serverTime":"2026-11-06T09:00:00Z"}}
+                "syncTarget":\(targetJSON),"serverTime":"2026-11-06T09:00:00Z"}}
                 """
                 return .init(statusCode: 200, data: Data(json.utf8))
             }
@@ -2255,23 +2420,49 @@ final class RemoteAPIClientTests: XCTestCase {
             return .init(statusCode: 200, data: Data(#"{"code":0,"data":{"deviceId":"desktop","agentId":"main","schemaVersion":1,"supported":true,"online":true,"sharedOnDevice":true,"binding":null,"sections":{},"serverTime":"2026-11-06T09:00:00Z"}}"#.utf8))
         }
         let service = RemoteSessionService(api: makeClient(), auth: RemoteAuthStub())
-        let first = expectation(description: "service unavailable")
-        service.fetchAgentSettingsCapabilities(deviceId: "desktop", agentId: "main", user: RemoteTestFixture.user,
-            localDevice: RemoteTestFixture.localDevice) { result in
-            guard case .failure(let error) = result else { XCTFail("Expected unavailable"); first.fulfill(); return }
-            XCTAssertEqual((error as? RemoteAgentSettingsFailure)?.reason, "SERVER_SETTINGS_UNAVAILABLE")
-            XCTAssertEqual(settingsCalls, 0)
-            first.fulfill()
+        func verify(_ description: String, device: RemoteLocalDeviceIdentity = RemoteTestFixture.localDevice,
+                    stale: Bool = false, failure: String? = nil) {
+            let finished = expectation(description: description)
+            let expectedChecks = checks + 1
+            let expectedSettings = settingsCalls + (failure == nil ? 1 : 0)
+            var current = true
+            service.fetchAgentSettingsCapabilities(deviceId: "desktop", agentId: "main", user: RemoteTestFixture.user,
+                localDevice: device, isCurrent: { current }) { result in
+                defer { finished.fulfill() }
+                if let failure {
+                    guard case .failure(let error) = result else { return XCTFail(description) }
+                    XCTAssertEqual((error as? RemoteAgentSettingsFailure)?.reason, failure, description)
+                } else if case .failure(let error) = result {
+                    XCTFail("\(description): \(error)")
+                }
+                XCTAssertEqual(checks, expectedChecks, description)
+                XCTAssertEqual(settingsCalls, expectedSettings, description)
+            }
+            if stale { current = false }
+            wait(for: [finished], timeout: 2)
         }
-        wait(for: [first], timeout: 2)
-        let second = expectation(description: "fresh capability")
-        service.fetchAgentSettingsCapabilities(deviceId: "desktop", agentId: "main", user: RemoteTestFixture.user,
-            localDevice: RemoteTestFixture.localDevice) { result in
-            if case .failure(let error) = result { XCTFail("\(error)") }
-            XCTAssertEqual(checks, 2); XCTAssertEqual(settingsCalls, 1)
-            second.fulfill()
-        }
-        wait(for: [second], timeout: 2)
+
+        generation = "2"
+        verify("Target mismatch takes priority over missing capability", failure: "CONNECTION_NOT_READY")
+        generation = target.dataGeneration
+        verify("Server not yet available", failure: "SERVER_SETTINGS_UNAVAILABLE")
+        names = #"["agent_settings_v1"]"#
+        verify("Fresh capability")
+        verify("Account changed during discovery", stale: true, failure: "CONNECTION_NOT_READY")
+        generation = nil
+        verify("A bound device cannot lose its target", failure: "CONNECTION_NOT_READY")
+
+        var legacy = RemoteTestFixture.localDevice
+        let registration = try XCTUnwrap(legacy.registration)
+        legacy.registration = RemoteDeviceRegistration(
+            deviceId: registration.deviceId, userId: registration.userId, scopeKey: registration.scopeKey,
+            metadataVersion: registration.metadataVersion, registeredAt: registration.registeredAt, syncTarget: nil
+        )
+        verify("Legacy peers without target negotiation", device: legacy)
+        names = #"["agent_settings_v1","sync_target_v1"]"#
+        verify("Advertised target is missing", device: legacy, failure: "CONNECTION_NOT_READY")
+        generation = target.dataGeneration
+        verify("Legacy registration cannot adopt a target", device: legacy, failure: "CONNECTION_NOT_READY")
     }
 
     private func allowCloudSharing(_ cloud: CloudWorkspace, file: StaticString = #filePath, line: UInt = #line) throws {
@@ -3913,14 +4104,43 @@ final class RemoteAPIClientTests: XCTestCase {
         XCTAssertEqual(cloud.writeError, L10n.text("cloud.detail.missing"))
     }
 
+    func testSessionDeviceCatalogNeverPublishesPartialPagesOrDuplicateIdentities() {
+        let service = RemoteSessionService(api: makeClient(), auth: RemoteAuthStub())
+        for mode in ["complete", "duplicate", "cycle"] {
+            var seen: [String] = []
+            RemoteURLProtocolStub.install { request in
+                XCTAssertEqual(request.httpMethod, "GET")
+                XCTAssertEqual(request.url?.path, "/api/remote/v1/devices")
+                let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems
+                let cursor = query?.first { $0.name == "cursor" }?.value
+                seen.append(cursor ?? "first")
+                let id = cursor == nil || mode == "duplicate" ? "first" : "selected"
+                let next = cursor == nil || mode == "cycle" ? "opaque_2" : nil
+                return .init(statusCode: 200, data: RemoteTestFixture.listJSON(
+                    items: [RemoteTestFixture.deviceJSON(id: id)], nextCursor: next))
+            }
+            let done = expectation(description: mode)
+            service.fetchDevices(user: RemoteTestFixture.user, localDevice: RemoteTestFixture.localDevice) { result in
+                if mode == "complete" {
+                    XCTAssertEqual(try? result.get().items.map(\.deviceId), ["first", "selected"])
+                } else {
+                    XCTAssertNil(try? result.get())
+                }
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 4)
+            XCTAssertEqual(seen, ["first", "opaque_2"])
+        }
+    }
+
     private func makeClient() -> RemoteAPIClient {
         RemoteAPIClient(baseURL: URL(string: "https://remote.test")!, session: RemoteURLProtocolStub.session())
     }
 
-    private static func assetEnvelope(hash: String, status: String, completedParts: [Int]) -> Data {
+    private static func assetEnvelope(hash: String, status: String, completedParts: [Int], assetId: String = "asset") -> Data {
         let parts = completedParts.map(String.init).joined(separator: ",")
         return Data("""
-        {"code":0,"message":"success","data":{"assetId":"asset","version":"1","fileName":"notes.txt","mimeType":"text/plain","sizeBytes":"5","sha256":"\(hash)","status":"\(status)","statusVersion":"1","expiresAt":"2026-09-16T00:00:00Z","serverTime":"2026-09-15T08:00:00Z","partBytes":"3","partCount":2,"completedParts":[\(parts)]}}
+        {"code":0,"message":"success","data":{"assetId":"\(assetId)","version":"1","fileName":"notes.txt","mimeType":"text/plain","sizeBytes":"5","sha256":"\(hash)","status":"\(status)","statusVersion":"1","expiresAt":"2026-09-16T00:00:00Z","serverTime":"2026-09-15T08:00:00Z","partBytes":"3","partCount":2,"completedParts":[\(parts)]}}
         """.utf8)
     }
 
@@ -4050,9 +4270,68 @@ final class RemoteAPIClientTests: XCTestCase {
 }
 
 final class RemoteAgentSettingsReadTests: XCTestCase {
-    private func capabilities(readable: Bool = true) throws -> RemoteAgentSettingsCapabilities {
+    func testSettingsAvailabilityKeepsServerDeviceAndLocalPermissionDistinct() {
+        let server = RemoteAgentSettingsFailure(status: 503, code: 47200, reason: nil)
+        let desktop = RemoteAgentSettingsFailure(status: 400, code: 47017, reason: "CAPABILITY_UNSUPPORTED")
+        let local = RemoteAgentSettingsFailure(status: 403, code: 47201, reason: nil)
+        let revoked = RemoteAgentSettingsFailure(status: 403, code: 47202, reason: nil)
+        let unpublished = RemoteAgentSettingsFailure(reason: "SERVER_SETTINGS_UNAVAILABLE")
+        XCTAssertEqual(server.reason, "SETTINGS_UNAVAILABLE")
+        XCTAssertEqual(server.title, RemoteAgentSettingsFailure(status: 503, code: 47200, reason: "SETTINGS_UNAVAILABLE").title)
+        XCTAssertNotEqual(server.title, unpublished.title)
+        XCTAssertNotEqual(server.errorDescription, unpublished.errorDescription)
+        XCTAssertEqual(desktop.reason, "DESKTOP_SETTINGS_UNSUPPORTED")
+        XCTAssertEqual(local.reason, "LOCAL_AUTHORIZATION_REQUIRED")
+        XCTAssertEqual(revoked.reason, "SETTINGS_ACCESS_REVOKED")
+        XCTAssertEqual(Set([server.title, desktop.title, local.title, revoked.title]).count, 4)
+        XCTAssertEqual(RemoteAgentSettingsFailure(status: 504, code: 47200, reason: nil).reason, "TIMEOUT")
+        XCTAssertEqual(RemoteAgentSettingsFailure(status: 409, code: 47001, reason: nil).reason, "DEVICE_OFFLINE")
+    }
+
+    func testSettingsRefreshRecoversAfterTemporaryUnavailabilityAndUnsupportedDesktopWithoutWrites() throws {
+        let unsupported = try capabilities(supported: false)
+        let offline = try capabilities(online: false)
+        let ready = try capabilities()
+        var attempts = 0
+        let read = expectation(description: "one fresh read after recovery")
+        let reader = RemoteAgentSettingsReader(capabilities: { reply in
+            attempts += 1
+            switch attempts {
+            case 1: reply(.failure(RemoteAgentSettingsFailure(status: 503, code: 47200, reason: "SETTINGS_UNAVAILABLE")))
+            case 2: reply(.success(unsupported))
+            case 3: reply(.success(offline))
+            case 4: reply(.success(ready))
+            default: XCTFail("Unexpected capability retry")
+            }
+        }, read: { _, _ in
+            XCTAssertEqual(attempts, 4)
+            read.fulfill()
+        }, operation: { _, _ in XCTFail("No accepted operation to poll") },
+           update: { _, _ in XCTFail("Refresh must never submit an update") })
+        let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader)
+        defer { store.clear() }
+        for (index, reason) in ["SETTINGS_UNAVAILABLE", "DESKTOP_SETTINGS_UNSUPPORTED", "DEVICE_OFFLINE"].enumerated() {
+            store.load(.identity, bypassCache: true)
+            let finished = expectation(description: "capability failure classified")
+            DispatchQueue.main.async {
+                let expected = RemoteAgentSettingsFailure(reason: reason)
+                XCTAssertEqual(store.statusTitle, expected.title)
+                XCTAssertEqual(store.message, expected.errorDescription)
+                XCTAssertFalse(store.isLoading)
+                XCTAssertFalse(store.isWaitingForAccess)
+                XCTAssertEqual(attempts, index + 1)
+                finished.fulfill()
+            }
+            wait(for: [finished], timeout: 2)
+        }
+        store.load(.identity, bypassCache: true)
+        wait(for: [read], timeout: 2)
+        XCTAssertNil(store.message)
+    }
+
+    private func capabilities(readable: Bool = true, supported: Bool = true, online: Bool = true) throws -> RemoteAgentSettingsCapabilities {
         let data = Data("""
-        {"deviceId":"desktop","agentId":"main","schemaVersion":1,"supported":true,"online":true,"sharedOnDevice":true,
+        {"deviceId":"desktop","agentId":"main","schemaVersion":1,"supported":\(supported),"online":\(online),"sharedOnDevice":true,
         "binding":{"id":"binding","version":"9223372036854775806","accountEpoch":"8"},
         "sections":{"identity":{"readable":\(readable),"readReason":"LOCAL_AUTHORIZATION_REQUIRED"}},
         "serverTime":"2026-11-06T09:00:00.000Z"}
@@ -4217,6 +4496,239 @@ final class RemoteAgentSettingsReadTests: XCTestCase {
         store.clear()
     }
 
+    private func partialSettingsAccess(model: Bool = false) throws -> RemoteAgentSettingsCapabilities {
+        let json = """
+        {"deviceId":"desktop","agentId":"main","schemaVersion":1,"supported":true,"online":true,"sharedOnDevice":true,
+         "binding":{"id":"binding","version":"1","accountEpoch":"1"},
+         "sections":{"model":{"readable":\(model),"directEditable":\(model),"readReason":"SETTINGS_ACCESS_REVOKED"},
+                     "collaboration":{"readable":true}},
+         "serverTime":"2026-11-06T09:00:00Z"}
+        """
+        return try JSONDecoder().decode(RemoteAgentSettingsCapabilities.self, from: Data(json.utf8))
+    }
+
+    func testPrefetchUsesGrantedSectionWithoutRetryingDeniedQueueHead() throws {
+        let caps = try partialSettingsAccess()
+        var checks = 0
+        var sections: [RemoteAgentSettingsSection] = []
+        let idle = expectation(description: "queue inspected")
+        let reader = RemoteAgentSettingsReader(capabilities: { reply in
+            checks += 1
+            reply(.success(caps))
+        }, read: { request, _ in
+            sections.append(request.section)
+        }, operation: { _, _ in XCTFail("No polling") })
+        let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader,
+                                             accessRetryDelays: [0.01, 0.01])
+        defer { store.clear() }
+        store.prefetch()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { idle.fulfill() }
+        wait(for: [idle], timeout: 2)
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(sections, [.collaboration])
+    }
+
+    func testSettingsPrefetchStopsAfterRateLimitOrServerFailure() throws {
+        let caps = try partialSettingsAccess(model: true)
+        for (status, code, reason) in [(429, 47011, "SETTINGS_RATE_LIMITED"), (500, 500, "SETTINGS_UNAVAILABLE")] {
+            let failure = RemoteAgentSettingsFailure(status: status, code: code, reason: nil)
+            XCTAssertEqual(failure.reason, reason)
+            var reads = 0
+            let idle = expectation(description: "prefetch stopped")
+            let reader = RemoteAgentSettingsReader(capabilities: { $0(.success(caps)) }, read: { _, reply in
+                reads += 1
+                reply(.failure(failure))
+                if reads == 1 { DispatchQueue.main.async { idle.fulfill() } }
+            }, operation: { _, _ in XCTFail("No polling") })
+            let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader)
+            defer { store.clear() }
+            store.prefetch()
+            wait(for: [idle], timeout: 2)
+            XCTAssertEqual(reads, 1)
+            XCTAssertFalse(store.isPrefetching)
+        }
+    }
+
+    func testUnavailableAgentOnSettingsDiscoveryRequiresManualRefreshAndNeverWrites() throws {
+        let caps = try capabilities()
+        let unavailable = expectation(description: "unregistered agent")
+        let recovered = expectation(description: "registered agent")
+        var checks = 0
+        var reads = 0
+        let reader = RemoteAgentSettingsReader(capabilities: { reply in
+            checks += 1
+            if checks == 1 {
+                reply(.failure(RemoteAgentSettingsFailure(status: 409, code: 47028, reason: nil)))
+                DispatchQueue.main.async { unavailable.fulfill() }
+            } else { reply(.success(caps)) }
+        }, read: { request, reply in
+            reads += 1
+            reply(.success(self.identityResult(request, revision: "current")))
+            DispatchQueue.main.async { recovered.fulfill() }
+        }, operation: { _, _ in XCTFail("No operation") }, update: { _, _ in XCTFail("No write") })
+        let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader)
+        defer { store.clear() }
+        store.prefetch()
+        wait(for: [unavailable], timeout: 2)
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(store.statusTitle, L10n.source("Agent 信息暂不可用"))
+        XCTAssertEqual(store.message, RemoteInputPreparationFailure.message(for: "AGENT_UNAVAILABLE"))
+        XCTAssertEqual(store.unavailableAgentMessage, store.message)
+        XCTAssertFalse(store.isWaitingForAccess)
+        XCTAssertFalse(store.isLoading)
+        store.load(.identity, bypassCache: true)
+        wait(for: [recovered], timeout: 2)
+        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(store.content?.revision, "current")
+        XCTAssertNil(store.message)
+        XCTAssertNil(store.unavailableAgentMessage)
+    }
+
+    func testUnavailableAgentDuringSettingsPrefetchClearsPriorPreviewAndStopsQueue() throws {
+        let json = """
+        {"deviceId":"desktop","agentId":"main","schemaVersion":1,"supported":true,"online":true,"sharedOnDevice":true,
+         "binding":{"id":"binding","version":"1","accountEpoch":"1"},
+         "sections":{"identity":{"readable":true},"memory":{"readable":true},"userProfile":{"readable":true}},
+         "serverTime":"2026-11-06T09:00:00Z"}
+        """
+        let caps = try JSONDecoder().decode(RemoteAgentSettingsCapabilities.self, from: Data(json.utf8))
+        var sections = [RemoteAgentSettingsSection]()
+        let cached = expectation(description: "cached identity")
+        let failed = expectation(description: "agent removed during prefetch")
+        let reader = RemoteAgentSettingsReader(capabilities: { $0(.success(caps)) }, read: { request, reply in
+            sections.append(request.section)
+            if request.section == .identity {
+                reply(.success(self.identityResult(request, revision: "prior")))
+                DispatchQueue.main.async { cached.fulfill() }
+            } else if request.section == .memory {
+                reply(.failure(RemoteAgentSettingsFailure(status: 409, code: 47028, reason: "AGENT_UNAVAILABLE")))
+                DispatchQueue.main.async { failed.fulfill() }
+            }
+        }, operation: { _, _ in XCTFail("No polling") })
+        let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader)
+        defer { store.clear() }
+        store.load(.identity)
+        wait(for: [cached], timeout: 2)
+        XCTAssertNotNil(store.cachedContents[.identity])
+        store.prefetch(order: [.memory, .userProfile])
+        wait(for: [failed], timeout: 2)
+        XCTAssertEqual(sections, [.identity, .memory])
+        XCTAssertTrue(store.cachedContents.isEmpty)
+        XCTAssertNil(store.content)
+        XCTAssertNil(store.permission)
+        XCTAssertFalse(store.isPrefetching)
+        XCTAssertEqual(store.message, RemoteInputPreparationFailure.message(for: "AGENT_UNAVAILABLE"))
+        XCTAssertEqual(store.unavailableAgentMessage, store.message)
+    }
+
+    func testSettingsRepeatedRefreshHonorsRateLimitAcrossSectionsAndRecovers() throws {
+        let caps = try capabilities()
+        let limited = expectation(description: "rate limit received")
+        let recovered = expectation(description: "one fresh read")
+        var attempts = 0
+        var reads = 0
+        let reader = RemoteAgentSettingsReader(capabilities: { reply in
+            attempts += 1
+            if attempts == 1 {
+                reply(.failure(RemoteAgentSettingsFailure(status: 429, code: 47011, reason: nil, retryAfterMs: 300)))
+                DispatchQueue.main.async { limited.fulfill() }
+            } else {
+                reply(.success(caps))
+            }
+        }, read: { request, reply in
+            reads += 1
+            reply(.success(self.identityResult(request, revision: "fresh")))
+            DispatchQueue.main.async { recovered.fulfill() }
+        }, operation: { _, _ in XCTFail("No polling") }, update: { _, _ in XCTFail("No save") })
+        let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader)
+        defer { store.clear() }
+        store.load(.identity)
+        wait(for: [limited], timeout: 2)
+        for section in [RemoteAgentSettingsSection.identity, .memory, .identity] {
+            store.load(section, bypassCache: true)
+        }
+        XCTAssertEqual(attempts, 1)
+        let resumed = expectation(description: "manual retry after cooldown")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            XCTAssertEqual(attempts, 1)
+            XCTAssertEqual(reads, 0)
+            XCTAssertEqual(store.message, RemoteAgentSettingsFailure.message("SETTINGS_RATE_LIMITED"))
+            store.load(.identity, bypassCache: true)
+            resumed.fulfill()
+        }
+        wait(for: [resumed, recovered], timeout: 2)
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(store.content?.revision, "fresh")
+    }
+
+    func testSettingsUnconfirmedUpdateRespectsPollCooldownWithoutResubmission() throws {
+        let caps = try partialSettingsAccess(model: true)
+        for delay in [900, 70_000, 120_000] {
+            let waitAtSubmission = delay == 120_000
+            let submitted = expectation(description: "one update")
+            var updates = [String]()
+            var polls = [String]()
+            var firstPoll: TimeInterval = 0
+            let loaded = expectation(description: "model loaded")
+            let done = expectation(description: "reconciled or awaiting manual check")
+            let reader = RemoteAgentSettingsReader(capabilities: { $0(.success(caps)) }, read: { request, reply in
+                let json = """
+                {"operationId":"\(request.operationId)","type":"read","section":"model","status":"succeeded",
+                 "result":{"revision":"r","value":{"selectionState":"available"}}}
+                """
+                reply(.success(try! JSONDecoder().decode(RemoteAgentSettingsOperation.self, from: Data(json.utf8))))
+                let wait = updates.isEmpty ? loaded : done
+                DispatchQueue.main.async { wait.fulfill() }
+            }, operation: { id, reply in
+                polls.append(id)
+                if polls.count == 1 {
+                    firstPoll = ProcessInfo.processInfo.systemUptime
+                    reply(.failure(RemoteAgentSettingsFailure(status: 429, code: 47011, reason: nil, retryAfterMs: delay)))
+                    if delay > 65_000 { DispatchQueue.main.async { done.fulfill() } }
+                } else {
+                    XCTAssertGreaterThanOrEqual(ProcessInfo.processInfo.systemUptime - firstPoll, 0.89)
+                    let json = """
+                    {"operationId":"\(id)","type":"update","section":"model","status":"applied",
+                     "result":{"revision":"next","effect":"future_safe_boundary"}}
+                    """
+                    reply(.success(try! JSONDecoder().decode(RemoteAgentSettingsOperation.self, from: Data(json.utf8))))
+                }
+            }, update: { request, reply in
+                updates.append(request.operationId)
+                reply(.failure(RemoteAgentSettingsFailure(status: 500, code: 500, reason: nil,
+                                                          retryAfterMs: waitAtSubmission ? delay : nil)))
+                DispatchQueue.main.async { submitted.fulfill() }
+            })
+            let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader)
+            defer { store.clear() }
+            store.load(.model)
+            wait(for: [loaded], timeout: 2)
+            store.save(.model(ref: "model", version: "1", thinkingLevel: nil))
+            wait(for: [submitted], timeout: 2)
+            store.load(.model, bypassCache: true)
+            store.load(.model, bypassCache: true)
+            XCTAssertTrue(polls.isEmpty, "A refresh must not start a second poll")
+            if waitAtSubmission { DispatchQueue.main.async { done.fulfill() } }
+            wait(for: [done], timeout: 4)
+            XCTAssertEqual(updates.count, 1)
+            XCTAssertTrue(polls.allSatisfy { $0 == updates.first })
+            XCTAssertFalse(store.isSaving)
+            if delay > 65_000 {
+                XCTAssertTrue(store.saveNeedsCheck)
+                store.load(.model, bypassCache: true)
+                XCTAssertEqual(polls.count, waitAtSubmission ? 0 : 1)
+                XCTAssertFalse(store.canSave(.model))
+            } else {
+                XCTAssertEqual(polls.count, 2)
+                XCTAssertFalse(store.saveNeedsCheck)
+                XCTAssertEqual(store.content?.revision, "r")
+            }
+        }
+    }
+
     func testPrefetchServesCacheHitAndClearsOnExit() throws {
         let capsData = Data("""
         {"deviceId":"desktop","agentId":"main","schemaVersion":1,"supported":true,"online":true,"sharedOnDevice":true,
@@ -4269,6 +4781,138 @@ final class RemoteAgentSettingsReadTests: XCTestCase {
 
         store.clear()
         XCTAssertTrue(store.cachedContents.isEmpty, "Leaving settings wipes all prefetched snapshots")
+    }
+
+    private func identityResult(_ request: RemoteAgentSettingsRead, revision: String) -> RemoteAgentSettingsOperation {
+        let json = """
+        {"operationId":"\(request.operationId)","type":"read","section":"identity","status":"succeeded",
+         "result":{"revision":"\(revision)","value":{"text":"sample"},"documentState":"present","readAt":"2026-11-06T09:00:00Z"}}
+        """
+        return try! JSONDecoder().decode(RemoteAgentSettingsOperation.self, from: Data(json.utf8))
+    }
+
+    func testExplicitSettingsRefreshDiscardsDelayedPrefetchSuccessAndFailure() throws {
+        for success in [true, false] {
+            let caps = try capabilities()
+            let started = expectation(description: "prefetch in flight")
+            let refreshed = expectation(description: "new foreground read")
+            var old: (() -> Void)?
+            var reads = 0
+            let reader = RemoteAgentSettingsReader(capabilities: { $0(.success(caps)) }, read: { request, reply in
+                reads += 1
+                if reads == 1 {
+                    old = {
+                        if success { reply(.success(self.identityResult(request, revision: "old"))) }
+                        else { reply(.failure(RemoteAgentSettingsFailure(reason: "TIMEOUT"))) }
+                    }
+                    started.fulfill()
+                } else {
+                    reply(.success(self.identityResult(request, revision: "fresh")))
+                    DispatchQueue.main.async { refreshed.fulfill() }
+                }
+            }, operation: { _, _ in XCTFail("No poll expected") })
+            let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader)
+            defer { store.clear() }
+            store.prefetch(order: [.identity])
+            wait(for: [started], timeout: 2)
+            store.load(.identity, bypassCache: true)
+            if !success { old?() }
+            wait(for: [refreshed], timeout: 2)
+            if success {
+                old?()
+                let delivered = expectation(description: "old success arrived after refresh")
+                DispatchQueue.main.async { delivered.fulfill() }
+                wait(for: [delivered], timeout: 2)
+            }
+            XCTAssertEqual(reads, 2)
+            XCTAssertEqual(store.content?.revision, "fresh")
+            XCTAssertEqual(store.cachedContents[.identity]?.revision, "fresh")
+            XCTAssertNil(store.message)
+        }
+    }
+
+    func testForcedRefreshRetainsBoundedReadRetriesWhileRetiredPrefetchIsStillBusy() throws {
+        let caps = try capabilities()
+        let started = expectation(description: "prefetch still running on desktop")
+        let refreshed = expectation(description: "foreground read after busy")
+        var reads = 0
+        let reader = RemoteAgentSettingsReader(capabilities: { $0(.success(caps)) }, read: { request, reply in
+            reads += 1
+            switch reads {
+            case 1: started.fulfill()
+            case 2: reply(.failure(RemoteAgentSettingsFailure(reason: "AGENT_BUSY")))
+            case 3: reply(.failure(RemoteAgentSettingsFailure(reason: "SETTINGS_OPERATION_PENDING")))
+            default:
+                reply(.success(self.identityResult(request, revision: "fresh")))
+                DispatchQueue.main.async { refreshed.fulfill() }
+            }
+        }, operation: { _, _ in XCTFail("No poll expected") })
+        let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader)
+        defer { store.clear() }
+        store.prefetch(order: [.identity])
+        wait(for: [started], timeout: 2)
+        store.load(.identity, bypassCache: true)
+        wait(for: [refreshed], timeout: 3)
+        XCTAssertEqual(reads, 4)
+        XCTAssertEqual(store.content?.revision, "fresh")
+        XCTAssertNil(store.message)
+    }
+
+    func testDelayedAccessRecheckCannotClearManualRefresh() throws {
+        let caps = try capabilities()
+        var calls = 0
+        var old: ((Result<RemoteAgentSettingsCapabilities, Error>) -> Void)?
+        let checking = expectation(description: "access recheck in flight")
+        let loaded = expectation(description: "fresh section")
+        let reader = RemoteAgentSettingsReader(capabilities: { reply in
+            calls += 1
+            if calls == 2 { old = reply; checking.fulfill() }
+            else { reply(.success(caps)) }
+        }, read: { request, reply in
+            reply(.success(self.identityResult(request, revision: "r\(calls)")))
+            if calls == 3 { DispatchQueue.main.async { loaded.fulfill() } }
+        }, operation: { _, _ in XCTFail("No polling expected") })
+        let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader,
+                                             accessRecheckInterval: 0.1)
+        defer { store.clear() }
+        store.load(.identity)
+        wait(for: [checking], timeout: 2)
+        store.load(.identity, bypassCache: true)
+        wait(for: [loaded], timeout: 2)
+        old?(.failure(RemoteAgentSettingsFailure(reason: "TIMEOUT")))
+        let delivered = expectation(description: "old check completed")
+        DispatchQueue.main.async { delivered.fulfill() }
+        wait(for: [delivered], timeout: 2)
+        XCTAssertNil(store.message)
+        XCTAssertEqual(store.content?.revision, "r3")
+        XCTAssertEqual(store.cachedContents[.identity]?.revision, "r3")
+    }
+
+    func testAccessRecheckDistinguishesOfflineUnsupportedAndRevokedAndClearsContent() throws {
+        let valid = try capabilities()
+        let cases = [(try capabilities(online: false), "DEVICE_OFFLINE"),
+                     (try capabilities(supported: false), "DESKTOP_SETTINGS_UNSUPPORTED"),
+                     (try capabilities(readable: false), "SETTINGS_ACCESS_REVOKED")]
+        for (changed, reason) in cases {
+            let checked = expectation(description: "access recheck")
+            var checks = 0
+            let reader = RemoteAgentSettingsReader(capabilities: { reply in
+                checks += 1
+                reply(.success(checks == 1 ? valid : changed))
+                if checks == 2 { DispatchQueue.main.async { checked.fulfill() } }
+            }, read: { request, reply in
+                reply(.success(self.identityResult(request, revision: "original")))
+            }, operation: { _, _ in XCTFail("No poll expected") })
+            let store = RemoteAgentSettingsStore(deviceID: "desktop", agentID: "main", reader: reader,
+                                                 accessRecheckInterval: 0.1)
+            defer { store.clear() }
+            store.load(.identity)
+            wait(for: [checked], timeout: 2)
+            XCTAssertEqual(store.statusTitle, RemoteAgentSettingsFailure(reason: reason).title)
+            XCTAssertNil(store.content)
+            XCTAssertTrue(store.cachedContents.isEmpty)
+            XCTAssertEqual(checks, 2)
+        }
     }
 
     func testLoadJoinsInFlightPrefetchWithoutDuplicateRead() throws {

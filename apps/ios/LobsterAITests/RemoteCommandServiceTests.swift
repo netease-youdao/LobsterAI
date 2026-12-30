@@ -376,6 +376,403 @@ final class RemoteCommandServiceTests: XCTestCase {
         XCTAssertEqual(RemoteCommandReducer.mergeLocal(accepted, into: rejected).status, .accepted)
     }
 
+    func testTimeoutAndMissingReceiptNeverRepostLaunchOrContinuation() throws {
+        let expiry = RemoteCommandDate.string(Date().addingTimeInterval(55))
+        for request in [
+            RemoteCommandRequest.createSession(deviceId: "desktop", text: "start", expiresAt: expiry),
+            RemoteCommandRequest.sendMessage(deviceId: "desktop", sessionId: "session", controlVersion: "9",
+                                             text: "next", expiresAt: expiry)
+        ] {
+            var methods: [String] = []
+            RemoteURLProtocolStub.install { incoming in
+                methods.append(incoming.httpMethod ?? "")
+                if incoming.httpMethod == "POST" {
+                    return .init(statusCode: 500, data: Data(#"{"code":-1,"message":"uncertain"}"#.utf8))
+                }
+                XCTAssertEqual(incoming.url?.path, "/api/remote/v1/commands/\(request.commandId)")
+                return .init(statusCode: 404, data: Data(#"{"code":47016,"message":"missing"}"#.utf8))
+            }
+            let submitted = expectation(description: "keep original identity")
+            let service = makeService()
+            service.submit(request, maxTextBytes: 100, scope: scope, user: RemoteTestFixture.user,
+                           localDevice: RemoteTestFixture.localDevice) { result in
+                XCTAssertEqual(try? result.get().status, .reconciling)
+                XCTAssertEqual(try? result.get().commandId, request.commandId)
+                submitted.fulfill()
+            }
+            wait(for: [submitted], timeout: 4)
+            let reopened = makeService()
+            let recovered = expectation(description: "restart honors persisted deadline")
+            reopened.submit(request, maxTextBytes: 100, scope: scope, user: RemoteTestFixture.user,
+                            localDevice: RemoteTestFixture.localDevice) { result in
+                XCTAssertEqual(try? result.get().status, .reconciling)
+                recovered.fulfill()
+            }
+            withExtendedLifetime(reopened) { wait(for: [recovered], timeout: 4) }
+            XCTAssertEqual(methods, ["POST", "GET"])
+        }
+    }
+
+    func testAcceptedLaunchSurvivesMissingReceiptAndStaleLocalWrites() throws {
+        let request = RemoteCommandRequest.createSession(deviceId: "desktop", text: "start",
+            expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(55)))
+        let body = try RemoteCommandCodec.encode(request)
+        let original = RemotePendingCommand(request: request, requestBody: body,
+            bodyHash: RemoteCommandCodec.hash(body), status: .submitting, response: nil,
+            firstSubmittedAt: Date(), nextReconcileAt: nil, updatedAt: Date())
+        let applied = try JSONDecoder().decode(RemoteCommandEnvelopeForTest.self, from: appliedResponse(request)).data
+        let accepted = RemoteCommand(commandId: request.commandId, type: request.type, deviceId: request.deviceId,
+            sessionId: applied.sessionId, runId: applied.runId, status: "accepted", statusVersion: "1",
+            acceptedAt: applied.acceptedAt, updatedAt: applied.updatedAt, expiresAt: request.expiresAt, result: nil, error: nil)
+        let pending = RemoteCommandReducer.merge(accepted, into: original)
+        let store = RemoteStore(databaseURL: directory.appendingPathComponent("test.sqlite"))
+        let saved = expectation(description: "accepted")
+        store.persistCommand(pending, scope: scope) { _ in saved.fulfill() }
+        wait(for: [saved], timeout: 3)
+        var methods: [String] = []
+        RemoteURLProtocolStub.install { incoming in
+            methods.append(incoming.httpMethod ?? "")
+            return .init(statusCode: 404, data: Data(#"{"code":47016,"message":"missing"}"#.utf8))
+        }
+        let service = makeService()
+        let recovered = expectation(description: "accepted identity retained")
+        service.recoverUnresolved(scope: scope, user: RemoteTestFixture.user,
+                                  localDevice: RemoteTestFixture.localDevice) { result in
+            XCTAssertEqual(try? result.get().first?.response, accepted)
+            recovered.fulfill()
+        }
+        withExtendedLifetime(service) { wait(for: [recovered], timeout: 4) }
+        XCTAssertEqual(methods, ["GET"])
+        let committed = expectation(description: "confirmed result wins over stale snapshots")
+        committed.expectedFulfillmentCount = 4
+        var rejected = original
+        rejected.status = .rejected
+        for command in [RemoteCommandReducer.merge(applied, into: pending), pending, rejected] {
+            store.updateCommand(command, scope: scope) { result in
+                XCTAssertEqual(try? result.get().response, applied)
+                committed.fulfill()
+            }
+        }
+        store.loadCommand(commandId: request.commandId, scope: scope) { result in
+            XCTAssertEqual(try? result.get()?.status, .applied)
+            committed.fulfill()
+        }
+        wait(for: [committed], timeout: 4)
+    }
+
+    func testOnlyKnownUnacknowledgedUnexpiredStopCanRetryOnCommandNotFound() throws {
+        let now = Date()
+        let stop = try pendingCommand(started: now)
+        let missing = RemoteAPIError.server(status: 404, code: 47016, message: "", details: nil)
+        XCTAssertTrue(RemoteCommandService.canRetryStop(stop, after: missing, now: now))
+        for code in [-1, 47002, 47000, 47019] {
+            XCTAssertFalse(RemoteCommandService.canRetryStop(stop,
+                after: .server(status: 404, code: code, message: "", details: nil), now: now))
+        }
+        for status: RemoteLocalCommandStatus in [.accepted, .received, .applied, .reconciling, .rejected, .expired] {
+            var advanced = stop
+            advanced.status = status
+            XCTAssertFalse(RemoteCommandService.canRetryStop(advanced, after: missing, now: now))
+        }
+        XCTAssertFalse(RemoteCommandService.canRetryStop(stop, after: missing, now: now.addingTimeInterval(26)))
+        XCTAssertFalse(RemoteCommandService.canRetryStop(stop, after: missing, now: now.addingTimeInterval(-5)))
+    }
+
+    func testUnrelatedOrRegressingReceiptCannotChangeCommandIdentity() throws {
+        let pending = try pendingCommand(started: Date())
+        let valid = try JSONDecoder().decode(RemoteCommandEnvelopeForTest.self, from: appliedResponse(pending.request)).data
+        let applied = RemoteCommandReducer.merge(valid, into: pending)
+        for (key, value) in [("type", "send_message"), ("deviceId", "other"), ("sessionId", "other"),
+                             ("runId", "other"), ("statusVersion", "-1"), ("commandId", "other")] {
+            var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(valid)) as? [String: Any])
+            fields[key] = value
+            let invalid = try JSONDecoder().decode(RemoteCommand.self, from: JSONSerialization.data(withJSONObject: fields))
+            XCTAssertEqual(RemoteCommandReducer.merge(invalid, into: pending), pending)
+        }
+        let later = RemoteCommand(commandId: valid.commandId, type: valid.type, deviceId: valid.deviceId,
+            sessionId: valid.sessionId, runId: valid.runId, status: "expired", statusVersion: "4",
+            acceptedAt: nil, updatedAt: valid.updatedAt, expiresAt: valid.expiresAt, result: nil, error: nil)
+        XCTAssertEqual(RemoteCommandReducer.merge(later, into: applied), applied)
+    }
+
+    func testRateLimitAndBusyReceiptBackoffSurvivesRestartAndRepeatedRecovery() throws {
+        let store = RemoteStore(databaseURL: directory.appendingPathComponent("test.sqlite"))
+        let saved = expectation(description: "seed commands")
+        saved.expectedFulfillmentCount = 8
+        for _ in 0..<8 {
+            let command = try pendingCommand(started: Date())
+            store.persistCommand(command, scope: scope) { _ in saved.fulfill() }
+        }
+        wait(for: [saved], timeout: 5)
+        var methods: [String] = []
+        let lock = NSLock()
+        RemoteURLProtocolStub.install { incoming in
+            lock.lock()
+            defer { lock.unlock() }
+            methods.append(incoming.httpMethod ?? "")
+            let busy = methods.count.isMultiple(of: 2)
+            let data = Data("""
+            {"code":\(busy ? 47003 : 47011),"message":"busy","data":{"retryAfterMs":31000}}
+            """.utf8)
+            return .init(statusCode: busy ? 503 : 429, data: data, delay: 0.05)
+        }
+        let start = Date()
+        for _ in 0..<3 {
+            let service = makeService()
+            let done = expectation(description: "recovery")
+            service.recoverUnresolved(scope: scope, user: RemoteTestFixture.user,
+                                      localDevice: RemoteTestFixture.localDevice) { result in
+                let commands = (try? result.get()) ?? []
+                XCTAssertEqual(commands.count, 8)
+                XCTAssertTrue(commands.allSatisfy { ($0.nextReconcileAt?.timeIntervalSince(start) ?? 0) >= 31 })
+                done.fulfill()
+            }
+            withExtendedLifetime(service) { wait(for: [done], timeout: 6) }
+        }
+        XCTAssertEqual(methods, Array(repeating: "GET", count: 8))
+    }
+
+    func testNoCredentialBeforeFirstDispatchPreservesDraftUntilExplicitRetry() throws {
+        let auth = RemoteAuthStub()
+        auth.accessTokens = [.failure(URLError(.notConnectedToInternet))]
+        let service = RemoteCommandService(api: RemoteAPIClient(baseURL: URL(string: "https://remote.test")!,
+            session: RemoteURLProtocolStub.session()), auth: auth,
+            store: RemoteStore(databaseURL: directory.appendingPathComponent("test.sqlite")))
+        let request = RemoteCommandRequest.createSession(deviceId: "desktop", text: "draft",
+            expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(55)))
+        var methods: [String] = []
+        let response = try appliedResponse(request)
+        RemoteURLProtocolStub.install { incoming in
+            methods.append(incoming.httpMethod ?? "")
+            return .init(statusCode: 200, data: response)
+        }
+        let failed = expectation(description: "missing token")
+        service.submit(request, maxTextBytes: 100, scope: scope, user: RemoteTestFixture.user,
+                       localDevice: RemoteTestFixture.localDevice) { result in
+            XCTAssertNil(try? result.get())
+            failed.fulfill()
+        }
+        wait(for: [failed], timeout: 3)
+        let reopened = makeService()
+        let recovered = expectation(description: "never submitted")
+        reopened.recoverUnresolved(scope: scope, user: RemoteTestFixture.user,
+                                   localDevice: RemoteTestFixture.localDevice) { result in
+            XCTAssertEqual(try? result.get().first?.status, .queuedLocal)
+            XCTAssertNil(try? result.get().first?.firstSubmittedAt)
+            recovered.fulfill()
+        }
+        wait(for: [recovered], timeout: 3)
+        XCTAssertTrue(methods.isEmpty)
+        let readOnly = expectation(description: "missing control cannot launch a queued draft")
+        reopened.submit(request, maxTextBytes: 100, scope: scope, user: RemoteTestFixture.user,
+                        localDevice: RemoteTestFixture.localDevice, mode: .receiptOnly) { result in
+            XCTAssertNil(try? result.get())
+            readOnly.fulfill()
+        }
+        wait(for: [readOnly], timeout: 3)
+        XCTAssertTrue(methods.isEmpty)
+        let explicit = expectation(description: "first explicit dispatch")
+        reopened.submit(request, maxTextBytes: 100, scope: scope, user: RemoteTestFixture.user,
+                        localDevice: RemoteTestFixture.localDevice, mode: .resumeUnsent) { result in
+            XCTAssertEqual(try? result.get().status, .applied)
+            explicit.fulfill()
+        }
+        wait(for: [explicit], timeout: 3)
+        XCTAssertEqual(methods, ["POST"])
+    }
+
+    func testOneDraftAcrossApprovalHistoryInputConflictAndUncertainContinuationSendsOnlyOnce() throws {
+        let db = directory.appendingPathComponent("test.sqlite")
+        let store = RemoteStore(databaseURL: db)
+        let fixture = try RemoteSessionModelsTests.snapshot()
+        let session = fixture.session
+        let draft = RemoteDraft(deviceId: session.deviceId, sessionKey: session.sessionId, text: "follow up", updatedAt: Date())
+        store.saveDraft(draft, scope: scope)
+        func checkDraft(_ expected: String?) {
+            let loaded = expectation(description: "draft")
+            store.loadDraft(deviceId: draft.deviceId, sessionKey: draft.sessionKey, scope: scope) { result in
+                if case .failure = result { XCTFail("Unreadable draft") }
+                XCTAssertEqual(try? result.get()?.text, expected)
+                loaded.fulfill()
+            }
+            wait(for: [loaded], timeout: 5)
+        }
+        let approval = try RemoteSessionModelsTests.approval(resolution: nil)
+        func project(_ version: String, pending: Bool) throws -> RemoteSessionCache {
+            let run = RemoteSessionRun(runId: approval.runId, status: pending ? "running" : "succeeded",
+                                       statusVersion: version, startedAt: nil, finishedAt: nil, error: nil)
+            let snapshot = RemoteSessionSnapshot(
+                session: session.replacing(run: run, controlVersion: version), snapshotSeq: "1" + version,
+                messages: .init(items: [], beforeCursor: pending ? "older" : nil),
+                tools: [], toolsNextCursor: nil, pendingApprovals: pending ? [approval] : [],
+                approvalsNextCursor: nil, pendingQuestions: [], questionsNextCursor: nil, serverTime: fixture.serverTime
+            )
+            let saved = expectation(description: "projection committed")
+            var value: RemoteSessionCache?
+            store.replaceSessionSnapshot(snapshot, scope: scope) { result in
+                value = try? result.get()
+                saved.fulfill()
+            }
+            wait(for: [saved], timeout: 5)
+            return try XCTUnwrap(value)
+        }
+        let blocked = try project("1", pending: true)
+        XCTAssertTrue(blocked.approvals.contains { $0.isPendingForDisplay(currentRun: blocked.session.run) })
+        checkDraft(draft.text)
+        var history = RemoteHistoryPagination()
+        XCTAssertEqual(history.retryDelay(now: 100), 2)
+        XCTAssertGreaterThan(history.retryRemaining(now: 101), 0)
+        let conflict = RemoteInputVersionConflict(sessionId: draft.sessionKey, deviceId: draft.deviceId,
+            inputVersion: "0", controlVersion: blocked.session.controlVersion)
+        XCTAssertFalse(conflict.resolved(by: blocked.session))
+        checkDraft(draft.text)
+        let ready = try project("2", pending: false)
+        XCTAssertFalse(ready.approvals.contains { $0.isPendingForDisplay(currentRun: ready.session.run) })
+        XCTAssertTrue(history.didLoad(cursor: try XCTUnwrap(blocked.messagesBeforeCursor), next: "last"))
+        XCTAssertFalse(history.didLoad(cursor: "last", next: nil))
+        XCTAssertFalse(history.isBlocked)
+        XCTAssertEqual(history.retryRemaining(now: 102), 0)
+        XCTAssertTrue(conflict.resolved(by: ready.session))
+        checkDraft(draft.text)
+
+        let request = RemoteCommandRequest.sendMessage(deviceId: draft.deviceId, sessionId: draft.sessionKey,
+            controlVersion: ready.session.controlVersion, text: draft.text,
+            expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(55)))
+        let response = try appliedResponse(request)
+        var methods: [String] = []
+        RemoteURLProtocolStub.install { incoming in
+            methods.append(incoming.httpMethod ?? "")
+            if incoming.httpMethod == "POST" {
+                let body = try RemoteURLProtocolStub.bodyData(for: incoming)
+                XCTAssertEqual(try JSONDecoder().decode(RemoteCommandRequest.self, from: body), request)
+                return .init(statusCode: 500, data: Data(#"{"code":-1,"message":"uncertain"}"#.utf8))
+            }
+            XCTAssertEqual(incoming.url?.path, "/api/remote/v1/commands/\(request.commandId)")
+            if methods.count == 2 {
+                return .init(statusCode: 429, data: Data(#"{"code":47011,"data":{"retryAfterMs":2100}}"#.utf8))
+            }
+            return .init(statusCode: 200, data: response)
+        }
+        let service = makeService()
+        let submitted = expectation(description: "repeated submit joins original")
+        submitted.expectedFulfillmentCount = 2
+        var deadline: Date?
+        for _ in 0..<2 {
+            service.submit(request, maxTextBytes: 100, scope: scope, user: RemoteTestFixture.user,
+                           localDevice: RemoteTestFixture.localDevice) { result in
+                XCTAssertEqual(try? result.get().status, .reconciling)
+                deadline = try? result.get().nextReconcileAt
+                submitted.fulfill()
+            }
+        }
+        wait(for: [submitted], timeout: 5)
+        checkDraft(draft.text)
+        let reopened = makeService()
+        func recover(_ status: RemoteLocalCommandStatus) throws -> RemotePendingCommand {
+            let done = expectation(description: "recover original")
+            var value: RemotePendingCommand?
+            reopened.recoverUnresolved(scope: scope, user: RemoteTestFixture.user, localDevice: RemoteTestFixture.localDevice) {
+                value = try? $0.get().first
+                done.fulfill()
+            }
+            wait(for: [done], timeout: 5)
+            XCTAssertEqual(value?.status, status)
+            XCTAssertEqual(value?.commandId, request.commandId)
+            return try XCTUnwrap(value)
+        }
+        _ = try recover(.reconciling)
+        XCTAssertEqual(methods, ["POST", "GET"])
+        checkDraft(draft.text)
+        let retry = expectation(description: "respect server delay")
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, try XCTUnwrap(deadline).timeIntervalSinceNow) + 0.05) {
+            retry.fulfill()
+        }
+        wait(for: [retry], timeout: 6)
+        let applied = try recover(.applied)
+        checkDraft(draft.text)
+        store.deleteSubmittedDraft(for: applied, text: draft.text, scope: scope)
+        checkDraft(nil)
+        XCTAssertEqual(methods, ["POST", "GET", "GET"])
+    }
+
+    func testOrphanedInputOnlyChecksTheOriginalReceiptAndCannotBeReposted() throws {
+        let request = RemoteCommandRequest.preparedCreateSession(deviceId: "desktop",
+            preparationId: UUID().uuidString, inputDigest: String(repeating: "a", count: 64),
+            expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(55)))
+        var methods: [String] = []
+        RemoteURLProtocolStub.install { incoming in
+            methods.append(incoming.httpMethod ?? "")
+            XCTAssertEqual(incoming.url?.path, "/api/remote/v1/commands/\(request.commandId)")
+            return .init(statusCode: 404, data: Data(#"{"code":47016,"message":"missing"}"#.utf8))
+        }
+        for mode: RemoteCommandService.Submission in [.resumeUnsent, .receiptOnly, .new] {
+            let service = makeService()
+            let done = expectation(description: "orphaned input stays pending")
+            service.submit(request, maxTextBytes: 100, scope: scope, user: RemoteTestFixture.user,
+                           localDevice: RemoteTestFixture.localDevice, mode: mode) { result in
+                XCTAssertEqual(try? result.get().status, .reconciling)
+                done.fulfill()
+            }
+            withExtendedLifetime(service) { wait(for: [done], timeout: 4) }
+        }
+        XCTAssertEqual(methods, ["GET"])
+    }
+
+    func testAppliedMessageRefreshIsReadOnlyAndCoalescedAcrossReceiptAndReconciliation() throws {
+        var gate = RemoteMessageRefreshGate()
+        let request = RemoteCommandRequest.sendMessage(deviceId: "desktop", sessionId: "session",
+            controlVersion: "7", text: "fixture", expiresAt: RemoteCommandDate.string(Date().addingTimeInterval(30)))
+        let applied = try appliedResponse(request)
+        var envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: applied) as? [String: Any])
+        var receipt = try XCTUnwrap(envelope["data"] as? [String: Any])
+        receipt["status"] = "accepted"
+        receipt["statusVersion"] = "1"
+        receipt["runId"] = NSNull()
+        envelope["data"] = receipt
+        let accepted = try JSONSerialization.data(withJSONObject: envelope)
+        var methods: [String] = []
+        RemoteURLProtocolStub.install { incoming in
+            methods.append(incoming.httpMethod ?? "")
+            if incoming.httpMethod == "POST" { return .init(statusCode: 200, data: accepted) }
+            XCTAssertEqual(incoming.url?.path, "/api/remote/v1/commands/\(request.commandId)")
+            return .init(statusCode: 200, data: applied)
+        }
+        let service = makeService()
+        let submitted = expectation(description: "initial acknowledgement")
+        var result: RemotePendingCommand?
+        service.submit(request, maxTextBytes: 100, scope: scope,
+                       user: RemoteTestFixture.user, localDevice: RemoteTestFixture.localDevice) { reply in
+            result = try? reply.get()
+            submitted.fulfill()
+        }
+        wait(for: [submitted], timeout: 4)
+        var command = try XCTUnwrap(result)
+        func plan(session: String = "session", device: String = "desktop", generation: Int = 1,
+                  projected: Bool = false, pending: Bool = false) -> RemoteMessageRefreshGate.Plan {
+            gate.plan(command, sessionId: session, deviceId: device, generation: generation,
+                      projected: projected, readPending: pending)
+        }
+        XCTAssertEqual(command.status, .accepted)
+        XCTAssertEqual(plan(), .delayed)
+        let reconciled = expectation(description: "applied acknowledgement")
+        service.reconcile(command, scope: scope, user: RemoteTestFixture.user,
+                          localDevice: RemoteTestFixture.localDevice) { reply in
+            result = try? reply.get()
+            reconciled.fulfill()
+        }
+        wait(for: [reconciled], timeout: 4)
+        command = try XCTUnwrap(result)
+        XCTAssertEqual(command.status, .applied)
+        XCTAssertEqual(methods, ["POST", "GET"])
+        XCTAssertEqual(plan(session: "other"), .none)
+        XCTAssertEqual(plan(device: "other"), .none)
+        XCTAssertEqual(plan(), .immediateAndDelayed)
+        XCTAssertEqual(plan(), .none)
+        XCTAssertEqual(plan(generation: 2, projected: true), .delayed)
+        XCTAssertEqual(plan(generation: 3, pending: true), .delayed)
+        XCTAssertEqual(plan(generation: 3), .none)
+    }
+
     private struct RemoteCommandEnvelopeForTest: Decodable {
         let data: RemoteCommand
     }

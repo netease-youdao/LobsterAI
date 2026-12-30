@@ -236,13 +236,20 @@ final class RemoteSessionService {
     private let artifactQueue = DispatchQueue(label: "org.lobsterai.artifact-files", qos: .utility)
     private var generation = 0
     private var tasks: [URLSessionDataTask] = []
+    private var fileReadGeneration = 0
+    private var fileReadTasks: [URLSessionDataTask] = []
     private var projectionVersion: RemoteProjectionVersion = .v1
     private var stagedAttachments: [RemoteUploadAttachment] = []
     private var catalogIdentity: [String]?
-    private let catalogRequests = RemoteCatalogRequestQueue<RemoteSessionListResponse>(retryDelay: { error, attempt in
-        guard case let RemoteAPIError.server(status, _, _, details) = error, status == 429 else { return nil }
+    static func readRetryDelay(for error: Error, attempt: Int) -> TimeInterval? {
+        guard case let RemoteAPIError.server(status, code, _, details) = error,
+              status == 429 || (status == 503 && code == 47003) else { return nil }
         return max(Double(details?.retryAfterMs ?? 0) / 1_000, pow(2, Double(attempt)))
-    })
+    }
+
+    private let catalogRequests = RemoteCatalogRequestQueue<RemoteSessionListResponse>(
+        retryDelay: RemoteSessionService.readRetryDelay
+    )
 
     #if REMOTE_UNIT_TESTS
     init(
@@ -275,9 +282,18 @@ final class RemoteSessionService {
         projectionVersion = version
     }
 
+    // An access invalidation must stop file bytes, including pending token refreshes,
+    // without invalidating unrelated command receipts, uploads or catalog requests.
+    func cancelFileReads() {
+        fileReadGeneration += 1
+        previewWaiters.removeAll()
+        fileReadTasks.forEach { $0.cancel() }
+        fileReadTasks.removeAll()
+    }
+
     func invalidate() {
         generation += 1
-        previewWaiters.removeAll()
+        cancelFileReads()
         catalogRequests.cancel()
         catalogIdentity = nil
         readViewUnavailable = false
@@ -288,7 +304,7 @@ final class RemoteSessionService {
     }
 
     func fetchAgentSettingsCapabilities(deviceId: String, agentId: String, user: LoginUser,
-        localDevice: RemoteLocalDeviceIdentity,
+        localDevice: RemoteLocalDeviceIdentity, isCurrent: @escaping () -> Bool = { true },
         completion: @escaping (Result<RemoteAgentSettingsCapabilities, Error>) -> Void) {
         guard let device = encoded(deviceId), let agent = encoded(agentId) else {
             completion(.failure(RemoteAPIError.requestEncoding)); return
@@ -299,16 +315,21 @@ final class RemoteSessionService {
         get(path: "/api/remote/v1/capabilities", query: [], user: user, localDevice: localDevice) {
             [weak self] (response: Result<RemoteCapabilities, Error>) in
             guard let self = self else { return }
+            guard isCurrent() else {
+                completion(.failure(RemoteAgentSettingsFailure(reason: "CONNECTION_NOT_READY"))); return
+            }
             switch response {
             case .failure(let error): completion(.failure(error))
             case .success(let capabilities):
+                // Targetless peers are compatible only before sync_target_v1 negotiation.
+                guard capabilities.syncTarget == localDevice.registration?.syncTarget,
+                      capabilities.syncTarget?.isValid ?? !capabilities.capabilities.contains("sync_target_v1") else {
+                    completion(.failure(RemoteAgentSettingsFailure(reason: "CONNECTION_NOT_READY"))); return
+                }
                 let supported = capabilities.capabilities.contains("agent_settings_v1")
                 RemoteSyncDiagnostics.record("settings_capability environment=\(AppConfiguration.environment.rawValue) server_supported=\(supported)")
                 guard supported else {
                     completion(.failure(RemoteAgentSettingsFailure(reason: "SERVER_SETTINGS_UNAVAILABLE"))); return
-                }
-                guard capabilities.syncTarget == localDevice.registration?.syncTarget else {
-                    completion(.failure(RemoteAgentSettingsFailure(reason: "CONNECTION_NOT_READY"))); return
                 }
                 self.get(path: "/api/remote/v1/devices/\(device)/agents/\(agent)/settings-capabilities",
                     query: [], user: user, localDevice: localDevice, completion: completion)
@@ -528,11 +549,38 @@ final class RemoteSessionService {
         localDevice: RemoteLocalDeviceIdentity,
         completion: @escaping (Result<RemoteDesktopList, Error>) -> Void
     ) {
-        get(
-            path: "/api/remote/v1/devices",
-            query: [.init(name: "kind", value: "desktop"), .init(name: "limit", value: "100"), RemoteHistoryQuery.coverage],
-            user: user, localDevice: localDevice, completion: completion
-        )
+        // An incomplete first page must never look like a revocation of the
+        // selected desktop. Publish one complete list or keep the prior state.
+        var seen = Set<String>()
+        var ids = Set<String>()
+        var items: [RemoteDesktopDevice] = []
+        weak var service = self
+        func load(_ cursor: String?) {
+            var query = [URLQueryItem(name: "kind", value: "desktop"), .init(name: "limit", value: "100"),
+                         RemoteHistoryQuery.coverage]
+            if let cursor { query.append(.init(name: "cursor", value: cursor)) }
+            service?.get(path: "/api/remote/v1/devices", query: query, user: user,
+                         localDevice: localDevice) { (result: Result<RemoteDesktopList, Error>) in
+                switch result {
+                case .failure(let error): completion(.failure(error))
+                case .success(let page):
+                    guard items.count + page.items.count <= 1_000,
+                          page.items.allSatisfy({ !$0.deviceId.isEmpty && ids.insert($0.deviceId).inserted })
+                    else { return completion(.failure(RemoteDeviceServiceError.invalidPagination)) }
+                    items.append(contentsOf: page.items)
+                    if let next = page.nextCursor, !next.isEmpty {
+                        guard seen.count < 1_000, seen.insert(next).inserted else {
+                            return completion(.failure(RemoteDeviceServiceError.invalidPagination))
+                        }
+                        load(next)
+                    } else {
+                        completion(.success(RemoteDesktopList(items: items, nextCursor: nil,
+                                                              quota: page.quota, serverTime: page.serverTime)))
+                    }
+                }
+            }
+        }
+        load(nil)
     }
 
     func fetchAgents(
@@ -650,9 +698,9 @@ final class RemoteSessionService {
             return
         }
         previewWaiters[key] = [completion]
-        let expectedGeneration = generation
+        let expectedGeneration = fileReadGeneration
         let finish: (Result<URL, Error>) -> Void = { [weak self] result in
-            guard let self, self.generation == expectedGeneration else { return }
+            guard let self, self.fileReadGeneration == expectedGeneration else { return }
             self.previewWaiters.removeValue(forKey: key)?.forEach { $0(result) }
         }
         downloadArtifactBytes(sessionId: sessionId, artifact: artifact, version: archive, representation: .htmlBundle,
@@ -699,7 +747,7 @@ final class RemoteSessionService {
             }
             originalCompletion(result)
         }
-        let expectedGeneration = generation
+        let expectedGeneration = fileReadGeneration
         artifactQueue.async { [weak self] in
             guard let self = self else { return }
             do {
@@ -707,7 +755,7 @@ final class RemoteSessionService {
                     scope: scope, sessionId: sessionId, artifact: artifact, version: version, representation: representation
                 )
                 DispatchQueue.main.async {
-                    guard self.generation == expectedGeneration else { return }
+                    guard self.fileReadGeneration == expectedGeneration else { return }
                     if let cached = prepared.cachedURL {
                         progress(prepared.metadata.sizeBytes, prepared.metadata.sizeBytes)
                         completion(.success(cached))
@@ -722,7 +770,10 @@ final class RemoteSessionService {
                     }
                 }
             } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
+                DispatchQueue.main.async {
+                    guard self.fileReadGeneration == expectedGeneration else { return }
+                    completion(.failure(error))
+                }
             }
         }
     }
@@ -798,7 +849,7 @@ final class RemoteSessionService {
             }
             originalCompletion(result)
         }
-        let expectedGeneration = generation
+        let expectedGeneration = fileReadGeneration
         artifactQueue.async { [weak self] in
             guard let self = self else { return }
             do {
@@ -807,7 +858,7 @@ final class RemoteSessionService {
                     block: block, asset: asset
                 )
                 DispatchQueue.main.async {
-                    guard self.generation == expectedGeneration else { return }
+                    guard self.fileReadGeneration == expectedGeneration else { return }
                     if let cached = prepared.cachedURL {
                         progress(prepared.metadata.sizeBytes, prepared.metadata.sizeBytes)
                         completion(.success(cached))
@@ -822,7 +873,10 @@ final class RemoteSessionService {
                     }
                 }
             } catch {
-                DispatchQueue.main.async { completion(.failure(error)) }
+                DispatchQueue.main.async {
+                    guard self.fileReadGeneration == expectedGeneration else { return }
+                    completion(.failure(error))
+                }
             }
         }
     }
@@ -1129,8 +1183,11 @@ final class RemoteSessionService {
             case .failure(let error):
                 self.fetchInputAsset(assetId: receipt.assetId, user: user,
                                      localDevice: localDevice) { state in
-                    guard case .success(let current) = state,
-                          current.completedParts.contains(number) else {
+                    // A stale or unrelated status must never cause an already confirmed part to be sent again.
+                    guard case .success(let current) = state, current.assetId == receipt.assetId,
+                          ["uploading", "ready"].contains(current.status),
+                          current.completedParts.contains(number), completedParts.isSubset(of: current.completedParts),
+                          Self.validatedPartBytes(receipt: current, attachment: attachment, policy: policy) != nil else {
                         completion(.failure(error)); return
                     }
                     checkpoint(current)
@@ -1164,7 +1221,9 @@ final class RemoteSessionService {
         for attachment in attachments {
             let ext = (attachment.fileName as NSString).pathExtension.lowercased()
             guard !ext.isEmpty,
-                  let type = policy.types.first(where: { $0.inputAllowed && $0.extensions.contains(ext) }),
+                  let type = policy.types.first(where: {
+                      $0.permitsMobileDraft(extension: ext, mime: attachment.mimeType)
+                  }),
                   let maximum = Int64(type.maxFileBytes), attachment.sizeBytes > 0 else {
                 throw RemoteSessionServiceError.fileTypeNotAllowed
             }
@@ -1221,6 +1280,9 @@ final class RemoteSessionService {
         guard let error = error as? RemoteAPIError else { return false }
         switch error {
         case .transport, .invalidResponse, .responseTooLarge, .decoding: return true
+        case .server(_, 47060, _, let details) where details?.reason == "PRIVATE_INPUT_STORAGE_UNAVAILABLE"
+            && details?.reasonDetail == "WRITE_OUTCOME_UNKNOWN":
+            return false
         case .server(_, _, _, let details): return details?.retryable == true
         default: return false
         }
@@ -1527,7 +1589,7 @@ final class RemoteSessionService {
         progress: @escaping (Int64, Int64) -> Void,
         completion: @escaping (Result<URL, Error>) -> Void
     ) {
-        guard self.generation == generation, metadata.downloadedBytes < metadata.sizeBytes,
+        guard self.fileReadGeneration == generation, metadata.downloadedBytes < metadata.sizeBytes,
               let encodedAsset = encoded(asset.assetId) else { return }
         let remaining = metadata.sizeBytes - metadata.downloadedBytes
         let length = min(Int64(Limit.artifactChunkBytes), remaining)
@@ -1544,7 +1606,7 @@ final class RemoteSessionService {
             ], range: range, maximumBytes: Int(length),
             user: user, localDevice: localDevice
         ) { [weak self] result in
-            guard let self = self, self.generation == generation else { return }
+            guard let self = self, self.fileReadGeneration == generation else { return }
             switch result {
             case .failure(let error): completion(.failure(error))
             case .success(let response):
@@ -1581,11 +1643,13 @@ final class RemoteSessionService {
                                 metadata: &next, partURL: partURL, finalURL: finalURL
                             )
                             DispatchQueue.main.async {
+                                guard self.fileReadGeneration == generation else { return }
                                 progress(next.sizeBytes, next.sizeBytes)
                                 completion(.success(url))
                             }
                         } else {
                             DispatchQueue.main.async {
+                                guard self.fileReadGeneration == generation else { return }
                                 progress(next.downloadedBytes, next.sizeBytes)
                                 self.downloadInputAttachmentChunk(
                                     asset: asset, sessionId: sessionId, messageId: messageId,
@@ -1597,7 +1661,10 @@ final class RemoteSessionService {
                             }
                         }
                     } catch {
-                        DispatchQueue.main.async { completion(.failure(error)) }
+                        DispatchQueue.main.async {
+                            guard self.fileReadGeneration == generation else { return }
+                            completion(.failure(error))
+                        }
                     }
                 }
             }
@@ -1612,7 +1679,7 @@ final class RemoteSessionService {
         progress: @escaping (Int64, Int64) -> Void,
         completion: @escaping (Result<URL, Error>) -> Void
     ) {
-        guard self.generation == generation, metadata.downloadedBytes < metadata.sizeBytes,
+        guard self.fileReadGeneration == generation, metadata.downloadedBytes < metadata.sizeBytes,
               let session = encoded(sessionId), let artifact = encoded(artifactId),
               let encodedVersion = encoded(version.artifactVersion) else { return }
         let remaining = metadata.sizeBytes - metadata.downloadedBytes
@@ -1625,7 +1692,7 @@ final class RemoteSessionService {
             path: "/api/remote/v1/sessions/\(session)/artifacts/\(artifact)/versions/\(encodedVersion)/\(representation.rawValue)",
             range: range, maximumBytes: Int(length), user: user, localDevice: localDevice
         ) { [weak self] result in
-            guard let self = self, self.generation == generation else { return }
+            guard let self = self, self.fileReadGeneration == generation else { return }
             switch result {
             case .failure(let error): completion(.failure(error))
             case .success(let response):
@@ -1660,11 +1727,13 @@ final class RemoteSessionService {
                                 metadata: &next, partURL: partURL, finalURL: finalURL
                             )
                             DispatchQueue.main.async {
+                                guard self.fileReadGeneration == generation else { return }
                                 progress(next.sizeBytes, next.sizeBytes)
                                 completion(.success(url))
                             }
                         } else {
                             DispatchQueue.main.async {
+                                guard self.fileReadGeneration == generation else { return }
                                 progress(next.downloadedBytes, next.sizeBytes)
                                 self.downloadArtifactChunk(
                                     sessionId: sessionId, artifactId: artifactId, version: version,
@@ -1676,7 +1745,10 @@ final class RemoteSessionService {
                         }
                     } catch {
                         DiagnosticLog.record("artifact_download_failed stage=\(stage) representation=\(representation.rawValue) code=\((error as NSError).code)", category: .remote)
-                        DispatchQueue.main.async { completion(.failure(error)) }
+                        DispatchQueue.main.async {
+                            guard self.fileReadGeneration == generation else { return }
+                            completion(.failure(error))
+                        }
                     }
                 }
             }
@@ -1760,9 +1832,9 @@ final class RemoteSessionService {
         guard let credential = localDevice.credentialHeader else {
             completion(.failure(RemoteSessionServiceError.bootstrapIncomplete)); return
         }
-        let expectedGeneration = generation
+        let expectedGeneration = fileReadGeneration
         auth.accessToken(for: user) { [weak self] result in
-            guard let self = self, self.generation == expectedGeneration else { return }
+            guard let self = self, self.fileReadGeneration == expectedGeneration else { return }
             switch result {
             case .failure(let error): completion(.failure(error))
             case .success(let token):
@@ -1790,13 +1862,13 @@ final class RemoteSessionService {
             syncTarget: syncTarget,
             range: range, maximumBytes: maximumBytes, requestIdentityEncoding: true
         ) { [weak self] result in
-            guard let self = self, self.generation == generation else { return }
-            self.tasks.removeAll { $0.state == .completed || $0.state == .canceling }
+            guard let self = self, self.fileReadGeneration == generation else { return }
+            self.fileReadTasks.removeAll { $0.state == .completed || $0.state == .canceling }
             guard case .failure(let error) = result, error.isUnauthorized, mayRefresh else {
                 completion(result.mapError { $0 as Error }); return
             }
             self.auth.refreshAccessToken(for: user) { [weak self] refreshResult in
-                guard let self = self, self.generation == generation else { return }
+                guard let self = self, self.fileReadGeneration == generation else { return }
                 switch refreshResult {
                 case .failure(let error): completion(.failure(error))
                 case .success(let refreshed):
@@ -1809,7 +1881,7 @@ final class RemoteSessionService {
                 }
             }
         }
-        if let task = task { tasks.append(task) }
+        if let task = task { fileReadTasks.append(task) }
     }
 
     private struct HistoryQuestionBody: Encodable {
@@ -1918,9 +1990,9 @@ final class RemoteSessionService {
         guard let credential = localDevice.credentialHeader else {
             completion(.failure(RemoteSessionServiceError.bootstrapIncomplete)); return
         }
-        let expectedGeneration = generation
+        let expectedGeneration = fileReadGeneration
         auth.accessToken(for: user) { [weak self] result in
-            guard let self = self, self.generation == expectedGeneration else { return }
+            guard let self = self, self.fileReadGeneration == expectedGeneration else { return }
             switch result {
             case .failure(let error): completion(.failure(error))
             case .success(let token):
@@ -1949,13 +2021,13 @@ final class RemoteSessionService {
             syncTarget: syncTarget,
             maximumBytes: maximumBytes
         ) { [weak self] result in
-            guard let self = self, self.generation == generation else { return }
-            self.tasks.removeAll { $0.state == .completed || $0.state == .canceling }
+            guard let self = self, self.fileReadGeneration == generation else { return }
+            self.fileReadTasks.removeAll { $0.state == .completed || $0.state == .canceling }
             guard case .failure(let error) = result, error.isUnauthorized, mayRefresh else {
                 completion(result.mapError { $0 as Error }); return
             }
             self.auth.refreshAccessToken(for: user) { [weak self] refreshResult in
-                guard let self = self, self.generation == generation else { return }
+                guard let self = self, self.fileReadGeneration == generation else { return }
                 switch refreshResult {
                 case .failure(let error): completion(.failure(error))
                 case .success(let refreshed):
@@ -1969,7 +2041,7 @@ final class RemoteSessionService {
                 }
             }
         }
-        if let task = task { tasks.append(task) }
+        if let task = task { fileReadTasks.append(task) }
     }
 
     private func post<Response: Decodable, Body: Encodable>(

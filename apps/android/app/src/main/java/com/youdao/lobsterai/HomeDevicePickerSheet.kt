@@ -222,6 +222,7 @@ internal fun HomeDevicePickerSheet(
                                 key(device.id) {
                                     DevicePickerRow(
                                         device = device,
+                                        name = RemoteDeviceSelection.label(device, devices),
                                         status = statusText(device),
                                         presentation = presentation(device),
                                         isSelected = device.id == selectedDeviceId,
@@ -303,6 +304,7 @@ private fun DevicePickerHint(message: String) {
 @Composable
 private fun DevicePickerRow(
     device: RemoteDesktop,
+    name: String,
     status: String,
     presentation: RemoteDesktopVisualState,
     isSelected: Boolean,
@@ -328,7 +330,7 @@ private fun DevicePickerRow(
         val warning = if (isLobsterInDarkTheme()) LobsterColors.DarkCatalogWarning else LobsterColors.CatalogWarning
         if (!largeText) DevicePickerBadge(LobsterIconName.Computer, isSelected, ready)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(device.displayName, maxLines = if (largeText) Int.MAX_VALUE else 2,
+            Text(name, maxLines = if (largeText) Int.MAX_VALUE else 2,
                 overflow = TextOverflow.Ellipsis, style = LobsterTypography.CardTitle.copy(fontSize = 15.sp), color = titleTextColor())
             val statusColor = when {
                 ready -> success

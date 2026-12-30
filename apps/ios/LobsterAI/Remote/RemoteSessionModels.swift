@@ -189,6 +189,17 @@ struct RemoteSessionRun: Codable, Equatable {
     let startedAt: String?
     let finishedAt: String?
     let error: RemoteCommonError?
+
+    // A model or permission update can advance the control version while
+    // carrying an older execution state. Run versions are scoped to one run.
+    func preservingProgress(from previous: Self?) -> Self {
+        guard let previous, !runId.isEmpty, previous.runId == runId else { return self }
+        if RemoteDecimalString.compare(statusVersion, previous.statusVersion) == .orderedAscending
+            || (RemoteActivityPresentation.isTerminal(previous.status) && !RemoteActivityPresentation.isTerminal(status)) {
+            return previous
+        }
+        return self
+    }
 }
 
 struct RemoteAgentSummary: Codable, Equatable {
@@ -279,6 +290,12 @@ struct RemoteHistoryCoverage: Codable, Equatable {
     func requiresEarlierRead(appliedSeq: String, loaded: Int) -> Bool {
         guard isVerified, readSeq == appliedSeq, let total = number(messages) else { return false }
         return loaded < total
+    }
+
+    func progressDate(now: Date = Date()) -> Date? {
+        guard state != .unknown, state != .verified, let raw = lastProgressAt,
+              let updated = RemoteCommandDate.date(raw), updated <= now else { return nil }
+        return updated
     }
 
     func status(offline: Bool) -> String? {
@@ -610,6 +627,38 @@ struct RemoteSessionListResponse: Decodable, Equatable, TaskHistoryPage {
     let items: [RemoteSessionSummary]
     let nextCursor: String?
     let serverTime: String
+
+    // A grant can be revoked while the catalog request is in flight.
+    func authorized(for devices: [RemoteDesktopDevice]?) -> Self {
+        guard let devices else { return self }
+        let readable = Set(devices.filter(\.hasReadAccess).map(\.deviceId))
+        return Self(items: items.filter { readable.contains($0.deviceId) }, nextCursor: nextCursor, serverTime: serverTime)
+    }
+}
+
+// Quarantine malformed summaries individually. A signed continuation is still
+// valid even when an entire page contains no displayable rows.
+private struct RemoteSummaryRow: Decodable {
+    let value: RemoteSessionSummary?
+
+    init(from decoder: Decoder) throws {
+        value = try? RemoteSessionSummary(from: decoder)
+    }
+}
+
+extension RemoteSessionListResponse {
+    private enum Keys: CodingKey { case items, nextCursor, serverTime }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: Keys.self)
+        let rows = try container.decode([RemoteSummaryRow].self, forKey: .items)
+        items = rows.compactMap(\.value).filter { !$0.deviceId.isEmpty && !$0.sessionId.isEmpty }
+        nextCursor = try container.decodeIfPresent(String.self, forKey: .nextCursor)
+        serverTime = try container.decode(String.self, forKey: .serverTime)
+        if items.count != rows.count {
+            RemoteSyncDiagnostics.record("catalog_skipped_rows count=\(rows.count - items.count)")
+        }
+    }
 }
 
 struct RemoteSessionDeletionRequest: Codable, Equatable {
@@ -646,12 +695,43 @@ struct RemoteSessionDeletionOperation: Codable, Equatable {
     let retryAfterMs: Int?
 
     var isTerminal: Bool { ["completed", "cancelled", "failed", "expired"].contains(state) }
+
+    var needsReview: Bool {
+        (state == "needs_confirmation" || state == "blocked") && (canWithdraw || canConfirm)
+    }
+
+    var pollDelay: TimeInterval {
+        let passive = state == "blocked" || state == "needs_confirmation"
+        return max(passive ? 30 : 1, Double(retryAfterMs ?? 5_000) / 1_000)
+    }
+
+    func currentConfirmation(at now: Date) -> RemoteSessionDeletionConfirmation? {
+        guard state == "needs_confirmation" || (state == "blocked" && reason == "AUTHORIZATION_CHANGED"),
+              canConfirm, let confirmation, !confirmation.token.isEmpty,
+              ["delete", "stop_and_delete"].contains(confirmation.requiredAction),
+              let expiry = RemoteCommandDate.date(confirmation.expiresAt), expiry > now else { return nil }
+        return confirmation
+    }
+
+    func matchesReview(_ displayed: Self) -> Bool {
+        operationId == displayed.operationId && sessionId == displayed.sessionId
+            && deviceId == displayed.deviceId && stateVersion == displayed.stateVersion
+            && state == displayed.state && confirmation == displayed.confirmation
+            && canConfirm == displayed.canConfirm && canWithdraw == displayed.canWithdraw
+    }
 }
 
 struct RemoteSessionDeletionPage: Decodable, Equatable {
     let items: [RemoteSessionDeletionOperation]
     let nextCursor: String?
     let serverTime: String
+
+    func nextUnseenCursor(_ visited: inout Set<String>) -> String? {
+        // At most 200 outstanding deletions per owner, even with one item per page.
+        guard visited.count < 199, let nextCursor, !nextCursor.isEmpty,
+              visited.insert(nextCursor).inserted else { return nil }
+        return nextCursor
+    }
 }
 
 struct RemoteSessionDeletionConfirmationRequest: Encodable, Equatable {
@@ -822,6 +902,36 @@ struct RemoteArtifactVersion: Codable, Equatable, Identifiable {
     }
 }
 
+/// Only explicit public image blocks participate, in transcript order. File
+/// paths, links and tool output are never gallery sources.
+struct RemoteConversationImage: Identifiable, Equatable {
+    let messageId: String
+    let block: RemoteContentBlock
+
+    var id: [String] { Self.key(block) }
+    static func key(_ block: RemoteContentBlock) -> [String] {
+        if block.type == "attachment" { return ["attachment", block.assetId ?? "", block.version ?? ""] }
+        return ["artifact", block.artifactId ?? "", block.referenceMode == "pinned" ? block.artifactVersion ?? "" : "latest"]
+    }
+
+    static func pages(_ messages: [RemoteMessageItem], allowsAttachments: Bool, allowsArtifacts: Bool) -> [Self] {
+        var seen = Set<[String]>()
+        var pages: [Self] = []
+        for item in messages {
+            guard case .message(let message) = item, message.status == "complete" else { continue }
+            for block in message.blocks where block.availability == "ready" {
+                guard block.mimeType?.lowercased().hasPrefix("image/") == true else { continue }
+                let eligible = (message.role == "user" && block.type == "attachment" && allowsAttachments)
+                    || (message.role == "assistant" && block.type == "artifact" && allowsArtifacts)
+                let key = Self.key(block)
+                guard eligible, !key.contains(""), seen.insert(key).inserted else { continue }
+                pages.append(Self(messageId: message.messageId, block: block))
+            }
+        }
+        return pages
+    }
+}
+
 struct ConversationArtifactPreviewItem: Identifiable, Equatable {
     let id = UUID()
     let url: URL
@@ -829,6 +939,7 @@ struct ConversationArtifactPreviewItem: Identifiable, Equatable {
     let mimeType: String?
     let sizeBytes: Int64?
 
+    var galleryKey: [String]?
     var videoHistoryKey: String?
     var previewKind: String?
     var isPreviewOnly = false
@@ -1541,12 +1652,39 @@ enum RemoteInputSelectionError: LocalizedError {
     }
 }
 
+enum RemoteCatalogConflict: Equatable {
+    case agent, model
+
+    static func resolve(code: Int?, reason: String?) -> Self? {
+        switch code {
+        case 47028, 47029: return .agent
+        case 47042: return .model
+        default:
+            switch reason {
+            case "AGENT_VERSION_CONFLICT", "AGENT_UNAVAILABLE": return .agent
+            case "MODEL_VERSION_CONFLICT", "MODEL_UNAVAILABLE": return .model
+            default: return nil
+            }
+        }
+    }
+
+    static func resolve(_ error: Error) -> Self? {
+        guard case let RemoteAPIError.server(status, code, _, details) = error,
+              (400..<500).contains(status), status != 408, status != 429 else { return nil }
+        return resolve(code: code, reason: details?.reason)
+    }
+
+    var message: String {
+        RemoteInputPreparationFailure.message(for: self == .agent ? "AGENT_UNAVAILABLE" : "MODEL_UNAVAILABLE")
+    }
+}
+
 enum RemoteInputPreparationFailure {
     static let versionConflict = "INPUT_VERSION_CONFLICT"
 
     static func message(for reason: String?) -> String {
         switch reason {
-        case "AGENT_UNAVAILABLE":
+        case "AGENT_VERSION_CONFLICT", "AGENT_UNAVAILABLE":
             return L10n.source("当前 Agent 不可用，请在电脑端检查访问权限和启用状态后重试。")
         case "MODEL_VERSION_CONFLICT", "MODEL_UNAVAILABLE":
             return L10n.source("所选模型当前不可用，请重新选择模型或在电脑端检查 Agent 配置。")
@@ -1707,6 +1845,15 @@ struct RemoteFilePolicyType: Codable, Equatable {
     let maxFileBytes: String
     let inputAllowed: Bool
     let artifactAutoSync: Bool
+
+    func permitsMobileDraft(extension ext: String, mime: String) -> Bool {
+        let ext = ext.lowercased()
+        guard inputAllowed, !ext.isEmpty, !["html", "htm"].contains(ext),
+              extensions.contains(where: { $0.lowercased() == ext }) else { return false }
+        guard ext == "zip" else { return true }
+        return ["application/zip", "application/octet-stream", "application/x-zip", "application/x-zip-compressed"]
+            .contains(mime.lowercased())
+    }
 }
 
 struct RemoteFilePolicyLimits: Codable, Equatable {
@@ -2792,11 +2939,31 @@ struct RemoteInputRecoveryRecord: Codable, Equatable, Identifiable {
     var preparation: RemoteInputPreparationReceipt?
     var command: RemoteCommandRequest?
     var initialPermissionPreset: RemotePermissionPreset? = nil
+    // Optional for records already stored by earlier builds.
+    var draftOnly: Bool? = nil
     var updatedAt: Date
 
     var id: String { draftId }
     var isCreateSession: Bool { request.purpose == "create_session" }
     var commandId: String? { command?.commandId }
+
+    func rejectedDraft() -> Self {
+        var draft = self
+        draft.draftOnly = true
+        draft.command = nil
+        draft.preparation = nil
+        draft.updatedAt = Date()
+        return draft
+    }
+
+    func matchesComposer(deviceId: String, sessionId: String?) -> Bool {
+        draftOnly == true && self.deviceId == deviceId && request.sessionId == sessionId
+            && sessionKey == (sessionId ?? "__new__") && isCreateSession == (sessionId == nil)
+    }
+
+    func canRestoreDraft(text: String, hasAttachments: Bool) -> Bool {
+        draftOnly == true && !hasAttachments && (text.isEmpty || text == request.input.text)
+    }
 
     func cleanupFiles() {
         attachments.forEach { $0.cleanup() }
@@ -2962,15 +3129,102 @@ enum RemoteConversationArtifacts {
         }
     }
 
-    static func blocks(in items: [RemoteMessageItem]) -> [RemoteContentBlock] {
+    // Older desktops may publish the file after the final text, without a
+    // second message upsert. Only an explicit server binding can place it.
+    static func manifestsByMessage(_ manifests: [RemoteArtifact], sessionId: String) -> [String: [RemoteArtifact]] {
+        func validVersion(_ value: String) -> Bool {
+            guard let version = Int64(value), version > 0 else { return false }
+            return value == String(version)
+        }
+        var result: [String: [RemoteArtifact]] = [:]
+        for manifest in manifests where manifest.sessionId == sessionId {
+            guard manifest.availability == "ready", manifest.syncState == "synced",
+                  manifest.pendingArtifactVersion == nil, !manifest.artifactId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let version = manifest.latest, version.originalAvailable != false,
+                  let messageId = version.messageId, !messageId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  manifest.latestVersion == version.artifactVersion,
+                  validVersion(version.artifactVersion), validVersion(version.assetVersion),
+                  !version.assetId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  version.validatedSize != nil, version.hasValidDigest else { continue }
+            result[messageId, default: []].append(manifest)
+        }
+        return result
+    }
+
+    static func statusText(availability: String?, reason: String?) -> String? {
+        let state = availability?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if state == "ready" || state == "deleted" { return nil }
+        if state == "missing" { return L10n.text("artifact.status.missing") }
+        if let issue = RemoteMarkdownArtifactLinkContext.Availability.deliveryIssue(reason) { return issue.linkFeedback }
+        switch reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "file_type_not_allowed", "unsupported_type", "unsupported_file_type":
+            return L10n.text("remote.delivery.unsupported")
+        case "file_content_invalid": return L10n.text("remote.delivery.invalidContent")
+        case "final_snapshot_unavailable": return L10n.text("remote.delivery.snapshotUnavailable")
+        case "source_deleted", "file_missing": return L10n.text("artifact.status.missing")
+        case "policy_denied", "permission_denied": return L10n.text("remote.delivery.denied")
+        case "upload_failed", "storage_unavailable": return L10n.text("artifact.status.syncUnavailable")
+        default: return nil
+        }
+    }
+
+    static func isRetryableSnapshot(_ block: RemoteContentBlock) -> Bool {
+        let issue = RemoteMarkdownArtifactLinkContext.Availability.deliveryIssue(block.reason)
+        let missingSnapshot = block.reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "final_snapshot_unavailable"
+        return block.type == "artifact" && block.availability == "desktop_only"
+            && (missingSnapshot || issue == .transferBusy || issue == .syncUnavailable)
+            && (block.referenceMode == nil || block.referenceMode == "latest")
+            && block.artifactVersion == nil && block.assetId == nil && block.assetVersion == nil
+            && block.artifactId?.isEmpty == false
+    }
+
+    // The desktop may later recover a temporary snapshot failure. Only a
+    // unique, downloadable publication for the original message can resolve it.
+    static func recoveredSnapshot(_ block: RemoteContentBlock, messageID: String,
+                                  manifestsByMessage: [String: [RemoteArtifact]]) -> RemoteArtifact? {
+        guard isRetryableSnapshot(block), let id = block.artifactId,
+              let candidates = manifestsByMessage[messageID] else { return nil }
+        let matches = candidates.filter { $0.artifactId == id || $0.localArtifactId == id }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    private static func card(_ manifest: RemoteArtifact, version: RemoteArtifactVersion, mode: String) -> RemoteContentBlock {
+        RemoteContentBlock(
+            blockId: nil, type: "artifact", text: nil, contentRef: nil, toolCallId: nil,
+            toolName: nil, display: nil, artifactId: manifest.id, artifactVersion: version.artifactVersion,
+            assetId: version.assetId, assetVersion: version.assetVersion, referenceMode: mode,
+            version: nil, intent: nil, name: version.fileName ?? manifest.name, mimeType: version.mimeType,
+            sizeBytes: version.sizeBytes, availability: "ready", reason: nil
+        )
+    }
+
+    static func blocks(
+        in items: [RemoteMessageItem], manifestsByMessage: [String: [RemoteArtifact]] = [:]
+    ) -> [RemoteContentBlock] {
         var seen = Set<String>()
-        return items.flatMap { item -> [RemoteContentBlock] in
+        var blocks = items.flatMap { item -> [RemoteContentBlock] in
             guard case .message(let message) = item, message.role != "user" else { return [] }
-            return message.blocks.filter { block in
-                guard block.type == "artifact" else { return false }
-                return seen.insert(block.artifactId ?? block.id).inserted
+            return message.blocks.compactMap { block in
+                guard block.type == "artifact" else { return nil }
+                var result = block
+                if message.role == "assistant", message.status == "complete", message.contentState == "complete",
+                   let manifest = recoveredSnapshot(block, messageID: message.id, manifestsByMessage: manifestsByMessage),
+                   let version = manifest.latest {
+                    result = card(manifest, version: version, mode: "latest")
+                }
+                return seen.insert(result.artifactId ?? result.id).inserted ? result : nil
             }
         }
+        // Explicit blocks, including failures and pins, own the entire turn.
+        guard blocks.isEmpty, !manifestsByMessage.isEmpty else { return blocks }
+        for case .message(let message) in items where message.role == "assistant" {
+            for manifest in manifestsByMessage[message.id] ?? [] {
+                guard let version = manifest.latest,
+                      seen.insert(manifest.artifactId).inserted else { continue }
+                blocks.append(card(manifest, version: version, mode: "pinned"))
+            }
+        }
+        return blocks
     }
 }
 
@@ -3521,8 +3775,9 @@ struct RemotePartialReadBackoff {
     mutating func delay(version: [String], retryAfterMs: Int?, activeInterval: TimeInterval? = nil) -> TimeInterval {
         multiplier = lastVersion == version ? min(64, multiplier * 2) : 1
         lastVersion = version
-        let seconds = min(10, max(1, Double(retryAfterMs ?? 2_000) / 1_000))
-        return min(max(seconds, activeInterval ?? 60), seconds * Double(multiplier))
+        let floor = max(1, Double(retryAfterMs ?? 2_000) / 1_000)
+        let local = min(10, floor) * Double(multiplier)
+        return max(floor, min(activeInterval ?? 60, local))
     }
 }
 
@@ -3622,6 +3877,63 @@ struct RemoteInputVersionConflict {
     }
 
     mutating func restart() { retryIndex = 0 }
+}
+
+/// Bounded read-only repair. A terminal run can be published before its
+/// assistant message or artifact manifest. Never synthesize a reply from tools.
+struct RemoteTerminalDelivery {
+    private static let delays: [TimeInterval] = [2, 6, 15, 40]
+    private(set) var attempts = 0
+    var nextDelay: TimeInterval? { attempts < Self.delays.count ? Self.delays[attempts] : nil }
+    // One final foreground read after two minutes for a file published late
+    // without a change event. Do not extend the whole-reply waiting budget.
+    var nextManifestDelay: TimeInterval? { attempts == Self.delays.count ? 60 : nextDelay }
+    mutating func didRequest() { attempts += 1 }
+
+    static func needsReply(_ cache: RemoteSessionCache) -> Bool {
+        guard cache.session.run?.status == "succeeded" else { return false }
+        // Content references load independently and still gate the actual read receipt.
+        return !RemoteSessionReadState.canMarkDisplayed(cache, visible: true, foreground: true,
+            partial: false, contentIsLoaded: { _ in true })
+    }
+
+    static func needsManifest(_ cache: RemoteSessionCache, artifacts: [RemoteArtifact]) -> Bool {
+        guard let run = cache.session.run, run.status == "succeeded" else { return false }
+        return cache.messages.contains { item in
+            guard case .message(let reply) = item, reply.role == "assistant", reply.runId == run.runId,
+                  reply.status == "complete", reply.contentState == "complete" else { return false }
+            return reply.blocks.contains { block in
+                if RemoteConversationArtifacts.isRetryableSnapshot(block) {
+                    let index = RemoteConversationArtifacts.manifestsByMessage(artifacts, sessionId: cache.session.sessionId)
+                    return RemoteConversationArtifacts.recoveredSnapshot(
+                        block, messageID: reply.messageId, manifestsByMessage: index) == nil
+                }
+                guard block.type == "artifact", block.artifactId?.isEmpty == false,
+                      block.availability != "ready",
+                      ["", "upload_pending", "sync_pending"].contains(block.reason?.lowercased() ?? "") else { return false }
+                let manifest = RemoteArtifact.matchingManifest(for: block, sessionId: cache.session.sessionId, in: artifacts)
+                return manifest?.canPromotePlaceholder(block, inMessageIDs: [reply.messageId]) != true
+            }
+        }
+    }
+}
+
+enum RemoteResponseFolding {
+    // Never hide a pending decision, unresolved reference, failed response,
+    // or a deliverable. Keep the two newest assistant turns expanded.
+    static func canFold(_ items: [RemoteMessageItem], newerReplies: Int) -> Bool {
+        guard newerReplies >= 2 else { return false }
+        var size = 0
+        for item in items {
+            guard case .message(let message) = item, message.role == "assistant", message.status == "complete",
+                  message.contentState == "complete", !message.blocks.isEmpty else { return false }
+            for block in message.blocks {
+                guard ["text", "markdown", "thinking"].contains(block.type), block.contentRef == nil else { return false }
+                size += block.text?.utf8.count ?? 0
+            }
+        }
+        return size >= 2400
+    }
 }
 
 enum RemoteDetailRefreshPolicy {
@@ -5200,7 +5512,7 @@ enum RemoteActivityPresentation {
         String(value.lowercased().filter { !$0.isWhitespace && $0 != "_" })
     }
 
-    private static func isTerminal(_ status: String) -> Bool {
+    static func isTerminal(_ status: String) -> Bool {
         ["succeeded", "failed", "timed_out", "cancelled", "interrupted"].contains(status)
     }
 }
@@ -6033,9 +6345,126 @@ final class RemoteSnapshotRetryCoordinator {
     }
 }
 
+/// SQLite already commits the signed cursor and rows together. Save only a
+/// fingerprint of that position after commit, never a second cursor or raw IDs.
+/// An interrupted write or an evicted row makes the next check start at the head.
+struct RemoteHistoryRecheck {
+    static let pageBudget = 3
+    let readSeq: String
+    let grant: RemoteDeviceGrant
+    private let key: String
+    private let binding: String
+    private let deviceId: String
+    private let sessionId: String
+
+    init?(scope: RemoteOwnerScope, grant: RemoteDeviceGrant?, snapshot: RemoteSessionSnapshot,
+          projection: RemoteProjectionVersion) {
+        let session = snapshot.session
+        guard session.historyCoverage?.isVerified != true,
+              snapshot.messages.beforeCursor?.isEmpty == false, !snapshot.messages.items.isEmpty,
+              session.latestSeq == snapshot.snapshotSeq, RemoteDecimalString.normalized(snapshot.snapshotSeq) != nil,
+              let grant, !grant.grantId.isEmpty, grant.status == "active", grant.permissions.contains("sessions:read")
+        else { return nil }
+        self.grant = grant
+        readSeq = snapshot.snapshotSeq
+        deviceId = session.deviceId
+        sessionId = session.sessionId
+        key = "remote.history.check." + Self.digest([AppConfiguration.environment.rawValue, scope.namespaceKey, deviceId, sessionId])
+        let identity = [key, grant.grantId, Self.digest(grant.permissions.sorted()), String(projection.rawValue),
+                        readSeq, session.workspaceId ?? "", session.controlVersion, session.deviceMetadataVersion, session.updatedAt,
+                        session.historyCoverage?.manifestVersion ?? ""]
+        binding = Self.digest(identity + Self.rows(snapshot.messages.items))
+    }
+
+    private static func digest(_ parts: [String]) -> String {
+        let canonical = parts.map { "\($0.utf8.count):\($0)" }.joined()
+        return Data(SHA256.hash(data: Data(canonical.utf8))).base64EncodedString()
+    }
+
+    private static func rows(_ messages: [RemoteMessageItem]) -> [String] {
+        messages.flatMap { [$0.id, $0.revision, $0.displayOrdinal] }
+    }
+
+    private func position(_ cache: RemoteSessionCache) -> String? {
+        guard cache.session.sessionId == sessionId, cache.session.deviceId == deviceId,
+              cache.lastAppliedSeq == readSeq, let cursor = cache.messagesBeforeCursor, !cursor.isEmpty,
+              !cache.messages.isEmpty else { return nil }
+        let deleted = cache.messageTombstones.keys.sorted().flatMap { [$0, cache.messageTombstones[$0] ?? ""] }
+        return Self.digest([binding, cursor, Self.digest(Self.rows(cache.messages)), Self.digest(deleted)])
+    }
+
+    func canResume(_ cache: RemoteSessionCache, defaults: UserDefaults = .standard) -> Bool {
+        guard let saved = defaults.string(forKey: key), let actual = position(cache) else { return false }
+        return saved == actual
+    }
+
+    func recordCommittedPage(_ cache: RemoteSessionCache, pageSeq: String, defaults: UserDefaults = .standard) {
+        if pageSeq == readSeq, let fingerprint = position(cache) {
+            defaults.set(fingerprint, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+    }
+}
+
+/// Direct acknowledgements and later reconciliation can report the same command.
+/// Share the read decision within a detail without ever resubmitting the task.
+struct RemoteMessageRefreshGate {
+    enum Plan { case none, delayed, immediateAndDelayed }
+    private var generation: Int?
+    private var applied = Set<String>()
+
+    mutating func plan(
+        _ command: RemotePendingCommand, sessionId: String, deviceId: String?, generation: Int,
+        projected: Bool, readPending: Bool
+    ) -> Plan {
+        guard command.response != nil, command.request.type == .sendMessage,
+              command.request.sessionId == sessionId, command.request.deviceId == deviceId else { return .none }
+        if self.generation != generation {
+            self.generation = generation
+            applied.removeAll()
+        }
+        guard !applied.contains(command.commandId) else { return .none }
+        guard command.status == .applied else { return .delayed }
+        applied.insert(command.commandId)
+        return projected || readPending ? .delayed : .immediateAndDelayed
+    }
+}
+
+// History may wait on a slow network while a foreground read proceeds.
+// Only committing a page needs exclusive access to the current detail.
+struct RemoteHistoryPageGate {
+    private(set) var active: UUID?
+    private(set) var isCommitting = false
+
+    mutating func start() -> UUID {
+        let request = UUID()
+        active = request
+        return request
+    }
+
+    mutating func beginCommit() { isCommitting = true }
+
+    mutating func finish() {
+        active = nil
+        isCommitting = false
+    }
+}
+
 /// Tracks an automatic history traversal independently of the number of rendered
 /// rows. A page can contain only hidden tools or fragments of the same response.
 struct RemoteHistoryPagination {
+    static func prefetch(_ messages: [RemoteMessageItem], repairing: Bool) -> Bool {
+        if repairing { return true }
+        var turns = 0
+        for item in messages.reversed() {
+            guard case .message(let message) = item, message.role == "user" else { continue }
+            turns += 1
+            if turns == 3 { return false }
+        }
+        return true
+    }
+
     private var visited = Set<String>()
     private(set) var isBlocked = false
     private(set) var failures = 0
@@ -6058,6 +6487,19 @@ struct RemoteHistoryPagination {
         if preservingRecoveryBudget { cursorResets = previousResets }
     }
 
+    mutating func resumeManually() {
+        // Retain consumed cursors across ordinary pull-to-refresh gestures.
+        failures = 0
+        retryAt = 0
+        isBlocked = false
+    }
+
+    mutating func rejectsPage(cursor: String, next: String?) -> Bool {
+        guard let next, !next.isEmpty, next == cursor || visited.contains(next) else { return false }
+        isBlocked = true
+        return true
+    }
+
     mutating func didLoad(cursor: String, next: String?) -> Bool {
         failures = 0
         cursorResets = 0
@@ -6072,10 +6514,11 @@ struct RemoteHistoryPagination {
     }
 
     /// Bounded retries for transport/storage errors; a manual retry starts afresh.
-    mutating func retryDelay(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> TimeInterval? {
+    mutating func retryDelay(now: TimeInterval = ProcessInfo.processInfo.systemUptime,
+                             minimum: TimeInterval = 0) -> TimeInterval? {
         failures += 1
         guard failures <= 3 else { isBlocked = true; return nil }
-        let delay = pow(2, Double(failures))
+        let delay = max(minimum, pow(2, Double(failures)))
         retryAt = now + delay
         return delay
     }
@@ -6484,6 +6927,14 @@ struct RemoteSessionCache: Equatable {
     /// Process-local fence against writes from a cache cleared by the user.
     var storageEpoch: Int = 0
 
+    // Legacy snapshots and read views share the same per-session event sequence,
+    // including when a new snapshot replaces an old pagination baseline.
+    static func acceptsRead(_ seq: String, after applied: String?) -> Bool {
+        guard !seq.isEmpty, seq.utf8.allSatisfy({ (48...57).contains($0) }) else { return false }
+        guard let applied else { return true }
+        return RemoteDecimalString.compare(seq, applied) != .orderedAscending
+    }
+
     /// Projects a full snapshot into the exact in-memory cache shape that `RemoteStore`
     /// would persist so identical background reconciles can short-circuit cleanly.
     static func projectedSnapshot(
@@ -6534,6 +6985,11 @@ enum RemoteSessionDesktopUnavailableReason: Equatable {
     case remoteDisabled
     case retired
 
+    func presented(connectionStatus: String?) -> Self? {
+        // A retained 47001 must not bypass presence confirmation or invent an offline device.
+        self == .offline && connectionStatus != "offline" ? nil : self
+    }
+
     static func resolve(
         device: RemoteDesktopDevice?,
         connectionStatus: String?,
@@ -6549,10 +7005,11 @@ enum RemoteSessionDesktopUnavailableReason: Equatable {
             if !device.remoteEnabled || device.connectionBlockReason == "REMOTE_DISABLED" {
                 return .remoteDisabled
             }
-            if device.connectionStatus == "offline" {
-                return .offline
-            }
+            // An old read failure cannot override the current state of this exact desktop.
+            // Preserve explicit retirement and remote-control blocks above.
+            return device.connectionStatus == "offline" ? .offline : nil
         }
+        if connectionStatus == "online" || connectionStatus == "unknown" { return nil }
         if connectionStatus == "offline" || errorCode == 47001 {
             return .offline
         }
@@ -6581,6 +7038,15 @@ enum RemoteSessionCacheFreshness {
 }
 
 extension RemoteSessionCache {
+    /// The old cursor may describe an exhausted page before a backfill. Keep
+    /// the local rows in place while validating the fresh window once per resume.
+    func historyBaseline(revalidating: Bool, freshCursor: String?, coverage: RemoteHistoryCoverage?) -> Self {
+        guard revalidating, freshCursor?.isEmpty == false, coverage?.isVerified != true else { return self }
+        var baseline = self
+        baseline.messagesBeforeCursor = freshCursor
+        return baseline
+    }
+
     /// A latest-page refresh is authoritative inside its window, but does not
     /// delete history preceding that window. A disjoint window retains the new
     /// cursor so automatic pagination repairs the gap before declaring completion.
@@ -6625,7 +7091,12 @@ extension RemoteSessionCache {
         // walk from the fresh window to fill holes between previously loaded pages.
         let missingEarlier = session.historyCoverage?.requiresEarlierRead(appliedSeq: lastAppliedSeq, loaded: messages.count) == true
         let changed = previous.session.historyCoverage?.manifestVersion != session.historyCoverage?.manifestVersion
-        if overlaps && !(missingEarlier && (changed || previous.messagesBeforeCursor == nil)) {
+        // Legacy servers have no inventory. New sequence numbers can represent
+        // late inserts before an already exhausted window, even with an overlap.
+        let legacyAdvance = session.historyCoverage?.isVerified != true
+            && previous.messagesBeforeCursor == nil
+            && RemoteDecimalString.compare(lastAppliedSeq, previous.lastAppliedSeq) == .orderedDescending
+        if overlaps && !legacyAdvance && !(missingEarlier && (changed || previous.messagesBeforeCursor == nil)) {
             messagesBeforeCursor = previous.messagesBeforeCursor
         }
     }
@@ -6637,20 +7108,28 @@ enum RemoteSessionMerge {
         incoming: [RemoteMessageItem],
         preferIncomingOnSameRevision: Bool = false
     ) -> [RemoteMessageItem] {
-        var values = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
-        for candidate in incoming {
-            guard let existing = values[candidate.id] else {
-                values[candidate.id] = candidate
+        // Preserve the ordered runs for Swift's adaptive sort. Iterating a dictionary
+        // would shuffle the entire loaded history even for a one-message delta.
+        var positions: [String: Int] = [:]
+        var rows: [RemoteMessageItem] = []
+        positions.reserveCapacity(current.count + incoming.count)
+        rows.reserveCapacity(current.count + incoming.count)
+        for candidate in [current, incoming].joined() {
+            guard let position = positions[candidate.id] else {
+                positions[candidate.id] = rows.count
+                rows.append(candidate)
                 continue
             }
+            let existing = rows[position]
             guard let comparison = RemoteDecimalString.compare(existing.revision, candidate.revision) else { continue }
             if comparison == .orderedAscending ||
                 (comparison == .orderedSame && isFull(candidate) && (!isFull(existing) || preferIncomingOnSameRevision)) ||
                 (comparison == .orderedSame && !isFull(candidate) && !isFull(existing) && preferIncomingOnSameRevision) {
-                values[candidate.id] = candidate
+                rows[position] = candidate
             }
         }
-        return values.values.sorted(by: comesBefore)
+        rows.sort(by: comesBefore)
+        return rows
     }
 
     /// Strict total order for conversation messages:
@@ -6826,9 +7305,9 @@ enum RemoteSessionEventReducer {
             let sameRunNewer = controlComparison == .orderedSame
                 && updated.session.run?.runId == run.runId
                 && RemoteDecimalString.compare(updated.session.run?.statusVersion ?? "0", run.statusVersion) == .orderedAscending
-                && !(isTerminal(updated.session.run?.status) && !isTerminal(run.status))
             if controlComparison == .orderedAscending || sameRunNewer {
-                updated.session = updated.session.replacing(run: run, controlVersion: controlVersion)
+                updated.session = updated.session.replacing(
+                    run: run.preservingProgress(from: updated.session.run), controlVersion: controlVersion)
             }
         case "artifact.changed":
             // In-progress uploads (pending/uploading/validating/failed) can emit
@@ -6857,11 +7336,6 @@ enum RemoteSessionEventReducer {
             displayOrdinal: payload.displayOrdinal,
             originalContentBytes: payload.originalContentBytes
         )
-    }
-
-    private static func isTerminal(_ status: String?) -> Bool {
-        guard let status = status else { return false }
-        return ["succeeded", "failed", "cancelled", "interrupted"].contains(status)
     }
 }
 
@@ -6949,7 +7423,11 @@ enum RemoteSessionDeviceFilters {
 
 extension RemoteSessionSummary {
     func merged(with incoming: RemoteSessionSummary) -> RemoteSessionSummary {
-        let content = RemoteDecimalString.compare(controlVersion, incoming.controlVersion) == .orderedDescending ? self : incoming
+        guard sessionId == incoming.sessionId, deviceId == incoming.deviceId else { return self }
+        // A late reply can advance the event sequence without changing controlVersion.
+        let controlOrder = RemoteDecimalString.compare(controlVersion, incoming.controlVersion)
+        let olderPage = RemoteDecimalString.compare(latestSeq, incoming.latestSeq) == .orderedDescending
+        let content = controlOrder == .orderedDescending || (controlOrder == .orderedSame && olderPage) ? self : incoming
         let device = RemoteDecimalString.compare(deviceMetadataVersion, incoming.deviceMetadataVersion) == .orderedDescending ? self : incoming
         let input: RemoteSessionSummary
         switch (inputVersion, incoming.inputVersion) {
@@ -6959,8 +7437,7 @@ extension RemoteSessionSummary {
         case (let current?, let next?):
             input = RemoteDecimalString.compare(current, next) == .orderedDescending ? self : incoming
         }
-        let latestSeq = RemoteDecimalString.compare(self.latestSeq, incoming.latestSeq) == .orderedDescending
-            ? self.latestSeq : incoming.latestSeq
+        let latestSeq = olderPage ? self.latestSeq : incoming.latestSeq
         var history = latestSeq == incoming.latestSeq ? incoming.historyCoverage : historyCoverage
         if self.latestSeq == incoming.latestSeq, let current = historyCoverage, let next = incoming.historyCoverage,
            let before = current.lastProgressAt.flatMap(RemoteCommandDate.date),
@@ -6976,7 +7453,8 @@ extension RemoteSessionSummary {
             updatedAt: content.updatedAt, localStatus: content.localStatus,
             controlVersion: content.controlVersion, inputVersion: input.inputVersion,
             inputModel: input.inputModel, permissionPreset: content.permissionPreset, latestSeq: latestSeq,
-            syncStatus: content.syncStatus, syncedAt: content.syncedAt, run: content.run,
+            syncStatus: content.syncStatus, syncedAt: content.syncedAt,
+            run: content.run?.preservingProgress(from: run),
             summaryTruncated: content.summaryTruncated,
             agent: RemoteAgentSummary.newer(agent, incoming: incoming.agent),
             deletionGuard: content.deletionGuard, hasExplicitNullRun: content.hasExplicitNullRun,
@@ -9544,6 +10022,25 @@ struct DesktopHistoryPage: Decodable {
     }
     let items: [Item]
     let nextCursor: String?
+
+    struct Pagination {
+        private(set) var items: [Item] = []
+        private(set) var cursor: String?
+        private var consumed = Set<String?>()
+        var isInitial: Bool { consumed.isEmpty }
+
+        // Keep the last good cursor retryable when a page repeats or loops back.
+        mutating func append(_ page: DesktopHistoryPage, after requested: String?, kind: DesktopHistoryKind) -> Bool {
+            guard requested == cursor, !consumed.contains(requested) else { return false }
+            if let next = page.nextCursor, next.isEmpty || next == requested || consumed.contains(next) {
+                return false
+            }
+            items = page.merged(with: items, kind: kind)
+            consumed.insert(requested)
+            cursor = page.nextCursor
+            return true
+        }
+    }
 
     func merged(with previous: [Item], kind: DesktopHistoryKind) -> [Item] {
         var seen = Set(previous.map(\.id))

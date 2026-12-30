@@ -14,8 +14,25 @@ class AutomationHistoryTest {
         assertEquals("Result", page.items.single().answer)
         assertTrue(page.items.single().missed)
         assertEquals("next", page.next)
-        assertEquals(1, page.append(page).items.size)
+        assertEquals(1, page.append(page, page.next).items.size)
         assertThrows(IllegalArgumentException::class.java) { AutomationHistoryPage.decode(data, AutomationKind.IM) }
+    }
+
+    @Test fun equalTimePagesRetainTheTailAndRejectOldCursorsAcrossRestart() {
+        val first = AutomationHistoryPage.decode(data, AutomationKind.SCHEDULED)
+        val start = AutomationHistoryPage(emptyList(), null)
+        val middle = first.copy(items = listOf(first.items.single().copy(id = "b")), next = "last")
+        val last = first.copy(items = listOf(first.items.single().copy(id = "c")), next = null)
+        val part = start.append(first, null).append(middle, "next")
+        assertSame(part, part.append(first, null))
+        assertSame(part, part.append(middle, "next"))
+        val done = part.append(last, "last")
+        assertEquals(listOf("a", "b", "c"), done.items.map { it.id })
+        assertNull(done.next)
+        assertSame(done, done.append(first, null))
+        assertSame(done, done.append(last, "last"))
+        assertSame(start, start.append(middle, "next"))
+        assertEquals(first, start.append(first, null))
     }
 
     @Test fun questionsOptInScopeAndRetryIdentity() {

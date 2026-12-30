@@ -4,14 +4,15 @@ package com.youdao.lobsterai
 internal object DrawerAgentRefresh {
     fun load(visibleCount: Int, fetch: (String?) -> RemoteSessionPage): RemoteSessionPage {
         var page = fetch(null)
-        val items = page.items.toMutableList()
+        val items = linkedMapOf<String, RemoteSessionSummary>()
+        page.items.forEach { items.putIfAbsent(it.id, it) }
         val seen = mutableSetOf<String>()
-        while (items.distinctBy { it.id }.size < visibleCount) {
+        while (items.size < visibleCount) {
             val cursor = page.nextCursor ?: break
             if (!seen.add(cursor)) break
             page = fetch(cursor)
-            items += page.items
+            page.items.forEach { items.putIfAbsent(it.id, it) }
         }
-        return RemoteSessionPage(items.distinctBy { it.id }, page.nextCursor?.takeUnless { it in seen })
+        return RemoteSessionPage(items.values.toList(), page.nextCursor?.takeUnless { it in seen })
     }
 }

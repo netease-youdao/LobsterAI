@@ -139,4 +139,25 @@ class RemoteTaskSearchCacheTest {
         } finally { store.deleteScope(scope); store.close() }
     }
 
+
+    @Test fun repeatedMultiBatchCatalogSkipsWritesAndIsolatesDevicesWithinAnOwner() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = RemoteSessionCache(context, "batch-${UUID.randomUUID()}.sqlite")
+        try {
+            val items = (0..200).map { item("task-$it").put("latestSeq", "10") }
+            val rows = page(*items.toTypedArray(), item("task-50").put("latestSeq", "9"),
+                item("task-51", "other"), item("another", "other"))
+            store.saveSearchItems("owner", rows)
+            store.saveSearchItems("second", page(item("task-50").put("latestSeq", "14")))
+            val db = store.writableDatabase
+            db.execSQL("CREATE TRIGGER no_rewrite BEFORE INSERT ON search_sessions " +
+                "BEGIN SELECT RAISE(ABORT, 'unchanged summary'); END")
+            store.saveSearchItems("owner", rows)
+            assertEquals("10", store.searchSummary("owner", "task-50")!!.getString("latestSeq"))
+            assertEquals("14", store.searchSummary("second", "task-50")!!.getString("latestSeq"))
+            assertEquals(201, store.searchSummaries("owner", "desktop").size)
+            assertEquals("another", store.searchSummaries("owner", "other").single().getString("sessionId"))
+            assertEquals(202, store.searchSummaries("owner").size)
+        } finally { val name = store.databaseName; store.close(); context.deleteDatabase(name) }
+    }
 }

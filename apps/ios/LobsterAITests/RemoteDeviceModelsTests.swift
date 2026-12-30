@@ -1,6 +1,27 @@
 import XCTest
 
 final class RemoteDeviceModelsTests: XCTestCase {
+    func testHomeExecutionTargetRejectsLateSendAfterLocationOrAccountChange() {
+        let identity = UUID()
+        let cloud = HomeExecutionTarget(identity: identity, isCloud: true, deviceID: "a")
+        let computer = HomeExecutionTarget(identity: identity, isCloud: false, deviceID: "a")
+        let other = HomeExecutionTarget(identity: identity, isCloud: false, deviceID: "b")
+        let unselected = HomeExecutionTarget(identity: identity, isCloud: false, deviceID: nil)
+        let nextAccount = HomeExecutionTarget(identity: UUID(), isCloud: false, deviceID: "a")
+        XCTAssertFalse(cloud.accepts(computer, desktop: .ready))
+        XCTAssertFalse(computer.accepts(cloud, desktop: .ready))
+        XCTAssertFalse(computer.accepts(other, desktop: .ready))
+        XCTAssertFalse(computer.accepts(nextAccount, desktop: .ready))
+        XCTAssertFalse(unselected.accepts(unselected, desktop: .ready))
+        for status in [RemoteDesktopHomeAvailability.networkOffline, .syncOnly, .deviceOffline(lastSeenAt: nil),
+                       .blocked("ACCESS_DENIED"), .unsupportedControl, .remoteDisabled, .loading] {
+            XCTAssertFalse(computer.accepts(computer, desktop: status))
+            XCTAssertTrue(cloud.accepts(cloud, desktop: status))
+        }
+        XCTAssertTrue(computer.accepts(computer, desktop: .ready))
+        XCTAssertEqual(cloud, HomeExecutionTarget(identity: identity, isCloud: true, deviceID: "b"))
+    }
+
     func testSyncTargetValidationPreservesDecimalGeneration() {
         XCTAssertTrue(RemoteSyncTarget(
             version: 1,
@@ -295,6 +316,35 @@ final class RemoteDeviceModelsTests: XCTestCase {
         XCTAssertTrue(display.needsConfirmation)
     }
 
+    func testHomeAndSessionWaitForConfirmationWithoutGrantingControl() {
+        let online = Self.device(id: "a", readable: true)
+        let offline = Self.device(id: "a", readable: true, connectionStatus: "offline")
+        var display = RemoteDesktopPresenceDisplay()
+        func home() -> RemoteDesktopHomeAvailability {
+            .resolve(device: offline, isNetworkAvailable: true, isLoadingDevices: false,
+                     serverCanCreateSession: true, presence: display)
+        }
+
+        display.update([online], now: 0)
+        display.update([offline], now: 1)
+        XCTAssertEqual(home(), .loading)
+        XCTAssertFalse(home().canSendTask)
+        XCTAssertEqual(display.sessionStatus(for: offline), "unknown")
+        XCTAssertFalse(offline.isReadyForControl)
+        display.update([online], now: 2)
+        XCTAssertEqual(display.sessionStatus(for: online), "online")
+        display.update([offline], now: 3)
+        display.update([offline], now: 7)
+        XCTAssertEqual(home(), .deviceOffline(lastSeenAt: offline.lastSeenAt))
+        XCTAssertEqual(display.sessionStatus(for: offline), "offline")
+        display.update([online], now: 8)
+        display.update([offline], now: 9)
+        display.expire(now: 21)
+        XCTAssertEqual(home(), .statusUnknown)
+        XCTAssertFalse(home().canSendTask)
+        XCTAssertEqual(display.sessionStatus(for: offline), "unknown")
+    }
+
     func testPresenceConfirmsPersistentOfflineWithoutExtendingDeadline() {
         var display = RemoteDesktopPresenceDisplay()
         let online = Self.device(id: "a", readable: true)
@@ -515,6 +565,102 @@ final class RemoteDeviceModelsTests: XCTestCase {
         XCTAssertEqual(RemoteHistorySummary(syncing: 1, partial: 0, blocked: 0).label, L10n.text("history.progress.syncingOne"))
         XCTAssertNil(RemoteHistorySummary(syncing: -1, partial: 1, blocked: 0).label)
         XCTAssertNil(RemoteHistorySummary(syncing: 0, partial: 0, blocked: 0).label)
+    }
+
+    func testBothPresentationSurfacesConfirmOfflineEvenWithALateOfflineError() {
+        let online = Self.device(id: "one", readable: true, control: true)
+        let offline = Self.device(id: "one", readable: true, connectionStatus: "offline", control: true)
+        let unknown = Self.device(id: "one", readable: true, connectionStatus: "unknown", control: true)
+        let retired = Self.device(id: "one", readable: true, connectionStatus: "offline", blockReason: "DEVICE_RETIRED")
+        var display = RemoteDesktopPresenceDisplay()
+        func check(_ device: RemoteDesktopDevice, _ now: TimeInterval, status: String,
+                   notice: RemoteSessionDesktopUnavailableReason?) {
+            display.update([device], now: now)
+            XCTAssertEqual(display.status(for: device), status)
+            let card = device.presentationState(connection: display.status(for: device), sync: device.syncStatus)
+            switch notice {
+            case .retired: XCTAssertEqual(card, .blocked(L10n.source("设备已移除")))
+            case .offline: XCTAssertEqual(card, .offline)
+            default: XCTAssertEqual(card, status == "online" ? .available : .unavailable)
+            }
+            let raw = RemoteSessionDesktopUnavailableReason.resolve(
+                device: device, connectionStatus: device.connectionStatus, errorCode: 47001)
+            XCTAssertEqual(raw?.presented(connectionStatus: display.sessionStatus(for: device)), notice)
+            if !device.isOnline { XCTAssertFalse(device.isReadyForControl) }
+        }
+        check(online, 0, status: "online", notice: nil)
+        check(offline, 1, status: "online", notice: nil)
+        check(offline, 3, status: "online", notice: nil)
+        check(online, 4, status: "online", notice: nil)
+        check(offline, 5, status: "online", notice: nil)
+        check(offline, 9, status: "offline", notice: .offline)
+        check(unknown, 10, status: "unknown", notice: nil)
+        check(retired, 11, status: "offline", notice: .retired)
+        XCTAssertNil(RemoteSessionDesktopUnavailableReason.offline.presented(connectionStatus: nil))
+    }
+
+    func testHistoryCountsCannotSuppressSyncErrorOrChangeControlAuthorization() {
+        var device = Self.device(id: "a", readable: true, control: true, capabilities: ["session.create"])
+        device.historySummary = .init(syncing: 2, partial: 1, blocked: 0)
+        XCTAssertEqual(device.presentationState(connection: "online", sync: "syncing"), .available)
+        XCTAssertEqual(device.presentationState(connection: "online", sync: "error"), .syncError)
+        XCTAssertEqual(device.presentationState(connection: "offline", sync: "error"), .offline)
+        XCTAssertEqual(device.presentationState(connection: "unknown", sync: "synced"), .unavailable)
+        XCTAssertTrue(device.isAvailableForHomeTask)
+        device.historySummary = .init(syncing: -1, partial: 0, blocked: 0)
+        XCTAssertNil(device.historyStatusLabel)
+        XCTAssertEqual(device.presentationState(connection: "online", sync: "stale"), .stale)
+        let retired = Self.device(id: "b", readable: true, remoteEnabled: false, blockReason: "DEVICE_RETIRED")
+        XCTAssertEqual(retired.presentationState(connection: "offline", sync: "error"), .blocked(L10n.source("设备已移除")))
+        XCTAssertFalse(retired.isReadyForControl)
+    }
+
+    func testOldDesktopMetadataCannotUndoVersionUpgradeOrRestoreControl() throws {
+        let original = Self.device(id: "one", readable: true, control: true, capabilities: ["session.create"])
+        let newer = try JSONDecoder().decode(RemoteDesktopDevice.self, from: Data(
+            RemoteTestFixture.deviceJSON(id: "one").replacingOccurrences(of: "1.0", with: "1.1").utf8
+        ))
+        let response = RemoteTestFixture.list(items: ["one", "two"])
+        let old = Self.device(id: "one", readable: false, connectionStatus: "offline")
+        let list = RemoteDesktopList(items: [old, response.items[1]], nextCursor: nil,
+                                     quota: response.quota, serverTime: response.serverTime)
+            .preservingMetadata(from: [newer])
+        let item = try XCTUnwrap(list.items.first)
+        XCTAssertEqual(item.appVersion, newer.appVersion)
+        XCTAssertEqual(item.metadataVersion, newer.metadataVersion)
+        XCTAssertFalse(item.hasReadAccess)
+        XCTAssertFalse(item.isReadyForControl)
+        XCTAssertEqual(item.connectionStatus, "offline")
+        XCTAssertEqual(list.items[1], response.items[1])
+        XCTAssertTrue(original.isAvailableForHomeTask)
+    }
+
+    func testDeviceSelectionDisambiguatesNamesWithoutUsingOrderOrTrustingHistoryCounts() throws {
+        let first = Self.device(id: "a-1234", readable: true, control: true, capabilities: ["session.create"])
+        var dto = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(first)) as? [String: Any])
+        dto["deviceId"] = "b-1234"
+        let second = try JSONDecoder().decode(RemoteDesktopDevice.self, from: JSONSerialization.data(withJSONObject: dto))
+        XCTAssertEqual(first.selectionName(in: [first]), first.displayName)
+        XCTAssertNotEqual(first.selectionName(in: [first, second]), second.selectionName(in: [first, second]))
+        XCTAssertEqual(first.selectionName(in: [first, second]), first.selectionName(in: [second, first]))
+        for id in [first.deviceId, second.deviceId, first.deviceId] {
+            XCTAssertEqual(RemoteDeviceSelection.resolvedDeviceId(current: id, devices: [second, first]), id)
+        }
+
+        var withHistory = first
+        withHistory.historySummary = .init(syncing: 1, partial: 2, blocked: 3)
+        XCTAssertFalse(first.hasSameInteractiveState(as: withHistory))
+        XCTAssertEqual(withHistory.onlineStatusTitle(canStartTask: true), L10n.text("devices.history.ready"))
+        XCTAssertEqual(withHistory.onlineStatusTitle(canStartTask: false), L10n.text("devices.status.historyOnly"))
+        let readOnly = Self.device(id: "viewer", readable: true, capabilities: ["session.create"])
+        let blocked = Self.device(id: "blocked", readable: true, blockReason: "DEVICE_RETIRED", control: true,
+                                  capabilities: ["session.create"])
+        for item in [readOnly, blocked] {
+            XCTAssertFalse(item.isReadyForControl)
+            XCTAssertEqual(item.onlineStatusTitle(canStartTask: true), L10n.text("devices.status.historyOnly"))
+        }
+        let syncOnly = Self.device(id: "sync", readable: true, capabilities: ["session.read"])
+        XCTAssertEqual(syncOnly.onlineStatusTitle(canStartTask: true), L10n.text("devices.status.syncOnly"))
     }
 
     private static func device(id: String, readable: Bool,

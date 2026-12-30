@@ -92,7 +92,7 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
     DisposableEffect(request.entryId) { onDispose { onDetailVisibilityChanged(false) } }
     val section = RemoteAgentSettingsSection.entries.firstOrNull { it.wire == sectionName }
     val readSection = section
-    val previews = remember(request.entryId) { mutableStateMapOf<String, AgentSettingsSnapshot>() }
+    val previews = remember(request.entryId, client) { mutableStateMapOf<String, AgentSettingsSnapshot>() }
     var refresh by remember { mutableIntStateOf(0) }
     var models by remember(request.entryId) {
         mutableStateOf(request.metadata?.models.orEmpty().ifEmpty { request.metadata?.input?.models.orEmpty() })
@@ -115,7 +115,7 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
     var deferredSavedSection by remember(request.entryId) { mutableStateOf<String?>(null) }
     val pendingWrites = remember(request.entryId) { mutableStateMapOf<String, String>() }
     val scope = rememberCoroutineScope()
-    val reader = remember(request.entryId, client) { AgentSettingsReader(scope) }
+    val reader = remember(request.entryId, client, refresh) { AgentSettingsReader(scope) }
     DisposableEffect(reader) { onDispose { reader.clear() } }
     var failure by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
@@ -272,7 +272,7 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
                 }
             } catch (e: Exception) {
                 val apiError = e as? RemoteApiException
-                val reason = apiError?.reason ?: e.message
+                val reason = apiError?.let(RemoteAgentSettingsValidation::failureReason) ?: e.message
                 analytics?.record("end", "failed", "reason_code" to "failed")
                 recordAgentSettings("save_failed", sectionKey, reason, apiError?.httpStatus)
                 if (sectionName == sectionKey) {
@@ -326,14 +326,15 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
             delay(untilExpiry.coerceIn(0, 15_000))
             previews.entries.removeAll { it.value.deadline <= SystemClock.elapsedRealtime() }
             if (previews.isEmpty()) continue
+            val checked = previews.toMap()
             try {
                 val caps = withTimeout(8000) { withContext(Dispatchers.IO) { client.agentSettingsCapabilities(request.deviceId, request.agentId) } }
-                previews.entries.removeAll { (key, snapshot) -> !client.isReady || !snapshot.matches(caps, client.connectionEpoch) ||
+                removeCheckedAgentSettings(previews, checked) { key, snapshot -> !client.isReady || !snapshot.matches(caps, client.connectionEpoch, client.settingsReadScope) ||
                     runCatching { RemoteAgentSettingsValidation.capabilities(caps, request.deviceId, request.agentId, key) }.isFailure }
             } catch (e: CancellationException) {
                 if (e !is TimeoutCancellationException) throw e
-                previews.clear()
-            } catch (_: Exception) { previews.clear() }
+                removeCheckedAgentSettings(previews, checked)
+            } catch (_: Exception) { removeCheckedAgentSettings(previews, checked) }
         }
     }
     LaunchedEffect(client, request.entryId, readSection, active, refresh) {
@@ -354,22 +355,26 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
         }
         recordAgentSettings("read_started", section.wire)
         val epoch = client.connectionEpoch
+        val readScope = client.settingsReadScope
+        fun current() = client.isReady && client.connectionEpoch == epoch && client.settingsReadScope == readScope
+        suspend fun authorize() = withContext(Dispatchers.IO) {
+            check(current()) { "CONNECTION_NOT_READY" }
+            client.agentSettingsCapabilities(request.deviceId, request.agentId)
+        }
         try {
             loading = true
             val result = withTimeout(65_000) {
                 val caps = awaitAgentSettingsCapabilities(request.deviceId, request.agentId, section.wire,
                     waiting = { waitingForAccess = it },
-                    validConnection = { client.connectionEpoch == epoch && client.isReady }) {
-                    withContext(Dispatchers.IO) { client.agentSettingsCapabilities(request.deviceId, request.agentId) }
-                }
+                    validConnection = ::current, fetch = ::authorize)
                 directEditable = RemoteAgentSettingsValidation.directEditable(caps, section.wire)
                 conversationEditable = RemoteAgentSettingsValidation.conversationEditable(caps, section.wire)
-                val cached = if (refresh == 0) previews[section.wire]?.takeIf { it.matches(caps, epoch) } else null
-                cached ?: reader.read(client, request.deviceId, request.agentId, section.wire, caps, epoch)
+                val cached = if (refresh == 0) previews[section.wire]?.takeIf { it.matches(caps, epoch, readScope) } else null
+                cached ?: reader.read(client, request.deviceId, request.agentId, section.wire, caps, epoch, readScope)
             }
             ensureActive()
             if (!active) return@LaunchedEffect
-            check(client.connectionEpoch == epoch && client.isReady) { "CONNECTION_NOT_READY" }
+            check(current()) { "CONNECTION_NOT_READY" }
             readBinding = result.binding
             contentSection = section.wire
             previews[section.wire] = result
@@ -384,9 +389,9 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
                 if (remaining <= 0) error("EXPIRED")
                 delay(minOf(15_000L, remaining))
                 if (SystemClock.elapsedRealtime() >= until) error("EXPIRED")
-                val caps = withContext(Dispatchers.IO) { client.agentSettingsCapabilities(request.deviceId, request.agentId) }
+                val caps = authorize()
                 check(SystemClock.elapsedRealtime() < until) { "EXPIRED" }
-                check(client.connectionEpoch == epoch && client.isReady) { "CONNECTION_NOT_READY" }
+                check(current()) { "CONNECTION_NOT_READY" }
                 RemoteAgentSettingsValidation.capabilities(caps, request.deviceId, request.agentId, section.wire)
                 val binding = caps.getJSONObject("binding")
                 check(listOf("id", "version", "accountEpoch").all { binding.getString(it) == result.binding.getString(it) }) { "SETTINGS_ACCESS_REVOKED" }
@@ -400,7 +405,7 @@ internal fun AgentSettingsScreen(request: AgentSettingsRequest, language: AppLan
             val apiError = e as? RemoteApiException
             val reason = when (e) {
                 is TimeoutCancellationException, is java.net.SocketTimeoutException, is RemoteTimeoutResponseException -> "TIMEOUT"
-                is RemoteApiException -> if (e.httpStatus == 408 || e.httpStatus == 504) "TIMEOUT" else e.reason ?: e.message ?: "UNKNOWN"
+                is RemoteApiException -> RemoteAgentSettingsValidation.failureReason(e)
                 else -> e.message ?: "UNKNOWN"
             }
             recordAgentSettings("read_failed", section.wire, reason, apiError?.httpStatus)

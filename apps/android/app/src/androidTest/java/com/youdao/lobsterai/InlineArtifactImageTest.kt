@@ -21,6 +21,42 @@ import org.junit.runner.RunWith
 class InlineArtifactImageTest {
     @get:org.junit.Rule val consent = ComposerAcceptedInstallationRule()
 
+    @Test fun restoredReadAccessOnlyReloadsTheDeniedThumbnail() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        val activity = foregroundUiTestActivity()
+        val readable = androidx.compose.runtime.mutableStateOf(true)
+        val attempts = java.util.concurrent.ConcurrentHashMap<Int, Int>()
+        val first = CountDownLatch(3)
+        val restored = CountDownLatch(1)
+        val paused = CountDownLatch(1)
+        try {
+            inst.runOnMainSync {
+                activity.setContent {
+                    val allowed = readable.value
+                    Column {
+                        for (status in listOf(403, 404, 410)) {
+                            activity.InlineArtifactImage(status, "fixture.png", {
+                                val count = attempts.merge(status, 1, Int::plus)
+                                if (count == 1) first.countDown() else restored.countDown()
+                                throw RemoteApiException(status, 0, "fixture")
+                            }, {}, remoteReadable = allowed)
+                        }
+                    }
+                    androidx.compose.runtime.LaunchedEffect(allowed) { if (!allowed) paused.countDown() }
+                }
+            }
+            assertTrue(first.await(5, TimeUnit.SECONDS))
+            inst.waitForIdleSync()
+            inst.runOnMainSync { readable.value = false }
+            assertTrue(paused.await(5, TimeUnit.SECONDS))
+            assertEquals(3, attempts.values.sum())
+            inst.runOnMainSync { readable.value = true }
+            assertTrue(restored.await(5, TimeUnit.SECONDS))
+            inst.waitForIdleSync()
+            assertEquals(mapOf(403 to 2, 404 to 1, 410 to 1), attempts)
+        } finally { inst.runOnMainSync { activity.finish() } }
+    }
+
     @Test fun portraitThumbnailKeepsItsBoundsAndOpensOnTap() {
         val inst = InstrumentationRegistry.getInstrumentation()
         val activity = foregroundUiTestActivity()

@@ -11,6 +11,40 @@ import java.util.UUID
 
 @RunWith(AndroidJUnit4::class)
 class RemoteSessionCacheTest {
+    @Test fun encryptedHistoryResumesAtomicallyAndIsRemovedWithTheSnapshot() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "resume-${UUID.randomUUID()}.db"
+        val start = RemoteHistoryCheckpoint("binding", "42", 1, 0, next = "signed")
+        val content = JSONObject().put("beforeCursor", "next")
+            .put("items", org.json.JSONArray().put(JSONObject().put("text", "private")))
+        val sealed = RemoteHistoryCipher.encrypt(start, content)
+        try {
+            RemoteSessionCache(context, name).use { db ->
+                db.saveSnapshot("scope", "s", "d", "42", JSONObject())
+                db.history("scope", "s", "d", start, true)
+                check(db.appendHistory(start, sealed))
+                check(!db.appendHistory(start.copy(index = 2), sealed))
+            }
+            RemoteSessionCache(context, name).use { db ->
+                db.saveSnapshot("scope", "s", "d", "42", JSONObject())
+                val record = db.history("scope", "s", "d", start, true).single()
+                assertEquals("next", RemoteHistoryCipher.decrypt("binding", 0, record)
+                    .getJSONObject("messages").getString("beforeCursor"))
+                check(runCatching { RemoteHistoryCipher.decrypt("another-grant", 0, record) }.isFailure)
+                check(runCatching { RemoteHistoryCipher.decrypt("binding", 1, record) }.isFailure)
+                db.saveSnapshot("scope", "s", "d", "43", JSONObject())
+                val fresh = start.copy(seq = "43", key = "new")
+                check(db.history("scope", "s", "d", fresh, true).isEmpty())
+                check(db.appendHistory(fresh, RemoteHistoryCipher.encrypt(fresh, content)))
+                db.deleteDevice("scope", "d")
+                db.readableDatabase.rawQuery("SELECT COUNT(*) FROM history_pages", null).use {
+                    it.moveToFirst()
+                    assertEquals(0, it.getInt(0))
+                }
+            }
+        } finally { context.deleteDatabase(name) }
+    }
+
     @Test fun snapshotAndWaterlineSurviveReopenAndStayScoped() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val scope = UUID.randomUUID().toString()
@@ -78,7 +112,12 @@ class RemoteSessionCacheTest {
             store.saveCatalog(recentKey, catalog("new", "keep"))
             client.openCachedScope(owner)
             assertEquals(listOf("new", "keep"), client.cachedRecentSessions("desktop")?.items?.map { it.id })
+            val agentKey = "${scope.length}:$scope|7:desktop|4:main"
+            store.saveCatalog(agentKey, catalog("new", "keep"))
+            store.writableDatabase.execSQL("INSERT INTO catalogs(scope,body) VALUES(?,?)",
+                arrayOf("$historyKey|damaged", "{"))
             client.deleteCachedSession("new", "desktop")
+            assertEquals("keep", store.catalog(agentKey)!!.getJSONArray("items").getJSONObject(0).getString("sessionId"))
             assertEquals(listOf("keep"), client.cachedRecentSessions("desktop")?.items?.map { it.id })
             assertEquals(listOf("old"), client.cachedSessions("desktop")?.items?.map { it.id })
             client.deleteCachedSession("keep", "desktop")
@@ -102,10 +141,42 @@ class RemoteSessionCacheTest {
             assertEquals("9", store.seq(scope, "session"))
             assertEquals(false, store.saveSnapshot(scope, "session", "desktop", "8",
                 JSONObject().put("snapshotSeq", "8")))
+            assertEquals(false, store.saveSnapshot(scope, "session", "other", "10",
+                JSONObject().put("snapshotSeq", "10")))
             assertEquals("9", store.snapshot(scope, "session")?.getString("snapshotSeq"))
         } finally {
             store.deleteScope(scope)
             store.close()
         }
+    }
+
+    @Test fun bulkRemovalPreservesNeighborAndOtherScopeAcrossDatabaseRestart() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "batch-${UUID.randomUUID()}.db"
+        val rows = org.json.JSONArray()
+        repeat(202) { rows.put(JSONObject().put("deviceId", "desktop").put("sessionId", "item-$it")) }
+        val page = JSONObject().put("items", rows)
+        try {
+            RemoteSessionCache(context, name).use { db ->
+                for (scope in listOf("a", "b")) {
+                    db.saveSearchItems(scope, page)
+                    db.saveSnapshot(scope, "item-0", "desktop", "12", JSONObject())
+                    db.saveSnapshot(scope, "item-201", "desktop", "13", JSONObject())
+                    for (agent in listOf("main", "other")) db.saveCatalog("1:$scope|$agent", page)
+                }
+                db.deleteSessions("a", (0..200).mapTo(mutableSetOf()) { "item-$it" })
+            }
+            RemoteSessionCache(context, name).use { db ->
+                assertNull(db.snapshot("a", "item-0"))
+                assertEquals("13", db.seq("a", "item-201"))
+                assertEquals("12", db.seq("b", "item-0"))
+                assertEquals(1, db.searchSummaries("a").size)
+                assertEquals(202, db.searchSummaries("b").size)
+                for (agent in listOf("main", "other")) {
+                    assertEquals(1, db.catalog("1:a|$agent")?.getJSONArray("items")?.length())
+                    assertEquals(202, db.catalog("1:b|$agent")?.getJSONArray("items")?.length())
+                }
+            }
+        } finally { context.deleteDatabase(name) }
     }
 }

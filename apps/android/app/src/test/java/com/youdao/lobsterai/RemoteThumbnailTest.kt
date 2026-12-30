@@ -10,6 +10,16 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class RemoteThumbnailTest {
+    @Test fun deniedAccessIsNotADeletedThumbnailAndDoesNotTriggerAutomaticRetries() {
+        val denied = RemoteApiException(403, 47002, "access suspended")
+        assertEquals(RemoteThumbnailBlock.DENIED, RemoteThumbnailBlock.from(denied))
+        assertNull(thumbnailRetryDelay(denied, 0))
+        for (status in listOf(404, 410)) {
+            assertEquals(RemoteThumbnailBlock.MISSING, RemoteThumbnailBlock.from(RemoteApiException(status, 0, "gone")))
+        }
+        assertNull(RemoteThumbnailBlock.from(IOException()))
+    }
+
     @Test fun retryOnlyTransientReadsAndRespectServerDelay() {
         for (status in listOf(408, 429, 500, 503)) {
             val failure = RemoteApiException(status, 0, "")

@@ -119,7 +119,9 @@ struct AppRootView: View {
         return cloud.identityGeneration
     }
 
-    private var hasSessionListAction: Bool { sessionListMenu != nil || listDeleteConfirmation != nil }
+    private var hasSessionListAction: Bool {
+        sessionListMenu != nil || listDeleteConfirmation != nil || remoteSessionsViewModel.deletionReview != nil
+    }
 
     private var listActionIsCurrent: Bool {
         switch listDeleteConfirmation ?? sessionListMenu?.target {
@@ -139,7 +141,21 @@ struct AppRootView: View {
     }
 
     @ViewBuilder private var sessionListActionLayer: some View {
-        if case .cloud(let id, let version, _) = listDeleteConfirmation {
+        if let review = remoteSessionsViewModel.deletionReview {
+            let session = remoteSessionsViewModel.currentListSession(review.sessionId)
+            let canConfirm = remoteSessionsViewModel.canConfirmDeletion(review)
+            let cancel = { remoteSessionsViewModel.cancelDeletionReview(review) }
+            RemoteDeleteSessionDialog(
+                cancelTitle: review.canWithdraw ? L10n.source("撤回申请") : L10n.source("关闭"),
+                canConfirm: canConfirm,
+                message: L10n.text(canConfirm ? "remote.deletion.review" : "remote.deletion.reviewUnavailable",
+                                   String((session?.displayTitle ?? L10n.source("未命名会话")).prefix(80))),
+                isRunning: review.confirmation?.requiredAction == "stop_and_delete",
+                isSubmitting: remoteSessionsViewModel.deletionActionsInFlight.contains(review.operationId),
+                cancel: cancel, confirm: { remoteSessionsViewModel.confirmDeletion(review) })
+                .accessibilityAddTraits(.isModal)
+                .accessibilityAction(.escape, cancel)
+        } else if case .cloud(let id, let version, _) = listDeleteConfirmation {
             RemoteDeleteSessionDialog(message: L10n.text("cloud.delete.message"), isRunning: false,
                 isSubmitting: cloud.sending, cancel: { listDeleteConfirmation = nil }, confirm: {
                     listDeleteConfirmation = nil
@@ -170,12 +186,18 @@ struct AppRootView: View {
         } else if let request = sessionListMenu, case .computer(let source) = request.target {
             let session = remoteSessionsViewModel.currentListSession(source.sessionId)
             let prompt = remoteSessionsViewModel.deletionPrompt(for: source.sessionId)
+            let review = remoteSessionsViewModel.reviewableDeletion(for: source.sessionId)
             let access = session.map { remoteSessionsViewModel.deletionAccess(for: $0) }
             RemoteSessionListMenuOverlay(request: request,
-                canDelete: access == .available && prompt == nil && !remoteSessionsViewModel.isDeletingSession,
-                unavailableMessage: prompt?.message ?? access?.unavailableMessage,
+                canDelete: (review != nil || (access == .available && prompt == nil)) && !remoteSessionsViewModel.isDeletingSession,
+                unavailableMessage: review == nil ? (prompt?.message ?? access?.unavailableMessage) : nil,
                 cancel: { sessionListMenu = nil },
                 delete: {
+                    if let review {
+                        sessionListMenu = nil
+                        remoteSessionsViewModel.reviewDeletion(review)
+                        return
+                    }
                     guard let session, remoteSessionsViewModel.canDelete(session), prompt == nil else { return }
                     sessionListMenu = nil
                     listDeleteConfirmation = .computer(session)
@@ -600,6 +622,7 @@ struct AppRootView: View {
                     remoteRealtime.activate(for: user, capabilities: capabilities, localDevice: localDevice)
                 }
             } else if case .failed = state {
+                if remoteCoordinator.requiresRegistration(for: user) { remoteRealtime.stop() }
                 isRetryingProtocolBlock = false
             }
         }
@@ -737,6 +760,7 @@ struct AppRootView: View {
                       $0.deviceId == deviceId && $0.hasReadAccess
                   }) else { return }
             remoteSessionsViewModel.selectCreateDevice(device)
+            followExplicitComputerSelection(device)
         }
         .onReceive(languageStore.$resolvedLanguage.dropFirst()) { _ in
             homeViewModel.load()
@@ -1647,14 +1671,27 @@ struct AppRootView: View {
         }
     }
 
+    // Only explicit execution-target changes reset the independent browsing filters.
+    private func followExplicitComputerSelection(_ device: RemoteDesktopDevice) {
+        selectDrawerTaskFilter(.desktop(device.deviceId))
+        remoteSessionsViewModel.followHistoryDevice(device)
+        visitedComputerHistory = true
+        if navigation.showsHistory { selectHistorySource(cloud: false) }
+    }
+
     @ViewBuilder private var deviceSwitcherSheet: some View {
         let selected = remoteSessionsViewModel.selectedCreateDevice
         let picker = RemoteDeviceSwitcher(viewModel: remoteDevicesViewModel,
                                          selectedDeviceID: cloud.isCloud ? nil : selected?.deviceId,
                                          cloudSubtitle: cloud.locationSubtitle, cloudSelected: cloud.isCloud,
-                                         cloudSelectable: cloud.capabilities != nil,
+                                         cloudSelectable: cloud.capabilities != nil && cloud.canSwitchLocation,
                                          cloudRefreshing: cloud.discovery == .loading,
-                                         refreshCloud: cloud.refresh, selectCloud: { cloud.selectCloud(true) },
+                                         refreshCloud: cloud.refresh, selectCloud: {
+            guard cloud.canSwitchLocation, cloud.capabilities != nil else { return }
+            cloud.selectCloud(true)
+            selectDrawerTaskFilter(.cloud)
+            if navigation.showsHistory { selectHistorySource(cloud: true) }
+        },
                                          openConnectComputer: {
             isDeviceSwitcherPresented = false
             openDevices(entry: "device_switcher")
@@ -1664,6 +1701,7 @@ struct AppRootView: View {
                   remoteDevicesViewModel.devices.contains(where: { $0.id == device.id && $0.hasReadAccess }),
                   remoteSessionsViewModel.selectCreateDeviceFromSwitcher(device) else { return false }
             cloud.selectCloud(false)
+            followExplicitComputerSelection(device)
             remoteDevicesViewModel.select(device, entry: "device_switcher")
             return true
         })
@@ -1679,6 +1717,7 @@ struct AppRootView: View {
               remoteDevicesViewModel.devices.contains(where: { $0.id == device.id && $0.hasReadAccess }),
               remoteSessionsViewModel.selectCreateDeviceFromSwitcher(device) else { return }
         cloud.selectCloud(false)
+        followExplicitComputerSelection(device)
         remoteDevicesViewModel.select(device, entry: "devices")
         remoteSessionsViewModel.closeDetail()
         isShowingProfile = false

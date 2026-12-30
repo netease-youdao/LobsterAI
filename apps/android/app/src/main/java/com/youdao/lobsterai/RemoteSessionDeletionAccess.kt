@@ -58,9 +58,9 @@ internal data class RemoteSessionDeletionCheck(
             serviceLoaded = capabilities != null,
             serviceSupported = capabilities?.capabilities?.contains("session_delete_v1") == true,
             serviceAvailable = capabilities?.sessionDeletion?.available == true,
-            deviceFound = device != null,
+            deviceFound = device?.id == session.deviceId,
             deviceSupported = device?.capabilities?.contains("session_delete_v1") == true,
-            controlAccess = device?.hasControlAccess == true,
+            controlAccess = device?.hasControlAccess == true && device.grantActive && device.hasReadAccess,
             // Never invent a deletion guard or substitute controlVersion for it.
             baselinePresent = session.deletionGuard != null,
             controlVersionPresent = session.controlVersion != null,

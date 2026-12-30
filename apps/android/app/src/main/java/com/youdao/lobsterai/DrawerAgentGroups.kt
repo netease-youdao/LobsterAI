@@ -54,7 +54,7 @@ internal fun RemoteDrawerAgentGroups(
             if (catalog == null && fetched == null) fetched = withContext(Dispatchers.IO) { client.cachedAgentCatalog(device.id) }
             if (networkAvailable && client.isReady) {
                 try {
-                    withContext(Dispatchers.IO) { client.agentCatalog(device) }?.let {
+                    withContext(Dispatchers.IO) { client.agentCatalog(device, reportRevocation = true) }?.let {
                         fetched = it
                         publish(it)
                         history = withContext(Dispatchers.IO) { client.cachedDrawerSessions(ownerId, device.id) }

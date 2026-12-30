@@ -4,6 +4,11 @@ import java.time.Instant
 
 internal data class RemoteReadReceipt(val deviceId: String, val sessionId: String, val runId: String)
 
+internal val RemoteSessionSummary.hasVersionedRun: Boolean
+    get() = runPresence == RemoteRunPresence.PRESENT && !runId.isNullOrBlank() && !runStatus.isNullOrBlank() &&
+        RemoteSessionReadState.decimal(runStatusVersion) != null && RemoteSessionReadState.decimal(controlVersion) != null &&
+        RemoteSessionReadState.decimal(latestSeq) != null
+
 /** Per-account read watermarks. A catalog page is never a deletion signal. */
 internal class RemoteSessionReadState(
     var baseline: Instant? = null,
@@ -64,8 +69,7 @@ internal class RemoteSessionReadState(
         val completed = if (session.runId != null) session.runStatus == "succeeded" else session.localStatus == "completed"
         val failed = isFailed(session)
         val old = entries[session.id]
-        val fillsLegacyRun = old != null && old.runId == null && (old.completed || old.failed) &&
-            session.runPresence == RemoteRunPresence.PRESENT && session.runId != null &&
+        val fillsLegacyRun = old != null && old.runId == null && session.hasVersionedRun &&
             control == old.controlVersion && seq == old.latestSeq
         if (old != null) {
             if (old.runId != null && session.runPresence == RemoteRunPresence.MISSING && session.runId == null) return null
@@ -73,9 +77,9 @@ internal class RemoteSessionReadState(
                 (compare(seq, old.latestSeq) ?: return null) < 0) return null
             if (old.runId == session.runId) {
                 if ((compare(status, old.statusVersion) ?: return null) < 0) return null
-                // A control-only update cannot reopen the same successful run or drop its pending read.
-                if (old.completed && !completed && !failed && status == old.statusVersion) return null
-                if (old.failed && !completed && !failed && status == old.statusVersion && control == old.controlVersion) return null
+                // A repaired or delayed projection cannot reopen a terminal run or drop its receipt.
+                if ((old.completed || old.failed) && !completed && !failed &&
+                    (old.runId != null || status == old.statusVersion && control == old.controlVersion)) return null
             } else if (control == old.controlVersion && seq == old.latestSeq && !fillsLegacyRun) return null
         }
         // A cached/open detail may acknowledge an observed completion, never create one.
@@ -129,10 +133,13 @@ internal class RemoteSessionReadState(
             if (!visible || !foreground || (partial && verifiedPartialReply == null) || (compare(appliedSeq, session.latestSeq) ?: -1) < 0) return false
             if (isFailed(session)) return !partial
             if (messages.any { decimal(it.displayOrdinal ?: it.ordinal) == null }) return false
-            val order = Comparator<RemoteMessageItem> { a, b -> compare(a.displayOrdinal ?: a.ordinal, b.displayOrdinal ?: b.ordinal)!! }
+            val order = RemoteMessageMerge.messageOrder
             val latestUser = messages.filter { it.role == "user" }.maxWithOrNull(order)
             val response = messages.filter {
                 !it.isReference && it.role == "assistant" && RemoteConversationTimeline.isVisible(it) &&
+                    (it.blocks.isEmpty() || it.blocks.any { block ->
+                        block.type !in setOf("thinking", "tool", "tool_input", "tool_output", "notice")
+                    }) &&
                     (session.runId == null || it.runId == null || session.runId == it.runId) &&
                     (latestUser == null || order.compare(it, latestUser) > 0)
             }.maxWithOrNull(order) ?: return false
@@ -140,14 +147,13 @@ internal class RemoteSessionReadState(
                 if (response != verifiedPartialReply) return false
                 if (session.runId == null) {
                     if (session.runPresence != RemoteRunPresence.EXPLICIT_NULL || session.localStatus != "completed") return false
-                } else {
-                    if (session.runStatus != "succeeded") return false
-                    if (response.runId == null && latestUser?.runId != session.runId) {
-                        val started = instant(session.runStartedAt) ?: return false
-                        val created = instant(response.createdAt) ?: return false
-                        if (created < started) return false
-                    }
-                }
+                } else if (session.runStatus != "succeeded") return false
+            }
+            // A full page can still end at a legacy reply from the preceding run while final delivery lags.
+            if (session.runId != null && response.runId == null && latestUser?.runId != session.runId) {
+                val started = instant(session.runStartedAt) ?: return false
+                val created = instant(response.createdAt) ?: return false
+                if (created < started) return false
             }
             if (response.status != "complete" || response.contentState != "complete") return false
             if (messages.any { it.isReference && order.compare(it, response) > 0 }) return false

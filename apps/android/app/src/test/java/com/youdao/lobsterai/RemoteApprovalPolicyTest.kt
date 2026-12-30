@@ -38,7 +38,7 @@ class RemoteApprovalPolicyTest {
         val local = approval.copy(remoteAllowed = false, requiresLocalAction = true)
         assertEquals("请在电脑处理", RemoteApprovalPolicy.statusLabel(local, "run-a", now))
         assertEquals("审批已失效", RemoteApprovalPolicy.statusLabel(approval, "old-run", now))
-        assertEquals("审批已失效", RemoteApprovalPolicy.statusLabel(approval, "run-a", Instant.parse(approval.expiresAt)))
+        assertEquals("已过期，等待电脑更新", RemoteApprovalPolicy.statusLabel(approval, "run-a", Instant.parse(approval.expiresAt)))
     }
 
     @Test fun malformedResolutionAndPendingCommandCloseTheGate() {

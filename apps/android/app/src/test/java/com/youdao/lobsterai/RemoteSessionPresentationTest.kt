@@ -85,11 +85,15 @@ class RemoteSessionPresentationTest {
         val initial = RemoteDetailReadWait.from(error("INITIAL_IMPORT"))!!
         assertEquals(RemoteDetailReadWait.INITIAL_IMPORT, initial)
         assertNull(initial.message(true, 89, false))
-        assertEquals("任务状态暂未更新，请稍后查看。", initial.message(true, 90, false))
+        assertEquals("电脑正在同步历史消息，草稿已保留。", initial.message(true, 90, false))
+        val input = RemoteDetailReadWait.from(error("INPUT_CONTEXT_UNAVAILABLE"))!!
+        assertEquals(RemoteDetailReadWait.INPUT_CONTEXT, input)
+        assertNull(input.message(true, 89, false))
+        assertEquals("正在核对输入设置，草稿已保留。", input.message(true, 90, false))
         val repair = RemoteDetailReadWait.from(error("DISPLAY_REPAIR_DEFERRED"))!!
         assertNull(repair.message(true, 0, false))
         assertNull(repair.message(true, 120, false))
-        for (failure in listOf(error(), error("future"), error("INPUT_CONTEXT_UNAVAILABLE"),
+        for (failure in listOf(error(), error("future"),
             error("INITIAL_IMPORT", null), error("INITIAL_IMPORT", "future"))) {
             val state = RemoteDetailReadWait.from(failure)!!
             assertEquals(RemoteDetailReadWait.VERIFYING_STATE, state)

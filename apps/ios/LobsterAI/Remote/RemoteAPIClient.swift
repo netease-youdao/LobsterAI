@@ -150,6 +150,16 @@ enum RemoteAPIError: LocalizedError {
         case .server(_, let code, _, let details)
             where code == 47039 || details?.reason == "SYNC_TARGET_CHANGED":
             return L10n.source("服务数据已更新，正在重新连接。")
+        case .server(_, 47060, _, let details) where details?.reason == "PRIVATE_INPUT_STORAGE_UNAVAILABLE":
+            return details?.reasonDetail == "WRITE_OUTCOME_UNKNOWN"
+                ? L10n.text("remote.delivery.inputUnconfirmed")
+                : L10n.text("remote.delivery.inputUnavailable")
+        case .server(_, _, _, let details) where details?.reason == "NOS_PRIVATE_STORAGE_UNAVAILABLE":
+            return L10n.text("artifact.status.syncUnavailable")
+        case .server(_, _, _, let details) where details?.reason == "FILE_SOURCE_CHANGED":
+            return L10n.text("remote.delivery.sourceChanged")
+        case .server(_, 47004, _, _):
+            return L10n.text("remote.session.busy")
         case .server(let status, let code, _, let details) where status == 429 && code == 47011:
             switch details?.limitKind {
             case "mobile_connections":
@@ -795,8 +805,11 @@ final class RemoteAPIClient {
     }
 
     private static func rateLimitDetails(_ details: RemoteErrorDetails?, response: HTTPURLResponse) -> RemoteErrorDetails? {
-        guard response.statusCode == 429,
-              let header = response.value(forHTTPHeaderField: "Retry-After") else { return details }
+        guard let header = response.value(forHTTPHeaderField: "Retry-After") else { return details }
+        let path = response.url?.path ?? ""
+        let settings = path.hasSuffix("/api/remote/v1/capabilities") || path.hasSuffix("/settings-capabilities")
+            || path.hasSuffix("/settings-operations") || path.contains("/agent-settings-operations/")
+        guard response.statusCode == 429 || (settings && (500...599).contains(response.statusCode)) else { return details }
         let seconds: Double?
         if let number = Double(header), number.isFinite, number >= 0 {
             seconds = number

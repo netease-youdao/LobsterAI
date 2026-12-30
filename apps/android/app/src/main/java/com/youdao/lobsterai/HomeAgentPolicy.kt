@@ -81,6 +81,7 @@ internal object HomeAgentPolicy {
 
     fun submissionError(selectedId: String?, catalog: RemoteAgentCatalog?, usesV2: Boolean,
                         selectionSupported: Boolean): String? {
+        if (catalog?.syncStatus == "partial") return "Agent 目录尚未同步完成，请稍后重试。"
         val id = selectedId ?: catalog?.defaultAgentId ?: "main"
         if ((usesV2 || id != "main") && !selectionSupported) return "Agent 选择能力暂不可用，请刷新后重试。"
         val ready = catalog?.syncStatus == "ready"

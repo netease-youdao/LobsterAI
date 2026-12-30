@@ -8,6 +8,13 @@ internal data class RemoteInputConflict(
     companion object {
         const val REASON = "INPUT_VERSION_CONFLICT"
         const val CODE = 47033
+        fun refreshCatalog(code: Int?, reason: String?): Boolean =
+            code in setOf(47028, 47029, 47041, 47042) ||
+                reason in setOf("MODEL_CATALOG_VERSION_CONFLICT", "MODEL_VERSION_CONFLICT", "MODEL_UNAVAILABLE", "AGENT_UNAVAILABLE", "AGENT_VERSION_CONFLICT")
+
+        fun refreshCatalog(failure: Throwable): Boolean = failure is RemoteApiException &&
+            refreshCatalog(failure.code, failure.reason) || failure is RemoteCatalogChanged
+
         const val SEND_TIMEOUT_MS = 10_000L
         val retryDelays = listOf(1_000L, 3_000L, 6_000L, 10_000L)
 
@@ -35,3 +42,6 @@ internal data class RemoteInputConflict(
         return inputChange >= 0 && controlChange >= 0 && (inputChange > 0 || controlChange > 0)
     }
 }
+
+
+internal class RemoteCatalogChanged(message: String) : IllegalStateException(message)

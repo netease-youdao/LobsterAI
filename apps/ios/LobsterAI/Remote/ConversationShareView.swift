@@ -607,7 +607,7 @@ struct ConversationShareView<Store: ObservableObject>: View {
         DispatchQueue.main.async { reader.scrollTo(first.id, anchor: .top) }
     }
     @ViewBuilder private func inputImagePreview(_ block: RemoteContentBlock, messageID: String) -> some View {
-        if let image = source.computer?.attachmentImage(for: block) {
+        if let image = source.computer?.attachmentImage(for: block, messageId: messageID) {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFit()

@@ -8,6 +8,13 @@ class RemoteMessageMergeTest {
     private fun message(id: String, ordinal: String, revision: String = "1", reference: Boolean = false) =
         RemoteMessageItem(id, ordinal, revision, "assistant", id, reference)
 
+    @Test fun uncommittedSnapshotCannotRemoveMessagesBeforeItsSequenceIsVerified() {
+        val current = listOf(message("first", "1"), message("latest", "2"))
+        val page = RemoteMessagePage(current.take(1), null, historySeq = "7")
+        assertEquals(current, RemoteMessageMerge.snapshot(current, page))
+        assertEquals(page.items, RemoteMessageMerge.snapshot(current, page.copy(historySeq = "9"), headVerified = true))
+    }
+
     @Test fun snapshotAddsReplyWithoutDroppingOlderHistory() {
         val current = listOf(message("old", "1"), message("user", "2"))
         val page = RemoteMessagePage(listOf(message("user", "2"), message("reply", "3")), "older")
@@ -92,7 +99,7 @@ class RemoteMessageMergeTest {
         val earlier = reply.copy(id = "earlier", ordinal = "9", displayOrdinal = "10")
         val bad = reply.copy(id = "bad", displayOrdinal = "?")
         val huge = reply.copy(id = "huge", ordinal = "99999999999999999999")
-        val expected = listOf(earlier, user, reply, huge, bad)
+        val expected = listOf(reply, earlier, user, huge, bad)
         for (seed in 0..20) {
             val page = RemoteMessagePage(expected.shuffled(kotlin.random.Random(seed)), null)
             assertEquals(expected, RemoteMessageMerge.snapshot(emptyList(), page))

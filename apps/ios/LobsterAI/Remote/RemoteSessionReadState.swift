@@ -392,23 +392,21 @@ struct RemoteSessionReadState {
             return message
         }.max { RemoteDecimalString.compare($0.effectiveDisplayOrdinal, $1.effectiveDisplayOrdinal) == .orderedAscending }
         guard let response, response.status == "complete", response.contentState == "complete" else { return false }
-        if partial {
-            guard response == verifiedPartialReply else { return false }
-            if let run = cache.session.run {
-                guard run.status == "succeeded" else { return false }
-                if response.runId == nil {
-                    let userMatchesRun = cache.messages.contains { item in
-                        guard case .message(let user) = item else { return false }
-                        return user.role == "user" && user.effectiveDisplayOrdinal == latestUser && user.runId == run.runId
-                    }
-                    if !userMatchesRun {
-                        guard let started = run.startedAt.flatMap(RemoteCommandDate.date),
-                              let created = RemoteCommandDate.date(response.createdAt), created >= started else { return false }
-                    }
+        if partial && response != verifiedPartialReply { return false }
+        if let run = cache.session.run {
+            guard run.status == "succeeded" else { return false }
+            if response.runId == nil {
+                let userMatchesRun = cache.messages.contains { item in
+                    guard case .message(let user) = item else { return false }
+                    return user.role == "user" && user.effectiveDisplayOrdinal == latestUser && user.runId == run.runId
                 }
-            } else {
-                guard cache.session.hasExplicitNullRun, cache.session.localStatus == "completed" else { return false }
+                if !userMatchesRun {
+                    guard let started = run.startedAt.flatMap(RemoteCommandDate.date),
+                          let created = RemoteCommandDate.date(response.createdAt), created >= started else { return false }
+                }
             }
+        } else if partial {
+            guard cache.session.hasExplicitNullRun, cache.session.localStatus == "completed" else { return false }
         }
         // A newer unresolved message may be the final answer, rather than the older
         // inline response. Thinking/tool-only rows are not a displayed result either.

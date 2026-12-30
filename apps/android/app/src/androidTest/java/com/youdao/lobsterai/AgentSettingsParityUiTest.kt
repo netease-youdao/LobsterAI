@@ -115,7 +115,7 @@ class AgentSettingsParityUiTest {
     private fun all(): List<AccessibilityNodeInfo> {
         val ui = inst.uiAutomation
         if (android.os.Build.VERSION.SDK_INT >= 33) ui.clearCache()
-        return nodes(ui.rootInActiveWindow)
+        return nodes(ui.rootInActiveWindow?.takeIf { it.packageName == inst.targetContext.packageName })
     }
     private fun waitText(text: String) {
         val deadline = SystemClock.uptimeMillis() + 8_000
@@ -293,6 +293,61 @@ class AgentSettingsParityUiTest {
             release.countDown()
             inst.runOnMainSync { activity.finish() }
         }
+    }
+
+    @Test fun settingsReadAfterTemporaryServiceFailureChecksCapabilitiesBeforeReading() {
+        val activity = foregroundUiTestActivity()
+        val ready = Fixture().apply { capabilities.set(2) }
+        val attempts = AtomicInteger()
+        val client = object : AgentSettingsClient by ready {
+            override fun agentSettingsCapabilities(deviceId: String, agentId: String): JSONObject {
+                if (attempts.incrementAndGet() == 1) throw RemoteApiException(503, 47200, "fixture")
+                return ready.agentSettingsCapabilities(deviceId, agentId)
+            }
+        }
+        try {
+            inst.runOnMainSync { activity.setContent { LobsterTheme {
+                AgentSettingsScreen(AgentSettingsRequest("fixture", "d", "main", "Lobster", null, null),
+                    AppLanguage.SIMPLIFIED_CHINESE, {}, client)
+            } } }
+            click("助手身份")
+            waitText("设置同步暂时不可用")
+            waitText("设置服务暂未就绪，请稍后重新检查。")
+            assertEquals(0, ready.reads.get())
+            assertEquals(1, attempts.get())
+            click("重新检查")
+            waitText("如需修改，请在与这个 Agent 的对话中告诉它你的要求。")
+            assertEquals(2, attempts.get())
+            assertEquals(1, ready.reads.get())
+        } finally { inst.runOnMainSync { activity.finish() } }
+    }
+
+    @Test fun settingsUnavailableRevokedUnsupportedAndRestoredHaveDifferentGuidance() {
+        val activity = foregroundUiTestActivity()
+        val ready = Fixture().apply { capabilities.set(2) }
+        val failures = java.util.concurrent.ConcurrentLinkedQueue(listOf(
+            RemoteApiException(503, 47200, "fixture"), RemoteApiException(403, 47202, "fixture"),
+            RemoteApiException(409, 47017, "fixture")))
+        val client = object : AgentSettingsClient by ready {
+            override fun agentSettingsCapabilities(deviceId: String, agentId: String): JSONObject {
+                failures.poll()?.let { throw it }
+                return ready.agentSettingsCapabilities(deviceId, agentId)
+            }
+        }
+        try {
+            inst.runOnMainSync { activity.setContent { LobsterTheme {
+                AgentSettingsScreen(AgentSettingsRequest("fixture", "d", "main", "Lobster", null, null),
+                    AppLanguage.SIMPLIFIED_CHINESE, {}, client)
+            } } }
+            click("助手身份")
+            for (expected in listOf("设置同步暂时不可用", "设置访问权限已失效", "电脑端暂不支持设置同步")) {
+                waitText(expected)
+                assertEquals(0, ready.reads.get())
+                click("重新检查")
+            }
+            waitText("如需修改，请在与这个 Agent 的对话中告诉它你的要求。")
+            assertEquals(1, ready.reads.get())
+        } finally { inst.runOnMainSync { activity.finish() } }
     }
 
     @Test fun automaticBindingKeepsOnlyTextGuidanceAndRetry() {

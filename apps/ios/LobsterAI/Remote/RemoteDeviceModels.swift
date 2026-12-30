@@ -160,6 +160,26 @@ struct RemoteDesktopList: Codable {
     let nextCursor: String?
     let quota: RemoteDesktopQuota
     let serverTime: String
+
+    // Metadata revisions cover desktop labels only. A newer grant, block or
+    // connection state must take effect even when the label projection lags.
+    func preservingMetadata(from previous: [RemoteDesktopDevice]) -> Self {
+        let known = Dictionary(previous.map { ($0.deviceId, $0) }, uniquingKeysWith: { first, _ in first })
+        let merged = items.map { item -> RemoteDesktopDevice in
+            guard let old = known[item.deviceId],
+                  RemoteDecimalString.compare(old.metadataVersion, item.metadataVersion) == .orderedDescending
+            else { return item }
+            return RemoteDesktopDevice(
+                deviceId: item.deviceId, name: old.name, hostName: old.hostName, instanceLabel: old.instanceLabel,
+                platform: old.platform, appVersion: old.appVersion, metadataVersion: old.metadataVersion,
+                protocolVersion: item.protocolVersion, connectionStatus: item.connectionStatus,
+                connectionBlockReason: item.connectionBlockReason, lastSeenAt: item.lastSeenAt,
+                remoteEnabled: item.remoteEnabled, syncStatus: item.syncStatus, capabilities: item.capabilities,
+                grant: item.grant, historySummary: item.historySummary
+            )
+        }
+        return Self(items: merged, nextCursor: nextCursor, quota: quota, serverTime: serverTime)
+    }
 }
 
 struct RemoteHistorySummary: Codable, Equatable {
@@ -217,6 +237,20 @@ struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
         name.isEmpty ? (hostName ?? L10n.source("未命名电脑")) : name
     }
 
+    func selectionName(in devices: [Self]) -> String {
+        let others = devices.filter { $0.deviceId != deviceId && $0.displayName == displayName }
+        guard !others.isEmpty else { return displayName }
+        if let detailName, !others.contains(where: { $0.detailName == detailName }) {
+            return "\(displayName) · \(detailName)"
+        }
+        // Keep the qualifier stable across refreshes and independent of list order.
+        var length = 4
+        while length < deviceId.count, others.contains(where: { $0.deviceId.suffix(length) == deviceId.suffix(length) }) {
+            length += 1
+        }
+        return "\(displayName) · \(deviceId.suffix(length))"
+    }
+
     var detailName: String? {
         let normalizedInstance = instanceLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let isDefaultInstance = normalizedInstance.isEmpty
@@ -271,11 +305,32 @@ struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
     var isOnline: Bool { connectionStatus == "online" }
 
     var isReadyForControl: Bool {
-        protocolVersion == 1 && isOnline && remoteEnabled && hasControlAccess
+        protocolVersion == 1 && isOnline && remoteEnabled && connectionBlockReason == nil && hasControlAccess
     }
 
     var supportsSessionCreation: Bool {
         capabilities.contains("session.create")
+    }
+
+    func presentationState(connection: String, sync: String) -> RemoteDesktopPresentationState {
+        if connectionBlockReason == "DEVICE_RETIRED" { return .blocked(L10n.source("设备已移除")) }
+        if !remoteEnabled || connectionBlockReason == "REMOTE_DISABLED" { return .remoteDisabled }
+        if connectionBlockReason == "ONLINE_DESKTOP_LIMIT" {
+            return .blocked(L10n.source("远控在线数量已达上限"))
+        }
+        if connectionBlockReason != nil { return .blocked(L10n.source("当前不可连接")) }
+        if connection == "offline" { return .offline }
+        guard connection == "online" else { return .unavailable }
+        guard hasReadAccess else { return .needsAccess }
+        // A history summary is advisory. It cannot hide a failed sync or
+        // turn an unknown connection into a ready control channel.
+        if sync == "error" { return .syncError }
+        if hasHistoryStatus { return .available }
+        switch sync {
+        case "syncing": return .syncing
+        case "stale": return .stale
+        default: return .available
+        }
     }
 
     var hasHistoryStatus: Bool {
@@ -288,7 +343,13 @@ struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
     }
 
     var isAvailableForHomeTask: Bool {
-        hasReadAccess && isReadyForControl && connectionBlockReason == nil && supportsSessionCreation
+        hasReadAccess && isReadyForControl && supportsSessionCreation
+    }
+
+    func onlineStatusTitle(canStartTask: Bool) -> String {
+        if isSyncOnly { return L10n.text("devices.status.syncOnly") }
+        guard canStartTask, isAvailableForHomeTask else { return L10n.text("devices.status.historyOnly") }
+        return L10n.text(hasHistoryStatus ? "devices.history.ready" : "devices.status.ready")
     }
 
     var supportsAutomaticAccess: Bool {
@@ -333,6 +394,7 @@ struct RemoteDesktopDevice: Codable, Equatable, Identifiable {
             && (!compareLastSeen || lastSeenAt == other.lastSeenAt)
             && remoteEnabled == other.remoteEnabled
             && syncStatus == other.syncStatus
+            && historySummary == other.historySummary
             && capabilities == other.capabilities
             && grant == other.grant
     }
@@ -366,6 +428,23 @@ enum RemoteDeviceSelection {
     }
 }
 
+// Bind each send to the location shown when the composer produced it.
+struct HomeExecutionTarget: Equatable {
+    let identity: UUID
+    let isCloud: Bool
+    let deviceID: String?
+
+    init(identity: UUID, isCloud: Bool, deviceID: String?) {
+        self.identity = identity
+        self.isCloud = isCloud
+        self.deviceID = isCloud ? nil : deviceID
+    }
+
+    func accepts(_ current: HomeExecutionTarget, desktop: RemoteDesktopHomeAvailability) -> Bool {
+        self == current && (isCloud || (deviceID != nil && desktop.canSendTask))
+    }
+}
+
 /// Authoritative task-creation readiness for the currently selected desktop workspace.
 /// Selection itself only requires `hasReadAccess` so server-synced history remains browsable
 /// even when the desktop is offline, sync-only, or otherwise unable to accept new commands.
@@ -395,7 +474,8 @@ enum RemoteDesktopHomeAvailability: Equatable {
         isNetworkAvailable: Bool,
         isLoadingDevices: Bool,
         isDeviceListFailed: Bool = false,
-        serverCanCreateSession: Bool
+        serverCanCreateSession: Bool,
+        presence: RemoteDesktopPresenceDisplay? = nil
     ) -> Self {
         if !isNetworkAvailable {
             return .networkOffline
@@ -421,6 +501,11 @@ enum RemoteDesktopHomeAvailability: Equatable {
         }
         switch device.connectionStatus {
         case "offline":
+            // A held online indicator must never enable task submission.
+            if let presence {
+                if presence.isConfirming(device) { return .loading }
+                if presence.status(for: device) == "unknown" { return .statusUnknown }
+            }
             return .deviceOffline(lastSeenAt: device.lastSeenAt)
         case "online":
             if device.isSyncOnly {
@@ -581,7 +666,7 @@ struct RemoteDeviceListItem: Identifiable {
 }
 
 /// Presentation-only hysteresis. Never use this cache to authorize or send commands.
-struct RemoteDesktopPresenceDisplay {
+struct RemoteDesktopPresenceDisplay: Equatable {
     static let confirmationDelay: TimeInterval = 4
     static let maximumHold: TimeInterval = 12
     private var statuses: [String: String] = [:]
@@ -626,6 +711,16 @@ struct RemoteDesktopPresenceDisplay {
     mutating func confirmationFailed() {
         for id in pendingSince.keys { statuses[id] = "unknown" }
         pendingSince.removeAll()
+    }
+
+    func isConfirming(_ device: RemoteDesktopDevice) -> Bool {
+        pendingSince[device.deviceId] != nil
+    }
+
+    func sessionStatus(for device: RemoteDesktopDevice) -> String {
+        guard device.connectionStatus == "offline", device.remoteEnabled,
+              device.connectionBlockReason == nil, device.hasReadAccess else { return device.connectionStatus }
+        return status(for: device) == "offline" ? "offline" : "unknown"
     }
 
     func status(for device: RemoteDesktopDevice) -> String {

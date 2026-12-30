@@ -334,6 +334,18 @@ final class RemoteSessionsViewModel: ObservableObject {
     @Published private(set) var routedSession: RemoteSessionSummary?
     @Published private(set) var detail: RemoteSessionCache? {
         didSet {
+            if oldValue?.session.sessionId != detail?.session.sessionId || detail == nil {
+                resetDeliveryCheck()
+            }
+            if snapshotInFlight, let old = oldValue?.session, let current = detail?.session,
+               old.sessionId == current.sessionId, old.deviceId == current.deviceId,
+               current.run?.status == "succeeded",
+               old.run?.status != "succeeded" || old.run?.runId != current.run?.runId {
+                // A successful snapshot can be the first terminal observation
+                // even when both run.updated and artifact.changed were missed.
+                refreshArtifactsAfterSnapshot = true
+            }
+            updateDecisionDeadlines()
             if let session = detail?.session, inputVersionConflict?.resolved(by: session) == true {
                 inputVersionConflict = nil
             }
@@ -377,6 +389,9 @@ final class RemoteSessionsViewModel: ObservableObject {
     let detailHistoryErrors = PassthroughSubject<String, Never>()
     @Published private(set) var deviceConnectionStatuses: [String: String] = [:]
     @Published private(set) var devices: [RemoteDesktopDevice] = []
+    @Published private var presenceDisplay = RemoteDesktopPresenceDisplay()
+    private var presenceConfirmationTimer: Timer?
+    private var presenceConfirmationGeneration = 0
     private enum DeviceListState: Equatable { case pending, restoring(String), received, failed }
     @Published private var deviceListState = DeviceListState.pending
     @Published private(set) var agentCatalogs: [String: RemoteAgentCatalog] = [:]
@@ -421,6 +436,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     @Published private(set) var listDeletionSessionId: String?
     @Published private(set) var deletionOperations: [String: RemoteSessionDeletionOperation] = [:]
     @Published private(set) var deletionActionsInFlight: Set<String> = []
+    @Published private(set) var deletionReview: RemoteSessionDeletionOperation?
     @Published private var deletionLoadingDismissed: Set<String> = []
     @Published private var submittingDeletionSessionId: String?
     @Published private var cancelSubmissions: [String: String] = [:]
@@ -449,6 +465,8 @@ final class RemoteSessionsViewModel: ObservableObject {
         return activityTiming.interval(for: response, cache: detail, namespace: context.scope.namespaceKey)
     }
 
+    var settingsScopeKey: String? { context?.scope.namespaceKey }
+
     func settingsReader(deviceID: String, agentID: String) -> RemoteAgentSettingsReader {
         // Refresh credentials within the original account and sync target only.
         var scope = context?.scope
@@ -459,15 +477,16 @@ final class RemoteSessionsViewModel: ObservableObject {
             scope = context.scope
             return (context.user, context.localDevice)
         }
+        func isCurrent() -> Bool { scope != nil && self.context?.scope == scope }
         func sanitized<T>(_ result: Result<T, Error>) -> Result<T, Error> {
-            result.mapError { error in
+            guard isCurrent() else { return .failure(RemoteAgentSettingsFailure(reason: "CONNECTION_NOT_READY")) }
+            return result.mapError { error in
                 if case let RemoteAPIError.transport(urlError) = error, urlError.code == .timedOut {
                     return RemoteAgentSettingsFailure(reason: "TIMEOUT")
                 }
-                if case let RemoteAPIError.server(status, _, _, details) = error {
-                    let reason = details?.reason ?? "UNKNOWN"
-                    return RemoteAgentSettingsFailure(reason: reason == "CAPABILITY_UNSUPPORTED" ? "DESKTOP_SETTINGS_UNSUPPORTED" : reason,
-                        httpStatus: status)
+                if case let RemoteAPIError.server(status, code, _, details) = error {
+                    return RemoteAgentSettingsFailure(status: status, code: code, reason: details?.reason,
+                                                      retryAfterMs: details?.retryAfterMs)
                 }
                 return error
             }
@@ -476,7 +495,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             do {
                 let (user, device) = try resolve()
                 self.service.fetchAgentSettingsCapabilities(deviceId: deviceID, agentId: agentID,
-                    user: user, localDevice: device) { completion(sanitized($0)) }
+                    user: user, localDevice: device, isCurrent: isCurrent) { completion(sanitized($0)) }
             } catch { completion(.failure(error)) }
         }, read: { request, completion in
             do {
@@ -703,9 +722,11 @@ final class RemoteSessionsViewModel: ObservableObject {
     private var preparationPollScheduleGeneration = 0
     private var preparationRefreshAction: (() -> Void)?
     private var recoveryRecord: RemoteInputRecoveryRecord?
+    @Published private var rejectedDrafts: [RemoteInputRecoveryRecord] = []
     private var recoveryGeneration = 0
     private var restoredRecoveryScope: RemoteOwnerScope?
     private let attachmentImageCache = NSCache<NSString, UIImage>()
+    @Published private(set) var recheckingFileAccess = false
     private var attachmentImageLoads = Set<String>()
     private var attachmentImageFailures: [String: Date] = [:]
     private var sessionReadRequestGate = RemoteSessionReadRequestGate()
@@ -718,17 +739,29 @@ final class RemoteSessionsViewModel: ObservableObject {
         didSet { thumbnailQueue.cancel() }
     }
     private var artifactListInFlight = false
+    private var queuedArtifactRefreshGeneration: Int?
     private var hydratedArtifactPolicyGeneration: Int?
     private var hydratedUnmatchedArtifactKeys = Set<String>()
     private var refreshArtifactsAfterSnapshot = false
+    private var shouldRevalidateHistory = false
+    private var deliveryRefresh: DispatchWorkItem?
+    private var deliveryRunId: String?
+    private var deliveryBudget = RemoteTerminalDelivery()
+    @Published private(set) var finalReplyPending = false
+    var finalReplyCheckExpired: Bool { deliveryBudget.nextDelay == nil }
+    private var decisionExpiry: DispatchWorkItem?
     private var areSnapshotDependentReadsSuspended = false
     private var detailMutationInFlight = false
     private var pendingDetailMutations: [() -> Void] = []
-    private var historyPageIsCommitting = false
+    private var messageRefreshGate = RemoteMessageRefreshGate()
+    private var historyPage = RemoteHistoryPageGate()
     private var pendingHistoryPage: (() -> Void)?
-    private var historyPageInFlight = false
+    private var historyPageInFlight: Bool { historyPage.active != nil }
     private var lastHistoryHint: (session: String, time: Date)?
     private var historyPagination = RemoteHistoryPagination()
+    private var historyRepairGeneration: Int?
+    private var historyRecheck: RemoteHistoryRecheck?
+    private var historyRecheckPages = 0
     private var historyContinuation: DispatchWorkItem?
     private var isApplyingEvent = false
     private var snapshotInvalidationQueued = false
@@ -749,6 +782,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     private var deletionRequests: [String: RemoteSessionDeletionRequest] = [:]
     @Published private var pendingDeletions: [String: RemotePendingSessionDeletion] = [:]
     private var deletionPollTimer: Timer?
+    private var deletionRetryNotBefore: TimeInterval = 0
     private var deletionPollInFlight = false
     private var deletionReconcileQueued = false
     private var deletionPollGeneration = 0
@@ -814,6 +848,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                 if self?.isActive == true { self?.settingsConversation.setForeground(true) }
                 self?.backgroundSync.enterForeground()
                 self?.isReadForeground = true
+                self?.objectWillChange.send()
+                self?.updateDecisionDeadlines()
                 self?.readTracker.retryPersistence()
                 self?.readTracker.flushReads()
                 self?.markDisplayedDetailRead()
@@ -828,15 +864,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                         self.reconcilePendingCommands(resetBackoff: true)
                     }
                     if let sessionId = self.activeSessionId, !sessionId.hasPrefix("pending:") {
-                        let awaitingCreate = self.optimisticCreate?.sessionId == sessionId
-                        let hasActiveWork = RemoteDetailRefreshPolicy.interval(
-                            run: self.detail?.session.run,
-                            messages: self.detail?.messages ?? [],
-                            awaitingProjection: awaitingCreate
-                        ) != nil
-                        if hasActiveWork || !self.realtime.hasActiveSubscription(for: sessionId) {
-                            self.scheduleDetailRefresh(after: 0.5)
-                        }
+                        self.requestDeliveryRevalidation()
+                        self.scheduleDetailRefresh(after: 0.5)
                     }
                 }
             }
@@ -864,6 +893,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                 let recovered = !self.isNetworkAvailable && available
                 self.connectivityRevision += 1
                 self.isNetworkAvailable = available
+                self.resetPresenceDisplay()
                 self.isRecheckingDetailDevice = false
                 self.isRefreshingDeviceCapabilities = false
                 self.isRefreshingDesktopStatus = false
@@ -887,7 +917,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                                 self.errorMessage = nil
                                 self.detailErrorCode = nil
                             }
-                            self.rebuildSnapshot(sessionId: sessionId, generation: self.detailGeneration, invalidatingDependentReads: true)
+                            self.refreshAfterNetworkRecovery(sessionId: sessionId)
                         }
                     } else if let user = self.user {
                         self.coordinator.synchronize(for: user, force: true)
@@ -901,7 +931,15 @@ final class RemoteSessionsViewModel: ObservableObject {
             NotificationCenter.default.publisher(for: .remoteCatalogChanged),
             NotificationCenter.default.publisher(for: .remoteDeviceChanged),
             NotificationCenter.default.publisher(for: .remoteReconcileRequested),
+            // Both realtime and device management publish on the main thread.
+            // Cancel bytes here, before catalog coalescing or the next run loop.
             NotificationCenter.default.publisher(for: .remoteAccessChanged)
+                .handleEvents(receiveOutput: { [weak self] _ in
+                    guard let self, let context = self.context else { return }
+                    self.deviceListGeneration += 1
+                    self.recheckingFileAccess = true
+                    self.invalidateFileAccess(scope: context.scope)
+                })
         )
         .receive(on: RunLoop.main)
         .handleEvents(receiveOutput: { notification in
@@ -1214,10 +1252,34 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
     }
 
-    func confirmDeletion(operationId: String) {
+    func reviewableDeletion(for sessionId: String) -> RemoteSessionDeletionOperation? {
+        deletionOperations.values.first { $0.sessionId == sessionId && $0.needsReview }
+    }
+
+    func reviewDeletion(_ operation: RemoteSessionDeletionOperation) {
+        guard let current = deletionOperations[operation.operationId], current.needsReview,
+              current.matchesReview(operation), !deletionActionsInFlight.contains(operation.operationId) else { return }
+        deletionReview = current
+    }
+
+    func canConfirmDeletion(_ operation: RemoteSessionDeletionOperation) -> Bool {
+        guard let session = currentListSession(operation.sessionId), session.deviceId == operation.deviceId,
+              canDelete(session), let current = deletionOperations[operation.operationId],
+              current.matchesReview(operation) else { return false }
+        return current.currentConfirmation(at: serverClock.now()) != nil
+    }
+
+    func confirmDeletion(_ displayed: RemoteSessionDeletionOperation) {
+        guard deletionReview == displayed else { return }
+        deletionReview = nil
+        let operationId = displayed.operationId
         guard let context, let operation = deletionOperations[operationId],
               !deletionActionsInFlight.contains(operationId),
-              operation.canConfirm, let confirmation = operation.confirmation else { return }
+              canConfirmDeletion(displayed), let confirmation = operation.confirmation else {
+            reportDeletionError(L10n.source("任务状态已变化，删除尚未完成。"), sessionId: displayed.sessionId)
+            reconcileSessionDeletions(resetDelay: true)
+            return
+        }
         let request = RemoteSessionDeletionConfirmationRequest(
             confirmationId: UUID().uuidString.lowercased(),
             expectedStateVersion: operation.stateVersion,
@@ -1234,12 +1296,16 @@ final class RemoteSessionsViewModel: ObservableObject {
             analytics.finish(result) { $0.operationId == operationId && $0.sessionId == operation.sessionId }
             guard let self, self.context?.scope == context.scope else { return }
             self.deletionActionsInFlight.remove(operationId)
-            self.handleDeletionActionResult(result, sessionId: operation.sessionId, context: context)
+            self.handleDeletionActionResult(result, expected: operation, context: context)
         }
     }
 
-    func withdrawDeletion(operationId: String) {
-        guard let context, let operation = deletionOperations[operationId], operation.canWithdraw,
+    func cancelDeletionReview(_ displayed: RemoteSessionDeletionOperation) {
+        guard deletionReview == displayed else { return }
+        deletionReview = nil
+        let operationId = displayed.operationId
+        guard displayed.canWithdraw, let context, let operation = deletionOperations[operationId],
+              operation.canWithdraw, operation.matchesReview(displayed),
               !deletionActionsInFlight.contains(operationId) else { return }
         let request = RemoteSessionDeletionWithdrawalRequest(
             withdrawalId: UUID().uuidString.lowercased(), expectedStateVersion: operation.stateVersion
@@ -1254,7 +1320,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             analytics.finish(result) { $0.operationId == operationId && $0.sessionId == operation.sessionId }
             guard let self, self.context?.scope == context.scope else { return }
             self.deletionActionsInFlight.remove(operationId)
-            self.handleDeletionActionResult(result, sessionId: operation.sessionId, context: context)
+            self.handleDeletionActionResult(result, expected: operation, context: context)
         }
     }
 
@@ -1268,6 +1334,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         catalogRefreshCoalescer.cancel()
         catalogRefreshQueued = false
         deviceListGeneration += 1
+        resetPresenceDisplay()
         logCatalogDiagnostic("pause")
         persistDetailDraft()
         isActive = false
@@ -1281,6 +1348,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         isDeletingSession = false
         submittingDeletionSessionId = nil
         deletionActionsInFlight = []
+        deletionReview = nil
         cancelAllDeletionLoadingTimeouts()
         stopDetailRefresh()
         if let sessionId = detail?.session.sessionId { realtime.unsubscribe(sessionId: sessionId) }
@@ -1338,6 +1406,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         catalogRefreshCoalescer.cancel()
         catalogRefreshQueued = false
         deviceListGeneration += 1
+        resetPresenceDisplay()
         guard isActive else { return }
         persistDetailDraft()
         isLoadingHistory = false
@@ -1350,6 +1419,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         isDeletingSession = false
         submittingDeletionSessionId = nil
         deletionActionsInFlight = []
+        deletionReview = nil
         cancelAllDeletionLoadingTimeouts()
         stopDetailRefresh()
         if let sessionId = detail?.session.sessionId { realtime.unsubscribe(sessionId: sessionId) }
@@ -1427,26 +1497,37 @@ final class RemoteSessionsViewModel: ObservableObject {
             return
         }
         guard !isSubmittingCommand, let context = context,
-              let record = recoveryRecord,
+              let record = recoveryRecord, record.draftOnly != true,
               let device = devices.first(where: {
                   $0.deviceId == record.deviceId && $0.hasReadAccess
               }) else {
             errorMessage = L10n.source("原电脑或访问授权当前不可用，已保留草稿。")
             return
         }
-        guard validateRecoverySelection(record, device: device) else {
+        let selectionValid = validateRecoverySelection(record, device: device)
+        if let command = record.command {
+            guard command.deviceId == record.deviceId, command.sessionId == record.request.sessionId,
+                  command.type == (record.isCreateSession ? .createSession : .sendMessage) else {
+                publishRecoveryPrompt(record: record, message: L10n.source("输入恢复状态已变化，请重新确认草稿。"),
+                                      canContinue: false)
+                return
+            }
+            let canSubmit = selectionValid && device.isReadyForControl
+                && (!record.isCreateSession || device.supportsSessionCreation)
+                && (RemoteCommandDate.date(command.expiresAt) ?? .distantPast) > Date().addingTimeInterval(serverClock.offset)
+            submitRecoveredCommand(
+                command, draftId: record.draftId, context: context,
+                maxTextBytes: inputCapabilitiesByDevice[device.deviceId]?.limits.maxTextBytes
+                    ?? capabilities?.limits.maxTextBytes ?? 0,
+                mode: canSubmit ? .resumeUnsent : .receiptOnly
+            )
+            return
+        }
+        guard selectionValid else {
             publishRecoveryPrompt(
                 record: record,
                 message: L10n.source("原 Agent、模型或输入版本已变化，请保留草稿并重新选择。"),
                 canContinue: false
-            )
-            return
-        }
-        if let command = record.command {
-            submitRecoveredCommand(
-                command, draftId: record.draftId, context: context,
-                maxTextBytes: inputCapabilitiesByDevice[device.deviceId]?.limits.maxTextBytes
-                    ?? capabilities?.limits.maxTextBytes ?? 0
             )
             return
         }
@@ -1496,6 +1577,36 @@ final class RemoteSessionsViewModel: ObservableObject {
         )
     }
 
+    func rejectedDraft(deviceId: String, sessionId: String?) -> RemoteInputRecoveryRecord? {
+        guard context != nil, devices.contains(where: { $0.deviceId == deviceId && $0.hasReadAccess }) else { return nil }
+        if let sessionId {
+            guard sessionId == activeSessionId, deviceId == activeSessionDeviceId else { return nil }
+        } else if selectedCreateDevice?.deviceId != deviceId { return nil }
+        return rejectedDrafts.first { $0.matchesComposer(deviceId: deviceId, sessionId: sessionId) }
+    }
+
+    func removeRejectedDraft(_ draft: RemoteInputRecoveryRecord) {
+        guard let context, rejectedDrafts.contains(draft) else { return }
+        rejectedDrafts.removeAll { $0.draftId == draft.draftId }
+        recoveryStore.deleteInputRecovery(draftId: draft.draftId, scope: context.scope, cleanupFiles: true)
+    }
+
+    private func retainRejectedDraft(_ record: RemoteInputRecoveryRecord, context: Context) {
+        guard self.context?.scope == context.scope else { return }
+        if recoveryRecord?.draftId == record.draftId {
+            recoveryGeneration += 1
+            recoveryRecord = nil
+            inputRecoveryPrompt = nil
+        }
+        let draft = record.rejectedDraft()
+        rejectedDrafts.removeAll { $0.draftId == record.draftId }
+        rejectedDrafts.insert(draft, at: 0)
+        recoveryStore.saveInputRecovery(draft, scope: context.scope) { [weak self] result in
+            guard let self, self.context?.scope == context.scope, case .failure = result else { return }
+            self.errorMessage = L10n.source("无法保存输入恢复状态，请稍后重试。")
+        }
+    }
+
     func discardRecoveredInput() {
         guard let context = context, let record = recoveryRecord else { return }
         clearRecovery(record, context: context)
@@ -1540,6 +1651,14 @@ final class RemoteSessionsViewModel: ObservableObject {
         selectedDeviceId = nil
         selectedAgentFilterId = nil
         logCatalogDiagnostic("history_browsing_started")
+        reloadHistoryCatalog()
+    }
+
+    func followHistoryDevice(_ device: RemoteDesktopDevice) {
+        guard isActive, device.hasReadAccess, createDraftDeviceId == device.deviceId else { return }
+        historyAgentFilters = RemoteHistoryAgentFilters()
+        selectedDeviceId = device.deviceId
+        selectedAgentFilterId = nil
         reloadHistoryCatalog()
     }
 
@@ -1691,7 +1810,9 @@ final class RemoteSessionsViewModel: ObservableObject {
             if self.isLoadingRecentSessions { self.isLoadingRecentSessions = false }
             switch result {
             case .success(let page):
-                let fetched = more ? Array(page.items.dropFirst(self.recentSessions.count)) : page.items
+                let currentReadableIds = Set(self.devices.filter(\.hasReadAccess).map(\.deviceId))
+                let fetched = (more ? Array(page.items.dropFirst(self.recentSessions.count)) : page.items)
+                    .filter { currentReadableIds.contains($0.deviceId) }
                 self.store.saveSessionSummaries(fetched, scope: context.scope, completion: nil)
                 self.observeReadState(fetched, serverTime: page.lastPage.serverTime, catalogVersion: readVersion)
                 self.historyAgentFilters.observe(fetched)
@@ -1706,7 +1827,6 @@ final class RemoteSessionsViewModel: ObservableObject {
                 if !more { self.refreshActiveAgentSpaceIfNeeded() }
                 self.refreshDetailIfCatalogIsAhead(fetched)
                 self.recentNetworkPublishedGeneration = generation
-                let currentReadableIds = Set(self.devices.filter(\.hasReadAccess).map(\.deviceId))
                 let readable: Bool = {
                     switch targetScope {
                     case .allReadable: return !currentReadableIds.isEmpty
@@ -1850,10 +1970,14 @@ final class RemoteSessionsViewModel: ObservableObject {
         } + historical
     }
 
+    private func requiresAgentIdentity(on device: RemoteDesktopDevice) -> Bool {
+        agentCatalogs[device.deviceId] != nil || supportsSessionAgent(on: device) || supportsAgentSelection(on: device)
+    }
+
     func drawerVisibleSessions(for agentId: String, on device: RemoteDesktopDevice) -> [RemoteSessionSummary] {
         guard device.hasReadAccess else { return [] }
         let catalog = agentCatalogs[device.deviceId]
-        let supportsMultiAgent = catalog != nil || supportsAgentSelection(on: device)
+        let supportsMultiAgent = requiresAgentIdentity(on: device)
         let defaultID = catalog?.defaultAgentId ?? "main"
         let base: [RemoteSessionSummary]
         if drawerAgentDeviceID == device.deviceId, let loaded = drawerAgentSessions[agentId] {
@@ -1886,11 +2010,12 @@ final class RemoteSessionsViewModel: ObservableObject {
         for agentId: String, on device: RemoteDesktopDevice, defaultAgentId: String
     ) -> [RemoteSessionSummary] {
         var candidates: [RemoteSessionSummary] = []
+        let multiAgent = requiresAgentIdentity(on: device)
         if let optimistic = optimisticCreate,
            let current = detail?.session,
            current.sessionId == optimistic.sessionId,
            current.deviceId == device.deviceId,
-           (current.agent?.agentId ?? defaultAgentId) == agentId {
+           RemoteDrawerAgentAttribution.belongs(current, to: agentId, defaultAgentId: defaultAgentId, supportsMultiAgent: multiAgent) {
             candidates.append(current)
         }
         let activeCreateSessionIDs = Set(pendingCommands.values.compactMap { command -> String? in
@@ -1907,7 +2032,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                     ?? sessions.first(where: { $0.sessionId == sessionId })
                 if let summary,
                    summary.deviceId == device.deviceId,
-                   (summary.agent?.agentId ?? defaultAgentId) == agentId {
+                   RemoteDrawerAgentAttribution.belongs(summary, to: agentId, defaultAgentId: defaultAgentId, supportsMultiAgent: multiAgent) {
                     candidates.append(summary)
                 }
             }
@@ -1994,7 +2119,11 @@ final class RemoteSessionsViewModel: ObservableObject {
             self.service.fetchSessions(deviceId: device.deviceId, agentId: agentId, cursor: next, limit: limit,
                                        user: context.user, localDevice: context.localDevice) { result in
                 reply(result.map { page in
-                    let matching = page.items.filter { $0.deviceId == device.deviceId && ($0.agent?.agentId ?? defaultID) == agentId }
+                    let multiAgent = self.requiresAgentIdentity(on: device)
+                    let matching = page.items.filter {
+                        $0.deviceId == device.deviceId && RemoteDrawerAgentAttribution.belongs(
+                            $0, to: agentId, defaultAgentId: defaultID, supportsMultiAgent: multiAgent)
+                    }
                     return RemoteSessionListResponse(items: matching, nextCursor: page.nextCursor, serverTime: page.serverTime)
                 })
             }
@@ -2191,7 +2320,8 @@ final class RemoteSessionsViewModel: ObservableObject {
             isNetworkAvailable: isNetworkAvailable,
             isLoadingDevices: isBootstrapInProgress || isAwaitingInitialDeviceList,
             isDeviceListFailed: deviceListState == .failed,
-            serverCanCreateSession: serverCanCreate
+            serverCanCreateSession: serverCanCreate,
+            presence: presenceDisplay
         )
     }
 
@@ -2581,7 +2711,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                     completion?(.stillUnavailable(nil))
                     return
                 }
-                guard let updated = list.items.first(where: { $0.deviceId == resolvedTargetId }) else {
+                guard let updated = self.devices.first(where: { $0.deviceId == resolvedTargetId }) else {
                     completion?(.stillUnavailable(L10n.source("设备已移除")))
                     return
                 }
@@ -2629,7 +2759,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                 if self.deviceListGeneration == deviceGeneration {
                     self.applyFetchedDeviceList(list, context: context, triggerAutoDetailRecovery: true)
                 }
-                guard let updated = list.items.first(where: { $0.deviceId == deviceId }) else { return }
+                guard self.deviceListGeneration == deviceGeneration,
+                      let updated = self.devices.first(where: { $0.deviceId == deviceId }) else { return }
                 if updated.isSyncOnly {
                     if notifyIfStillSyncOnly {
                         self.detailCommandErrors.send(L10n.text("remote.syncOnly.stillDisabledToast"))
@@ -2639,14 +2770,6 @@ final class RemoteSessionsViewModel: ObservableObject {
                 }
             }
         }
-    }
-
-    private static func metadataRetryDelay(for error: Error, attempt: Int) -> TimeInterval? {
-        guard case let RemoteAPIError.server(status, _, _, details) = error, status == 429 else {
-            return nil
-        }
-        let serverSeconds = Double(max(0, details?.retryAfterMs ?? 0)) / 1_000
-        return min(5, max(1, max(serverSeconds, pow(2, Double(attempt)))))
     }
 
     func ensureCreateMetadataLoaded(on device: RemoteDesktopDevice) {
@@ -2725,7 +2848,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                   self.inputRequestGenerations[device.deviceId] == generation else { return }
             switch result {
             case .failure(let error):
-                if attempt < 2, let delay = Self.metadataRetryDelay(for: error, attempt: attempt) {
+                if attempt < 2, let delay = RemoteSessionService.readRetryDelay(for: error, attempt: attempt) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self = self, self.isActive, self.context?.scope == scope,
                               self.metadataRequestEpoch == epoch,
@@ -2786,7 +2909,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                   self.inputRequestGenerations[device.deviceId] == generation else { return }
             switch result {
             case .failure(let error):
-                if attempt < 2, let delay = Self.metadataRetryDelay(for: error, attempt: attempt) {
+                if attempt < 2, let delay = RemoteSessionService.readRetryDelay(for: error, attempt: attempt) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self = self, self.isActive, self.context?.scope == scope,
                               self.metadataRequestEpoch == epoch,
@@ -2890,9 +3013,16 @@ final class RemoteSessionsViewModel: ObservableObject {
             guard let self = self, self.isActive, self.context?.scope == scope,
                   self.metadataRequestEpoch == epoch,
                   self.agentRequestGenerations[device.deviceId] == generation else { return }
+            guard self.devices.contains(where: {
+                $0.deviceId == device.deviceId && $0.grant == device.grant && self.supportsAgentCatalog(on: $0)
+            }) else {
+                self.inFlightAgentCatalogDeviceIds.remove(device.deviceId)
+                self.loadingAgentCatalogDeviceIds.remove(device.deviceId)
+                return
+            }
             switch result {
             case .failure(let error):
-                if attempt < 2, let delay = Self.metadataRetryDelay(for: error, attempt: attempt) {
+                if attempt < 2, let delay = RemoteSessionService.readRetryDelay(for: error, attempt: attempt) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self = self, self.isActive, self.context?.scope == scope,
                               self.metadataRequestEpoch == epoch,
@@ -2959,7 +3089,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                     let catalogIDs = Set(catalog.items.map(\.agentId))
                     let removedIDs = Set(previousAgentIDs).subtracting(catalogIDs)
                     if !removedIDs.isEmpty {
-                        self.pruneRemovedAgents(removedIDs, on: device, catalog: catalog, scope: scope)
+                        self.pruneRemovedAgents(removedIDs, on: device)
                     }
                 }
                 if self.selectedCreateDevice?.deviceId == device.deviceId,
@@ -2976,12 +3106,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
     }
 
-    private func pruneRemovedAgents(
-        _ removedIDs: Set<String>,
-        on device: RemoteDesktopDevice,
-        catalog: RemoteAgentCatalog,
-        scope: RemoteOwnerScope
-    ) {
+    private func pruneRemovedAgents(_ removedIDs: Set<String>, on device: RemoteDesktopDevice) {
         guard !removedIDs.isEmpty else { return }
         drawerAgentFilters.removeAgents(removedIDs, on: device.deviceId)
         historyAgentFilters.removeAgents(removedIDs, on: device.deviceId)
@@ -2993,10 +3118,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                 drawerAgentRefreshNeeded.remove(id)
             }
         }
-        if let selectedId = selectedAgentIds[device.deviceId], removedIDs.contains(selectedId) {
-            selectedAgentIds.removeValue(forKey: device.deviceId)
-            agentStore.saveSelectedAgentId(catalog.defaultAgentId, deviceId: device.deviceId, scope: scope)
-        }
+        // Never silently retarget a draft to the default agent after a conflict.
         if selectedDeviceId == device.deviceId,
            let filterId = selectedAgentFilterId,
            removedIDs.contains(filterId) {
@@ -3187,6 +3309,9 @@ final class RemoteSessionsViewModel: ObservableObject {
             realtime.unsubscribe(sessionId: current)
         }
         detailGeneration += 1
+        historyRecheck = nil
+        historyRecheckPages = 0
+        shouldRevalidateHistory = true
         // Replies from the previous generation are ignored. Its in-flight reads
         // must not block the newly selected session.
         snapshotInFlight = false
@@ -3254,8 +3379,14 @@ final class RemoteSessionsViewModel: ObservableObject {
             }
             rebuildSnapshot(sessionId: session.sessionId, generation: generation)
         } else {
+            // Begin the wire read alongside SQLite, but merge only after the
+            // cache has supplied its sequence, history baseline and tombstones.
+            let initialCache = DispatchGroup()
+            initialCache.enter()
             store.loadSessionCache(sessionId: session.sessionId, scope: context.scope) { [weak self] result in
-                guard let self = self, self.detailGeneration == generation else { return }
+                defer { initialCache.leave() }
+                guard let self, self.detailGeneration == generation, self.context?.scope == context.scope,
+                      self.activeSessionId == session.sessionId, self.detail == nil else { return }
                 if case .success(let cache?) = result {
                     self.storeMemoryDetailCache(cache, scope: context.scope)
                     if RemoteSessionCacheFreshness.canDisplayImmediately(
@@ -3273,8 +3404,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                         self.schedulePendingFallbackPromotion(generation: generation, cache: cache)
                     }
                 }
-                self.rebuildSnapshot(sessionId: session.sessionId, generation: generation)
             }
+            rebuildSnapshot(sessionId: session.sessionId, generation: generation, initialCache: initialCache)
         }
         os_log(
             "Remote session detail opened; session=%{public}@ device=%{public}@ latest_seq=%{public}@ control_version=%{public}@ input_version=%{public}@",
@@ -3286,6 +3417,23 @@ final class RemoteSessionsViewModel: ObservableObject {
             session.controlVersion,
             session.inputVersion ?? "none"
         )
+    }
+
+    private func refreshAfterMessageReceipt(
+        _ command: RemotePendingCommand, sessionId: String, fallbackDelay: TimeInterval = 2
+    ) {
+        guard activeSessionId == sessionId else { return }
+        let plan = messageRefreshGate.plan(
+            command, sessionId: sessionId, deviceId: activeSessionDeviceId, generation: detailGeneration,
+            projected: command.status == .applied && detailHasMessage(commandId: command.commandId),
+            readPending: snapshotInFlight || snapshotRetry.isWaiting(for: .init(sessionId: sessionId, generation: detailGeneration))
+        )
+        guard plan != .none else { return }
+        // An applied receipt can arrive before its run. Keep the delayed check
+        // even if we immediately read a snapshot to cover a missed live event.
+        detailRefreshBoostUntil = Date().addingTimeInterval(120)
+        scheduleDetailRefresh(after: fallbackDelay)
+        if plan == .immediateAndDelayed { refreshReturningDetail(sessionId: sessionId) }
     }
 
     func refreshReturningDetail(sessionId: String) {
@@ -3359,6 +3507,8 @@ final class RemoteSessionsViewModel: ObservableObject {
             errorMessage = nil
             detailErrorCode = nil
         }
+        resetDeliveryCheck()
+        shouldRevalidateHistory = true
         rebuildSnapshot(sessionId: sessionId, generation: detailGeneration)
         if let session = activeSessionSummary(for: sessionId) {
             refreshArtifactPolicyAndList(session: session, generation: detailGeneration)
@@ -3449,7 +3599,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                 case .success(let file):
                     DispatchQueue.global(qos: .userInitiated).async {
                         let image = (try? Data(contentsOf: file.url, options: .mappedIfSafe))
-                            .flatMap { Self.previewImage(data: $0) }
+                            .flatMap { Self.previewImage(data: $0, maxPixels: 1_024) }
                         DispatchQueue.main.async {
                             if let image { finish(.success(image)) }
                             else { finish(.failure(RemoteArtifactFileError.invalidResponse)) }
@@ -3622,17 +3772,46 @@ final class RemoteSessionsViewModel: ObservableObject {
         )
     }
 
+    private func invalidateFileAccess(scope: RemoteOwnerScope, session: RemoteSessionSummary? = nil) {
+        artifactRequestGeneration += 1
+        fileReadGeneration += 1
+        service.cancelFileReads()
+        service.clearArtifactFiles(scope: scope, sessionId: session?.sessionId)
+        attachmentImageLoads.removeAll()
+        attachmentImageFailures.removeAll()
+        attachmentImageCache.removeAllObjects()
+        ConversationInlineImageCache.shared.reset()
+        attachmentImageRevision &+= 1
+        if let session { filePoliciesByDevice.removeValue(forKey: session.deviceId) }
+        else { filePoliciesByDevice.removeAll() }
+        artifactListInFlight = false
+        queuedArtifactRefreshGeneration = nil
+        isLoadingArtifacts = false
+        artifacts = []
+        artifactTransferStates = [:]
+        attachmentTransferStates = [:]
+        artifactNextCursor = nil
+        artifactSnapshotRevision = nil
+    }
+
     private func refreshArtifactPolicyAndList(
         session: RemoteSessionSummary, generation: Int, silent: Bool = false
     ) {
-        guard let context = context, activeSessionId == session.sessionId else { return }
+        guard !recheckingFileAccess, let context = context, activeSessionId == session.sessionId else { return }
         let device = devices.first(where: { $0.deviceId == session.deviceId })
+        // Advancing artifactRequestGeneration while a list is loading would
+        // invalidate the only completion capable of releasing its in-flight flag.
+        if artifactListInFlight {
+            queuedArtifactRefreshGeneration = generation
+            return
+        }
+        queuedArtifactRefreshGeneration = nil
         let projectionReady = capabilities?.negotiatedProjectionVersion.map({ $0 >= .v4 }) == true
         let serverDownload = capabilities?.features.artifactDownload == true
         let serverFileSync = capabilities?.capabilities.contains("file_sync_v1") == true
         let deviceFileSync = device?.capabilities.contains("file_sync_v1") == true
         let deviceReadAccess = device?.hasReadAccess == true
-        guard projectionReady, serverDownload, serverFileSync, deviceFileSync else {
+        guard projectionReady, serverDownload, serverFileSync, deviceFileSync, deviceReadAccess else {
             os_log(
                 "Remote artifact download gate rejected; projection_ready=%{public}@ server_download=%{public}@ server_file_sync=%{public}@ device_file_sync=%{public}@ device_read_access=%{public}@",
                 log: AppLog.remote, type: .error,
@@ -3654,6 +3833,9 @@ final class RemoteSessionsViewModel: ObservableObject {
                   self.artifactRequestGeneration == requestGeneration,
                   self.activeSessionId == session.sessionId else { return }
             guard case .success(let policy) = result else {
+                if case .failure(let error) = result, Self.isArtifactAccessDenied(error) {
+                    self.invalidateFileAccess(scope: context.scope, session: session)
+                }
                 os_log("Remote artifact file policy unavailable", log: AppLog.remote, type: .error)
                 if self.isLoadingArtifacts { self.isLoadingArtifacts = false }
                 return
@@ -3666,6 +3848,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                 Int64(policy.usage.downloadRemainingBytes) == nil ? "false" : "true"
             )
             guard policy.features.artifactDownload else {
+                self.invalidateFileAccess(scope: context.scope, session: session)
                 os_log("Remote artifact file policy rejected download", log: AppLog.remote, type: .error)
                 if self.isLoadingArtifacts { self.isLoadingArtifacts = false }
                 return
@@ -3711,6 +3894,11 @@ final class RemoteSessionsViewModel: ObservableObject {
                   self.artifactRequestGeneration == artifactGeneration,
                   self.activeSessionId == session.sessionId else { return }
             self.artifactListInFlight = false
+            defer {
+                if self.queuedArtifactRefreshGeneration == generation, !self.artifactListInFlight {
+                    self.refreshArtifactPolicyAndList(session: session, generation: generation, silent: true)
+                }
+            }
             if self.isLoadingArtifacts { self.isLoadingArtifacts = false }
             switch result {
             case .success(let page):
@@ -3754,13 +3942,72 @@ final class RemoteSessionsViewModel: ObservableObject {
                         retryingStale: true, requestGeneration: artifactGeneration, silent: silent
                     )
                 } else if Self.isArtifactAccessDenied(error) {
-                    self.service.clearArtifactFiles(scope: context.scope, sessionId: session.sessionId)
-                    if !self.artifacts.isEmpty { self.artifacts = [] }
+                    self.invalidateFileAccess(scope: context.scope, session: session)
                 } else if !silent {
                     self.errorMessage = Self.message(for: error)
                 }
             }
         }
+    }
+
+    private func resetDeliveryCheck() {
+        deliveryRefresh?.cancel()
+        deliveryRefresh = nil
+        deliveryRunId = nil
+        deliveryBudget = RemoteTerminalDelivery()
+        if finalReplyPending { finalReplyPending = false }
+    }
+
+    private func requestDeliveryRevalidation() {
+        resetDeliveryCheck()
+        shouldRevalidateHistory = true
+        refreshArtifactsAfterSnapshot = true
+        hydratedUnmatchedArtifactKeys.removeAll()
+    }
+
+    private func checkTerminalDelivery(refreshOnTransition: Bool = false) {
+        guard let cache = detail, cache.session.sessionId == activeSessionId,
+              let run = cache.session.run, run.status == "succeeded" else {
+            resetDeliveryCheck()
+            return
+        }
+        if deliveryRunId != run.runId {
+            resetDeliveryCheck()
+            deliveryRunId = run.runId
+            if refreshOnTransition, isNetworkAvailable, isReadForeground {
+                refreshArtifactPolicyAndList(session: cache.session, generation: detailGeneration, silent: true)
+            }
+        }
+        let awaitingReply = RemoteTerminalDelivery.needsReply(cache)
+        if finalReplyPending != awaitingReply { finalReplyPending = awaitingReply }
+        guard awaitingReply || RemoteTerminalDelivery.needsManifest(cache, artifacts: artifacts) else {
+            deliveryRefresh?.cancel()
+            deliveryRefresh = nil
+            return
+        }
+        let retryDelay = awaitingReply ? deliveryBudget.nextDelay : deliveryBudget.nextManifestDelay
+        guard deliveryRefresh == nil, let delay = retryDelay, isActive,
+              isReadForeground, isNetworkAvailable, let scope = context?.scope else { return }
+        let generation = detailGeneration
+        let session = cache.session
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.detailGeneration == generation, self.context?.scope == scope,
+                  self.activeSessionId == session.sessionId, self.deliveryRunId == run.runId else { return }
+            self.deliveryRefresh = nil
+            guard self.isActive, self.isReadForeground, self.isNetworkAvailable, let current = self.detail,
+                  current.session.run?.runId == run.runId, current.session.run?.status == "succeeded" else { return }
+            self.deliveryBudget.didRequest()
+            if self.finalReplyCheckExpired { self.objectWillChange.send() }
+            if RemoteTerminalDelivery.needsReply(current) {
+                self.scheduleDetailRefresh(after: 0.1)
+            }
+            if !self.artifactListInFlight, RemoteTerminalDelivery.needsManifest(current, artifacts: self.artifacts) {
+                self.refreshArtifactPolicyAndList(session: current.session, generation: generation, silent: true)
+            }
+            self.checkTerminalDelivery()
+        }
+        deliveryRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func syncMissingArtifactManifestsIfNeeded(in cache: RemoteSessionCache, generation: Int) {
@@ -3987,14 +4234,20 @@ final class RemoteSessionsViewModel: ObservableObject {
     private func startEarlierMessageLoad(automatically: Bool) -> Bool {
         guard isActive, isReadForeground, isNetworkAvailable, !isShowingCachedData,
               !areSnapshotDependentReadsSuspended, !historyPageInFlight,
-              !snapshotInFlight, !isApplyingEvent, !gapInFlight,
+              // A silent refresh leaves the pull control enabled. Its result
+              // still commits first, then the pending page rechecks its cursor.
+              (!snapshotInFlight || (!automatically && !isLoadingDetail)),
+              !isApplyingEvent, !gapInFlight,
               let context, let cache = detail, activeSessionId == cache.session.sessionId,
               let cursor = cache.messagesBeforeCursor, !cursor.isEmpty else { return false }
-        if !automatically { historyPagination.reset() }
+        if !automatically {
+            guard historyPagination.retryRemaining() == 0 else { return false }
+            historyPagination.resumeManually()
+        }
         guard !historyPagination.isBlocked else { return false }
         historyContinuation?.cancel()
         historyContinuation = nil
-        historyPageInFlight = true
+        let request = historyPage.start()
         isLoadingHistory = true
         isResolvingShortHistory = automatically
         errorMessage = nil
@@ -4009,33 +4262,58 @@ final class RemoteSessionsViewModel: ObservableObject {
         ) { [weak self] result in
             guard let self, self.detailGeneration == generation,
                   self.sessionReadRequestGate.isCurrent(readToken),
-                  self.detail?.session.sessionId == sessionId else { return }
-            switch result {
-            case .failure(let error):
-                self.finishHistoryPage()
-                if Self.requiresSnapshotReset(error) {
-                    if self.historyPagination.requestCursorReset() {
-                        self.rebuildSnapshot(sessionId: sessionId, generation: generation,
-                                             invalidatingDependentReads: true)
-                    } else {
-                        self.errorMessage = Self.message(for: error)
-                        self.resumeDetailWork(historyDelay: nil)
-                    }
-                } else {
-                    self.errorMessage = Self.message(for: error)
-                    if !automatically { self.detailHistoryErrors.send(Self.message(for: error)) }
-                    let delay = self.historyPagination.retryDelay()
-                    self.resumeDetailWork(historyDelay: delay)
+                  self.detail?.session.sessionId == sessionId,
+                  self.historyPage.active == request else { return }
+            // A refresh may move the cursor while a page is in flight.
+            // Defer both success and errors until the detail is stable.
+            self.pendingHistoryPage = { [weak self] in
+                guard let self, self.historyPage.active == request else { return }
+                guard self.detail?.messagesBeforeCursor == cursor else {
+                    self.finishHistoryPage()
+                    self.resumeDetailWork()
+                    return
                 }
-            case .success(let page):
-                self.pendingHistoryPage = { [weak self] in
-                    self?.applyEarlierMessagePage(page, cursor: cursor, sessionId: sessionId,
-                                                  generation: generation, readToken: readToken)
-                }
-                self.resumeDetailWork(historyDelay: nil)
+                self.receiveHistoryPage(result, cursor: cursor, sessionId: sessionId,
+                                        generation: generation, readToken: readToken, automatically: automatically)
             }
+            self.resumeDetailWork(historyDelay: nil)
         }
         return true
+    }
+
+    private func receiveHistoryPage(
+        _ result: Result<RemoteMessagePage, Error>, cursor: String, sessionId: String, generation: Int,
+        readToken: RemoteSessionReadRequestGate.Token, automatically: Bool
+    ) {
+        switch result {
+        case .failure(let error):
+            finishHistoryPage()
+            if Self.requiresSnapshotReset(error) {
+                if historyPagination.requestCursorReset() {
+                    rebuildSnapshot(sessionId: sessionId, generation: generation,
+                                    invalidatingDependentReads: true)
+                } else {
+                    errorMessage = Self.message(for: error)
+                    resumeDetailWork(historyDelay: nil)
+                }
+            } else {
+                errorMessage = Self.message(for: error)
+                if !automatically { detailHistoryErrors.send(Self.message(for: error)) }
+                let wait = RemoteSessionService.readRetryDelay(for: error, attempt: historyPagination.failures)
+                let delay = historyPagination.retryDelay(minimum: wait.map { $0 + .random(in: 0...0.35) } ?? 0)
+                resumeDetailWork(historyDelay: delay)
+            }
+        case .success(let page):
+            // Reject cycles before publishing or committing the candidate and cursor.
+            if historyPagination.rejectsPage(cursor: cursor, next: page.beforeCursor) {
+                finishHistoryPage()
+                errorMessage = L10n.source("会话内容已更新，请重新打开。")
+                resumeDetailWork(historyDelay: nil)
+                return
+            }
+            applyEarlierMessagePage(page, cursor: cursor, sessionId: sessionId,
+                                    generation: generation, readToken: readToken)
+        }
     }
 
     private func applyEarlierMessagePage(
@@ -4044,7 +4322,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     ) {
         guard detailGeneration == generation, sessionReadRequestGate.isCurrent(readToken),
               detail?.session.sessionId == sessionId else { return }
-        self.historyPageIsCommitting = true
+        historyPage.beginCommit()
         self.persistAndPublish(generation: generation, readToken: readToken, update: { current in
             let safeItems = page.items.filter { item in
                 guard let tombstone = current.messageTombstones[item.id] else { return true }
@@ -4052,20 +4330,26 @@ final class RemoteSessionsViewModel: ObservableObject {
             }
             current.messages = RemoteSessionMerge.messages(current.messages, incoming: safeItems)
             current.tools = RemoteSessionMerge.tools(current.tools, incoming: page.tools)
-            // Keep a repeated cursor available for manual retry; never call it
-            // the beginning of history or automatically spin on it.
             current.messagesBeforeCursor = page.beforeCursor.flatMap { $0.isEmpty ? nil : $0 }
             if let cursor = page.toolsNextCursor { current.toolsNextCursor = cursor }
         }) { [weak self] published in
             guard let self else { return }
             let delay: TimeInterval?
             if published {
+                if let check = self.historyRecheck, let committed = self.detail,
+                   self.devices.first(where: { $0.deviceId == committed.session.deviceId })?.grant == check.grant {
+                    // Called only after persistSessionCache commits both the page and cursor.
+                    check.recordCommittedPage(committed, pageSeq: page.orderChanged == true ? "" : page.readSeq)
+                    self.historyRecheckPages += 1
+                }
                 if page.orderChanged == true {
                     // Continue before the signed anchor. Reconcile insertions above it without discarding loaded pages.
+                    self.shouldRevalidateHistory = true
                     self.scheduleDetailRefresh(after: 1.5)
                 }
                 let more = self.historyPagination.didLoad(cursor: cursor, next: page.beforeCursor)
-                delay = more ? 0.05 : nil
+                if !more { self.historyRepairGeneration = nil }
+                delay = more && self.shouldPrefetchHistory ? 0.25 : nil
                 if self.historyPagination.isBlocked {
                     self.errorMessage = L10n.source("会话内容已更新，请重新打开。")
                 }
@@ -4089,8 +4373,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     }
 
     private func finishHistoryPage(continuing: Bool = false) {
-        historyPageInFlight = false
-        historyPageIsCommitting = false
+        historyPage.finish()
         pendingHistoryPage = nil
         isLoadingHistory = continuing
         if !continuing { isResolvingShortHistory = false }
@@ -4100,7 +4383,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     /// pages, even for very long histories. No UI row-count or eight-page cutoff.
     private func resumeDetailWork(historyDelay: TimeInterval? = 0.05) {
         guard !detailMutationInFlight else { return }
-        if snapshotInvalidationQueued, !snapshotInFlight, !isApplyingEvent, !historyPageIsCommitting,
+        if snapshotInvalidationQueued, !snapshotInFlight, !isApplyingEvent, !historyPage.isCommitting,
            let sessionId = activeSessionId {
             snapshotRefreshQueued = false
             snapshotInvalidationQueued = false
@@ -4118,7 +4401,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             page()
             return
         }
-        if snapshotRefreshQueued, !snapshotInFlight, !historyPageInFlight, !isApplyingEvent,
+        if snapshotRefreshQueued, !snapshotInFlight, !historyPage.isCommitting, !isApplyingEvent,
            let sessionId = activeSessionId {
             snapshotRefreshQueued = false
             let invalidate = snapshotInvalidationQueued
@@ -4131,7 +4414,27 @@ final class RemoteSessionsViewModel: ObservableObject {
         if let historyDelay { scheduleHistoryContinuation(after: historyDelay) }
     }
 
+    // Load only enough turns to fill a cold conversation. User scrolls
+    // explicitly request more, while a re-opened gap still traverses sparse pages.
+    private var shouldPrefetchHistory: Bool {
+        guard let cache = detail else { return false }
+        if historyRecheck != nil && historyRecheckPages >= RemoteHistoryRecheck.pageBudget { return false }
+        return historyPagination.failures > 0 || RemoteHistoryPagination.prefetch(
+            cache.messages, repairing: historyRecheck != nil || historyRepairGeneration == detailGeneration)
+    }
+
     private func scheduleHistoryContinuation(after delay: TimeInterval = 0.05) {
+        guard shouldPrefetchHistory else {
+            // A new reply can end a recheck between pages. The snapshot
+            // canceled its timer, so no later callback will clear the spinner.
+            historyContinuation?.cancel()
+            historyContinuation = nil
+            if isLoadingHistory, !historyPageInFlight, pendingHistoryPage == nil, !historyPage.isCommitting {
+                isLoadingHistory = false
+                isResolvingShortHistory = false
+            }
+            return
+        }
         guard historyContinuation == nil, !historyPagination.isBlocked, isActive, isReadForeground,
               isNetworkAvailable, !isShowingCachedData, !areSnapshotDependentReadsSuspended,
               detail?.messagesBeforeCursor?.isEmpty == false else { return }
@@ -4528,10 +4831,18 @@ final class RemoteSessionsViewModel: ObservableObject {
         guard let capabilities = capabilities else { return false }
         return capabilities.supportsProtocolV1
             && capabilities.features.sessionControl && capabilities.features.textInput
-            && device.isReadyForControl && device.supportsSessionCreation
+            && device.isAvailableForHomeTask
     }
 
     @Published private(set) var inputVersionConflict: RemoteInputVersionConflict?
+
+    // Refresh read models only. The rejected draft and staged files belong to
+    // the original target and require a new, explicit submit after review.
+    private func refreshAfterCatalogConflict(_ conflict: RemoteCatalogConflict, deviceId: String) {
+        guard isActive, isNetworkAvailable, let device = devices.first(where: { $0.deviceId == deviceId && $0.hasReadAccess }) else { return }
+        if conflict == .agent || supportsAgentCatalog(on: device) { refreshAgents(on: device) }
+        refreshInputMetadata(on: device)
+    }
 
     private func syncRejectedInput(_ request: RemoteInputPreparationRequest, deviceId: String) {
         guard let sessionId = request.sessionId, activeSessionId == sessionId,
@@ -4680,10 +4991,29 @@ final class RemoteSessionsViewModel: ObservableObject {
         )
     }
 
+    // Invalidate the current card exactly at expiry even without a new WS event.
+    private func updateDecisionDeadlines() {
+        decisionExpiry?.cancel()
+        decisionExpiry = nil
+        guard let cache = detail, isReadForeground else { return }
+        let now = serverClock.now()
+        let approvals = cache.approvals.filter { $0.status == "pending" }.compactMap { $0.expiresAt }
+        let questions = cache.questions.filter { $0.status == "pending" }.map { $0.expiresAt }
+        guard let deadline = (approvals + questions).compactMap(RemoteCommandDate.date).filter({ $0 > now }).min() else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.objectWillChange.send()
+            self?.updateDecisionDeadlines()
+        }
+        decisionExpiry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + deadline.timeIntervalSince(now), execute: work)
+    }
+
     func canRespond(to approval: RemoteApproval) -> Bool {
         guard isNetworkAvailable, isCurrentControlReady, !areSnapshotDependentReadsSuspended,
               !isSubmittingCommand, let session = detail?.session,
               approvalReadySessionId == session.sessionId,
+              RemotePendingDecisionVisibility.isOwnedByLiveRun(approval.runId, currentRun: session.run),
+              session.run?.status != "timed_out",
               let device = devices.first(where: { $0.deviceId == session.deviceId }),
               let capabilities = capabilities else { return false }
         let hasPendingCommand = pendingCommands.values.contains { value in
@@ -4724,6 +5054,8 @@ final class RemoteSessionsViewModel: ObservableObject {
             }
             if approval.requiresLocalAction { return L10n.source("请在电脑处理") }
             guard let session = detail?.session, approval.runId == session.run?.runId,
+                  RemotePendingDecisionVisibility.isOwnedByLiveRun(approval.runId, currentRun: session.run),
+                  session.run?.status != "timed_out",
                   let expiresAt = approval.expiresAt.flatMap(RemoteCommandDate.date),
                   expiresAt > serverClock.now()
             else { return L10n.source("审批已失效") }
@@ -4846,10 +5178,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                 restoreOnError(message)
                 return
             }
-            if value.response != nil, self.activeSessionId == session.sessionId {
-                self.detailRefreshBoostUntil = Date().addingTimeInterval(120)
-                self.scheduleDetailRefresh(after: 2)
-            }
+            self.refreshAfterMessageReceipt(value, sessionId: session.sessionId)
             acceptSubmission(value)
         }, failure: restoreOnError)
         analyticsAccepted = true
@@ -4899,6 +5228,7 @@ final class RemoteSessionsViewModel: ObservableObject {
               let latest = devices.first(where: { $0.deviceId == device.deviceId }),
               canCreateSession(on: latest), initialPermissionPreset == nil || canChooseInitialPermission(on: latest), let context = context,
               let capabilities = capabilities else { return false }
+        let device = latest
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty else { return false }
         let analytics = attempt ?? AppAnalytics.begin(.inputSubmit, [.conversationState: "new",
@@ -5160,7 +5490,15 @@ final class RemoteSessionsViewModel: ObservableObject {
         record: RemoteInputRecoveryRecord, message: String, canContinue: Bool
     ) {
         guard canContinue else {
-            if let context = context { clearRecovery(record, context: context) }
+            if let context = context {
+                errorMessage = message
+                if record.command == nil { retainRejectedDraft(record, context: context) }
+                else {
+                    recoveryRecord = record
+                    inputRecoveryPrompt = InputRecoveryPrompt(id: record.draftId,
+                        title: L10n.source("结果待核对"), message: message, canContinue: false)
+                }
+            }
             else {
                 recoveryRecord = nil
                 inputRecoveryPrompt = nil
@@ -5228,6 +5566,15 @@ final class RemoteSessionsViewModel: ObservableObject {
             switch result {
             case .failure(let error):
                 self.errorMessage = Self.message(for: error)
+                if let conflict = RemoteCatalogConflict.resolve(error) {
+                    self.refreshAfterCatalogConflict(conflict, deviceId: record.deviceId)
+                    self.retainRejectedDraft(record, context: context)
+                    return
+                }
+                if case RemoteAPIError.server(_, 47004, _, _) = error {
+                    self.retainRejectedDraft(record, context: context)
+                    return
+                }
                 self.publishRecoveryPrompt(
                     record: self.recoveryRecord ?? record,
                     message: L10n.source("输入准备状态尚未确认，可再次核对。"),
@@ -5328,17 +5675,51 @@ final class RemoteSessionsViewModel: ObservableObject {
 
     private func restoreInputRecoveries(context: Context) {
         guard restoredRecoveryScope != context.scope else { return }
+        rejectedDrafts = []
         restoredRecoveryScope = context.scope
         recoveryGeneration += 1
         let generation = recoveryGeneration
         recoveryStore.loadInputRecoveries(scope: context.scope) { [weak self] result in
             guard let self = self, self.isActive, self.recoveryGeneration == generation,
                   self.context?.scope == context.scope else { return }
-            guard case .success(let records) = result, let record = records.first else { return }
+            guard case .success(let records) = result else { return }
+            self.rejectedDrafts = records.filter { $0.draftOnly == true }
+            guard let record = records.first(where: { $0.draftOnly != true }),
+                  self.recoveryRecord == nil || self.recoveryRecord?.draftId == record.draftId else { return }
             self.recoveryRecord = record
-            self.reconcileRecoveredAssets(
-                record, index: 0, context: context, generation: generation
-            )
+            guard let commandId = record.commandId else {
+                self.reconcileRecoveredAssets(record, index: 0, context: context, generation: generation)
+                return
+            }
+            // The app may have stopped after persisting a local rejection but before
+            // converting its input into a draft. The command journal wins in that gap.
+            self.commandStore.loadCommand(commandId: commandId, scope: context.scope) { [weak self] result in
+                guard let self, self.isActive, self.recoveryGeneration == generation,
+                      self.context?.scope == context.scope, self.recoveryRecord?.draftId == record.draftId else { return }
+                if case .success(let command?) = result, command.request == record.command {
+                    switch command.status {
+                    case .rejected, .expired:
+                        self.retainRejectedDraft(record, context: context)
+                        return
+                    case .applied where command.response != nil:
+                        self.clearRecovery(record, context: context)
+                        return
+                    case .queuedLocal where command.firstSubmittedAt == nil && command.response == nil:
+                        if let deadline = RemoteCommandDate.date(command.request.expiresAt),
+                           deadline <= Date().addingTimeInterval(self.serverClock.offset) {
+                            self.retainRejectedDraft(record, context: context)
+                            return
+                        }
+                        self.publishRecoveryPrompt(record: record, message: L10n.text("remote.command.neverSubmitted"),
+                                                   canContinue: true)
+                        return
+                    default: break
+                    }
+                }
+                // A command ID is enough to check a receipt. Stale or missing
+                // attachments must not force a second upload or block that check.
+                self.reconcileRecoveredPreparation(record, context: context, generation: generation)
+            }
         }
     }
 
@@ -5402,7 +5783,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         if record.command != nil {
             publishRecoveryPrompt(
                 record: record,
-                message: L10n.source("发现原 commandId，将只核对或重试同一条命令。"),
+                message: L10n.text("remote.command.checkOriginal"),
                 canContinue: true
             )
             reconcilePendingCommands(resetBackoff: true)
@@ -5669,10 +6050,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                         onError?(message)
                         return
                     }
-                    if value.response != nil, self.activeSessionId == session.sessionId {
-                        self.detailRefreshBoostUntil = Date().addingTimeInterval(120)
-                        self.scheduleDetailRefresh(after: 2)
-                    }
+                    self.refreshAfterMessageReceipt(value, sessionId: session.sessionId)
                     onAccepted?(value)
                 }, failure: onError)
             } onFailure: { [weak self] message in
@@ -5746,7 +6124,19 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.preparationLifecycle.finish(generation)
                 self.preparationRefreshAction = nil
                 self.preparationPollScheduleGeneration += 1
-                if let record = self.recoveryRecord, record.draftId == recoveryDraftId {
+                if let conflict = RemoteCatalogConflict.resolve(error) {
+                    self.refreshAfterCatalogConflict(conflict, deviceId: device.deviceId)
+                    if let record = self.recoveryRecord, record.draftId == recoveryDraftId {
+                        self.retainRejectedDraft(record, context: context)
+                    }
+                } else if case let RemoteAPIError.server(_, 47004, _, details) = error {
+                    if let record = self.recoveryRecord, record.draftId == recoveryDraftId {
+                        self.retainRejectedDraft(record, context: context)
+                    }
+                    if let id = request.sessionId, id == self.activeSessionId {
+                        self.scheduleDetailRefresh(after: max(1, Double(details?.retryAfterMs ?? 0) / 1_000))
+                    }
+                } else if let record = self.recoveryRecord, record.draftId == recoveryDraftId {
                     self.publishRecoveryPrompt(
                         record: record,
                         message: L10n.source("输入准备状态尚未确认，可稍后继续核对。"),
@@ -5821,6 +6211,12 @@ final class RemoteSessionsViewModel: ObservableObject {
             preparationRefreshAction = nil
             preparationPollScheduleGeneration += 1
             if let record = recoveryRecord, record.draftId == recoveryDraftId {
+                if receipt.isTerminalFailure, let conflict = RemoteCatalogConflict.resolve(code: nil, reason: receipt.reason) {
+                    refreshAfterCatalogConflict(conflict, deviceId: record.deviceId)
+                    retainRejectedDraft(record, context: context)
+                    onFailure(conflict.message)
+                    return
+                }
                 if receipt.isTerminalFailure, receipt.reason == RemoteInputPreparationFailure.versionConflict {
                     syncRejectedInput(record.request, deviceId: record.deviceId)
                 }
@@ -5961,12 +6357,16 @@ final class RemoteSessionsViewModel: ObservableObject {
     @discardableResult
     func selectCreateDeviceFromSwitcher(_ device: RemoteDesktopDevice) -> Bool {
         guard isActive, let scope = context?.scope, device.hasReadAccess else { return false }
+        // A selection from a newer device list invalidates reads started before the switch.
+        deviceListGeneration += 1
         if let index = devices.firstIndex(where: { $0.deviceId == device.deviceId }) {
             devices[index] = device
         } else {
             devices.append(device)
         }
         deviceConnectionStatuses[device.deviceId] = device.connectionStatus
+        presenceDisplay.update(devices, now: ProcessInfo.processInfo.systemUptime)
+        schedulePresenceConfirmation()
         if createDraftDeviceId != device.deviceId {
             selectCreateDevice(device)
         } else {
@@ -5988,7 +6388,6 @@ final class RemoteSessionsViewModel: ObservableObject {
         os_log("Remote home execution computer selected", log: AppLog.renderer, type: .info)
         createDraftGeneration += 1
         let draftGeneration = createDraftGeneration
-        let switchingComputer = createDraftDeviceId != nil && createDraftDeviceId != device.deviceId
         if createDraftDeviceId != device.deviceId {
             if let previousDeviceId = createDraftDeviceId { persistNewTaskDraft(deviceId: previousDeviceId) }
             newTaskText = ""
@@ -5998,13 +6397,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             devicePreferences.saveSelectedDeviceId(device.deviceId, ownerKey: RemoteAuthService.ownerKey(for: user))
         }
         loadCachedAgents(on: device, scope: scope)
-        if switchingComputer {
-            selectedAgentIds.removeValue(forKey: device.deviceId)
-            agentStore.saveSelectedAgentId(
-                agentCatalogs[device.deviceId]?.defaultAgentId ?? "main",
-                deviceId: device.deviceId, scope: scope
-            )
-        } else {
+        if selectedAgentIds[device.deviceId] == nil {
             agentStore.loadSelectedAgentId(deviceId: device.deviceId, scope: scope) { [weak self] result in
                 guard let self = self, self.isActive, self.context?.scope == scope,
                       self.createDraftGeneration == draftGeneration,
@@ -6083,10 +6476,11 @@ final class RemoteSessionsViewModel: ObservableObject {
     func respond(to approval: RemoteApproval, decision: RemoteApprovalDecision) {
         guard detail?.approvals.contains(approval) == true, canRespond(to: approval), let context = context,
               let capabilities = capabilities, let session = detail?.session else { return }
+        guard let expiresAt = approval.expiresAt.flatMap(RemoteCommandDate.date) else { return }
         let request = RemoteCommandRequest.respondToApproval(
             deviceId: session.deviceId, sessionId: session.sessionId,
             approval: approval, decision: decision,
-            expiresAt: serverClock.expiration(for: .approvalResponse)
+            expiresAt: serverClock.expiration(for: .approvalResponse, noLaterThan: expiresAt)
         )
         submit(request, context: context, maxTextBytes: capabilities.limits.maxTextBytes)
     }
@@ -6100,6 +6494,10 @@ final class RemoteSessionsViewModel: ObservableObject {
         let hasPendingAnswer = questionResponseLocks.contains(question.questionId) || pendingCommands.values.contains {
             $0.request.type == .questionResponse && !$0.status.isTerminal
                 && $0.request.payload.questionId == question.questionId
+        }
+        if !hasPendingAnswer, question.resolution.phase == .idle,
+           session?.run?.status == "timed_out" || !RemotePendingDecisionVisibility.isOwnedByLiveRun(question.runId, currentRun: session?.run) {
+            return .expired
         }
         return .resolve(
             question: question, now: serverClock.now(localNow: localNow), networkAvailable: isNetworkAvailable,
@@ -6117,7 +6515,8 @@ final class RemoteSessionsViewModel: ObservableObject {
         to question: RemoteQuestion, action: RemoteQuestionAction,
         answers: [String: [String]]
     ) {
-        guard responseState(for: question) == .ready, let context, let capabilities,
+        guard detail?.questions.contains(question) == true,
+              responseState(for: question) == .ready, let context, let capabilities,
               let session = detail?.session,
               question.accepts(action: action, answers: answers) else { return }
         os_log(
@@ -6214,6 +6613,14 @@ final class RemoteSessionsViewModel: ObservableObject {
             ?? deviceConnectionStatuses[deviceId]
     }
 
+    // For labels and notices only. Access, controls and cache recovery use the raw device.
+    func presentationConnectionStatus(for deviceId: String) -> String? {
+        guard let device = devices.first(where: { $0.deviceId == deviceId }) else {
+            return deviceConnectionStatuses[deviceId]
+        }
+        return presenceDisplay.sessionStatus(for: device)
+    }
+
     func desktopUnavailableReason(
         for deviceId: String,
         errorCode: Int? = nil
@@ -6246,17 +6653,17 @@ final class RemoteSessionsViewModel: ObservableObject {
         return nil
     }
 
-    func attachmentImage(for block: RemoteContentBlock) -> UIImage? {
-        guard let key = attachmentImageKey(for: block) else { return nil }
+    func attachmentImage(for block: RemoteContentBlock, messageId: String) -> UIImage? {
+        guard let key = attachmentImageKey(for: block, messageId: messageId) else { return nil }
         return attachmentImageCache.object(forKey: key as NSString)
     }
 
     func loadAttachmentImage(
         _ block: RemoteContentBlock, sessionId: String, messageId: String
     ) {
-        guard block.canLoadAttachmentImage,
+        guard !recheckingFileAccess, block.canLoadAttachmentImage, activeSessionId == sessionId,
               let assetId = block.assetId,
-              let key = attachmentImageKey(for: block),
+              let key = attachmentImageKey(for: block, messageId: messageId),
               attachmentImageCache.object(forKey: key as NSString) == nil,
               !attachmentImageLoads.contains(key),
               attachmentImageFailures[key].map({ Date().timeIntervalSince($0) >= 30 }) ?? true,
@@ -6268,6 +6675,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         ) { [weak self] result in
             guard let self = self else { return }
             self.attachmentImageLoads.remove(key)
+            guard self.context?.scope == context.scope, self.activeSessionId == sessionId else { return }
             guard case .success(let data) = result,
                   let image = Self.previewImage(data: data) else {
                 self.attachmentImageFailures[key] = Date()
@@ -6285,19 +6693,20 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
     }
 
-    private func attachmentImageKey(for block: RemoteContentBlock) -> String? {
-        guard let assetId = block.assetId else { return nil }
-        return "\(assetId):\(block.version ?? "1")"
+    private func attachmentImageKey(for block: RemoteContentBlock, messageId: String) -> String? {
+        guard let assetId = block.assetId, let scope = context?.scope, let sessionId = activeSessionId else { return nil }
+        return [scope.namespaceKey, sessionId, messageId, assetId, block.version ?? block.assetVersion ?? "1"].joined(separator: "|")
     }
 
-    private static func previewImage(data: Data) -> UIImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+    private static func previewImage(data: Data, maxPixels: Int = 2_048) -> UIImage? {
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, options),
               let image = CGImageSourceCreateThumbnailAtIndex(
                 source, 0,
                 [
                     kCGImageSourceCreateThumbnailFromImageAlways: true,
                     kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 2_048
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixels
                 ] as CFDictionary
               ) else { return nil }
         return UIImage(cgImage: image)
@@ -6345,7 +6754,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                     }
                 }
             case .success(let operation):
-                guard operation.sessionId == pending.sessionId else {
+                guard operation.sessionId == pending.sessionId, operation.deviceId == pending.request.deviceId else {
                     self.abandonPendingDeletion(
                         pending, context: context,
                         message: L10n.source("服务返回的删除任务不匹配，请刷新后重试。")
@@ -6359,8 +6768,9 @@ final class RemoteSessionsViewModel: ObservableObject {
     }
 
     private func handleDeletionActionResult(
-        _ result: Result<RemoteSessionDeletionOperation, Error>, sessionId: String, context: Context
+        _ result: Result<RemoteSessionDeletionOperation, Error>, expected: RemoteSessionDeletionOperation, context: Context
     ) {
+        let sessionId = expected.sessionId
         switch result {
         case .failure(let error):
             cancelDeletionLoadingTimeout(for: sessionId)
@@ -6368,6 +6778,19 @@ final class RemoteSessionsViewModel: ObservableObject {
             scheduleDeletionReconciliation(after: 2)
             os_log("Remote session deletion action failed", log: AppLog.remote, type: .error)
         case .success(let operation):
+            guard operation.operationId == expected.operationId, operation.sessionId == sessionId,
+                  operation.deviceId == expected.deviceId else {
+                reportDeletionError(L10n.source("服务返回的删除任务不匹配，请刷新后重试。"), sessionId: sessionId)
+                scheduleDeletionReconciliation(after: 2)
+                return
+            }
+            // A poll started before a terminal action must not restore the removed pending record.
+            if operation.isTerminal, deletionPollInFlight {
+                deletionPollGeneration &+= 1
+                deletionPollInFlight = false
+                deletionReconcileQueued = false
+                scheduleDeletionReconciliation(after: 5)
+            }
             applyDeletionOperation(operation, pending: pendingDeletion(for: operation), context: context)
         }
     }
@@ -6388,14 +6811,25 @@ final class RemoteSessionsViewModel: ObservableObject {
             return
         }
         let previousState = deletionOperations[operation.operationId]?.state
-        deletionOperations[operation.operationId] = operation
+        if deletionOperations[operation.operationId] != operation {
+            deletionOperations[operation.operationId] = operation
+        }
+        if let review = deletionReview, review.operationId == operation.operationId,
+           !operation.matchesReview(review) || !operation.needsReview {
+            deletionReview = nil
+        }
+        if deletionReview == nil, operation.state == "needs_confirmation", previousState != operation.state,
+           operation.needsReview, activeSessionId == operation.sessionId || listDeletionSessionId == operation.sessionId,
+           currentListSession(operation.sessionId)?.deviceId == operation.deviceId {
+            reviewDeletion(operation)
+        }
         os_log(
             "Remote session deletion state updated; state=%{public}@ actionable=%{public}@",
             log: AppLog.remote, type: .info, operation.state,
             operation.canConfirm || operation.canWithdraw ? "true" : "false"
         )
 
-        if !operation.isTerminal, var record = pending {
+        if !operation.isTerminal, var record = pending, record.operation != operation {
             record.operation = operation
             record.updatedAt = Date()
             pendingDeletions[record.request.requestId] = record
@@ -6411,7 +6845,8 @@ final class RemoteSessionsViewModel: ObservableObject {
             removeDeletedSessionFromPresentation(
                 operation.sessionId, operationState: operation.state
             )
-            store.deleteSession(sessionId: operation.sessionId, scope: context.scope)
+            store.deleteSession(sessionId: operation.sessionId, scope: context.scope, confirmed: true)
+            service.clearArtifactFiles(scope: context.scope, sessionId: operation.sessionId)
             removePendingDeletions(
                 operationId: operation.operationId,
                 sessionId: operation.sessionId,
@@ -6463,7 +6898,9 @@ final class RemoteSessionsViewModel: ObservableObject {
         default:
             if operation.state == "needs_confirmation", previousState != "needs_confirmation" {
                 cancelDeletionLoadingTimeout(for: operation.sessionId)
-                reportDeletionError(L10n.source("任务状态已变化，删除尚未完成。"), sessionId: operation.sessionId)
+                if deletionReview?.operationId != operation.operationId {
+                    reportDeletionError(L10n.source("任务状态已变化，删除尚未完成。"), sessionId: operation.sessionId)
+                }
             }
             if operation.state == "blocked", previousState != "blocked" {
                 cancelDeletionLoadingTimeout(for: operation.sessionId)
@@ -6474,13 +6911,21 @@ final class RemoteSessionsViewModel: ObservableObject {
             } else {
                 cancelDeletionLoadingTimeout(for: operation.sessionId)
             }
-            scheduleDeletionReconciliation(after: Double(max(1_000, operation.retryAfterMs ?? 5_000)) / 1_000)
+            if !deletionPollInFlight {
+                scheduleDeletionReconciliation(after: operation.pollDelay)
+            }
         }
     }
 
     private func removeDeletedSessionFromPresentation(
         _ sessionId: String, operationState: String
     ) {
+        // A deferred catalog or an in-flight page can still contain the deleted row.
+        listGeneration += 1
+        listRequestInFlight = false
+        isLoadingList = false
+        deferredCatalog?.sessions.removeAll { $0.sessionId == sessionId }
+        cachedRecentOverflow.removeAll { $0.sessionId == sessionId }
         // Pending deletion can be withdrawn; preserve its original read state.
         if operationState == "completed" { forgetReadSession(sessionID: sessionId) }
         forgetMemoryDetailCache(sessionId: sessionId)
@@ -6587,6 +7032,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             context: context
         )
         deletionOperations.removeValue(forKey: operationId)
+        if deletionReview?.operationId == operationId { deletionReview = nil }
         if !hasActiveDeletionState(for: sessionId) {
             deletionRequests.removeValue(forKey: sessionId)
             deletionLoadingDismissed.remove(sessionId)
@@ -6666,8 +7112,13 @@ final class RemoteSessionsViewModel: ObservableObject {
     }
 
     private func reconcileSessionDeletions(resetDelay: Bool) {
-        guard isActive, let context,
+        guard isActive, isNetworkAvailable, let context,
               capabilities?.capabilities.contains("session_delete_v1") == true else { return }
+        let cooldown = deletionRetryNotBefore - ProcessInfo.processInfo.systemUptime
+        if cooldown > 0 {
+            scheduleDeletionReconciliation(after: cooldown)
+            return
+        }
         if deletionPollInFlight {
             if resetDelay { deletionReconcileQueued = true }
             return
@@ -6679,12 +7130,51 @@ final class RemoteSessionsViewModel: ObservableObject {
         deletionPollGeneration &+= 1
         let pollGeneration = deletionPollGeneration
 
+        var visited = Set<String>()
+        var listed = Set<String>()
+        let service = self.service
+        func readPage(_ cursor: String?) {
+            service.fetchUnresolvedSessionDeletions(
+                cursor: cursor, limit: 50, user: context.user, localDevice: context.localDevice
+            ) { [weak self] result in
+                guard let self, self.deletionPollGeneration == pollGeneration,
+                      self.context?.scope == context.scope else { return }
+                switch result {
+                case .failure(let error):
+                    self.observeDeletionReadLimit(error)
+                    self.deletionPollInFlight = false
+                    self.scheduleDeletionReconciliation(after: 5)
+                case .success(let page):
+                    self.serverClock.update(serverTime: page.serverTime)
+                    for operation in page.items where listed.insert(operation.operationId).inserted {
+                        self.applyDeletionOperation(
+                            operation, pending: self.pendingDeletion(for: operation), context: context
+                        )
+                    }
+                    if let next = page.nextUnseenCursor(&visited) {
+                        readPage(next)
+                    } else {
+                        self.reconcileMissingDeletions(listed: listed, context: context,
+                                                       pollGeneration: pollGeneration, resetDelay: resetDelay)
+                    }
+                }
+            }
+        }
+        readPage(nil)
+    }
+
+    // Disappearance from the unresolved list is not a receipt. Only probe missing IDs,
+    // after the last page, so a delayed list response cannot undo a terminal GET.
+    private func reconcileMissingDeletions(
+        listed: Set<String>, context: Context, pollGeneration: Int, resetDelay: Bool
+    ) {
         let pendingRecords = Array(pendingDeletions.values).filter { record in
-            !(record.operation == nil && submittingDeletionSessionId == record.sessionId)
+            if let id = record.operation?.operationId { return !listed.contains(id) }
+            return submittingDeletionSessionId != record.sessionId
         }
         let polledOperationIds = Set(pendingRecords.compactMap { $0.operation?.operationId })
         let unlinkedOperations = deletionOperations.values.filter {
-            !$0.isTerminal && !polledOperationIds.contains($0.operationId)
+            !$0.isTerminal && !listed.contains($0.operationId) && !polledOperationIds.contains($0.operationId)
         }
 
         var remaining = 1 + pendingRecords.count + unlinkedOperations.count
@@ -6698,30 +7188,14 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.reconcileSessionDeletions(resetDelay: true)
                 return
             }
-            if !self.pendingDeletions.isEmpty || !self.deletionOperations.isEmpty {
+            if self.pendingDeletions.values.contains(where: { $0.operation == nil }) {
                 self.scheduleDeletionReconciliation(after: resetDelay ? 2 : 5)
+            } else if let delay = self.deletionOperations.values.map(\.pollDelay).min() {
+                self.scheduleDeletionReconciliation(after: delay)
             }
         }
 
-        service.fetchUnresolvedSessionDeletions(
-            user: context.user, localDevice: context.localDevice
-        ) { [weak self] result in
-            guard let self, self.deletionPollGeneration == pollGeneration,
-                  self.context?.scope == context.scope else {
-                finish()
-                return
-            }
-            if case .success(let page) = result {
-                self.serverClock.update(serverTime: page.serverTime)
-                for operation in page.items {
-                    self.applyDeletionOperation(
-                        operation, pending: self.pendingDeletion(for: operation), context: context
-                    )
-                }
-            }
-            finish()
-        }
-
+        finish()
         for record in pendingRecords {
             if let operationId = record.operation?.operationId {
                 service.fetchSessionDeletion(
@@ -6735,6 +7209,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                     }
                     switch result {
                     case .success(let operation):
+                        guard operation.operationId == operationId, operation.sessionId == record.sessionId,
+                              operation.deviceId == record.request.deviceId else { break }
                         self.applyDeletionOperation(operation, pending: record, context: context)
                     case .failure(let error) where Self.isMissingDeletion(error):
                         self.abandonMissingDeletionOperation(
@@ -6745,8 +7221,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                             self.scheduleDetailRefresh(after: 0, replacingDeadline: true)
                         }
                         os_log("Remote session deletion operation missing; cleaned up", log: AppLog.remote, type: .info)
-                    case .failure:
-                        break
+                    case .failure(let error):
+                        self.observeDeletionReadLimit(error)
                     }
                     finish()
                 }
@@ -6762,6 +7238,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                     }
                     switch result {
                     case .success(let operation):
+                        guard operation.sessionId == record.sessionId,
+                              operation.deviceId == record.request.deviceId else { break }
                         self.applyDeletionOperation(operation, pending: record, context: context)
                     case .failure(let error) where Self.isMissingDeletion(error):
                         let current = self.pendingDeletions[record.request.requestId]
@@ -6778,8 +7256,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                             }
                             os_log("Remote session deletion request missing on server; cleaned up", log: AppLog.remote, type: .info)
                         }
-                    case .failure:
-                        break
+                    case .failure(let error):
+                        self.observeDeletionReadLimit(error)
                     }
                     finish()
                 }
@@ -6798,6 +7276,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                 }
                 switch result {
                 case .success(let updated):
+                    guard updated.operationId == operation.operationId, updated.sessionId == operation.sessionId,
+                          updated.deviceId == operation.deviceId else { break }
                     self.applyDeletionOperation(
                         updated, pending: self.pendingDeletion(for: updated), context: context
                     )
@@ -6810,8 +7290,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                         self.scheduleDetailRefresh(after: 0, replacingDeadline: true)
                     }
                     os_log("Remote unlinked session deletion operation missing; cleaned up", log: AppLog.remote, type: .info)
-                case .failure:
-                    break
+                case .failure(let error):
+                    self.observeDeletionReadLimit(error)
                 }
                 finish()
             }
@@ -6826,10 +7306,16 @@ final class RemoteSessionsViewModel: ObservableObject {
         RemoteAPIError.isMissingSessionDeletion(error)
     }
 
+    private func observeDeletionReadLimit(_ error: Error) {
+        guard let delay = RemoteSessionService.readRetryDelay(for: error, attempt: 0) else { return }
+        deletionRetryNotBefore = max(deletionRetryNotBefore, ProcessInfo.processInfo.systemUptime + max(5, delay))
+    }
+
     private func scheduleDeletionReconciliation(after delay: TimeInterval) {
         deletionPollTimer?.invalidate()
-        guard isActive else { return }
-        deletionPollTimer = Timer.scheduledTimer(withTimeInterval: max(1, delay), repeats: false) {
+        guard isActive, isNetworkAvailable else { return }
+        let cooldown = deletionRetryNotBefore - ProcessInfo.processInfo.systemUptime
+        deletionPollTimer = Timer.scheduledTimer(withTimeInterval: max(1, delay, cooldown), repeats: false) {
             [weak self] _ in self?.reconcileSessionDeletions(resetDelay: false)
         }
     }
@@ -6970,6 +7456,10 @@ final class RemoteSessionsViewModel: ObservableObject {
             errorMessage = RemoteProtocolEnvironment.message
             catalogErrorMessage = RemoteProtocolEnvironment.message
         case .failed(let message), .unavailable(let message):
+            if coordinator.requiresRegistration(for: user) {
+                suspendForSyncTargetRefresh()
+                resetState()
+            }
             service.sessionReadsEnabled = false
             readTracker.cancelReadUpload()
             initialDeviceListFailed()
@@ -7008,13 +7498,20 @@ final class RemoteSessionsViewModel: ObservableObject {
     private func loadCachedDevicesAndAgents(scope: RemoteOwnerScope, ownerKey: String) {
         let persistedDeviceId = createDraftDeviceId ?? devicePreferences.selectedDeviceId(ownerKey: ownerKey)
         if let persistedDeviceId, agentCatalogs[persistedDeviceId] == nil {
+            let epoch = metadataRequestEpoch
+            let generation = agentRequestGenerations[persistedDeviceId]
             agentStore.loadAgentCatalog(deviceId: persistedDeviceId, scope: scope) { [weak self] result in
                 guard let self = self,
                       self.isActive,
                       self.user.map({ RemoteAuthService.ownerKey(for: $0) }) == ownerKey,
                       self.context == nil || self.context?.scope == scope,
+                      self.metadataRequestEpoch == epoch,
+                      self.agentRequestGenerations[persistedDeviceId] == generation,
+                      self.deviceListState != .received || self.devices.contains(where: {
+                          $0.deviceId == persistedDeviceId && self.supportsAgentCatalog(on: $0)
+                      }),
                       self.agentCatalogs[persistedDeviceId] == nil else { return }
-                if case .success(let catalog?) = result {
+                if case .success(let catalog?) = result, catalog.deviceId == persistedDeviceId {
                     self.agentCatalogs[persistedDeviceId] = catalog
                     if self.selectedCreateDevice?.deviceId == persistedDeviceId {
                         self.refreshActiveAgentSpaceIfNeeded()
@@ -7061,7 +7558,9 @@ final class RemoteSessionsViewModel: ObservableObject {
                   self.isActive,
                   self.user.map({ RemoteAuthService.ownerKey(for: $0) }) == ownerKey,
                   self.context == nil || self.context?.scope == scope else { return }
-            guard case .success(let cached) = result else { return }
+            guard case .success(let rows) = result else { return }
+            let readable = Set(self.devices.filter(\.hasReadAccess).map(\.deviceId))
+            let cached = self.deviceListState == .received ? rows.filter { readable.contains($0.deviceId) } : rows
             if self.recentGeneration == expectedRecentGeneration,
                self.recentNetworkPublishedGeneration != expectedRecentGeneration, self.recentSessions.isEmpty,
                self.drawerRecentScope == expectedRecentScope {
@@ -7115,10 +7614,30 @@ final class RemoteSessionsViewModel: ObservableObject {
         if !silentBackgroundRefresh && !isLoadingList { isLoadingList = true }
         if replacing && catalogErrorMessage != nil { catalogErrorMessage = nil }
         let readVersion = readTracker.reconciliationVersion
-        service.fetchSessions(
-            deviceId: selectedDeviceId, agentId: selectedAgentFilterId, cursor: cursor,
-            user: context.user, localDevice: context.localDevice
-        ) { [weak self] result in
+        let deviceId = selectedDeviceId
+        let agentId = selectedAgentFilterId
+        let defaultAgent = deviceId.flatMap { agentCatalogs[$0]?.defaultAgentId } ?? "main"
+        RemoteSessionListResponse.readWindow(keeping: [], after: cursor) { [weak self] next, reply in
+            guard let self, self.isActive, self.context?.scope == context.scope,
+                  self.listGeneration == generation else { return }
+            self.service.fetchSessions(
+                deviceId: deviceId, agentId: agentId, cursor: next,
+                user: context.user, localDevice: context.localDevice
+            ) { result in
+                reply(result.map { page in
+                    let device = self.devices.first { $0.deviceId == deviceId }
+                    let multiAgent = device.map { self.requiresAgentIdentity(on: $0) } ?? true
+                    let items = page.items.filter { item in
+                        guard deviceId == nil || item.deviceId == deviceId else { return false }
+                        guard let agentId else { return true }
+                        return RemoteDrawerAgentAttribution.belongs(
+                            item, to: agentId, defaultAgentId: defaultAgent, supportsMultiAgent: multiAgent)
+                    }
+                    return RemoteSessionListResponse(items: items, nextCursor: page.nextCursor, serverTime: page.serverTime)
+                })
+            }
+        } completion: { [weak self] window in
+            let result = window.map { RemoteSessionListResponse(items: $0.items, nextCursor: $0.nextCursor, serverTime: $0.lastPage.serverTime) }
             guard let self = self else { return }
             RemoteSyncDiagnostics.record("catalog_response request=\(generation) current=\(self.listGeneration) active=\(self.isActive) duration_ms=\(RemoteSyncDiagnostics.elapsed(since: startedAt))")
             guard self.isActive, self.context?.scope == context.scope,
@@ -7140,7 +7659,8 @@ final class RemoteSessionsViewModel: ObservableObject {
                 let message = Self.message(for: error)
                 if self.catalogErrorMessage != message { self.catalogErrorMessage = message }
                 os_log("Remote session catalog refresh failed", log: AppLog.remote, type: .error)
-            case .success(let page):
+            case .success(let resultPage):
+                let page = resultPage.authorized(for: self.deviceListState == .received ? self.devices : nil)
                 os_log("Remote session agent summaries received; session_count=%{public}d agent_count=%{public}d",
                        log: AppLog.remote, type: .info, page.items.count,
                        page.items.filter { $0.agent != nil }.count)
@@ -7222,11 +7742,65 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
     }
 
+    private func resetPresenceDisplay() {
+        presenceConfirmationGeneration &+= 1
+        presenceConfirmationTimer?.invalidate()
+        presenceConfirmationTimer = nil
+        presenceDisplay = RemoteDesktopPresenceDisplay()
+    }
+
+    private func schedulePresenceConfirmation() {
+        guard presenceDisplay.needsConfirmation else {
+            presenceConfirmationGeneration &+= 1
+            presenceConfirmationTimer?.invalidate()
+            presenceConfirmationTimer = nil
+            return
+        }
+        // Repeated status hints cannot postpone confirmation, or start parallel probes.
+        guard presenceConfirmationTimer == nil, isActive, isNetworkAvailable else { return }
+        presenceConfirmationTimer = Timer.scheduledTimer(
+            withTimeInterval: RemoteDesktopPresenceDisplay.confirmationDelay, repeats: false
+        ) { [weak self] _ in
+            guard let self, self.isActive, self.isNetworkAvailable, let context = self.context else { return }
+            let generation = self.presenceConfirmationGeneration
+            let deviceGeneration = self.deviceListGeneration
+            self.presenceConfirmationTimer = Timer.scheduledTimer(
+                withTimeInterval: RemoteDesktopPresenceDisplay.maximumHold - RemoteDesktopPresenceDisplay.confirmationDelay,
+                repeats: false
+            ) { [weak self] _ in
+                guard let self, self.presenceConfirmationGeneration == generation else { return }
+                self.presenceConfirmationGeneration &+= 1
+                self.presenceConfirmationTimer = nil
+                self.presenceDisplay.confirmationFailed()
+            }
+            self.service.fetchDevices(user: context.user, localDevice: context.localDevice) { [weak self] result in
+                guard let self, self.presenceConfirmationGeneration == generation else { return }
+                self.presenceConfirmationTimer?.invalidate()
+                self.presenceConfirmationTimer = nil
+                guard self.isActive, self.isNetworkAvailable, self.context?.scope == context.scope,
+                      self.deviceListGeneration == deviceGeneration, case .success(let list) = result else {
+                    self.presenceDisplay.confirmationFailed()
+                    return
+                }
+                self.applyFetchedDeviceList(list, context: context, triggerAutoDetailRecovery: true,
+                                            confirmingPresence: true)
+            }
+        }
+    }
+
     private func applyFetchedDeviceList(
         _ list: RemoteDesktopList,
         context: Context,
-        triggerAutoDetailRecovery: Bool
+        triggerAutoDetailRecovery: Bool,
+        confirmingPresence: Bool = false
     ) {
+        let resumeFileAccess = recheckingFileAccess
+        if resumeFileAccess { recheckingFileAccess = false }
+        let list = list.preservingMetadata(from: devices)
+        var display = presenceDisplay
+        display.update(list.items, now: ProcessInfo.processInfo.systemUptime)
+        if display != presenceDisplay { presenceDisplay = display }
+        schedulePresenceConfirmation()
         os_log("Remote devices received; count=%{public}d", log: AppLog.remote,
                type: .info, list.items.count)
         for (index, device) in list.items.enumerated() {
@@ -7284,7 +7858,8 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
         // Selecting a different computer already requests its metadata.
         if let selectedDevice = selectedCreateDevice,
-           previousDraftDeviceId == createDraftDeviceId {
+           previousDraftDeviceId == createDraftDeviceId,
+           !confirmingPresence || devicesInteractiveStateChanged {
             loadCachedAgents(on: selectedDevice, scope: context.scope)
             refreshAgents(on: selectedDevice, silent: true)
             if selectedDevice.connectionStatus == "online" {
@@ -7292,9 +7867,27 @@ final class RemoteSessionsViewModel: ObservableObject {
             }
         }
         let readableIds = Set(list.items.filter { $0.hasReadAccess }.map(\.deviceId))
+        if let check = historyRecheck, let active = detail,
+           list.items.first(where: { $0.deviceId == active.session.deviceId })?.grant != check.grant {
+            historyRecheck = nil
+            shouldRevalidateHistory = true
+            if readableIds.contains(active.session.deviceId) {
+                rebuildSnapshot(sessionId: active.session.sessionId, generation: detailGeneration,
+                                invalidatingDependentReads: true)
+            }
+        }
+        // A missing device invalidates pending reads but is not evidence to discard a draft.
+        for id in Set(previousDevices.map(\.deviceId)).union(agentCatalogs.keys).subtracting(readableIds) {
+            agentRequestGenerations[id, default: 0] += 1
+            agentCatalogs.removeValue(forKey: id)
+            selectedAgentIds.removeValue(forKey: id)
+            inFlightAgentCatalogDeviceIds.remove(id)
+            loadingAgentCatalogDeviceIds.remove(id)
+        }
         for device in list.items where !device.hasReadAccess {
             forgetReadDevice(deviceID: device.deviceId)
             agentStore.deleteAgentCatalog(deviceId: device.deviceId, scope: context.scope)
+            rejectedDrafts.removeAll { $0.deviceId == device.deviceId }
             recoveryStore.deleteInputRecoveries(
                 deviceId: device.deviceId, scope: context.scope, cleanupFiles: true
             )
@@ -7307,9 +7900,18 @@ final class RemoteSessionsViewModel: ObservableObject {
             loadingModelCatalogDeviceIds.remove(device.deviceId)
             loadingAgentCatalogDeviceIds.remove(device.deviceId)
         }
-        let catalogSessions = deferredCatalog?.sessions ?? sessions
-        let inaccessibleIds = Set(catalogSessions.map(\.deviceId)).subtracting(readableIds)
+        let catalogSessions = sessions + (deferredCatalog?.sessions ?? []) + recentSessions
+        var inaccessibleIds = Set(catalogSessions.map(\.deviceId)).subtracting(readableIds)
+        if let activeSessionDeviceId, !readableIds.contains(activeSessionDeviceId) {
+            inaccessibleIds.insert(activeSessionDeviceId)
+        }
+        // Detail may have been opened from search or a different drawer filter.
+        if let active = detail, !readableIds.contains(active.session.deviceId) {
+            inaccessibleIds.insert(active.session.deviceId)
+            invalidateFileAccess(scope: context.scope, session: active.session)
+        }
         for deviceId in inaccessibleIds {
+            filePoliciesByDevice.removeValue(forKey: deviceId)
             for session in catalogSessions where session.deviceId == deviceId {
                 service.clearArtifactFiles(
                     scope: context.scope, sessionId: session.sessionId
@@ -7323,11 +7925,10 @@ final class RemoteSessionsViewModel: ObservableObject {
             agentCatalogs.removeValue(forKey: deviceId)
             selectedAgentIds.removeValue(forKey: deviceId)
         }
-        if var deferred = deferredCatalog {
-            deferred.sessions.removeAll { inaccessibleIds.contains($0.deviceId) }
-            deferredCatalog = deferred
-        } else {
+        if !inaccessibleIds.isEmpty {
+            deferredCatalog?.sessions.removeAll { inaccessibleIds.contains($0.deviceId) }
             sessions.removeAll { inaccessibleIds.contains($0.deviceId) }
+            cachedRecentOverflow.removeAll { inaccessibleIds.contains($0.deviceId) }
         }
         recentSessions.removeAll { !readableIds.contains($0.deviceId) }
         pruneRecentCache(retaining: readableIds)
@@ -7351,9 +7952,9 @@ final class RemoteSessionsViewModel: ObservableObject {
         if deviceConnectionStatuses != nextConnectionStatuses {
             deviceConnectionStatuses = nextConnectionStatuses
         }
-        if let active = detail,
-           inaccessibleIds.contains(active.session.deviceId) {
-            realtime.unsubscribe(sessionId: active.session.sessionId)
+        if let activeDevice = activeSessionDeviceId ?? detail?.session.deviceId,
+           inaccessibleIds.contains(activeDevice) {
+            if let activeSessionId { realtime.unsubscribe(sessionId: activeSessionId) }
             closeDetail()
             catalogErrorMessage = L10n.source("这台电脑的访问授权已失效。")
             return
@@ -7362,6 +7963,10 @@ final class RemoteSessionsViewModel: ObservableObject {
               let activeDeviceId = activeSessionDeviceId ?? detail?.session.deviceId,
               !inaccessibleIds.contains(activeDeviceId),
               readableIds.contains(activeDeviceId) else { return }
+
+        if resumeFileAccess, let session = activeSessionSummary(for: activeSessionId) {
+            refreshArtifactPolicyAndList(session: session, generation: detailGeneration)
+        }
 
         let previousActiveDevice = previousDevices.first(where: { $0.deviceId == activeDeviceId })
         if let updatedActiveDevice = list.items.first(where: { $0.deviceId == activeDeviceId }),
@@ -7413,13 +8018,12 @@ final class RemoteSessionsViewModel: ObservableObject {
     private func invalidateSnapshotDependentReads() {
         approvalReadySessionId = nil
         cancelHistoryLoading(preservingRecoveryBudget: true)
+        historyRepairGeneration = nil
+        historyRecheck = nil
         isApplyingEvent = false
         sessionReadRequestGate.invalidate()
         cancelDetailMutations()
         areSnapshotDependentReadsSuspended = true
-        historyPageInFlight = false
-        isLoadingHistory = false
-        isResolvingShortHistory = false
         gapInFlight = false
         replyContentRequestGate.cancelAll()
         replyContentStates = replyContentStates.filter { _, state in
@@ -7464,7 +8068,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     private func rebuildSnapshot(
         sessionId: String, generation: Int, resubscribe: Bool = true,
         invalidatingDependentReads: Bool = false, preservingHistory: Bool = true,
-        silent: Bool = false
+        silent: Bool = false, initialCache: DispatchGroup? = nil
     ) {
         // Optimistic IDs exist only on this phone; reads begin after command acknowledgement.
         guard !sessionId.hasPrefix("pending:") else {
@@ -7489,7 +8093,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             stopDetailRefresh()
             return
         }
-        if detailMutationInFlight || isApplyingEvent || historyPageIsCommitting || (historyPageInFlight && !invalidatingDependentReads) {
+        if detailMutationInFlight || isApplyingEvent || historyPage.isCommitting {
             clearManualRecheckIfNeeded(sessionId: sessionId, notifyIfStillUnavailable: false)
             snapshotRefreshQueued = true
             snapshotInvalidationQueued = snapshotInvalidationQueued || invalidatingDependentReads
@@ -7529,18 +8133,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         if !(silent && hasRenderedLiveDetail) && !isLoadingDetail {
             isLoadingDetail = true
         }
-        service.fetchSessionRead(
-            sessionId: sessionId,
-            allowsPartialRead: capabilities?.capabilities.contains("partial_read_view_v1") == true,
-            user: context.user, localDevice: context.localDevice,
-            onFallback: { [weak self] in
-                guard let self, self.detailGeneration == generation else { return }
-                os_log("Remote renderer read fallback; source=detail rebuilding=true",
-                       log: AppLog.renderer, type: .info)
-                self.isCurrentControlReady = false
-                self.invalidateSnapshotDependentReads()
-            }
-        ) { [weak self] result in
+        let apply: (Result<RemoteSessionService.SessionRead, Error>) -> Void = { [weak self] result in
             guard let self, self.detailGeneration == generation else { return }
             guard self.connectivityRevision == expectedConnectivityRevision else {
                 if self.isLoadingDetail { self.isLoadingDetail = false }
@@ -7562,7 +8155,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                     sessionId: sessionId, generation: generation, didApplySnapshot: false
                 )
             case .success(.snapshot(let snapshot)):
-                let expectedDeviceId = self.detail?.session.deviceId
+                let expectedDeviceId = self.activeSessionDeviceId ?? self.detail?.session.deviceId
                     ?? self.sessions.first(where: { $0.sessionId == sessionId })?.deviceId
                 guard snapshot.session.sessionId == sessionId,
                       expectedDeviceId == nil || expectedDeviceId == snapshot.session.deviceId else {
@@ -7577,17 +8170,19 @@ final class RemoteSessionsViewModel: ObservableObject {
                     )
                     return
                 }
+                guard self.acceptSnapshotRead(snapshot.snapshotSeq, sessionId: sessionId, generation: generation) else { return }
+                self.serverClock.update(serverTime: snapshot.serverTime)
                 self.applyFullSnapshot(
                     snapshot, sessionId: sessionId, generation: generation,
                     resubscribe: resubscribe, scope: context.scope,
                     preservingHistory: preservingHistory
                 )
             case .success(.view(let view)):
-                self.snapshotReadBaselineGeneration = nil
                 guard view.viewVersion == "1", view.identity.sessionId == sessionId,
                       let expectedDeviceId = self.activeSessionDeviceId ?? self.detail?.session.deviceId
                         ?? self.sessions.first(where: { $0.sessionId == sessionId })?.deviceId ?? view.session?.deviceId,
-                      view.identity.deviceId == expectedDeviceId else {
+                      view.identity.deviceId == expectedDeviceId,
+                      view.session.map({ $0.sessionId == sessionId && $0.deviceId == expectedDeviceId }) ?? true else {
                     if self.approvalReadySessionId != nil { self.approvalReadySessionId = nil }
                     if self.isLoadingDetail { self.isLoadingDetail = false }
                     self.errorMessage = L10n.source("会话内容已更新，请重新打开。")
@@ -7596,6 +8191,9 @@ final class RemoteSessionsViewModel: ObservableObject {
                     )
                     return
                 }
+                guard self.acceptSnapshotRead(view.readSeq, sessionId: sessionId, generation: generation) else { return }
+                self.snapshotReadBaselineGeneration = nil
+                self.serverClock.update(serverTime: view.serverTime)
                 if !view.approvalsReady && self.approvalReadySessionId != nil {
                     self.approvalReadySessionId = nil
                 }
@@ -7617,6 +8215,43 @@ final class RemoteSessionsViewModel: ObservableObject {
                 }
             }
         }
+        service.fetchSessionRead(
+            sessionId: sessionId,
+            allowsPartialRead: capabilities?.capabilities.contains("partial_read_view_v1") == true,
+            user: context.user, localDevice: context.localDevice,
+            onFallback: { [weak self] in
+                guard let self, self.detailGeneration == generation else { return }
+                os_log("Remote renderer read fallback; source=detail rebuilding=true",
+                       log: AppLog.renderer, type: .info)
+                self.isCurrentControlReady = false
+                self.invalidateSnapshotDependentReads()
+            }
+        ) { result in
+            if let initialCache {
+                initialCache.notify(queue: .main) { apply(result) }
+            } else {
+                apply(result)
+            }
+        }
+    }
+
+    private func acceptSnapshotRead(_ seq: String, sessionId: String, generation: Int) -> Bool {
+        let fallback = pendingFallbackCache?.generation == generation ? pendingFallbackCache?.cache : nil
+        let previous = detail ?? fallback
+        let applied = previous?.storageEpoch == store.conversationCacheEpoch ? previous?.lastAppliedSeq : nil
+        guard RemoteSessionCache.acceptsRead(seq, after: applied) else {
+            ignoreStaleSnapshot(sessionId: sessionId, generation: generation)
+            return false
+        }
+        return true
+    }
+
+    private func ignoreStaleSnapshot(sessionId: String, generation: Int) {
+        if isLoadingDetail { isLoadingDetail = false }
+        promotePendingFallbackCacheIfNeeded(sessionId: sessionId)
+        finishSnapshotRefresh(sessionId: sessionId, generation: generation, didApplySnapshot: false)
+        let delay = partialReadBackoff.delay(version: [sessionId, "stale"], retryAfterMs: nil)
+        scheduleDetailRefresh(after: delay)
     }
 
     private func applyPartialReadView(
@@ -7633,13 +8268,6 @@ final class RemoteSessionsViewModel: ObservableObject {
             }
             return
         }
-        if let old = detail,
-           RemoteDecimalString.compare(view.readSeq, old.lastAppliedSeq) == .orderedAscending {
-            if isLoadingDetail { isLoadingDetail = false }
-            finishSnapshotRefresh(sessionId: sessionId, generation: generation, didApplySnapshot: false)
-            scheduleDetailRefresh(after: partialReadRetryDelay(view), replacingDeadline: true)
-            return
-        }
         var cache = detail ?? RemoteSessionCache(
             session: baseSession, messages: [], tools: [], approvals: [], questions: [],
             messageTombstones: [:], messagesBeforeCursor: nil, toolsNextCursor: nil,
@@ -7652,11 +8280,17 @@ final class RemoteSessionsViewModel: ObservableObject {
         historyWindow.messagesBeforeCursor = view.messages.beforeCursor
         historyWindow.lastAppliedSeq = view.readSeq
         if preservingHistory, !areSnapshotDependentReadsSuspended, let previous = detail {
-            historyWindow.retainEarlierHistory(from: previous)
+            historyWindow.retainEarlierHistory(from: previous.historyBaseline(
+                revalidating: shouldRevalidateHistory, freshCursor: view.messages.beforeCursor,
+                coverage: cache.session.historyCoverage
+            ))
         }
         cache.messages = RemoteSessionMerge.messages(
             cache.messages,
-            incoming: view.messages.items,
+            incoming: view.messages.items.filter { item in
+                guard let deleted = cache.messageTombstones[item.id] else { return true }
+                return RemoteDecimalString.compare(item.revision, deleted) == .orderedDescending
+            },
             preferIncomingOnSameRevision: true
         )
         cache.tools = RemoteSessionMerge.tools(cache.tools, incoming: view.tools.items)
@@ -7686,8 +8320,12 @@ final class RemoteSessionsViewModel: ObservableObject {
             }
             if !self.isShowingPartialData { self.isShowingPartialData = true }
             if publishedCache.messagesBeforeCursor != self.detail?.messagesBeforeCursor {
+                if self.detail != nil && publishedCache.messagesBeforeCursor != nil {
+                    self.historyRepairGeneration = generation
+                }
                 self.historyPagination.reset(preservingRecoveryBudget: true)
             }
+            if publishedCache.messagesBeforeCursor == nil { self.historyRepairGeneration = nil }
             if didChangeContent {
                 self.detail = publishedCache
             } else {
@@ -7721,6 +8359,9 @@ final class RemoteSessionsViewModel: ObservableObject {
             guard let self, self.detailGeneration == generation else { return }
             if case .success = result {
                 publishPartialState(cache, true)
+            } else if case .failure(.staleSnapshot) = result {
+                self.ignoreStaleSnapshot(sessionId: sessionId, generation: generation)
+                return
             } else if case .failure(let error) = result {
                 if self.isLoadingDetail { self.isLoadingDetail = false }
                 self.detailSynchronizationState = .interrupted
@@ -7749,19 +8390,13 @@ final class RemoteSessionsViewModel: ObservableObject {
         resubscribe: Bool, scope: RemoteOwnerScope, fromReadView: Bool = false,
         preservingHistory: Bool = false
     ) {
-        if preservingHistory, !areSnapshotDependentReadsSuspended, let previous = detail,
-           RemoteDecimalString.compare(snapshot.snapshotSeq, previous.lastAppliedSeq) == .orderedAscending {
-            if isLoadingDetail { isLoadingDetail = false }
-            finishSnapshotRefresh(sessionId: sessionId, generation: generation, didApplySnapshot: false)
-            return
-        }
         if preservingHistory, !areSnapshotDependentReadsSuspended,
            let previous = detail, previous.session.sessionId == sessionId,
            !isShowingCachedData, !isShowingPartialData,
            detailSynchronizationState == .ready, isCurrentControlReady,
            approvalReadySessionId == sessionId, errorMessage == nil, detailErrorCode == nil,
            pendingFallbackCache == nil, optimisticCreate?.sessionId != sessionId,
-           !refreshArtifactsAfterSnapshot,
+           !refreshArtifactsAfterSnapshot, !shouldRevalidateHistory,
            previous.storageEpoch == store.conversationCacheEpoch {
             let projected = RemoteSessionCache.projectedSnapshot(
                 snapshot, preservingHistoryFrom: previous, storageEpoch: previous.storageEpoch
@@ -7834,7 +8469,29 @@ final class RemoteSessionsViewModel: ObservableObject {
         RemoteSyncDiagnostics.record("credits_snapshot supported=\(supportsTaskCredits(on: snapshot.session.deviceId)) task_present=\(snapshot.session.taskUsage != nil) turns_present=\(snapshot.messages.items.contains { if case .message(let message) = $0 { return message.turnUsage != nil }; return false })")
         let expectedConnectivityRevision = connectivityRevision
         let fallback = pendingFallbackCache?.generation == generation ? pendingFallbackCache?.cache : nil
-        let history = preservingHistory && !areSnapshotDependentReadsSuspended ? (detail ?? fallback) : nil
+        let previous = preservingHistory && !areSnapshotDependentReadsSuspended ? (detail ?? fallback) : nil
+        let revalidating = shouldRevalidateHistory || isShowingCachedData || fallback != nil
+        var resumeCheck = false
+        if revalidating {
+            historyRecheck = nil
+            historyRecheckPages = 0
+            if let previous, previous.storageEpoch == store.conversationCacheEpoch,
+               deviceListState == .received, let projection = capabilities?.negotiatedProjectionVersion,
+               let device = devices.first(where: { $0.deviceId == snapshot.session.deviceId && $0.hasReadAccess }),
+               let check = RemoteHistoryRecheck(scope: scope, grant: device.grant, snapshot: snapshot, projection: projection) {
+                historyRecheck = check
+                // A speculative recheck ends when its sequence changes. Do not
+                // turn it into an unbounded repair of a proven history gap.
+                resumeCheck = check.canResume(previous)
+                historyPagination.reset(preservingRecoveryBudget: true)
+            }
+        } else if historyRecheck?.readSeq != snapshot.snapshotSeq {
+            historyRecheck = nil
+        }
+        let history = previous?.historyBaseline(
+            revalidating: revalidating && !resumeCheck,
+            freshCursor: snapshot.messages.beforeCursor, coverage: snapshot.session.historyCoverage
+        )
         self.store.replaceSessionSnapshot(
             snapshot, scope: scope, preservingHistoryFrom: history
         ) { [weak self] stored in
@@ -7849,6 +8506,9 @@ final class RemoteSessionsViewModel: ObservableObject {
             if self.isLoadingDetail { self.isLoadingDetail = false }
             let didApplySnapshot: Bool
             switch stored {
+            case .failure(.staleSnapshot):
+                self.ignoreStaleSnapshot(sessionId: sessionId, generation: generation)
+                return
             case .failure(let error):
                 didApplySnapshot = false
                 self.detailSynchronizationState = .interrupted
@@ -7863,8 +8523,20 @@ final class RemoteSessionsViewModel: ObservableObject {
                 if self.isShowingPartialData { self.isShowingPartialData = false }
                 self.auditArtifactBlocks(in: cache)
                 self.observeReadState([cache.session], serverTime: snapshot.serverTime)
-                if cache.messagesBeforeCursor != history?.messagesBeforeCursor {
+                // A discarded baseline has no cursor to compare. Its first page
+                // is a cold open, not evidence of a gap across the entire history.
+                if self.historyRecheck == nil, let previous,
+                   cache.messagesBeforeCursor != nil,
+                   cache.messagesBeforeCursor == snapshot.messages.beforeCursor,
+                   previous.messagesBeforeCursor != cache.messagesBeforeCursor {
+                    self.historyRepairGeneration = generation
+                }
+                if cache.messagesBeforeCursor != (self.detail ?? fallback)?.messagesBeforeCursor {
                     self.historyPagination.reset(preservingRecoveryBudget: true)
+                }
+                if cache.messagesBeforeCursor == nil {
+                    self.historyRepairGeneration = nil
+                    self.historyRecheck = nil
                 }
                 let publishedCache: RemoteSessionCache
                 if let existing = self.detail, existing.hasSameContent(as: cache) {
@@ -7919,7 +8591,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             // The server-directed retry already covers queued reads. Continue applying
             // live events while waiting, without creating another snapshot timer.
             snapshotRefreshQueued = false
-            drainEvents()
+            resumeDetailWork(historyDelay: nil)
             return
         }
         if snapshotRefreshQueued {
@@ -7933,6 +8605,9 @@ final class RemoteSessionsViewModel: ObservableObject {
         } else {
             if didApplySnapshot {
                 areSnapshotDependentReadsSuspended = false
+                shouldRevalidateHistory = false
+                updateDecisionDeadlines()
+                checkTerminalDelivery()
                 if let detail, RemoteDetailRefreshPolicy.canCancelRoutinePoll(after: detail) {
                     detailRefresh.cancelRoutinePoll()
                 }
@@ -8036,7 +8711,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             scheduleDetailRefresh(after: 15)
             return
         }
-        if snapshotInFlight || historyPageInFlight {
+        if snapshotInFlight {
             scheduleDetailRefresh(after: 3)
             return
         }
@@ -8104,7 +8779,7 @@ final class RemoteSessionsViewModel: ObservableObject {
 
     private func drainEvents() {
         guard !snapshotInFlight, !gapInFlight, !detailMutationInFlight,
-              !historyPageIsCommitting, !isApplyingEvent, let cache = detail,
+              !historyPage.isCommitting, !isApplyingEvent, let cache = detail,
               let next = RemoteDecimalString.successor(of: cache.lastAppliedSeq) else { return }
         guard let (event, size) = bufferedEvents.removeValue(forKey: next) else {
             if bufferedEvents.keys.contains(where: { RemoteDecimalString.compare($0, next) == .orderedDescending }) {
@@ -8180,6 +8855,9 @@ final class RemoteSessionsViewModel: ObservableObject {
                 self.reconcileOptimisticCreate(in: cache)
                 self.removeCommandsRepresented(in: cache)
                 self.clearDetailRefreshBoostIfSettled(cache)
+                if event.eventType == "run.updated" || event.eventType.hasPrefix("message.") {
+                    self.checkTerminalDelivery(refreshOnTransition: event.eventType == "run.updated")
+                }
                 // A stream can begin after an idle snapshot, when no timer exists.
                 self.scheduleDetailRefresh()
                 if event.eventType == "artifact.changed",
@@ -8416,6 +9094,27 @@ final class RemoteSessionsViewModel: ObservableObject {
         }
     }
 
+    private func refreshAfterNetworkRecovery(sessionId: String) {
+        // A transport interruption alone does not invalidate an authorized, complete
+        // window. Retain its rows while checking the new head and cursor. Reject
+        // outstanding page responses from before the disconnect.
+        let preserveWindow = detail.map { cache in
+            cache.session.sessionId == sessionId && cache.session.deviceId == activeSessionDeviceId
+                && cache.storageEpoch == store.conversationCacheEpoch
+                && cache.lastAppliedSeq == cache.session.latestSeq
+                && deviceListState == .received
+                && devices.contains { $0.deviceId == cache.session.deviceId && $0.hasReadAccess }
+                && !isShowingCachedData && !isShowingPartialData && !areSnapshotDependentReadsSuspended
+                && !historyPage.isCommitting && !detailMutationInFlight && !isApplyingEvent
+        } ?? false
+        if preserveWindow {
+            cancelHistoryLoading(preservingRecoveryBudget: true)
+            requestDeliveryRevalidation()
+        }
+        rebuildSnapshot(sessionId: sessionId, generation: detailGeneration,
+                        invalidatingDependentReads: !preserveWindow)
+    }
+
     private func restoreActiveSubscription() {
         guard isActive else {
             os_log("Remote realtime connected notification ignored; reason=view_model_inactive",
@@ -8427,6 +9126,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                    log: AppLog.remote, type: .info)
             return
         }
+        requestDeliveryRevalidation()
         // A socket reconnect alone does not invalidate the loaded history window.
         // Reconcile a settled live detail like a routine poll, including resubscription.
         let preserveWindow = detailSynchronizationState == .ready
@@ -8572,31 +9272,17 @@ final class RemoteSessionsViewModel: ObservableObject {
             return
         }
         if let context = context {
-            store.deleteSession(sessionId: sessionId, scope: context.scope)
+            store.deleteSession(sessionId: sessionId, scope: context.scope, confirmed: true)
             service.clearArtifactFiles(scope: context.scope, sessionId: sessionId)
         }
-        sessions.removeAll { $0.sessionId == sessionId }
-        forgetMemoryDetailCache(sessionId: sessionId)
-        locallyCreatedSessionIDs.remove(sessionId)
-        forgetReadSession(sessionID: sessionId)
-        recentSessions.removeAll { $0.sessionId == sessionId }
-        removeSessionFromRecentCache(sessionId)
-        for agentID in Array(drawerAgentSessions.keys) {
-            drawerAgentSessions[agentID]?.removeAll { $0.sessionId == sessionId }
-        }
-        invalidateDrawerAgentRequests()
-        recentGeneration += 1
-        recentRefreshQueued = false
-        recentRequestInFlight = false
-        isLoadingRecentSessions = false
         realtime.unsubscribe(sessionId: sessionId)
-        closeDetail()
+        removeDeletedSessionFromPresentation(sessionId, operationState: "completed")
         errorMessage = L10n.source("该会话已删除或当前账号无权访问。")
         catalogErrorMessage = errorMessage
     }
 
     private func handleRevokedAccess(sessionId: String) {
-        let deviceId = detail?.session.deviceId
+        let deviceId = detail?.session.deviceId ?? activeSessionDeviceId
             ?? (sessions + recentSessions).first(where: { $0.sessionId == sessionId })?.deviceId
         if let context = context, let deviceId = deviceId {
             for session in sessions where session.deviceId == deviceId {
@@ -8618,6 +9304,11 @@ final class RemoteSessionsViewModel: ObservableObject {
             selectedAgentIds.removeValue(forKey: deviceId)
             sessions.removeAll { $0.deviceId == deviceId }
             recentSessions.removeAll { $0.deviceId == deviceId }
+            listGeneration += 1
+            listRequestInFlight = false
+            isLoadingList = false
+            deferredCatalog?.sessions.removeAll { $0.deviceId == deviceId }
+            cachedRecentOverflow.removeAll { $0.deviceId == deviceId }
             let remainingReadable = Set(devices.filter { $0.hasReadAccess && $0.deviceId != deviceId }.map(\.deviceId))
             pruneRecentCache(retaining: remainingReadable, invalidatingAllReadable: true)
             if recentLoadedScope == .device(deviceId) || recentLoadedScope == .allReadable {
@@ -8848,6 +9539,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         catalogRefreshCoalescer.cancel()
         catalogRefreshQueued = false
         deviceListGeneration += 1
+        resetPresenceDisplay()
         isHistoryCatalogVisible = false
         hasLoadedList = false
         stopDetailRefresh()
@@ -8929,6 +9621,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         recoveryGeneration += 1
         restoredRecoveryScope = nil
         recoveryRecord = nil
+        rejectedDrafts = []
         inputRecoveryPrompt = nil
         pendingCommands = [:]
         submittingPermission = nil
@@ -8938,8 +9631,10 @@ final class RemoteSessionsViewModel: ObservableObject {
         deletionRequests = [:]
         listDeletionSessionId = nil
         deletionOperations = [:]
+        deletionRetryNotBefore = 0
         deletionLoadingDismissed = []
         deletionActionsInFlight = []
+        deletionReview = nil
         submittingDeletionSessionId = nil
         isDeletingSession = false
         deletionPollTimer?.invalidate()
@@ -8972,6 +9667,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         refreshArtifactsAfterSnapshot = false
         areSnapshotDependentReadsSuspended = false
         filePoliciesByDevice = [:]
+        recheckingFileAccess = false
         cancelSubmissions.removeAll()
         detailDraftText = ""
         newTaskText = ""
@@ -8989,11 +9685,18 @@ final class RemoteSessionsViewModel: ObservableObject {
               device.capabilities.contains("agent_catalog_v1"),
               device.hasReadAccess,
               agentCatalogs[device.deviceId] == nil else { return }
+        let epoch = metadataRequestEpoch
+        let generation = agentRequestGenerations[device.deviceId]
         agentStore.loadAgentCatalog(deviceId: device.deviceId, scope: scope) { [weak self] result in
             guard let self = self, self.isActive,
                   self.context == nil || self.context?.scope == scope,
-                  self.agentCatalogs[device.deviceId] == nil, device.hasReadAccess else { return }
-            if case .success(let catalog?) = result {
+                  self.metadataRequestEpoch == epoch,
+                  self.agentRequestGenerations[device.deviceId] == generation,
+                  self.agentCatalogs[device.deviceId] == nil,
+                  self.devices.contains(where: {
+                      $0.deviceId == device.deviceId && $0.grant == device.grant && $0.hasReadAccess
+                  }) else { return }
+            if case .success(let catalog?) = result, catalog.deviceId == device.deviceId {
                 self.agentCatalogs[device.deviceId] = catalog
                 if self.selectedCreateDevice?.deviceId == device.deviceId {
                     self.refreshActiveAgentSpaceIfNeeded()
@@ -9034,6 +9737,8 @@ final class RemoteSessionsViewModel: ObservableObject {
         _ request: RemoteCommandRequest,
         context: Context,
         maxTextBytes: Int,
+        recovery: RemoteInputRecoveryRecord? = nil,
+        mode: RemoteCommandService.Submission = .new,
         completion: ((RemotePendingCommand) -> Void)? = nil,
         failure: ((String) -> Void)? = nil
     ) {
@@ -9054,7 +9759,7 @@ final class RemoteSessionsViewModel: ObservableObject {
         )
         commandService.submit(
             request, maxTextBytes: maxTextBytes, scope: context.scope,
-            user: context.user, localDevice: context.localDevice
+            user: context.user, localDevice: context.localDevice, mode: mode
         ) { [weak self] result in
             guard let self = self, self.context?.scope == context.scope else { return }
             if blocksComposer { self.isSubmittingCommand = false }
@@ -9075,7 +9780,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                        log: AppLog.remote, type: .info, command.request.type.rawValue,
                        command.status.rawValue, command.response?.error?.code ?? 0,
                        command.response?.error?.reason ?? "none")
-                self.restoreDraftAfterTerminalFailure(command)
+                self.restoreDraftAfterTerminalFailure(mergedCommand)
                 self.reconcilePermissionChange(mergedCommand)
                 if [.approvalResponse, .questionResponse].contains(command.request.type),
                    command.status == .applied,
@@ -9083,10 +9788,25 @@ final class RemoteSessionsViewModel: ObservableObject {
                     self.scheduleDetailRefresh(after: 1)
                     self.rebuildSnapshot(sessionId: sessionId, generation: self.detailGeneration)
                 }
-                completion?(command)
+                if mergedCommand.response?.error?.code == 47004, let sessionId = request.sessionId,
+                   sessionId == self.activeSessionId {
+                    self.scheduleDetailRefresh(after: 1)
+                }
+                completion?(mergedCommand)
                 self.scheduleCommandPoll(resetBackoff: true)
             case .failure(let error):
                 let message = Self.commandMessage(for: error)
+                if let conflict = RemoteCatalogConflict.resolve(error) {
+                    self.refreshAfterCatalogConflict(conflict, deviceId: request.deviceId)
+                    if let recovery { self.retainRejectedDraft(recovery, context: context) }
+                } else if case let RemoteAPIError.server(_, 47004, _, details) = error {
+                    // Recovery after restart has no live composer callback. Keep its input
+                    // and staged files separately from commands eligible for reconciliation.
+                    if let recovery { self.retainRejectedDraft(recovery, context: context) }
+                    if let id = request.sessionId, id == self.activeSessionId {
+                        self.scheduleDetailRefresh(after: max(1, Double(details?.retryAfterMs ?? 0) / 1_000))
+                    }
+                }
                 let targetsCurrentRun: Bool
                 if case .cancelRun(let runId) = request.payload {
                     targetsCurrentRun = self.currentRunForControl?.runId == runId
@@ -9100,7 +9820,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                     }
                 } else if request.sessionId == self.activeSessionId && targetsCurrentRun {
                     self.detailCommandErrors.send(message)
-                } else if blocksComposer {
+                } else if blocksComposer, request.sessionId == nil {
                     self.errorMessage = message
                 }
                 failure?(message)
@@ -9126,10 +9846,11 @@ final class RemoteSessionsViewModel: ObservableObject {
         draftId: String,
         context: Context,
         maxTextBytes: Int,
+        mode: RemoteCommandService.Submission = .new,
         completion: ((RemotePendingCommand) -> Void)? = nil,
         failure: ((String) -> Void)? = nil
     ) {
-        guard var record = recoveryRecord, record.draftId == draftId else {
+        guard var record = recoveryRecord, record.draftId == draftId, record.draftOnly != true else {
             failure?(L10n.source("输入恢复状态已变化，请重新确认草稿。"))
             return
         }
@@ -9145,9 +9866,21 @@ final class RemoteSessionsViewModel: ObservableObject {
                 return
             }
             self.submit(
-                request, context: context, maxTextBytes: maxTextBytes,
+                request, context: context, maxTextBytes: maxTextBytes, recovery: record, mode: mode,
                 completion: { [weak self] command in
                     guard let self = self else { return }
+                    if command.status == .reconciling && command.response == nil {
+                        self.publishRecoveryPrompt(record: record,
+                            message: L10n.text("remote.command.checkOriginal"), canContinue: true)
+                        completion?(command)
+                        return
+                    }
+                    if command.status == .rejected || command.status == .expired {
+                        self.retainRejectedDraft(record, context: context)
+                        failure?(Self.commandFailureMessage(command.response?.error,
+                            fallback: L10n.source("消息未能发送，请检查电脑状态后重试。")))
+                        return
+                    }
                     self.recoveryStore.deleteInputRecovery(
                         draftId: draftId, scope: context.scope, cleanupFiles: true
                     )
@@ -9162,7 +9895,7 @@ final class RemoteSessionsViewModel: ObservableObject {
                     if let current = self.recoveryRecord, current.draftId == draftId {
                         self.publishRecoveryPrompt(
                             record: current,
-                            message: L10n.source("命令结果尚未确认，将使用原 commandId 继续核对。"),
+                            message: L10n.text("remote.command.checkOriginal"),
                             canContinue: true
                         )
                     }
@@ -9191,7 +9924,17 @@ final class RemoteSessionsViewModel: ObservableObject {
                            log: AppLog.remote, type: .info, command.request.type.rawValue,
                            command.status.rawValue, command.response?.error?.code ?? 0,
                            command.response?.error?.reason ?? "none")
-                    self.restoreDraftAfterTerminalFailure(command)
+                    self.restoreDraftAfterTerminalFailure(mergedCommand)
+                    if let record = self.recoveryRecord, record.command == mergedCommand.request {
+                        if mergedCommand.status == .rejected || mergedCommand.status == .expired {
+                            self.retainRejectedDraft(record, context: context)
+                        } else if mergedCommand.response != nil {
+                            self.recoveryStore.deleteInputRecovery(draftId: record.draftId,
+                                scope: context.scope, cleanupFiles: true)
+                            self.recoveryRecord = nil
+                            self.inputRecoveryPrompt = nil
+                        }
+                    }
                     self.reconcilePermissionChange(mergedCommand)
                     if command.request.type == .createSession {
                         if let optimistic = self.optimisticCreate,
@@ -9224,10 +9967,9 @@ final class RemoteSessionsViewModel: ObservableObject {
                             }
                         }
                     }
-                    if command.request.type == .sendMessage,
-                       command.status == .applied,
-                       command.request.sessionId == self.activeSessionId {
-                        self.scheduleDetailRefresh(after: 1)
+                    if command.request.type == .sendMessage, mergedCommand.status == .applied,
+                       let sessionId = command.request.sessionId {
+                        self.refreshAfterMessageReceipt(mergedCommand, sessionId: sessionId, fallbackDelay: 1)
                     }
                     if [.approvalResponse, .questionResponse].contains(command.request.type),
                        command.status == .applied,
@@ -9268,11 +10010,12 @@ final class RemoteSessionsViewModel: ObservableObject {
     private func scheduleCommandPoll(resetBackoff: Bool) {
         commandPollTimer?.invalidate()
         commandPollTimer = nil
-        let unresolved = pendingCommands.values.contains { !$0.status.isTerminal }
-        guard isActive, unresolved else { commandPollAttempt = 0; return }
+        let unresolved = pendingCommands.values.filter { !$0.status.isTerminal && $0.status != .queuedLocal }
+        guard isActive, !unresolved.isEmpty else { commandPollAttempt = 0; return }
         if resetBackoff { commandPollAttempt = 0 }
         let delays: [TimeInterval] = [1, 2, 4, 8, 15]
-        let delay = delays[min(commandPollAttempt, delays.count - 1)]
+        let minimum = unresolved.map { $0.nextReconcileAt?.timeIntervalSinceNow ?? 0 }.min() ?? 0
+        let delay = max(minimum, delays[min(commandPollAttempt, delays.count - 1)])
         commandPollAttempt += 1
         commandPollTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             self?.reconcilePendingCommands(resetBackoff: false)
@@ -9291,6 +10034,10 @@ final class RemoteSessionsViewModel: ObservableObject {
     }
 
     private func restoreDraftAfterTerminalFailure(_ command: RemotePendingCommand) {
+        if command.status == .rejected, let error = command.response?.error,
+           let conflict = RemoteCatalogConflict.resolve(code: error.code, reason: error.reason) {
+            refreshAfterCatalogConflict(conflict, deviceId: command.request.deviceId)
+        }
         let submittedDraft = command.status.isTerminal
             ? submittedMessageDrafts.removeValue(forKey: command.commandId) : nil
         guard command.status == .rejected || command.status == .expired,
@@ -9581,12 +10328,14 @@ final class RemoteSessionsViewModel: ObservableObject {
                 if commandRunIsNewerThanProjection(command, message: message, cache: cache) {
                     continue
                 }
-                let sessionKey = command.request.type == .createSession
-                    ? "__new__"
-                    : (command.request.sessionId ?? cache.session.sessionId)
-                commandStore.deleteDraft(
-                    deviceId: command.request.deviceId, sessionKey: sessionKey, scope: scope
-                )
+                guard command.request.deviceId == cache.session.deviceId,
+                      (command.request.sessionId ?? command.response?.sessionId) == cache.session.sessionId else { continue }
+                if [.createSession, .sendMessage].contains(command.request.type) {
+                    let text = submittedMessageDrafts[commandId]
+                        ?? message.blocks.first(where: { $0.type == "text" })?.text
+                        ?? command.request.payload.text
+                    if let text { commandStore.deleteSubmittedDraft(for: command, text: text, scope: scope) }
+                }
             }
             pendingCommands.removeValue(forKey: commandId)
             submittedMessageDrafts.removeValue(forKey: commandId)
@@ -9618,6 +10367,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     }
 
     private static func commandMessage(for error: Error) -> String {
+        if let conflict = RemoteCatalogConflict.resolve(error) { return conflict.message }
         if case let RemoteAPIError.server(_, code, message, details) = error {
             if code == 47019 && message == "Unknown run" {
                 return L10n.source("暂未能停止任务，正在刷新状态，请稍后重试。")
@@ -9626,7 +10376,7 @@ final class RemoteSessionsViewModel: ObservableObject {
             case 47001: return L10n.source("电脑当前离线，请上线后重试。")
             case 47002: return L10n.source("远程控制授权已失效。")
             case 47003: return L10n.source("电脑当前尚未准备好。")
-            case 47004: return L10n.source("任务仍在运行，请稍后再试。")
+            case 47004: return L10n.text("remote.session.busy")
             case 47005: return L10n.source("会话状态已变化，请确认最新内容后再次提交。")
             case 47033: return L10n.source("会话内容已更新，正在同步最新状态，请稍后重试。")
             case 47006: return L10n.source("命令一致性校验失败，请重新发起操作。")
@@ -9644,14 +10394,11 @@ final class RemoteSessionsViewModel: ObservableObject {
         _ error: RemoteCommonError?, fallback: String
     ) -> String {
         guard let error = error else { return fallback }
+        if error.code == 47004 { return L10n.text("remote.session.busy") }
         if isInputVersionConflict(error) {
             return L10n.source("会话内容已更新，正在同步最新状态，请稍后重试。")
         }
-        if error.code == 47042
-            || error.reason == "MODEL_VERSION_CONFLICT"
-            || error.reason == "MODEL_UNAVAILABLE" {
-            return L10n.source("所选模型当前不可用，请重新选择模型或在电脑端检查 Agent 配置。")
-        }
+        if let conflict = RemoteCatalogConflict.resolve(code: error.code, reason: error.reason) { return conflict.message }
         return error.message.isEmpty ? fallback : error.message
     }
 
@@ -9670,6 +10417,7 @@ final class RemoteSessionsViewModel: ObservableObject {
     }
 
     private static func message(for error: Error) -> String {
+        if let conflict = RemoteCatalogConflict.resolve(error) { return conflict.message }
         if case let RemoteAPIError.server(_, code, _, details) = error {
             if code == 47001 {
                 return L10n.source("电脑当前离线，请上线后重试。")

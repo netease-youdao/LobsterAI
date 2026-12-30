@@ -8,6 +8,7 @@ internal enum class RemoteDesktopVisualState(val title: String) {
     SYNCING("在线 · 同步中…"),
     STALE("在线 · 同步延迟"),
     SYNC_ERROR("在线 · 同步异常"),
+    SYNC_UNKNOWN("在线 · 记录状态待确认"),
     NEEDS_ACCESS("在线 · 待授权连接"),
     OFFLINE("电脑离线"),
     OFFLINE_AUTHORIZED("电脑离线 · 已授权"),
@@ -17,8 +18,15 @@ internal enum class RemoteDesktopVisualState(val title: String) {
     BLOCKED("当前不可连接"),
     UNAVAILABLE("状态未知");
 
+    fun historyNotice(canSend: Boolean): String? = when (this) {
+        STALE -> if (canSend) "可正常发任务，最新记录可能稍后同步" else "电脑端最新记录可能稍后同步"
+        SYNC_ERROR -> if (canSend) "仍可发任务，记录暂未更新" else "电脑端最近记录暂未更新"
+        SYNC_UNKNOWN -> if (canSend) "仍可发任务，请刷新查看历史同步进度" else "请刷新查看历史同步进度"
+        else -> null
+    }
+
     val isOnlineConnected: Boolean get() = when (this) {
-        AVAILABLE, SYNCING, STALE, SYNC_ERROR -> true
+        AVAILABLE, SYNCING, STALE, SYNC_ERROR, SYNC_UNKNOWN -> true
         else -> false
     }
 }

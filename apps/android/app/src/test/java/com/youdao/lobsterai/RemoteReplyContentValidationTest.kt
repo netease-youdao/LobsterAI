@@ -60,4 +60,15 @@ class RemoteReplyContentValidationTest {
         assembly.applyPage("content-1", "1", digest(whole),
             listOf(RemoteReplyContentChunk(1, "llo", "3", digest("llo"))), null)
     }
+
+    @Test fun invalidOptionalReferencesAreIsolatedAndValidReplyRemainsLoadable() {
+        fun wire() = org.json.JSONObject().put("contentId", "reply").put("version", "1").put("sizeBytes", "3")
+            .put("sha256", digest("abc")).put("format", "markdown")
+        val valid = RemoteReplyContentReference("reply", "1", "3", digest("abc"), "markdown")
+        val broken = listOf(wire().put("contentId", "../file"), wire().put("contentId", 42),
+            wire().put("contentId", "bad id"), wire().put("contentId", ""))
+        assertEquals(listOf(valid), (broken + wire()).mapNotNull(RemoteReplyContentAssembly::parseReference))
+        assertEquals(null, RemoteReplyContentAssembly.parseReference(wire().put("version", -1)))
+        assertEquals(null, RemoteReplyContentAssembly.parseReference(wire().put("sha256", "invalid")))
+    }
 }

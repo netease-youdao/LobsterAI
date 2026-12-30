@@ -105,6 +105,18 @@ internal class RemoteReplyContentAssembly(
         private val decimal = Regex("^(0|[1-9][0-9]*)$")
         private val digest = Regex("^[0-9a-f]{64}$")
 
+        fun parseReference(value: Any?): RemoteReplyContentReference? {
+            val ref = value as? org.json.JSONObject ?: return null
+            val parsed = RemoteReplyContentReference(
+                ref.opt("contentId") as? String ?: return null,
+                ref.opt("version") as? String ?: return null,
+                ref.opt("sizeBytes") as? String ?: return null,
+                ref.opt("sha256") as? String ?: return null,
+                ref.opt("format") as? String ?: return null,
+            )
+            return parsed.takeIf { validReference(it, RemoteReplyContentLimits.fromServer(null, null)) }
+        }
+
         fun validReference(reference: RemoteReplyContentReference, limits: RemoteReplyContentLimits): Boolean =
             identifier.matches(reference.contentId) && canonicalDecimal(reference.version, Long.MAX_VALUE, 1) != null &&
                 canonicalDecimal(reference.sizeBytes, limits.contentBytes.toLong()) != null &&

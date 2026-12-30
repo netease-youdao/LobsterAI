@@ -8,6 +8,18 @@ import kotlinx.coroutines.sync.withPermit
 private val thumbnailSlots = Semaphore(2)
 private val retryDelays = listOf(1000L, 3000L, 5000L)
 
+internal enum class RemoteThumbnailBlock(val label: String) {
+    DENIED("暂不可用"), MISSING("文件已不可用");
+
+    companion object {
+        fun from(error: Exception): RemoteThumbnailBlock? = when ((error as? RemoteApiException)?.httpStatus) {
+            403 -> DENIED
+            404, 410 -> MISSING
+            else -> null
+        }
+    }
+}
+
 internal fun thumbnailRetryDelay(error: Exception, attempt: Int): Long? {
     val delay = retryDelays.getOrNull(attempt) ?: return null
     return when (error) {

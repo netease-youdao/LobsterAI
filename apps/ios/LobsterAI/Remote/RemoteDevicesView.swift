@@ -5,6 +5,7 @@ import os.log
 
 final class RemoteDevicesViewModel: ObservableObject {
     @Published private(set) var devices: [RemoteDesktopDevice] = []
+    @Published private(set) var deviceStatusCheckedAt: Date?
     @Published private(set) var quota: RemoteDesktopQuota?
     @Published private(set) var connectionSnapshot: RemoteDeviceConnectionList?
     @Published private(set) var mobileConnectionSnapshot: RemoteMobileConnectionSnapshot?
@@ -107,6 +108,7 @@ final class RemoteDevicesViewModel: ObservableObject {
 
     func configure(for user: LoginUser, cachedDevices: [RemoteDesktopDevice] = []) {
         resetPresenceDisplay()
+        deviceStatusCheckedAt = nil
         loadingStartedAt = Date()
         isLoading = true
         isRefreshing = false
@@ -220,6 +222,13 @@ final class RemoteDevicesViewModel: ObservableObject {
         service.invalidate()
     }
 
+    var needsRegistration: Bool { user.map { coordinator.requiresRegistration(for: $0) } == true }
+
+    func registerAgain() {
+        guard isActive, needsRegistration, let user else { return }
+        coordinator.registerAgain(for: user)
+    }
+
     func refreshManually(entry: String = "devices") {
         guard !isLoading, !isRefreshThrottled else { return }
         AppAnalytics.record(.device, [.operation: "refresh", .entry: entry])
@@ -283,12 +292,14 @@ final class RemoteDevicesViewModel: ObservableObject {
             guard let self = self, self.isActive, self.activityGeneration == currentGeneration,
                   self.loadGeneration == currentLoadGeneration else { return }
             switch result {
-            case .success(let list):
+            case .success(let response):
+                let list = response.preservingMetadata(from: self.devices)
                 let now = ProcessInfo.processInfo.systemUptime
                 self.presenceDisplay.update(list.items, now: now)
                 self.syncDisplay.update(list.items, now: now)
                 self.schedulePresenceConfirmation()
                 self.devices = list.items
+                self.deviceStatusCheckedAt = RemoteAccessPollingPolicy.expirationDate(from: list.serverTime)
                 self.quota = list.quota
                 let resolvedDeviceId = RemoteDeviceSelection.resolvedDeviceId(
                     current: self.selectedDeviceId, devices: list.items
@@ -987,6 +998,12 @@ final class RemoteDevicesViewModel: ObservableObject {
             || confirmedDisconnections[device.deviceId] != nil
     }
 
+    func canStartTask(on device: RemoteDesktopDevice) -> Bool {
+        guard let capabilities else { return false }
+        return capabilities.supportsProtocolV1 && capabilities.features.sessionControl
+            && capabilities.features.textInput && device.isAvailableForHomeTask && !isConnectionRemoved(for: device)
+    }
+
     func deviceListItems(activeDeviceID: String?) -> [RemoteDeviceListItem] {
         RemoteDeviceListItem.ordered(devices.map { device in
             RemoteDeviceListItem(device: device, state: presentationState(for: device), activeDeviceID: activeDeviceID)
@@ -998,30 +1015,7 @@ final class RemoteDevicesViewModel: ObservableObject {
             return .blocked(L10n.text("devices.connection.removed"))
         }
         if pendingDeviceIds.contains(device.deviceId) { return .waitingForApproval }
-        if !device.remoteEnabled || device.connectionBlockReason == "REMOTE_DISABLED" { return .remoteDisabled }
-        if device.connectionBlockReason == "ONLINE_DESKTOP_LIMIT" {
-            return .blocked(L10n.source("远控在线数量已达上限"))
-        }
-        if device.connectionBlockReason == "DEVICE_RETIRED" {
-            return .blocked(L10n.source("设备已移除"))
-        }
-        if device.connectionBlockReason != nil { return .blocked(L10n.source("当前不可连接")) }
-        switch presenceDisplay.status(for: device) {
-        case "offline": return .offline
-        case "online":
-            if device.hasReadAccess {
-                if device.hasHistoryStatus { return .available }
-                switch syncDisplay.status(for: device) {
-                case "syncing": return .syncing
-                case "stale": return .stale
-                case "error": return .syncError
-                default: return .available
-                }
-            }
-            return .needsAccess
-        default:
-            return .unavailable
-        }
+        return device.presentationState(connection: presenceDisplay.status(for: device), sync: syncDisplay.status(for: device))
     }
 
     private func handleBootstrap(_ state: RemoteBootstrapState) {
@@ -1048,6 +1042,12 @@ final class RemoteDevicesViewModel: ObservableObject {
             isLoading = false
             errorMessage = RemoteProtocolEnvironment.message
         case .unavailable(let message), .failed(let message):
+            if needsRegistration {
+                suspendForSyncTargetRefresh()
+                devices = []
+                localDevice = nil
+                capabilities = nil
+            }
             isLoading = false
             errorMessage = message
         case .idle, .authenticating, .checkingCapabilities, .registeringDevice:
@@ -1262,6 +1262,10 @@ struct RemoteDevicesView: View {
                     isRetryDisabled: viewModel.isLoading || viewModel.isRefreshThrottled || !connectivity.isAvailable
                 )
                 .frame(maxWidth: .infinity)
+                if viewModel.needsRegistration {
+                    Button(L10n.text("remote.identity.register"), action: viewModel.registerAgain)
+                        .disabled(!connectivity.isAvailable)
+                }
                 mobileIdentityFooter
             }
         } else if viewModel.devices.isEmpty {
@@ -1406,11 +1410,19 @@ struct RemoteDevicesView: View {
             }
             .padding(.horizontal, 2)
 
+            if let checked = viewModel.deviceStatusCheckedAt {
+                Text(L10n.text("devices.status.checked", checked.formatted(date: .abbreviated, time: .shortened)))
+                    .lobsterFont(.caption)
+                    .foregroundColor(LobsterTheme.Colors.catalogSecondaryText)
+                    .padding(.horizontal, 2)
+            }
+
             ForEach(viewModel.deviceListItems(activeDeviceID: activeDeviceID)) { item in
                 let device = item.device
                 RemoteDeviceRow(
                     device: device,
                     state: item.state,
+                    canStartTask: viewModel.canStartTask(on: device),
                     connection: viewModel.connection(for: device),
                     isConnectionRemoved: viewModel.isConnectionRemoved(for: device),
                     isSelected: item.isActive,
@@ -2090,6 +2102,7 @@ private struct RemoteDeviceRow: View {
     @Environment(\.sizeCategory) private var sizeCategory
     let device: RemoteDesktopDevice
     let state: RemoteDesktopPresentationState
+    let canStartTask: Bool
     let connection: RemoteDeviceConnection?
     let isConnectionRemoved: Bool
     let isSelected: Bool
@@ -2234,7 +2247,7 @@ private struct RemoteDeviceRow: View {
                         useDevice()
                     } label: {
                         HStack(spacing: 6) {
-                            Text(L10n.text(device.isSyncOnly
+                            Text(L10n.text(!canStartTask
                                 ? (isSelected ? "devices.action.viewTasks" : "devices.action.useComputer")
                                 : (isSelected ? "devices.action.startTask" : "devices.action.useComputer")))
                                 .lobsterFont(.emphasis)
@@ -2379,7 +2392,7 @@ private struct RemoteDeviceRow: View {
 
     private var staleSyncNoticeBar: some View {
         inlineNoticeBar(
-            summary: L10n.text(device.isSyncOnly
+            summary: L10n.text(!canStartTask
                 ? "devices.sync.stale.syncOnlySummary"
                 : "devices.sync.stale.summary")
         ) {
@@ -2389,7 +2402,7 @@ private struct RemoteDeviceRow: View {
 
     private var syncErrorNoticeBar: some View {
         inlineNoticeBar(
-            summary: L10n.text(device.isSyncOnly
+            summary: L10n.text(!canStartTask
                 ? "devices.sync.error.syncOnlySummary"
                 : "devices.sync.error.summary")
         ) {
@@ -2470,7 +2483,7 @@ private struct RemoteDeviceRow: View {
     private func openSyncErrorHelp() {
         showRecoveryHelp(
             "devices.sync.error.helpTitle",
-            device.isSyncOnly
+            !canStartTask
                 ? "devices.sync.error.syncOnlyHelpMessage"
                 : "devices.sync.error.helpMessage"
         )
@@ -2529,10 +2542,7 @@ private struct RemoteDeviceRow: View {
         }
         switch state {
         case .available, .stale:
-            if device.hasHistoryStatus, device.isAvailableForHomeTask {
-                return L10n.text("devices.history.ready")
-            }
-            return L10n.text(device.isSyncOnly ? "devices.status.syncOnly" : "devices.status.ready")
+            return device.onlineStatusTitle(canStartTask: canStartTask)
         case .syncing:
             return L10n.text("devices.status.syncing")
         case .syncError:

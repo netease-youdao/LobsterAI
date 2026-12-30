@@ -1,6 +1,5 @@
 package com.youdao.lobsterai
 
-import android.content.Intent
 import android.os.Handler
 import androidx.compose.runtime.MutableState
 import androidx.test.platform.app.InstrumentationRegistry
@@ -22,7 +21,7 @@ class RemoteCatalogSchedulingTest {
         .invoke(a, devices, false, false, false)
     private fun pending(a: MainActivity) = field("remoteRefreshRunnable").get(a) as Runnable
     private fun fixture(action: (MainActivity) -> Unit) {
-        val a = inst.startActivitySync(Intent(inst.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val a = foregroundUiTestActivity()
         try {
             inst.runOnMainSync {
                 val handler = field("remoteRefreshHandler").get(a) as Handler

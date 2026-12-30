@@ -61,6 +61,7 @@ internal class RemoteRealtime(context: Context,
     var needsHttpRecovery by mutableStateOf(false)
         private set
     private var retry = 0
+    private var authorizationChecks = 0
     private var heartbeatInterval = 30_000L
     private var heartbeatTimeout = 90_000L
     private var pingId: String? = null
@@ -114,6 +115,7 @@ internal class RemoteRealtime(context: Context,
         readScope = value.sessionReadScope
         active = true
         blocked = false
+        authorizationChecks = 0
         if (!networkListening) {
             runCatching { connectivity.registerDefaultNetworkCallback(networkCallback) }
                 .onSuccess { networkListening = true }
@@ -178,7 +180,7 @@ internal class RemoteRealtime(context: Context,
         Thread {
             val ticket = runCatching { current.connectionTicket() }
             handler.post {
-                if (ticketGeneration != generation || !active || client !== current) return@post
+                if (ticketGeneration != generation || !active || client !== current || clientEpoch != current.connectionEpoch) return@post
                 val failure = ticket.exceptionOrNull()
                 if (failure is RemoteApiException && failure.httpStatus == 401) {
                     emit("auth.required", null, null)
@@ -190,7 +192,13 @@ internal class RemoteRealtime(context: Context,
                     return@post
                 }
                 val url = ticket.getOrNull()
-                if (url == null) { reconnect(ticketGeneration); return@post }
+                if (url == null) {
+                    if (failure != null && RemoteCachePolicy.accessRevoked(failure)) {
+                        blocked = true
+                        emit("registration.revoked", null, null)
+                    } else reconnect(ticketGeneration, (failure as? RemoteApiException)?.retryAfterMs?.toLong() ?: 0)
+                    return@post
+                }
                 val request = Request.Builder().url(url).build()
                 socket = http.newWebSocket(request, object : WebSocketListener() {
                     override fun onMessage(webSocket: WebSocket, text: String) {
@@ -201,15 +209,16 @@ internal class RemoteRealtime(context: Context,
                     }
                     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                         FeedbackDiagnostics.record(DiagnosticEvent.SOCKET_FAILED, response?.code)
-                        handler.post { reconnect(ticketGeneration) }
+                        handler.post { reconnect(ticketGeneration,
+                            RemoteRetryAfter.millis(response?.header("Retry-After"))?.toLong() ?: 0L) }
                     }
                     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                         FeedbackDiagnostics.record(DiagnosticEvent.SOCKET_CLOSED, code)
-                        handler.post { closed(ticketGeneration, code) }
+                        handler.post { closed(ticketGeneration, code, reason) }
                     }
                     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                         webSocket.close(code, null)
-                        handler.post { closed(ticketGeneration, code) }
+                        handler.post { closed(ticketGeneration, code, reason) }
                     }
                 })
                 handler.postDelayed({
@@ -247,6 +256,7 @@ internal class RemoteRealtime(context: Context,
                 catalogSubscriptionRequestId = null
                 ready = true
                 handler.removeCallbacks(readFallback)
+                authorizationChecks = 0
                 client?.resumeSessionReads(clientEpoch, readScope, reconcile = true)
                 needsHttpRecovery = false
                 subscribeSession()
@@ -284,7 +294,7 @@ internal class RemoteRealtime(context: Context,
                 subscriptionRetryAttempts = 0
             }
             "catalog.changed", "device.changed", "device.connection.changed", "access.changed",
-            "command.changed", "session.event", "artifact.changed" -> {
+            "command.changed", "session.event", "artifact.changed", "deletion.changed" -> {
                 val data = frame.optJSONObject("data") ?: frame
                 if (frame.optString("type") == "device.connection.changed") {
                     Log.d("LobsterRemote", "Realtime connection invalidation received")
@@ -316,7 +326,7 @@ internal class RemoteRealtime(context: Context,
             }
             "reconnect.required" -> {
                 socket?.close(1000, null)
-                reconnect(generation, frame.optLong("retryAfterMs").coerceIn(0, 30_000))
+                reconnect(generation, frame.optLong("retryAfterMs").coerceIn(0, Int.MAX_VALUE.toLong()))
             }
             "error" -> {
                 val code = frame.optInt("code")
@@ -333,9 +343,9 @@ internal class RemoteRealtime(context: Context,
                     code == 47002 -> emit("access.changed", null,
                         frame.optString("deviceId").ifBlank { null })
                     pending != null -> reconnect(generation,
-                        frame.optLong("retryAfterMs").coerceIn(0, 30_000))
+                        frame.optLong("retryAfterMs").coerceIn(0, Int.MAX_VALUE.toLong()))
                     else -> reconnect(generation,
-                        frame.optLong("retryAfterMs").coerceIn(0, 30_000))
+                        frame.optLong("retryAfterMs").coerceIn(0, Int.MAX_VALUE.toLong()))
                 }
             }
         }
@@ -448,18 +458,63 @@ internal class RemoteRealtime(context: Context,
             1000L * (0.9 + Random.nextDouble() * 0.2)).toLong())
     }
 
-    private fun closed(expected: Int, code: Int) {
+    // 4403 may reflect an authorization version change. Verify using only the existing credential.
+    // Never register a replacement, request a grant or evict another App to obtain a slot.
+    private fun recheckAccess(expected: Int, delayMs: Long = 2_000L) {
+        if (expected != generation || !active) return
+        if (authorizationChecks++ >= 3) {
+            emit("access.unavailable", null, null)
+            return
+        }
+        val current = client ?: return
+        handler.postDelayed({
+            if (generation != expected || !active || client !== current ||
+                current.connectionEpoch != clientEpoch) return@postDelayed
+            Thread {
+                val result = runCatching {
+                    val devices = current.devices()
+                    val capabilities = current.controlCapabilities
+                    val slots = if (capabilities != null && "mobile_connection_management_v1" in capabilities.capabilities &&
+                        capabilities.mobileConnectionPolicy?.managementAvailable == true) current.mobileConnections() else null
+                    RemoteReconnectPolicy.allowed(devices.items, slots)
+                }
+                handler.post {
+                    if (generation != expected || !active || client !== current ||
+                        current.connectionEpoch != clientEpoch) return@post
+                    val error = result.exceptionOrNull()
+                    when {
+                        result.getOrNull() == true -> {
+                            blocked = false
+                            connect()
+                        }
+                        error != null && RemoteCachePolicy.accessRevoked(error) -> emit("registration.revoked", null, null)
+                        error is RemoteApiException && error.httpStatus == 401 -> emit("auth.required", null, null)
+                        error is java.io.IOException || error is RemoteApiException && error.isReadThrottled ->
+                            recheckAccess(expected, maxOf(2_000L shl authorizationChecks,
+                                (error as? RemoteApiException)?.retryAfterMs?.toLong() ?: 0))
+                        else -> emit("access.unavailable", null, null)
+                    }
+                }
+            }.start()
+        }, delayMs)
+    }
+
+    private fun closed(expected: Int, code: Int, reason: String? = null) {
         if (code == 4401 && expected == generation) emit("auth.required", null, null)
         if (code in setOf(4403, 4409, 4410)) {
             if (expected == generation) {
+                generation++ // onClosing, onClosed and the upgrade timeout share one owner.
                 blocked = true
                 needsHttpRecovery = code == 4409
                 ready = false
                 clearSubscriptionState()
                 socket?.close(code, null)
                 socket = null
-                if (code == 4403) emit("access.revoked", null, null)
-                else if (code == 4410) emit("protocol.blocked", null, null)
+                if (code == 4403 && reason == "Device revoked") emit("registration.revoked", null, null)
+                else if (code == 4403) {
+                    emit("access.checking", null, null)
+                    recheckAccess(generation)
+                } else if (code == 4410) emit("protocol.blocked", null, null)
                 else emit("connection.lost", null, null)
             }
             return
@@ -488,4 +543,11 @@ internal class RemoteRealtime(context: Context,
         handler.postDelayed({ if (next == generation && active) connect() },
             maxOf(minimumDelayMs, Random.nextLong(cap + 1)))
     }
+}
+
+internal object RemoteReconnectPolicy {
+    fun allowed(devices: List<RemoteDesktop>, slots: RemoteMobileConnectionSnapshot?): Boolean =
+        devices.any { it.hasReadAccess && it.grantActive && it.remoteEnabled } &&
+            (slots == null || slots.presenceAvailable && !slots.isCurrentDeviceBlockedByCapacity &&
+                slots.currentDevice.state == "not_connected" && !slots.currentDevice.occupiesSlot)
 }

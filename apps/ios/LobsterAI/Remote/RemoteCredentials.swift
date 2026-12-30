@@ -4,11 +4,13 @@ import Security
 import os.log
 
 enum RemoteCredentialError: LocalizedError {
+    case identityMismatch
     case keychain(OSStatus)
     case randomGeneration(OSStatus)
 
     var errorDescription: String? {
         switch self {
+        case .identityMismatch: return L10n.text("remote.identity.review")
         case .keychain, .randomGeneration:
             return L10n.source("安全凭证初始化失败，请稍后重试。")
         }
@@ -120,16 +122,30 @@ final class RemoteCredentialStore: RemoteAuthSessionStoring {
         }
     }
 
+    private static let deviceLock = NSLock()
+
     func localDevice(for ownerKey: String) throws -> RemoteLocalDeviceIdentity {
+        Self.deviceLock.lock()
+        defer { Self.deviceLock.unlock() }
         let account = deviceAccount(ownerKey)
+        let markerKey = "remote.install." + account
+        let marker = UserDefaults.standard.string(forKey: markerKey)
         if let data = try keychain.data(for: account) {
-            do {
-                return try decoder.decode(RemoteLocalDeviceIdentity.self, from: data)
-            } catch {
-                try keychain.delete(account)
-                os_log("Discarded invalid remote device credential", log: AppLog.remote, type: .error)
+            guard var existing = try? decoder.decode(RemoteLocalDeviceIdentity.self, from: data),
+                  existing.matchesInstallation(marker) else {
+                throw RemoteCredentialError.identityMismatch
             }
+            if existing.installMarker == nil {
+                let token = UUID().uuidString
+                existing.installMarker = token
+                UserDefaults.standard.set(token, forKey: markerKey)
+                try keychain.set(try encoder.encode(existing), for: account)
+            }
+            return existing
         }
+        // A prior marker makes a missing item ambiguous. Never mint a second
+        // identity on a transient read failure or a restored backup.
+        guard marker == nil else { throw RemoteCredentialError.identityMismatch }
 
         var randomBytes = [UInt8](repeating: 0, count: 32)
         let status = SecRandomCopyBytes(kSecRandomDefault, randomBytes.count, &randomBytes)
@@ -139,18 +155,34 @@ final class RemoteCredentialStore: RemoteAuthSessionStoring {
         let identity = RemoteLocalDeviceIdentity(
             installationId: UUID().uuidString.lowercased(),
             deviceKey: Data(randomBytes).base64URLEncodedString(),
-            registration: nil
+            registration: nil,
+            installMarker: UUID().uuidString
         )
-        try save(localDevice: identity, ownerKey: ownerKey)
+        try keychain.set(try encoder.encode(identity), for: account)
+        UserDefaults.standard.set(identity.installMarker, forKey: markerKey)
         return identity
     }
 
     func save(localDevice: RemoteLocalDeviceIdentity, ownerKey: String) throws {
-        try keychain.set(try encoder.encode(localDevice), for: deviceAccount(ownerKey))
+        Self.deviceLock.lock()
+        defer { Self.deviceLock.unlock() }
+        let account = deviceAccount(ownerKey)
+        guard let data = try keychain.data(for: account),
+              let previous = try? decoder.decode(RemoteLocalDeviceIdentity.self, from: data),
+              previous.installationId == localDevice.installationId, previous.deviceKey == localDevice.deviceKey,
+              previous.installMarker == localDevice.installMarker,
+              localDevice.matchesInstallation(UserDefaults.standard.string(forKey: "remote.install." + account)) else {
+            throw RemoteCredentialError.identityMismatch
+        }
+        try keychain.set(try encoder.encode(localDevice), for: account)
     }
 
     func resetLocalDevice(for ownerKey: String) throws {
-        try keychain.delete(deviceAccount(ownerKey))
+        Self.deviceLock.lock()
+        defer { Self.deviceLock.unlock() }
+        let account = deviceAccount(ownerKey)
+        try keychain.delete(account)
+        UserDefaults.standard.removeObject(forKey: "remote.install." + account)
     }
 
     private func deviceAccount(_ ownerKey: String) -> String {

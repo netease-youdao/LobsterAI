@@ -20,14 +20,10 @@ internal class RemoteBackgroundActivity {
     }
     @Synchronized fun command(result: RemoteCommandResult, nowMs: Long = System.currentTimeMillis()) {
         val old = commands[result.id] ?: return
-        val previous = old.result
-        val receipt = result.copy(sessionId = result.sessionId ?: old.sessionId, runId = result.runId ?: previous?.runId)
-        if (previous != null) {
-            val order = RemoteSessionReadState.compare(receipt.statusVersion, previous.statusVersion) ?: return
-            if (order < 0 || order == 0 && previous.status == "applied" && receipt.status != "applied") return
-            if (order == 0 && receipt.status == previous.status &&
-                receipt.sessionId == previous.sessionId && receipt.runId == previous.runId) return
-        }
+        val previous = old.result ?: RemoteCommandResult(old.id, "submitting", "0", null, old.sessionId)
+        val receipt = RemoteCommandSubmissionPolicy.merge(previous, result) ?: return
+        if (receipt.statusVersion == previous.statusVersion && receipt.status == previous.status &&
+            receipt.sessionId == previous.sessionId && receipt.runId == previous.runId) return
         commands[result.id] = old.copy(result = receipt, sessionId = receipt.sessionId,
             updatedAtMs = nowMs)
         publish()
@@ -50,7 +46,8 @@ internal class RemoteBackgroundActivity {
                 result.runId != null -> observedRuns[session.id]?.contains(result.runId) == true
                 result.status != "applied" -> false
                 command.createsSession -> !observedRuns[session.id].isNullOrEmpty() || session.hasLegacyTerminalStatus
-                else -> (RemoteSessionReadState.compare(session.controlVersion, command.expectedControlVersion) ?: 0) > 0
+                else -> (session.hasVersionedRun || session.hasLegacyTerminalStatus) &&
+                    (RemoteSessionReadState.compare(session.controlVersion, command.expectedControlVersion) ?: 0) > 0
             }
         }
         val pendingBySession = mutableMapOf<String, Long>()
@@ -95,11 +92,16 @@ internal class RemoteBackgroundActivity {
                     if (next.runId == old.runId) next.runStatusVersion to old.runStatusVersion else null to null)
                 if (next.deviceId != old.deviceId || versions.any { (a, b) -> b != null &&
                     (RemoteSessionReadState.compare(a, b) ?: -1) < 0 }) return@forEach
-                val fillsLegacyRun = old.hasLegacyTerminalStatus && next.runPresence == RemoteRunPresence.PRESENT
                 if (next.runId != old.runId && next.controlVersion == old.controlVersion &&
-                    next.latestSeq == old.latestSeq && !fillsLegacyRun) return@forEach
-                if (next.runId == old.runId && next.runStatusVersion == old.runStatusVersion &&
-                    old.runStatus in terminal && next.runStatus in active) return@forEach
+                    next.latestSeq == old.latestSeq) {
+                    // A repair can enrich a null run at the same sequence, never swap known runs.
+                    if (old.runId != null || !next.hasVersionedRun ||
+                        !old.hasLegacyTerminalStatus && old.runPresence != RemoteRunPresence.EXPLICIT_NULL) return@forEach
+                    val expected = commands.values.filter { it.sessionId == next.id && it.deviceId == next.deviceId }
+                        .mapNotNull { it.result?.runId }
+                    if (expected.isNotEmpty() && next.runId !in expected) return@forEach
+                }
+                if (next.runId == old.runId && old.runStatus in terminal && next.runStatus in active) return@forEach
             }
             val newerTime = RemoteSessionReadState.instant(next.updatedAt)?.let { date ->
                 RemoteSessionReadState.instant(old?.updatedAt)?.let { date > it } ?: (old != null)

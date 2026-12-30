@@ -299,11 +299,30 @@ struct RemoteMarkdownArtifactLinkContext: Equatable {
         case syncing
         case notSynced = "not_synced"
         case unavailable
+        case deliveryLimit = "delivery_limit"
+        case transferBusy = "transfer_busy"
+        case sourceChanged = "source_changed"
+        case syncUnavailable = "sync_unavailable"
+
+        // The same reason drives the card subtitle and Markdown link feedback.
+        static func deliveryIssue(_ reason: String?) -> Self? {
+            switch reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "file_too_large", "size_limit_exceeded", "quota_exceeded", "artifact_count_limit",
+                 "task_file_quota_exceeded", "account_file_quota_exceeded", "account_file_count_limit",
+                 "upload_daily_quota_exceeded", "unbound_file_quota_exceeded": return .deliveryLimit
+            case "file_transfer_busy": return .transferBusy
+            case "file_source_changed": return .sourceChanged
+            case "file_inspection_unavailable", "file_limit_service_unavailable", "nos_private_storage_unavailable":
+                return .syncUnavailable
+            default: return nil
+            }
+        }
 
         static func remoteFile(_ availability: String?, reason: String?, syncState: String? = nil) -> Self {
             let normalizedAvailability = availability?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if normalizedAvailability == "ready" { return .ready }
             if normalizedAvailability == "missing" || normalizedAvailability == "deleted" { return .unavailable }
+            if let issue = deliveryIssue(reason) { return issue }
             let normalizedReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let hasReason = normalizedReason?.isEmpty == false
             if normalizedReason == "upload_pending" || normalizedReason == "sync_pending" { return .syncing }
@@ -324,6 +343,10 @@ struct RemoteMarkdownArtifactLinkContext: Equatable {
 
         var linkFeedback: String {
             switch self {
+            case .deliveryLimit: return L10n.text("remote.delivery.limit")
+            case .transferBusy: return L10n.text("remote.delivery.transferBusy")
+            case .sourceChanged: return L10n.text("remote.delivery.sourceChanged")
+            case .syncUnavailable: return L10n.text("artifact.status.syncUnavailable")
             case .desktopOnly: return L10n.text("artifact.link.desktopOnly")
             case .syncing: return L10n.text("artifact.link.syncing")
             case .notSynced: return L10n.text("artifact.link.notSynced")

@@ -5,6 +5,7 @@ import os.log
 enum RemoteStoreError: LocalizedError {
     case unavailable
     case cacheCleared
+    case staleSnapshot
     case incompatibleSchema(Int32)
     case sqlite(Int32)
     case encoding
@@ -15,7 +16,7 @@ enum RemoteStoreError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .unavailable, .sqlite, .encoding, .cacheCleared:
+        case .unavailable, .sqlite, .encoding, .cacheCleared, .staleSnapshot:
             return L10n.source("远程缓存暂不可用。")
         case .incompatibleSchema:
             return L10n.source("远程缓存版本暂不兼容。")
@@ -63,7 +64,7 @@ protocol RemoteSessionCacheStoring: AnyObject {
         _ event: RemoteSessionEvent, resultingCache: RemoteSessionCache, scope: RemoteOwnerScope,
         completion: @escaping (Result<Void, RemoteStoreError>) -> Void
     )
-    func deleteSession(sessionId: String, scope: RemoteOwnerScope)
+    func deleteSession(sessionId: String, scope: RemoteOwnerScope, confirmed: Bool)
     func deleteSessions(deviceId: String, scope: RemoteOwnerScope)
 }
 
@@ -102,7 +103,7 @@ protocol RemoteCommandStoring: AnyObject {
     )
     func updateCommand(
         _ command: RemotePendingCommand, scope: RemoteOwnerScope,
-        completion: ((Result<Void, RemoteStoreError>) -> Void)?
+        completion: @escaping (Result<RemotePendingCommand, RemoteStoreError>) -> Void
     )
     func loadCommand(
         commandId: String, scope: RemoteOwnerScope,
@@ -120,7 +121,7 @@ protocol RemoteCommandStoring: AnyObject {
         deviceId: String, sessionKey: String, scope: RemoteOwnerScope,
         completion: @escaping (Result<RemoteDraft?, RemoteStoreError>) -> Void
     )
-    func deleteDraft(deviceId: String, sessionKey: String, scope: RemoteOwnerScope)
+    func deleteSubmittedDraft(for command: RemotePendingCommand, text: String, scope: RemoteOwnerScope)
 }
 
 protocol RemoteInputRecoveryStoring: AnyObject {
@@ -362,7 +363,7 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
                             bindings: [.text(scope.namespaceKey)]
                         )
                         try self.execute(
-                            "DELETE FROM remote_tombstones WHERE namespace = ?",
+                            "DELETE FROM remote_tombstones WHERE namespace = ? AND entity_type <> 'session'",
                             bindings: [.text(scope.namespaceKey)]
                         )
                         try self.execute(
@@ -419,6 +420,10 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
                 try self.execute("BEGIN IMMEDIATE")
                 do {
                     try self.upsertOwner(scope)
+                    let previous = try self.queryBlobs(
+                        "SELECT payload FROM remote_devices WHERE namespace = ?",
+                        bindings: [.text(scope.namespaceKey)]
+                    ).compactMap { try? self.decoder.decode(RemoteDesktopDevice.self, from: $0) }
                     try self.execute(
                         "DELETE FROM remote_grants WHERE namespace = ?",
                         bindings: [.text(scope.namespaceKey)]
@@ -427,7 +432,7 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
                         "DELETE FROM remote_devices WHERE namespace = ?",
                         bindings: [.text(scope.namespaceKey)]
                     )
-                    for device in list.items {
+                    for device in list.preservingMetadata(from: previous).items {
                         try self.insert(device: device, scope: scope)
                     }
                     try self.execute("COMMIT")
@@ -529,18 +534,27 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
     }
 
     func updateCommand(
-        _ command: RemotePendingCommand,
+        _ incoming: RemotePendingCommand,
         scope: RemoteOwnerScope,
-        completion: ((Result<Void, RemoteStoreError>) -> Void)? = nil
+        completion: @escaping (Result<RemotePendingCommand, RemoteStoreError>) -> Void
     ) {
         queue.async { [weak self] in
             guard let self = self else { return }
-            let result: Result<Void, RemoteStoreError> = self.transactionResult {
+            var command = incoming
+            let result = self.transactionResult {
                 guard let existing = try self.loadCommandRecord(commandId: command.commandId, scope: scope),
                       existing.bodyHash == command.bodyHash,
                       existing.requestBody == command.requestBody else {
                     throw RemoteStoreError.commandConflict
                 }
+                // The durable row may already have advanced since the request began.
+                // A second submitter cannot acquire the same queued command.
+                if incoming.status == .submitting,
+                   existing.status != .queuedLocal || existing.firstSubmittedAt != nil || existing.response != nil {
+                    throw RemoteStoreError.commandConflict
+                }
+                command = RemoteCommandReducer.mergeLocal(incoming, into: existing)
+                guard command != existing else { return }
                 let responseBody: Binding
                 if let response = command.response {
                     guard let value = try? self.encoder.encode(response) else { throw RemoteStoreError.encoding }
@@ -564,7 +578,8 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
                     ]
                 )
             }
-            if let completion = completion { DispatchQueue.main.async { completion(result) } }
+            let committed = result.map { command }
+            DispatchQueue.main.async { completion(committed) }
         }
     }
 
@@ -594,11 +609,32 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
             let result: Result<[RemotePendingCommand], RemoteStoreError>
             do {
                 try self.ensureAvailable()
-                let ids = try self.queryTextValues(
-                    "SELECT command_id FROM remote_pending_commands WHERE namespace = ? AND status NOT IN ('applied','rejected','expired') ORDER BY updated_at LIMIT 100",
-                    bindings: [.text(scope.namespaceKey)]
-                )
-                result = .success(try ids.compactMap { try self.loadCommandRecord(commandId: $0, scope: scope) })
+                let now = Date().timeIntervalSince1970
+                var commands: [RemotePendingCommand] = []
+                var offset = 0
+                // The limit is on usable rows. Corrupt records remain on disk, and
+                // queued drafts cannot take every slot from commands needing a GET.
+                while commands.count < 100 {
+                    let ids = try self.queryTextValues("""
+                        SELECT command_id FROM remote_pending_commands
+                        WHERE namespace = ? AND status NOT IN ('applied','rejected','expired')
+                        ORDER BY CASE WHEN status = 'queuedLocal' THEN 2 WHEN next_reconcile_at > ? THEN 1 ELSE 0 END,
+                                 updated_at, command_id LIMIT 100 OFFSET ?
+                        """, bindings: [.text(scope.namespaceKey), .double(now), .int(Int64(offset))])
+                    for id in ids {
+                        do {
+                            if let command = try self.loadCommandRecord(commandId: id, scope: scope) {
+                                commands.append(command)
+                                if commands.count == 100 { break }
+                            }
+                        } catch RemoteStoreError.encoding {
+                            os_log("Remote command unreadable; recovery skipped one row", log: AppLog.remote, type: .error)
+                        }
+                    }
+                    if ids.count < 100 { break }
+                    offset += ids.count
+                }
+                result = .success(commands)
             } catch let error as RemoteStoreError { result = .failure(error) }
             catch { result = .failure(.encoding) }
             DispatchQueue.main.async { completion(result) }
@@ -649,11 +685,28 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
         }
     }
 
-    func deleteDraft(deviceId: String, sessionKey: String, scope: RemoteOwnerScope) {
+    func deleteSubmittedDraft(for command: RemotePendingCommand, text: String, scope: RemoteOwnerScope) {
+        guard let submittedAt = command.firstSubmittedAt else { return }
+        let key: String
+        switch command.request.type {
+        case .createSession: key = "__new__"
+        case .sendMessage:
+            guard let id = command.request.sessionId else { return }
+            key = id
+        default: return
+        }
+        let device = command.request.deviceId
         queue.async { [weak self] in
-            try? self?.execute(
-                "DELETE FROM remote_drafts WHERE namespace = ? AND device_id = ? AND session_key = ?",
-                bindings: [.text(scope.namespaceKey), .text(deviceId), .text(sessionKey)]
+            // A late projection can arrive after a different draft was saved, or
+            // even after the same text was entered again for the next turn.
+            guard let self, let draft = try? self.loadDraftRecord(deviceId: device, sessionKey: key, scope: scope),
+                  draft.updatedAt <= submittedAt,
+                  draft.text.trimmingCharacters(in: .whitespacesAndNewlines) == text.trimmingCharacters(in: .whitespacesAndNewlines)
+            else { return }
+            try? self.execute(
+                "DELETE FROM remote_drafts WHERE namespace = ? AND device_id = ? AND session_key = ? AND updated_at = ? AND body = ?",
+                bindings: [.text(scope.namespaceKey), .text(device), .text(key),
+                           .double(draft.updatedAt.timeIntervalSince1970), .blob(Data(draft.text.utf8))]
             )
         }
     }
@@ -1124,11 +1177,7 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
             let result: Result<RemoteSessionSummary?, RemoteStoreError>
             do {
                 try self.ensureAvailable()
-                let payload = try self.queryBlobs(
-                    "SELECT payload FROM remote_sessions WHERE namespace = ? AND session_id = ?",
-                    bindings: [.text(scope.namespaceKey), .text(sessionId)]
-                ).first
-                result = .success(try payload.map { try self.decoder.decode(RemoteSessionSummary.self, from: $0) })
+                result = .success(try self.storedSummary(sessionId, scope: scope))
             } catch let error as RemoteStoreError { result = .failure(error) }
             catch { result = .failure(.encoding) }
             DispatchQueue.main.async { completion(result) }
@@ -1147,20 +1196,21 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
                 try self.ensureAvailable()
                 let tokens = query.split(whereSeparator: \.isWhitespace).map(String.init)
                 var bindings: [Binding] = [.text(scope.namespaceKey)]
-                var conditions = ["namespace = ?"]
+                var conditions = ["document IS NOT NULL"]
                 for token in tokens {
-                    conditions.append("instr(lower(json_extract(CAST(payload AS TEXT), '$.title')), lower(?)) > 0")
+                    conditions.append("instr(lower(json_extract(document, '$.title')), lower(?)) > 0")
                     bindings.append(.text(token))
                 }
-                bindings.append(.int(Int64(max(1, min(limit, 101)))))
-                bindings.append(.int(Int64(max(0, offset))))
-                let blobs = try self.queryBlobs("""
-                    SELECT payload FROM remote_sessions
-                    WHERE \(conditions.joined(separator: " AND "))
-                    ORDER BY json_extract(CAST(payload AS TEXT), '$.updatedAt') DESC, session_id ASC
-                    LIMIT ? OFFSET ?
-                    """, bindings: bindings, requireComplete: true)
-                result = .success(try blobs.map { try self.decoder.decode(RemoteSessionSummary.self, from: $0) })
+                // Guard JSON extraction inside SQLite. Apply paging only after
+                // validation so a bad payload cannot hide a valid later match.
+                result = .success(try self.readSummaries("""
+                    SELECT session_id, device_id, payload FROM (
+                        SELECT namespace, session_id, device_id, payload,
+                               CASE WHEN json_valid(CAST(payload AS TEXT)) THEN CAST(payload AS TEXT) END AS document
+                        FROM remote_sessions WHERE namespace = ?
+                    ) WHERE \(conditions.joined(separator: " AND "))
+                    ORDER BY json_extract(document, '$.updatedAt') DESC, session_id ASC
+                    """, bindings: bindings, limit: max(1, min(limit, 101)), offset: max(0, offset)))
             } catch let error as RemoteStoreError { result = .failure(error) }
             catch { result = .failure(.encoding) }
             DispatchQueue.main.async { completion(result) }
@@ -1176,11 +1226,10 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
             let result: Result<[RemoteSessionSummary], RemoteStoreError>
             do {
                 try self.ensureAvailable()
-                let blobs = try self.queryBlobs(
-                    "SELECT payload FROM remote_sessions WHERE namespace = ? AND catalog_rank IS NOT NULL ORDER BY catalog_rank",
+                result = .success(try self.readSummaries(
+                    "SELECT session_id, device_id, payload FROM remote_sessions WHERE namespace = ? AND catalog_rank IS NOT NULL ORDER BY catalog_rank",
                     bindings: [.text(scope.namespaceKey)]
-                )
-                result = .success(try blobs.map { try self.decoder.decode(RemoteSessionSummary.self, from: $0) })
+                ))
             } catch let error as RemoteStoreError { result = .failure(error) }
             catch { result = .failure(.encoding) }
             DispatchQueue.main.async { completion(result) }
@@ -1216,11 +1265,7 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
             do {
                 try self.ensureAvailable()
                 guard epoch == self.conversationCacheEpoch else { throw RemoteStoreError.cacheCleared }
-                if let payload = try self.queryBlobs(
-                    "SELECT payload FROM remote_sessions WHERE namespace = ? AND session_id = ?",
-                    bindings: [.text(scope.namespaceKey), .text(snapshot.session.sessionId)]
-                ).first,
-                   let existing = try? self.decoder.decode(RemoteSessionSummary.self, from: payload) {
+                if let existing = try self.storedSummary(snapshot.session.sessionId, scope: scope) {
                     cache.session = existing.merged(with: snapshot.session)
                 }
                 let storedApprovalBlobs = try self.queryBlobs(
@@ -1245,11 +1290,9 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
                 cache.approvals = RemoteSessionMerge.approvals(
                     storedApprovals, incoming: snapshot.pendingApprovals
                 )
-                let previous = try self.existingCacheGeneration(
-                    sessionId: snapshot.session.sessionId, scope: scope
-                )
-                cache.cacheGeneration = previous + 1
                 let stored = self.transactionResult {
+                    guard epoch == self.conversationCacheEpoch else { throw RemoteStoreError.cacheCleared }
+                    cache.cacheGeneration = try self.checkedCacheGeneration(for: cache, scope: scope) + 1
                     try self.upsertOwner(scope)
                     try self.replace(cache: cache, scope: scope, mergeExistingSession: false)
                 }
@@ -1281,15 +1324,11 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
                 guard epoch == self.conversationCacheEpoch else { throw RemoteStoreError.cacheCleared }
                 guard try !self.queryRow("SELECT cache_generation FROM remote_session_waterlines WHERE namespace = ? AND session_id = ?",
                     bindings: [.text(scope.namespaceKey), .text(sessionId)]).isEmpty,
-                    let sessionBlob = try self.queryBlobs(
-                    "SELECT payload FROM remote_sessions WHERE namespace = ? AND session_id = ?",
-                    bindings: [.text(scope.namespaceKey), .text(sessionId)]
-                ).first else {
+                    let session = try self.storedSummary(sessionId, scope: scope) else {
                     result = .success(nil)
                     DispatchQueue.main.async { completion(result) }
                     return
                 }
-                let session = try self.decoder.decode(RemoteSessionSummary.self, from: sessionBlob)
                 let messages: [RemoteMessageItem] = try self.decodeBlobs(
                     "SELECT payload FROM remote_messages WHERE namespace = ? AND session_id = ? AND tombstone = 0 AND payload IS NOT NULL",
                     bindings: [.text(scope.namespaceKey), .text(sessionId)]
@@ -1348,6 +1387,7 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
             guard let self = self else { return }
             let result = self.transactionResult {
                 guard cache.storageEpoch == self.conversationCacheEpoch else { throw RemoteStoreError.cacheCleared }
+                _ = try self.checkedCacheGeneration(for: cache, scope: scope)
                 try self.upsertOwner(scope)
                 try self.replace(cache: cache, scope: scope)
             }
@@ -1365,6 +1405,7 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
             guard let self = self else { return }
             let result = self.transactionResult {
                 guard cache.storageEpoch == self.conversationCacheEpoch else { throw RemoteStoreError.cacheCleared }
+                _ = try self.checkedCacheGeneration(for: cache, scope: scope)
                 try self.upsertOwner(scope)
                 try self.upsert(session: cache.session, scope: scope, catalogRank: nil)
                 let base: [Binding] = [.text(scope.namespaceKey), .text(cache.session.sessionId)]
@@ -1446,21 +1487,37 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
         }
     }
 
-    func deleteSession(sessionId: String, scope: RemoteOwnerScope) {
+    // Only a completed operation, session.deleted or 47010 is authoritative.
+    // Local eviction, a missing page and a pending deletion must remain reversible.
+    func deleteSession(sessionId: String, scope: RemoteOwnerScope, confirmed: Bool = false) {
         queue.async { [weak self] in
-            do {
-                try self?.ensureAvailable()
-                try self?.execute(
-                    "DELETE FROM remote_sessions WHERE namespace = ? AND session_id = ?",
-                    bindings: [.text(scope.namespaceKey), .text(sessionId)]
-                )
-                try self?.execute("DELETE FROM remote_read_entries WHERE namespace = ? AND session_id = ?",
-                                  bindings: [.text(scope.namespaceKey), .text(sessionId)])
-                os_log("Remote session cache deleted", log: AppLog.remote, type: .info)
-            } catch {
+            guard let self else { return }
+            let key: [Binding] = [.text(scope.namespaceKey), .text(sessionId)]
+            let result = self.transactionResult {
+                if confirmed {
+                    try self.upsertOwner(scope)
+                    try self.execute(
+                        """
+                        INSERT OR IGNORE INTO remote_tombstones(namespace, entity_type, entity_id, deleted_at)
+                        VALUES(?, 'session', ?, ?)
+                        """,
+                        bindings: key + [.double(Date().timeIntervalSince1970)]
+                    )
+                }
+                try self.execute("DELETE FROM remote_sessions WHERE namespace = ? AND session_id = ?", bindings: key)
+                try self.execute("DELETE FROM remote_read_entries WHERE namespace = ? AND session_id = ?", bindings: key)
+            }
+            if case .failure = result {
                 os_log("Remote session cache delete failed", log: AppLog.remote, type: .error)
             }
         }
+    }
+
+    private func isSessionDeleted(_ id: String, scope: RemoteOwnerScope) throws -> Bool {
+        try !queryRow(
+            "SELECT entity_id FROM remote_tombstones WHERE namespace = ? AND entity_type = 'session' AND entity_id = ?",
+            bindings: [.text(scope.namespaceKey), .text(id)]
+        ).isEmpty
     }
 
     func deleteSessions(deviceId: String, scope: RemoteOwnerScope) {
@@ -1718,19 +1775,44 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
         }
     }
 
+    private func storedSummary(_ id: String, scope: RemoteOwnerScope) throws -> RemoteSessionSummary? {
+        try readSummaries("SELECT session_id, device_id, payload FROM remote_sessions WHERE namespace = ? AND session_id = ?",
+                          bindings: [.text(scope.namespaceKey), .text(id)]).first
+    }
+
+    private func readSummaries(_ sql: String, bindings: [Binding], limit: Int = .max,
+                               offset: Int = 0) throws -> [RemoteSessionSummary] {
+        guard let database else { throw RemoteStoreError.unavailable }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw RemoteStoreError.sqlite(sqlite3_errcode(database))
+        }
+        defer { sqlite3_finalize(statement) }
+        try bind(bindings, to: statement)
+        var rows: [RemoteSessionSummary] = []
+        var skipped = 0
+        while rows.count < limit {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { break }
+            guard status == SQLITE_ROW else { throw RemoteStoreError.sqlite(status) }
+            guard let session = sqlite3_column_text(statement, 0), let device = sqlite3_column_text(statement, 1),
+                  let bytes = sqlite3_column_blob(statement, 2),
+                  let value = try? decoder.decode(RemoteSessionSummary.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 2)))),
+                  value.sessionId == String(cString: session), value.deviceId == String(cString: device) else { continue }
+            if skipped < offset { skipped += 1 } else { rows.append(value) }
+        }
+        return rows
+    }
+
     private func upsert(
         session: RemoteSessionSummary,
         scope: RemoteOwnerScope,
         catalogRank: Int?,
         mergeExisting: Bool = true
     ) throws {
+        guard try !isSessionDeleted(session.sessionId, scope: scope) else { return }
         var effective = session
-        if mergeExisting,
-           let payload = try queryBlobs(
-                "SELECT payload FROM remote_sessions WHERE namespace = ? AND session_id = ?",
-                bindings: [.text(scope.namespaceKey), .text(session.sessionId)]
-           ).first,
-           let existing = try? decoder.decode(RemoteSessionSummary.self, from: payload) {
+        if mergeExisting, let existing = try storedSummary(session.sessionId, scope: scope) {
             effective = existing.merged(with: session)
         }
         guard let payload = try? encoder.encode(effective) else { throw RemoteStoreError.encoding }
@@ -1765,19 +1847,7 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
         try execute("DELETE FROM remote_approvals WHERE namespace = ? AND session_id = ?", bindings: entityBindings)
         try execute("DELETE FROM remote_questions WHERE namespace = ? AND session_id = ?", bindings: entityBindings)
 
-        for message in cache.messages {
-            guard let payload = try? encoder.encode(message) else { throw RemoteStoreError.encoding }
-            try execute(
-                "INSERT INTO remote_messages(namespace, session_id, message_id, revision, payload, tombstone) VALUES(?, ?, ?, ?, ?, 0)",
-                bindings: entityBindings + [.text(message.id), .text(message.revision), .blob(payload)]
-            )
-        }
-        for (messageId, revision) in cache.messageTombstones {
-            try execute(
-                "INSERT INTO remote_messages(namespace, session_id, message_id, revision, payload, tombstone) VALUES(?, ?, ?, ?, NULL, 1)",
-                bindings: entityBindings + [.text(messageId), .text(revision)]
-            )
-        }
+        try insertMessages(cache, keys: entityBindings)
         for tool in cache.tools {
             guard let payload = try? encoder.encode(tool) else { throw RemoteStoreError.encoding }
             try execute(
@@ -1827,11 +1897,23 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
         )
     }
 
-    private func existingCacheGeneration(sessionId: String, scope: RemoteOwnerScope) throws -> Int {
+    // Read inside BEGIN IMMEDIATE. A cached history page or delayed socket event
+    // must not undo a newer snapshot committed by another writer.
+    private func checkedCacheGeneration(for cache: RemoteSessionCache, scope: RemoteOwnerScope) throws -> Int {
+        guard try !isSessionDeleted(cache.session.sessionId, scope: scope) else { throw RemoteStoreError.staleSnapshot }
         let row = try queryRow(
-            "SELECT CAST(cache_generation AS TEXT) FROM remote_session_waterlines WHERE namespace = ? AND session_id = ?",
-            bindings: [.text(scope.namespaceKey), .text(sessionId)]
+            """
+            SELECT CAST(w.cache_generation AS TEXT), w.last_applied_seq, s.device_id
+            FROM remote_session_waterlines w
+            JOIN remote_sessions s ON s.namespace = w.namespace AND s.session_id = w.session_id
+            WHERE w.namespace = ? AND w.session_id = ?
+            """,
+            bindings: [.text(scope.namespaceKey), .text(cache.session.sessionId)]
         )
+        guard row.isEmpty || row[2] == cache.session.deviceId,
+              RemoteSessionCache.acceptsRead(cache.lastAppliedSeq, after: row[safe: 1] ?? nil) else {
+            throw RemoteStoreError.staleSnapshot
+        }
         return Int((row.first ?? nil) ?? "0") ?? 0
     }
 
@@ -1908,27 +1990,17 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
         }
         defer { sqlite3_finalize(statement) }
         try bind([.text(scope.namespaceKey), .text(commandId)], to: statement)
-        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return nil }
+        guard step == SQLITE_ROW else { throw RemoteStoreError.sqlite(step) }
         guard let requestBytes = sqlite3_column_blob(statement, 0) else { throw RemoteStoreError.encoding }
         let requestData = Data(bytes: requestBytes, count: Int(sqlite3_column_bytes(statement, 0)))
         guard let hashBytes = sqlite3_column_text(statement, 1),
               let statusBytes = sqlite3_column_text(statement, 2),
               let request = try? decoder.decode(RemoteCommandRequest.self, from: requestData),
-              request.commandId == commandId else {
-            try? execute(
-                "UPDATE remote_pending_commands SET status = 'reconciling' WHERE namespace = ? AND command_id = ?",
-                bindings: [.text(scope.namespaceKey), .text(commandId)]
-            )
-            throw RemoteStoreError.encoding
-        }
+              request.commandId == commandId else { throw RemoteStoreError.encoding }
         let savedHash = String(cString: hashBytes)
-        guard RemoteCommandCodec.hash(requestData) == savedHash else {
-            try? execute(
-                "UPDATE remote_pending_commands SET status = 'reconciling' WHERE namespace = ? AND command_id = ?",
-                bindings: [.text(scope.namespaceKey), .text(commandId)]
-            )
-            throw RemoteStoreError.encoding
-        }
+        guard RemoteCommandCodec.hash(requestData) == savedHash else { throw RemoteStoreError.encoding }
         var localStatus = RemoteLocalCommandStatus(rawValue: String(cString: statusBytes)) ?? .reconciling
         var response: RemoteCommand?
         if sqlite3_column_type(statement, 3) != SQLITE_NULL {
@@ -1936,12 +2008,11 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
                 let data = Data(bytes: responseBytes, count: Int(sqlite3_column_bytes(statement, 3)))
                 response = try? decoder.decode(RemoteCommand.self, from: data)
             }
-            if response == nil {
+            if let decoded = response, RemoteCommandReducer.matches(decoded, request: request) {
+                localStatus = RemoteLocalCommandStatus(rawValue: decoded.status) ?? .reconciling
+            } else {
+                response = nil
                 localStatus = .reconciling
-                try? execute(
-                    "UPDATE remote_pending_commands SET status = 'reconciling' WHERE namespace = ? AND command_id = ?",
-                    bindings: [.text(scope.namespaceKey), .text(commandId)]
-                )
             }
         } else if sqlite3_column_type(statement, 7) == SQLITE_NULL
                     && (localStatus == .accepted || localStatus == .received || localStatus.isTerminal) {
@@ -2158,9 +2229,12 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
         defer { sqlite3_finalize(statement) }
         try bind(bindings, to: statement)
         var values: [String] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        var status = sqlite3_step(statement)
+        while status == SQLITE_ROW {
             if let value = sqlite3_column_text(statement, 0) { values.append(String(cString: value)) }
+            status = sqlite3_step(statement)
         }
+        guard status == SQLITE_DONE else { throw RemoteStoreError.sqlite(status) }
         return values
     }
 
@@ -2176,7 +2250,9 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
         }
         defer { sqlite3_finalize(statement) }
         try bind(bindings, to: statement)
-        guard sqlite3_step(statement) == SQLITE_ROW else { return [] }
+        let step = sqlite3_step(statement)
+        if step == SQLITE_DONE { return [] }
+        guard step == SQLITE_ROW else { throw RemoteStoreError.sqlite(step) }
         return (0..<sqlite3_column_count(statement)).map { index in
             sqlite3_column_text(statement, index).map { String(cString: $0) }
         }
@@ -2196,6 +2272,33 @@ final class RemoteStore: RemoteSessionReadStoring, RemoteDeviceSnapshotStoring, 
             values[String(cString: key)] = String(cString: value)
         }
         return values
+    }
+
+    private func insertMessages(_ cache: RemoteSessionCache, keys: [Binding]) throws {
+        guard !cache.messages.isEmpty || !cache.messageTombstones.isEmpty else { return }
+        guard let database else { throw RemoteStoreError.unavailable }
+        // Prepare once per snapshot. All values, including tombstones, are
+        // rebound on every step within the caller's existing transaction.
+        let sql = "INSERT INTO remote_messages(namespace, session_id, message_id, revision, payload, tombstone) VALUES(?, ?, ?, ?, ?, ?)"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw RemoteStoreError.sqlite(sqlite3_errcode(database))
+        }
+        defer { sqlite3_finalize(statement) }
+        func insert(id: String, revision: String, payload: Data?) throws {
+            try bind(keys + [.text(id), .text(revision), payload.map(Binding.blob) ?? .null,
+                             .int(payload == nil ? 1 : 0)], to: statement)
+            let status = sqlite3_step(statement)
+            guard status == SQLITE_DONE else { throw RemoteStoreError.sqlite(status) }
+            sqlite3_reset(statement)
+        }
+        for message in cache.messages {
+            guard let payload = try? encoder.encode(message) else { throw RemoteStoreError.encoding }
+            try insert(id: message.id, revision: message.revision, payload: payload)
+        }
+        for (messageId, revision) in cache.messageTombstones {
+            try insert(id: messageId, revision: revision, payload: nil)
+        }
     }
 
     private func execute(_ sql: String, bindings: [Binding] = []) throws {

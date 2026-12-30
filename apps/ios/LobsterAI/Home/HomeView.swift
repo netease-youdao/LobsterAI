@@ -215,10 +215,16 @@ private struct HomeMainContent: View {
     @State private var attachmentErrorMessage: String?
     @State private var dockedKeyboardFrame = CGRect.null
     @State private var activeConfigurationPicker: HomeConfigurationPicker?
+    @State private var inputGeneration = UUID()
     @State private var preparingDesktopAttachments = false
     @State private var preparingCloudIdentity: UUID?
     @State private var statusBannerHighlightToken = 0
     @State private var retryBannerAvailability: RemoteDesktopHomeAvailability?
+
+    private var executionTarget: HomeExecutionTarget {
+        HomeExecutionTarget(identity: cloud.identityGeneration, isCloud: cloud.isCloud,
+                            deviceID: remoteSessionsViewModel.selectedCreateDevice?.deviceId)
+    }
 
     private var isPreparingAttachments: Bool {
         preparingDesktopAttachments || preparingCloudIdentity == cloud.identityGeneration
@@ -392,11 +398,26 @@ private struct HomeMainContent: View {
                             .modifier(HomeKeyboardDismissArea())
                     }
 
+                    if isLoggedIn, !awaitingCloudInitialTarget, activeSchedule == nil,
+                       cloud.isCloud || desktopAvailability.canSendTask {
+                        Text(L10n.text(cloud.isCloud ? "home.execution.cloud" : "home.execution.desktop"))
+                            .lobsterFont(.caption)
+                            .foregroundColor(LobsterTheme.Colors.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, HomeVisualMetrics.horizontalPadding)
+                            .accessibilityIdentifier("home.execution.scope")
+                    }
                     if cloud.isCloud, let rejected = cloud.rejectedTurn, rejected.taskID == nil {
                         CloudFailureNotice(rejection: rejected).padding(.horizontal, 16)
                     }
+                    if !cloud.isCloud, isLoggedIn, let selectedDevice {
+                        RemoteRejectedDraftBanner(viewModel: remoteSessionsViewModel, deviceId: selectedDevice.deviceId,
+                                                  sessionId: nil, text: $viewModel.draft, attachments: $attachments)
+                    }
                     let desktopAgentReady = self.desktopAvailability.canSendTask && (customAgent?.canCreate ?? true)
                     let lockedPlaceholder = self.desktopInputLockedPlaceholder
+                    let displayedTarget = executionTarget
+                    let displayedGeneration = inputGeneration
                     TaskComposer(
                         draft: composerDraft,
                         placeholder: composerPlaceholder(customAgent),
@@ -406,7 +427,14 @@ private struct HomeMainContent: View {
                         canStartVoiceInput: (cloud.isCloud || (desktopAgentReady && lockedPlaceholder == nil)) && !self.isPreparingAttachments && !self.remoteSessionsViewModel.isSubmittingCommand,
                         onEditingEnded: {},
                         toggleAttachmentMenu: self.toggleAttachmentMenu,
-                        submitRemoteTask: self.submitHomeTask,
+                        submitRemoteTask: { text, hasAttachments, attempt in
+                            guard displayedGeneration == inputGeneration,
+                                  displayedTarget.accepts(executionTarget, desktop: desktopAvailability) else {
+                                reportAttachmentError(title: L10n.source("任务未提交"), message: L10n.text("home.execution.changed"))
+                                return false
+                            }
+                            return submitHomeTask(text, hasAttachments: hasAttachments, analytics: attempt)
+                        },
                         stopControl: nil,
                         scheduleTag: activeSchedule == nil ? nil : AnyView(ScheduleAgentTag(remove: removeScheduleTag)),
                         authorizeSend: cloud.isCloud ? cloud.authorizeSharing : nil,
@@ -556,7 +584,7 @@ private struct HomeMainContent: View {
             cloud.skills.removeAll()
             dismissAttachmentMenu()
             dismissRecommendationExamples()
-            if activeAttachmentPicker == .file { activeAttachmentPicker = nil }
+            cancelPendingInput()
             composerGeneration += 1
             viewModel.draft = ""
             attachments = []
@@ -568,12 +596,16 @@ private struct HomeMainContent: View {
         }
         .onChange(of: isLoggedIn) { loggedIn in
             if !loggedIn {
+                cancelPendingInput()
                 resetInitialPermission()
                 activeConfigurationPicker = nil
                 retryBannerAvailability = nil
             }
         }
         .onAppear { refreshHomeFallbackMetadata() }
+        .onChange(of: executionTarget) { _ in
+            cancelPendingInput()
+        }
         .onChange(of: cloud.isCloud) { isCloud in
             if !isCloud { scheduleAgent = nil }
             resetInitialPermission()
@@ -704,6 +736,15 @@ private struct HomeMainContent: View {
         }
     }
 
+    private func cancelPendingInput() {
+        // Dismissal invalidates the picker's document, camera and photo callbacks.
+        inputGeneration = UUID()
+        viewModel.voiceInput.cancel()
+        activeAttachmentPicker = nil
+        preparingDesktopAttachments = false
+        preparingCloudIdentity = nil
+    }
+
     private func openAttachmentPicker(_ picker: HomeAttachmentPicker) {
         os_log(
             "Home attachment picker requested; kind=%{public}@",
@@ -733,7 +774,10 @@ private struct HomeMainContent: View {
         AppAnalytics.record(.file, [.operation: "pick", .page: "new_task", .resourceSource: picker.logValue])
         // Defer to the next run loop so the tapped menu button can finish its
         // pressed state before UIKit starts the full-screen transition.
+        let generation = inputGeneration
+        let destination = executionTarget
         DispatchQueue.main.async {
+            guard generation == self.inputGeneration, destination == self.executionTarget else { return }
             self.activeAttachmentPicker = picker
         }
     }
@@ -935,6 +979,8 @@ private struct HomeMainContent: View {
     }
 
     private func submitHomeTask(_ text: String, hasAttachments: Bool, analytics: AnalyticsOperation) -> Bool {
+        let generation = inputGeneration
+        let destination = executionTarget
         if let tag = scheduleAgent {
             guard isLoggedIn, cloud.isCloud, !hasAttachments, cloud.creationMode == "standard",
                   cloud.capabilities?.supportsScheduleAgent == true, text == tag.text,
@@ -970,7 +1016,7 @@ private struct HomeMainContent: View {
                 var files: [RemoteUploadAttachment] = []
                 let staged = Result { for item in selected { files.append(try item.remoteUpload()) } }
                 DispatchQueue.main.async {
-                    guard identity == cloud.identityGeneration, draft == cloudDraftID else {
+                    guard generation == inputGeneration, identity == cloud.identityGeneration, draft == cloudDraftID else {
                         files.forEach { $0.cleanup() }
                         return
                     }
@@ -986,7 +1032,7 @@ private struct HomeMainContent: View {
                         return
                     }
                     cloud.upload(files, draftID: draft, policy: policy) { result in
-                        guard identity == cloud.identityGeneration, draft == cloudDraftID else { return }
+                        guard generation == inputGeneration, identity == cloud.identityGeneration, draft == cloudDraftID else { return }
                         preparingCloudIdentity = nil
                         guard cloud.isCloud, viewModel.draft == text,
                               selected.map(\.id) == attachments.map(\.id),
@@ -1076,7 +1122,7 @@ private struct HomeMainContent: View {
                 result = .failure(error)
             }
             DispatchQueue.main.async {
-                guard self.composerGeneration == submissionGeneration else {
+                guard self.composerGeneration == submissionGeneration, generation == self.inputGeneration else {
                     if case .success(let uploads) = result { uploads.forEach { $0.cleanup() } }
                     return
                 }
@@ -1088,10 +1134,12 @@ private struct HomeMainContent: View {
                     os_log("Home attachment staging failed; count=%{public}d", log: AppLog.renderer,
                            type: .error, selectedAttachments.count)
                 case .success(let uploads):
-                    guard Set(self.attachments.map(\.id)).isSuperset(of: submittedAttachmentIds) else {
+                    guard destination.accepts(self.executionTarget, desktop: self.desktopAvailability),
+                          self.viewModel.draft.trimmingCharacters(in: .whitespacesAndNewlines) == submittedText,
+                          self.attachments.map(\.id) == selectedAttachments.map(\.id) else {
                         uploads.forEach { $0.cleanup() }
-                        self.attachmentErrorTitle = L10n.source("附件已变化")
-                        self.attachmentErrorMessage = L10n.source("请确认当前附件后重新发送。")
+                        self.attachmentErrorTitle = L10n.source("任务未提交")
+                        self.attachmentErrorMessage = L10n.text("home.execution.changed")
                         return
                     }
                     let totalBytes = uploads.reduce(Int64(0)) { $0 + $1.sizeBytes }
@@ -1266,7 +1314,7 @@ private struct HomeMainContent: View {
         let locationBadge = ExecutionLocationIndicator.badge(isCloud: cloud.isCloud, device: device)
         let targetTitle: String = {
             if cloud.isCloud { return L10n.text("cloud.target.title") }
-            let name = DrawerDeviceNameFormatter.compactDisplayName(device?.displayName ?? "")
+            let name = DrawerDeviceNameFormatter.compactDisplayName(device?.selectionName(in: remoteSessionsViewModel.devices) ?? "")
             return name.isEmpty ? L10n.text("home.quick_action.connect_computer") : name
         }()
         let compactStatusBadge: String? = {

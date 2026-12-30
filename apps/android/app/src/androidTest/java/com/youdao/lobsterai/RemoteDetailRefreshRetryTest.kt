@@ -94,9 +94,14 @@ class RemoteDetailRefreshRetryTest {
         client.updateServerClock(java.time.Instant.now().toString())
         val device = RemoteDesktop("device", "Computer", null, null, "online", null, true, true, true,
             hasControlAccess = true, protocolVersion = 1, capabilities = setOf("session.continue", "run.cancel"))
-        val session = RemoteSessionSummary("entrypoint-session", device.id, device.name, "恢复测试", "", "", null,
+        val incomplete = RemoteSessionSummary("entrypoint-session", device.id, device.name, "恢复测试", "", "", null,
             localStatus = "completed", controlVersion = "7", runPresence = RemoteRunPresence.EXPLICIT_NULL)
-        val pending = RemotePendingSend("old-command", session.id, "old text", "{}", status = "applied", statusVersion = "2")
+        val unconfirmed = RemotePendingSend("old-command", incomplete.id, "old text", "{}", status = "applied", statusVersion = "2")
+        assertNotNull(RemoteSendPolicy.unavailableReason(incomplete, device, capabilities, unconfirmed))
+        // Exercise each stale guard independently after the previous turn and receipt agree.
+        val session = incomplete.copy(runId = "previous", runStatus = "succeeded",
+            runStatusVersion = "8", runPresence = RemoteRunPresence.PRESENT)
+        val pending = unconfirmed.copy(runId = session.runId)
         val send = MainActivity::class.java.getDeclaredMethod("sendRemoteCurrentMessage").apply { isAccessible = true }
         val stop = MainActivity::class.java.getDeclaredMethod("cancelRemoteCurrentRun").apply { isAccessible = true }
         try {
@@ -205,7 +210,14 @@ class RemoteDetailRefreshRetryTest {
                     session.id, state(activity, "remotePartialReadSessionId"))
                 set(activity, "remotePartialReadSessionId", null)
                 set(activity, "remoteDetailStaleSessionId", null)
-                set(activity, "selectedSession", session.copy(runId = "next", runStatus = "succeeded"))
+                // A succeeded run with no matching reply must still request a terminal snapshot.
+                val completed = session.copy(runId = "next", runStatus = "succeeded")
+                assertTrue(RemoteDetailRefreshPolicy.needsFinalReply(completed, emptyList()))
+                val replies = listOf(RemoteMessageItem("final", "2", "1", "assistant", "Done", false,
+                    status = "complete", runId = "next"))
+                assertFalse(RemoteDetailRefreshPolicy.needsFinalReply(completed, replies))
+                set(activity, "remoteMessages", replies)
+                set(activity, "selectedSession", completed)
                 set(activity, "remoteMessagesError", null)
             }
             SystemClock.sleep(7_000)
