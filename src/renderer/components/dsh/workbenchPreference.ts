@@ -66,8 +66,10 @@ export function useWorkbenchAccess() {
 
 export function useWorkbenchPreference() {
   const generation = useSelector((state: RootState) => state.auth.accountGeneration);
-  const state = useSyncExternalStore(subscribe, () => generation === activeGeneration ? snapshot : null);
-  const chineseSlash = useSyncExternalStore(subscribe, () => generation === slashGeneration);
+  const readState = () => (generation === activeGeneration ? snapshot : null);
+  const readChineseSlash = () => generation === slashGeneration;
+  const state = useSyncExternalStore(subscribe, readState, readState);
+  const chineseSlash = useSyncExternalStore(subscribe, readChineseSlash, readChineseSlash);
   const changeOffice = async (office: WorkbenchPreferences['office']) => {
     if (!state || generation !== activeGeneration) return;
     const request = ++revision;
