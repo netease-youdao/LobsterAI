@@ -59,6 +59,7 @@ import {
   sortPluginsByDisplayOrder,
 } from './dsh/pluginViewModel';
 import SidebarEngineStatusPill from './dsh/SidebarEngineStatusPill';
+import { setNativeInputPlugins } from './dsh/workbenchPreference';
 import Cog6ToothIcon from './icons/Cog6ToothIcon';
 import ComposeIcon from './icons/ComposeIcon';
 import SidebarAutomationIcon from './icons/SidebarAutomationIcon';
@@ -113,6 +114,7 @@ interface SidebarProps {
   /** The expanded update card owns the sidebar bottom; temporarily hide the
    * promo banner while preserving it for a smooth return after collapse. */
   hideAdBanner?: boolean;
+  adExposureBlocked?: boolean;
   hideLogin?: boolean;
 }
 
@@ -244,6 +246,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   onWidthChange,
   updateNotice,
   hideAdBanner,
+  adExposureBlocked,
   hideLogin,
 }) => {
   const dispatch = useDispatch();
@@ -394,13 +397,16 @@ const Sidebar: React.FC<SidebarProps> = ({
     let retryCount = 0;
     const MAX_STARTUP_RETRIES = 3;
 
+    let requestId = 0;
     const loadPlugins = async (broadcastToApp = false) => {
+      const current = ++requestId;
       try {
-        const res = await dshHostService.listPlugins();
-        if (!active) return;
+        const res = await dshHostService.listPlugins({ extensionsOnly: dshHostService.nativeChat || !broadcastToApp });
+        if (!active || current !== requestId) return;
         if (res?.ok) {
           const nextPlugins = res.plugins ?? [];
           setInstalledDshPlugins(nextPlugins);
+          if (dshHostService.nativeChat) setNativeInputPlugins(accountGeneration, nextPlugins);
           if (broadcastToApp) {
             dispatchDshPluginsChanged(nextPlugins);
           }
@@ -419,7 +425,9 @@ const Sidebar: React.FC<SidebarProps> = ({
     const handlePluginsChanged = (event: Event) => {
       const detail = (event as CustomEvent<DshPluginsChangedDetail>).detail;
       if (detail?.plugins) {
+        requestId++;
         setInstalledDshPlugins(detail.plugins);
+        if (dshHostService.nativeChat) setNativeInputPlugins(accountGeneration, detail.plugins);
       } else {
         void loadPlugins();
       }
@@ -455,8 +463,9 @@ const Sidebar: React.FC<SidebarProps> = ({
       unsubscribeHostPluginsChanged();
       window.removeEventListener(DSH_PLUGINS_CHANGED_EVENT, handlePluginsChanged);
       window.removeEventListener(DSH_PLUGIN_ORDER_CHANGED_EVENT, handlePluginOrderChanged);
+      if (dshHostService.nativeChat) setNativeInputPlugins(accountGeneration, []);
     };
-  }, []);
+  }, [accountGeneration]);
 
   const sidebarLanguage: 'zh' | 'en' = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
   const orderedDshPlugins = useMemo(
@@ -477,6 +486,7 @@ const Sidebar: React.FC<SidebarProps> = ({
     onSelectPluginPanel?.({
       name: panel.name,
       panelId: panel.panelId,
+      panelModule: panel.panelModule,
       ...(panel.panelKind ? { panelKind: panel.panelKind } : {}),
       title: panel.title,
       ...(panel.icon ? { icon: panel.icon } : {}),
@@ -1047,6 +1057,7 @@ const Sidebar: React.FC<SidebarProps> = ({
           onScroll={handleAgentScroll}
         >
           <MyAgentSidebarTree
+            key={accountGeneration}
             isBatchMode={isBatchMode}
             batchAgentId={batchAgentId}
             deletedSessionIds={deletedSessionIds}
@@ -1083,6 +1094,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         {!isBatchMode && (
           <SidebarExperienceSlot
             hidden={hideAdBanner || paymentGuideOwnsSlot}
+            exposureBlocked={isCollapsed || adExposureBlocked}
             onVisibleChange={setIsSidebarBannerVisible}
           />
         )}

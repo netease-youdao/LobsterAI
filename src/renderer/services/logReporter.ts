@@ -333,10 +333,23 @@ const flushPendingAnalyticsEvents = async (): Promise<void> => {
   return pendingAnalyticsFlushPromise;
 };
 
+type DesktopReporter = (params: LogEventParams, options: ReportYdAnalyzerOptions) => Promise<boolean>;
+let desktopReporter: DesktopReporter | undefined;
+
+// Embedded editors have no KV store or general network bridge. Reuse the
+// owning desktop's consent check, attribution and delivery queue.
+export function bindDesktopReporter(report?: DesktopReporter): () => void {
+  desktopReporter = report;
+  return () => { if (desktopReporter === report) desktopReporter = undefined; };
+}
+
 export const reportYdAnalyzer = async (
   params: LogEventParams,
   options: ReportYdAnalyzerOptions = {},
 ): Promise<boolean> => {
+  if (typeof window !== 'undefined' && window.artifactSurfaceGuest) {
+    return desktopReporter?.(params, options).catch(() => false) ?? false;
+  }
   if (configService.getConfig().usageAnalyticsEnabled === false) {
     writeReporterLog('debug', `skipped event ${params.action} because usage analytics is disabled`);
     return false;

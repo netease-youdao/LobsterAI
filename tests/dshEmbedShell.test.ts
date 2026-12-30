@@ -4,7 +4,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import * as vm from 'vm';
 
 import { buildDshSessionViewHash, buildDshSessionViewTargetKey } from '../src/renderer/components/cowork/sessionObservability';
-import { BuiltinSessionViewId } from '../src/shared/dshEngine/sessionExtensions';
+import { buildDshEmbeddedPluginHash, getAdvancedPluginPanels } from '../src/renderer/components/dsh/pluginViewModel';
+import { DshPluginPanelKind } from '../src/shared/dshEngine/hostConstants';
+import { BuiltinSessionViewId, DshContextViewId } from '../src/shared/dshEngine/sessionExtensions';
+import { WorkbenchIpc } from '../src/shared/dshEngine/workbench';
 
 const EMBED_SHELL_CLIENT_PATH = path.resolve(
   __dirname,
@@ -125,7 +128,8 @@ function createEmbedShellHarness(initialHash: string) {
   };
 
   const mockWindow = {
-    location: { hash: initialHash },
+    location: { hash: initialHash, origin: 'http://127.0.0.1:8011' },
+    postMessage: vi.fn(),
     sessionStorage: {
       getItem: (key: string) => storage.get(key) ?? null,
       setItem: (key: string, value: string) => {
@@ -178,6 +182,7 @@ function createEmbedShellHarness(initialHash: string) {
     },
     slots: {
       _stores: stores,
+      inject: vi.fn(),
       entriesOfSlot: (name: string) => slotEntries.get(name) ?? [],
       entries: (name: string) => slotEntries.get(name) ?? [],
       subscribe: (name: string, fn: () => void) => {
@@ -211,6 +216,8 @@ function createEmbedShellHarness(initialHash: string) {
 
   return {
     apply: () => loadedModule!.apply(ctx),
+    postMessage: mockWindow.postMessage,
+    origin: mockWindow.location.origin,
     services,
     mounted,
     stores,
@@ -244,6 +251,69 @@ beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
 describe('lobster-embed-shell client.js', () => {
+  test('hands only unscoped template text to the product composer and restores the native method', () => {
+    const hash = '#lobster-embed=1&panel=gallery&composer=product';
+    const harness = createEmbedShellHarness(hash);
+    const startSession = vi.fn((_id: string | undefined, _options: Record<string, string>) => 'native');
+    const workspace = { startSession };
+    Object.assign(harness.services, { uiWorkspace: workspace, sidebarRight: {} });
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }]);
+    harness.apply();
+    const prompt = '/template notes';
+    workspace.startSession(undefined, { prompt });
+    expect(startSession).not.toHaveBeenCalled();
+    expect(harness.postMessage).toHaveBeenCalledWith({
+      type: WorkbenchIpc.EmbeddedDraft, panel: 'gallery', draft: prompt,
+    }, harness.origin);
+    expect(workspace.startSession('existing', { prompt })).toBe('native');
+    expect(workspace.startSession(undefined, { prompt, workingDirectory: '/tmp' })).toBe('native');
+    harness.setHash(hash + '&full=1');
+    expect(workspace.startSession(undefined, { prompt })).toBe('native');
+    expect(startSession.mock.contexts.every(receiver => receiver === workspace)).toBe(true);
+    expect(harness.postMessage.mock.calls.filter(([msg]) => msg.type === WorkbenchIpc.EmbeddedDraft)).toHaveLength(1);
+    harness.cleanup();
+    expect(workspace.startSession).toBe(startSession);
+  });
+
+  test('honors a target set after startup and installs the draft bridge only once', () => {
+    const harness = createEmbedShellHarness('');
+    const original = vi.fn((_id: undefined, _options: { prompt: string }) => 'native');
+    const workspace = { startSession: original };
+    Object.assign(harness.services, { uiWorkspace: workspace, sidebarRight: {} });
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }, { options: { key: 'stats' } }]);
+    harness.apply();
+    harness.setHash('#panel=gallery');
+    harness.setHash('#lobster-embed=0&panel=gallery');
+    expect(harness.getStyleText()).toBe('');
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    expect(workspace.startSession).toBe(original);
+    harness.setHash('#lobster-embed=1&panel=gallery&composer=product');
+    expect(harness.dataset.lobsterEmbedReady).toBe('true');
+    expect(harness.dataset.lobsterEmbedTarget).toBe('main:gallery');
+    const bridge = workspace.startSession;
+    expect(bridge).not.toBe(original);
+    harness.setHash('#lobster-embed=1&panel=stats&composer=product');
+    expect(harness.dataset.lobsterEmbedTarget).toBe('main:stats');
+    expect(workspace.startSession).toBe(bridge);
+    workspace.startSession(undefined, { prompt: '/template' });
+    expect(harness.postMessage).toHaveBeenCalledWith({
+      type: WorkbenchIpc.EmbeddedDraft, panel: 'stats', draft: '/template',
+    }, harness.origin);
+    expect(original).not.toHaveBeenCalled();
+    harness.cleanup();
+    expect(workspace.startSession).toBe(original);
+  });
+
+  test('stops waiting for a late guest target when the page is disposed', () => {
+    const harness = createEmbedShellHarness('');
+    harness.setSlotEntries('main', [{ options: { key: 'gallery' } }]);
+    harness.apply();
+    harness.cleanup();
+    harness.setHash('#lobster-embed=1&panel=gallery');
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    expect(harness.getStyleText()).toBe('');
+  });
+
   test('reports a missing target and accepts a late registration', () => {
     const harness = createEmbedShellHarness('#lobster-embed=1&panel=late');
     harness.apply();
@@ -326,12 +396,45 @@ describe('lobster-embed-shell client.js', () => {
     expect(harness.selectPanel).toHaveBeenCalledWith('media-desk');
     expect(harness.dataset.lobsterEmbedReady).toBe('true');
 
-    // Switch back to settings-section (`dsh-pocket` fuzzy-matches `pocket`).
+    // A similar package name is not the registered settings id.
     harness.setHash('#lobster-embed=1&panel=dsh-pocket&panelKind=settings-section&theme=dark&lang=zh');
+    expect(settingsShell.instance.getSnapshot().open).toBe(false);
+    harness.setHash('#lobster-embed=1&panel=pocket&panelKind=settings-section&theme=dark&lang=zh');
     expect(harness.dataset.lobsterEmbedMode).toBe('settings');
     expect(settingsShell.instance.getSnapshot()).toEqual({ open: true, activeId: 'pocket' });
     expect(harness.dataset.lobsterEmbedReady).toBe('true');
 
+    harness.cleanup();
+  });
+
+  test('navigates only the three official settings forms inside the DSH plugin manager', () => {
+    const panels = getAdvancedPluginPanels('', key => key);
+    const hash = (panel: typeof panels[number]) =>
+      '#' + buildDshEmbeddedPluginHash({ ...panel, theme: 'light', language: 'zh' });
+    const harness = createEmbedShellHarness(hash(panels[0]));
+    const nav = createMockPluginsNavigationStore();
+    const manager = { options: { key: 'plugins' }, store: nav.handle, module: '@deepseek-ai/dsh-client-ui-plugin-manager' };
+    const forms = panels.map(panel => ({ options: { id: panel.panelId }, module: panel.panelModule }));
+    harness.apply();
+    harness.setSlotEntries('main', [{ ...manager, module: 'other' }]);
+    harness.setSlotEntries('plugins.item', forms);
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    harness.setSlotEntries('plugins.item', [{ ...forms[0], module: 'other' }]);
+    harness.setSlotEntries('main', [manager]);
+    expect(harness.selectPanel).not.toHaveBeenCalled();
+    harness.setSlotEntries('plugins.item', forms);
+    for (const panel of panels) {
+      harness.setHash(hash(panel));
+      expect(harness.dataset.lobsterEmbedMode).toBe(DshPluginPanelKind.PluginsItem);
+      expect(harness.dataset.lobsterEmbedReady).toBe('true');
+      expect(nav.instance.getSnapshot().view).toEqual({ kind: 'item', id: panel.panelId });
+    }
+    expect(harness.selectPanel).toHaveBeenCalledTimes(1);
+    expect(nav.instance.actions.setView).toHaveBeenCalledTimes(3);
+    harness.setSlotEntries('plugins.item', [{ options: { id: 'extra' }, module: '@deepseek-ai/dsh-client-ui-settings-extra' }]);
+    harness.setHash('#lobster-embed=1&panel=extra&panelKind=plugins-item&panelModule=@deepseek-ai/dsh-client-ui-settings-extra');
+    expect(harness.dataset.lobsterEmbedReady).toBe('false');
+    expect(nav.instance.actions.setView).toHaveBeenCalledTimes(3);
     harness.cleanup();
   });
 
@@ -375,7 +478,18 @@ describe('lobster-embed-shell client.js', () => {
     harness.cleanup();
   });
 
-  test('falls back from main panel to plugins.tab when main slot is gated off (dshmarket default)', () => {
+  test('requires an exact entry in the requested slot even when another plugin uses the same id', () => {
+    const harness = createEmbedShellHarness('#lobster-embed=1&panel=board&panelModule=example');
+    harness.setSlotEntries('main', [{ module: 'example-pro', options: { key: 'board' } }]);
+    harness.apply();
+    expect(harness.selectPanel).not.toHaveBeenCalledWith('board');
+    harness.setSlotEntries('main', [{ module: 'example', options: { key: 'board' } }]);
+    expect(harness.selectPanel).toHaveBeenCalledWith('board');
+    expect(harness.dataset.lobsterEmbedTarget).toBe('main:board|example');
+    harness.cleanup();
+  });
+
+  test('only opens a plugins.tab with its registered kind', () => {
     const harness = createEmbedShellHarness(
       '#lobster-embed=1&panel=dsh-market&theme=dark&lang=zh',
     );
@@ -385,6 +499,8 @@ describe('lobster-embed-shell client.js', () => {
     harness.setSlotEntries('plugins.tab', [{ options: { id: 'dsh-market' } }]);
 
     harness.apply();
+    expect(harness.selectPanel).not.toHaveBeenCalledWith('plugins');
+    harness.setHash('#lobster-embed=1&panel=dsh-market&panelKind=plugins-tab&theme=dark&lang=zh');
     expect(harness.selectPanel).toHaveBeenCalledWith('plugins');
     expect(pluginsNav.instance.getSnapshot()).toEqual({ tab: 'dsh-market', view: { kind: 'list' } });
     expect(harness.dataset.lobsterEmbedMode).toBe('plugins-tab');
@@ -408,7 +524,8 @@ describe('lobster-embed-shell client.js', () => {
 });
 
 const sessionId = 'sess-1';
-const { Chat, Stats, Trajectory } = BuiltinSessionViewId;
+const { Chat, Trajectory } = BuiltinSessionViewId;
+const { Context, Fleet } = DshContextViewId;
 const customView = 'CustomView';
 const Phase = { Pending: 'pending', Ready: 'ready', Settling: 'settling', Active: 'active' } as const;
 const sessionHash = (view: string, id = sessionId) =>
@@ -443,7 +560,7 @@ function createSessionHarness(view: string = Trajectory) {
   const registerViews = (...ids: string[]) => shell.setSlotEntries(
     'conversation.view', ids.map((id) => ({ options: { id } })),
   );
-  registerViews(Chat, Stats, Trajectory);
+  registerViews(Chat, Trajectory, Context, Fleet);
   Object.assign(shell.services, {
     sessions: {
       list: { getSnapshot: () => catalog, subscribe },
@@ -522,7 +639,7 @@ describe('session view navigation', () => {
     expect(h.openSession).toHaveBeenCalledTimes(3);
     expect(h.dataset.lobsterEmbedReady).toBe('false');
     expect(vi.getTimerCount()).toBe(0);
-    h.setHash(sessionHash(Stats));
+    h.setHash(sessionHash(Context));
     expect(h.openSession).toHaveBeenCalledTimes(4);
     h.setHash(sessionHash(Trajectory, 'other'));
     vi.advanceTimersByTime(2000);
@@ -592,9 +709,9 @@ describe('session view navigation', () => {
     const h = createSessionHarness(customView);
     h.apply();
     vi.advanceTimersByTime(3500);
-    h.setHash(sessionHash(Stats));
+    h.setHash(sessionHash(Context));
     vi.advanceTimersByTime(5500);
-    expect(h.dataset.lobsterEmbedTarget).toBe(buildDshSessionViewTargetKey(sessionId, Stats));
+    expect(h.dataset.lobsterEmbedTarget).toBe(buildDshSessionViewTargetKey(sessionId, Context));
     expect(h.dataset.lobsterEmbedReady).toBe('true');
     h.setHash(sessionHash(customView));
     vi.advanceTimersByTime(4100);
@@ -623,8 +740,8 @@ describe('session view navigation', () => {
     h.notifySettings();
     await vi.advanceTimersByTimeAsync(2000);
     expect(h.setEnabled).toHaveBeenCalledExactlyOnceWith(true);
-    h.setHash(sessionHash(Stats));
-    expect(h.store.view).toBe(Stats);
+    h.setHash(sessionHash(Context));
+    expect(h.store.view).toBe(Context);
     expect(h.dataset.lobsterEmbedReady).toBe('true');
     h.settings.enabled = true;
     h.setHash(sessionHash(Trajectory));

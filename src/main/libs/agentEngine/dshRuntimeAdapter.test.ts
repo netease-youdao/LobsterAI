@@ -287,6 +287,30 @@ describe('dshRuntimeAdapter helpers', () => {
 });
 
 describe('DshRuntimeAdapter', () => {
+  test('resolves current bindings without loading history or falling back after unbinding', () => {
+    const id = 'bound';
+    const { store } = createInMemoryStore({ id, cwd: '/tmp/work', claudeSessionId: formatStoredDshSessionId('old') });
+    const read = vi.spyOn(store, 'getSession');
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      start: async () => {}, isReady: () => true, getClient: () => { throw new Error('unexpected host access'); },
+      bindSessionContext: async () => ({}),
+      deleteSessionFiles: async () => ({}),
+    } });
+    expect(adapter.resolveExistingDshSessionId(id)).toBe('old');
+    expect(read).toHaveBeenCalledWith(id, 0);
+    read.mockClear();
+    const binding = vi.fn<(sessionId: string) => string | null>()
+      .mockReturnValueOnce(formatStoredDshSessionId('current'))
+      .mockReturnValueOnce(null)
+      .mockReturnValueOnce('legacy');
+    store.getClaudeSessionId = binding;
+    expect(adapter.resolveExistingDshSessionId(id)).toBe('current');
+    expect(adapter.resolveExistingDshSessionId(id)).toBeNull();
+    expect(adapter.resolveExistingDshSessionId(id)).toBeNull();
+    expect(binding.mock.calls).toEqual([[id], [id], [id]]);
+    expect(read).not.toHaveBeenCalled();
+  });
+
   test('skips pruned history on follow while persisting and emitting a fresh tool result', async () => {
     const { store, messages } = createInMemoryStore({
       id: 'prune', cwd: '/tmp/work', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native',
@@ -976,13 +1000,17 @@ describe('DshRuntimeAdapter', () => {
           yield { type: 'assistant-stream', frame: { type: 'start' } };
           yield {
             type: 'event',
-            event: { type: 'llm/retry', seq: retry, data: { retry, maxRetries: 5, delayMs: 1000, failure } },
+            event: { type: 'llm/retry', seq: retry * 2, data: { retryId: 'gateway-retry', retry, maxRetries: 5, delayMs: 1000, failure } },
+          };
+          yield {
+            type: 'event',
+            event: { type: 'llm/retry-started', seq: retry * 2 + 1, data: { retryId: 'gateway-retry', retry } },
           };
         }
         yield { type: 'assistant-stream', frame: { type: 'start' } };
         yield {
           type: 'event',
-          event: { type: 'turn/end', seq: 6, data: { reason: { kind: 'error', error: { ...failure, status: 504 } } } },
+          event: { type: 'turn/end', seq: 12, data: { reason: { kind: 'error', error: { ...failure, status: 504 } } } },
         };
       }),
     };
@@ -1003,9 +1031,9 @@ describe('DshRuntimeAdapter', () => {
     expect(errors).toEqual([t('coworkGatewayExhausted', { code: '504', attempt: 5 })]);
     const rows = messages.filter(m => m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect);
     expect(rows).toHaveLength(1);
-    expect(rows[0].metadata).toMatchObject({ status: ModelReconnectStatus.Failed, attempt: 5, maxAttempts: 5, httpCode: '504' });
+    expect(rows[0].metadata).toMatchObject({ status: ModelReconnectStatus.Failed, attempt: 5, maxAttempts: 5, retryStarted: true, httpCode: '502' });
     expect(messages.filter(m => m.metadata?.error).map(m => m.metadata)).toMatchObject([{
-      error: errors[0],
+      error: errors[0], dshTurnFailure: true, failureCode: MODEL_SERVER_ERROR,
       errorDetail: {
         provider: 'custom_5', model: 'deepseek-v4.1-flash', providerErrorType: MODEL_SERVER_ERROR,
         httpCode: '504', retryAttempts: '5',
@@ -4773,7 +4801,7 @@ describe('DshRuntimeAdapter', () => {
     });
     const piAdapter = new DshRuntimeAdapter({ store: piStore.store, hostManager });
     await piAdapter.startSession('cw-pi', 'hello pi');
-    expect(createSession).toHaveBeenNthCalledWith(1, { cwd: '/tmp/work', agentPreset: 'pi' });
+    expect(createSession).toHaveBeenNthCalledWith(1, { cwd: '/tmp/work', agentPreset: 'pi' }, expect.any(AbortSignal));
 
     const defaultStore = createInMemoryStore({
       id: 'cw-default',
@@ -4783,7 +4811,7 @@ describe('DshRuntimeAdapter', () => {
     });
     const defaultAdapter = new DshRuntimeAdapter({ store: defaultStore.store, hostManager });
     await defaultAdapter.startSession('cw-default', 'hello lobster');
-    expect(createSession).toHaveBeenNthCalledWith(2, { cwd: '/tmp/work' });
+    expect(createSession).toHaveBeenNthCalledWith(2, { cwd: '/tmp/work' }, expect.any(AbortSignal));
   });
 
   test('persists structured context-overflow error detail distinguishing compaction failure vs still-too-large input', async () => {

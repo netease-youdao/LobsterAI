@@ -21,7 +21,11 @@ import Tooltip, {
   TooltipPosition,
 } from '../ui/Tooltip';
 import {
+  ANCHORED_POPOVER_EXIT_DURATION_MS,
   type FixedPopoverPlacement,
+  isSameFixedPopoverPlacement,
+  PopoverOriginAlign,
+  PopoverPresenceState,
   resolveFixedPopoverPlacement,
 } from './popoverPlacement';
 import {
@@ -66,7 +70,6 @@ export interface SessionContextPopoverProps {
   usage?: CoworkContextUsage;
   isPerformancePinned?: boolean;
   onTogglePerformancePin?: () => void;
-  onOpenStats?: () => void;
   onOpenWorkingDirectory?: () => void;
   onOpenWorkspaceFiles?: () => void;
   className?: string;
@@ -101,12 +104,12 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
   usage,
   isPerformancePinned = false,
   onTogglePerformancePin,
-  onOpenStats,
   onOpenWorkingDirectory,
   onOpenWorkspaceFiles,
   className = '',
 }) => {
   const [open, setOpen] = useState(false);
+  const [popoverMounted, setPopoverMounted] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [placement, setPlacement] = useState<FixedPopoverPlacement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -127,6 +130,8 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
 
   useEffect(() => {
     setOpen(false);
+    setPopoverMounted(false);
+    setPlacement(null);
     setCopiedPath(false);
   }, [sessionId]);
 
@@ -137,9 +142,9 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
     }
   }, []);
 
-  const updatePlacement = useCallback(() => {
+  const computePlacement = useCallback((): FixedPopoverPlacement | null => {
     const anchorEl = rootRef.current;
-    if (!anchorEl) return;
+    if (!anchorEl) return null;
     const anchorRect = anchorEl.getBoundingClientRect();
     const headerLeftEl = anchorEl.closest<HTMLElement>(SESSION_HEADER_LEFT_SELECTOR);
     const headerLeftRect = headerLeftEl?.getBoundingClientRect();
@@ -149,7 +154,7 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
       left: headerLeftRect ? Math.max(0, headerLeftRect.left) : 0,
       right: headerLeftRect ? Math.min(window.innerWidth, headerLeftRect.right) : window.innerWidth,
     };
-    setPlacement(resolveFixedPopoverPlacement({
+    return resolveFixedPopoverPlacement({
       anchor: {
         top: anchorRect.top,
         bottom: anchorRect.bottom,
@@ -165,12 +170,42 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
       gap: POPOVER_GAP_PX,
       boundary,
       preferredAlign: 'right',
-    }));
+    });
   }, [hasPerformanceMetrics]);
+
+  const updatePlacement = useCallback(() => {
+    const nextPlacement = computePlacement();
+    if (!nextPlacement) return;
+    setPlacement((prev) => (isSameFixedPopoverPlacement(prev, nextPlacement) ? prev : nextPlacement));
+  }, [computePlacement]);
+
+  const handleTogglePopover = useCallback(() => {
+    const nextOpen = !open;
+    if (nextOpen) {
+      const nextPlacement = computePlacement();
+      if (nextPlacement) {
+        setPlacement((prev) => (isSameFixedPopoverPlacement(prev, nextPlacement) ? prev : nextPlacement));
+      }
+      setPopoverMounted(true);
+    }
+    setOpen(nextOpen);
+  }, [computePlacement, open]);
+
+  useEffect(() => {
+    if (open) {
+      setPopoverMounted(true);
+      return undefined;
+    }
+    if (!popoverMounted) return undefined;
+    const timer = setTimeout(() => {
+      setPopoverMounted(false);
+      setPlacement(null);
+    }, ANCHORED_POPOVER_EXIT_DURATION_MS);
+    return () => clearTimeout(timer);
+  }, [open, popoverMounted]);
 
   useIsomorphicLayoutEffect(() => {
     if (!open) {
-      setPlacement(null);
       return undefined;
     }
     updatePlacement();
@@ -268,7 +303,7 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
       >
         <button
           type="button"
-          onClick={() => setOpen(current => !current)}
+          onClick={handleTogglePopover}
           aria-label={contextTitle}
           aria-haspopup="dialog"
           aria-expanded={open}
@@ -282,14 +317,18 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
         </button>
       </Tooltip>
 
-      {open && popoverStyle && typeof document !== 'undefined' && createPortal(
+      {popoverMounted && popoverStyle && typeof document !== 'undefined' && createPortal(
         <div
           ref={popoverRef}
           role="dialog"
           aria-label={contextTitle}
+          aria-hidden={!open || undefined}
           data-session-context-popover="true"
+          data-state={open ? PopoverPresenceState.Open : PopoverPresenceState.Closed}
+          data-placement={placement?.direction}
+          data-align={PopoverOriginAlign.Right}
           style={popoverStyle}
-          className="z-[70] overflow-y-auto rounded-2xl border border-border bg-surface p-3.5 text-foreground shadow-popover"
+          className="anchored-popover z-[70] overflow-y-auto rounded-2xl border border-border bg-surface p-3.5 text-foreground shadow-popover"
         >
           <div>
             <div className="text-[11px] font-medium leading-4 text-muted">
@@ -487,21 +526,6 @@ const SessionContextPopover: React.FC<SessionContextPopoverProps> = ({
                   </div>
                 )}
               </dl>
-              {onOpenStats && (
-                <div className="mt-2.5 border-t border-border pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOpen(false);
-                      onOpenStats();
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised"
-                  >
-                    <span>{i18nService.t('coworkSessionViewStatsShortcut')}</span>
-                    <span aria-hidden="true" className="text-secondary">→</span>
-                  </button>
-                </div>
-              )}
             </div>
           )}
         </div>,

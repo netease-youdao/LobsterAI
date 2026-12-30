@@ -112,10 +112,11 @@ internal fun ConversationPrompt(
 }
 
 @Composable
-internal fun PromptAction(label: String, primary: Boolean, enabled: Boolean = true, modifier: Modifier = Modifier, onClick: () -> Unit) {
+internal fun PromptAction(label: String, primary: Boolean, enabled: Boolean = true, modifier: Modifier = Modifier,
+    borderColor: Color = modalBorderColor(), onClick: () -> Unit) {
     Surface(onClick = onClick, enabled = enabled, modifier = modifier.then(if (LocalDensity.current.fontScale >= 1.5f) Modifier.fillMaxWidth() else Modifier).alpha(if (enabled) 1f else .45f).heightIn(min = 44.dp).widthIn(min = 66.dp),
         shape = CircleShape, color = if (!primary) Color.Transparent else if (enabled) primaryActionSurface() else primaryActionDisabledSurface(),
-        border = if (primary) null else BorderStroke(1.dp, modalBorderColor())) {
+        border = if (primary) null else BorderStroke(1.dp, borderColor)) {
         Box(Modifier.padding(horizontal = 18.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
             Text(label, style = LobsterTypography.ButtonLabel, color = when {
                 !enabled -> MaterialTheme.colorScheme.onSurfaceVariant

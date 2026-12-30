@@ -70,6 +70,9 @@ const SelectedTextSnippetBadge: React.FC<SelectedTextSnippetBadgeProps> = ({
     if (sourceType === CoworkSelectedTextSource.ArtifactText) {
       return i18nService.t('coworkSelectedTextArtifactTextSource');
     }
+    if (sourceType === CoworkSelectedTextSource.ArtifactPdf) {
+      return i18nService.t('coworkSelectedTextArtifactPdfSource');
+    }
     return '';
   };
 

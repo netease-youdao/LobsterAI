@@ -32,6 +32,12 @@ struct MobileAd: Decodable, Identifiable, Equatable {
         return url
     }
 
+    func report(entry: String? = nil) {
+        AppAnalytics.record(.ad, [.operation: entry == nil ? "impression" : "click",
+                                  .placement: placement, .adID: String(id), .adRevision: String(revision),
+                                  .creativeType: image == nil ? "card" : "image", .entry: entry ?? "creative"])
+    }
+
     func supported(loggedIn: Bool, trialEligible: Bool) -> Bool {
         func allowed(_ route: String) -> Bool {
             switch route {
@@ -214,6 +220,7 @@ struct MobileAd: Decodable, Identifiable, Equatable {
 
 struct MobilePromotionContext {
     var top: MobileAd?
+    var topVisible = false
     var canPreviewTrial = false
     var open: (String) -> Void = { _ in }
     var close: (MobileAd) -> Void = { _ in }
@@ -515,7 +522,10 @@ struct MobileTopBanner: View {
     @Environment(\.mobilePromotion) private var promotion
     var body: some View {
         if let ad = promotion.top {
-            Button { promotion.open(ad.linkUrl) } label: {
+            Button {
+                ad.report(entry: "creative")
+                promotion.open(ad.linkUrl)
+            } label: {
                 MobileArtwork(ad: ad)
                     .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
             }
@@ -531,6 +541,9 @@ struct MobileTopBanner: View {
                 .accessibilityLabel(Text(L10n.text("promotions.close")))
             }
             .padding(.horizontal, 16).padding(.vertical, 6)
+            .task(id: promotion.topVisible ? ad.key : nil) { @MainActor in
+                if promotion.topVisible && !Task.isCancelled { ad.report() }
+            }
         }
     }
 }
@@ -576,7 +589,10 @@ struct MobilePromotionSheet: View {
                 .clipShape(SheetShape())
                 .accessibilityAddTraits(.isModal)
                 .accessibilityAction(.escape) { finish(nil) }
-                .onAppear(perform: mark)
+                .onAppear {
+                    mark()
+                    ad.report()
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .ignoresSafeArea(.container, edges: .bottom)
@@ -593,7 +609,10 @@ struct MobilePromotionSheet: View {
     @State private var height: CGFloat = 560
 
     private func action(_ label: String, primary: Bool, target: String?) -> some View {
-        Button { finish(target) } label: {
+        Button {
+            if let target, !target.isEmpty { ad.report(entry: primary ? "primary" : "secondary") }
+            finish(target)
+        } label: {
             Text(label).lobsterFont(size: 16, weight: .semibold)
                 .foregroundColor(primary ? LobsterTheme.Colors.purchaseButtonForeground : LobsterTheme.Colors.primaryText)
                 .padding(.horizontal, 12).padding(.vertical, 10)

@@ -27,6 +27,7 @@ enum RLogAction: String {
     case agent = "lobsterai_ios_agent_selected"
     case voice = "lobsterai_ios_voice_input"
     case purchase = "lobsterai_ios_purchase_action"
+    case ad = "lobsterai_ios_ad_action"
     case feedback = "lobsterai_ios_feedback_action"
     case settings = "lobsterai_ios_setting_changed"
     case navigation = "lobsterai_ios_navigation"
@@ -57,6 +58,7 @@ enum RLogField: String, Hashable {
     case productID = "product_id", planID = "plan_id", storeEnvironment = "store_environment"
     case fulfillmentStatus = "fulfillment_status", category, imageCount = "image_count", includeLogs = "include_logs"
     case settingKey = "setting_key", oldValue = "old_value", newValue = "new_value"
+    case placement, adID = "ad_id", adRevision = "ad_revision", creativeType = "creative_type"
     case recommendationID = "recommendation_id", exampleID = "example_id"
     case versionMode = "version_mode"
     case resourceSource = "resource_source", fileCategory = "file_category", fileBytes = "file_bytes"
@@ -75,6 +77,7 @@ extension RLogAction {
         case .agent: specific = [.agentKind]
         case .voice: specific = [.recordingMS, .hasTranscript]
         case .purchase: specific = [.productID, .planID, .storeEnvironment, .fulfillmentStatus]
+        case .ad: specific = [.placement, .adID, .adRevision, .creativeType]
         case .feedback: specific = [.category, .imageCount, .includeLogs]
         case .settings: specific = [.settingKey, .oldValue, .newValue]
         case .recommendation: specific = [.recommendationID, .exampleID]

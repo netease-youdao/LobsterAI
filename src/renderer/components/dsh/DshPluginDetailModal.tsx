@@ -14,6 +14,7 @@ import { type DshPluginEntry } from '@/services/dshHost';
 import { i18nService } from '@/services/i18n';
 
 import { DshPluginHealth, DshPluginSurface } from '../../../shared/dshEngine/hostConstants';
+import type { DshPluginPanel } from '../../../shared/dshEngine/pluginSlots';
 import CardToggle from '../common/CardToggle';
 import {
   MANAGEMENT_BODY_TEXT,
@@ -25,7 +26,9 @@ import { DshPluginVersionDrawer } from './DshPluginVersionDrawer';
 import { PluginIconTile } from './PluginIconTile';
 import { type PluginVersionCheckState } from './pluginUpdateViewModel';
 import {
+  getDshPluginPanelKey,
   hasEmbeddablePluginPanel,
+  hasSessionExtension,
   resolvePluginSourceLabelKey,
   resolvePluginSurfaceLabelKey,
   SidebarPluginPlacement,
@@ -70,7 +73,7 @@ export interface DshPluginDetailModalProps {
   removeTitle?: string;
   pinDisabled: boolean;
   onClose: () => void;
-  onOpenPanel: () => void;
+  onOpenPanel: (panel?: DshPluginPanel) => void;
   onOpenFullDshView: () => void;
   onPinToSidebar: () => void;
   onRecheckVersions: () => void;
@@ -176,7 +179,9 @@ export const DshPluginDetailModal: React.FC<DshPluginDetailModalProps> = ({
   })();
 
   const entryText = (() => {
+    if (plugin.catalogPending) return t('dshPluginsLoading');
     if (plugin.isThemePlugin) return t('dshPluginsBadgeWebTheme');
+    if (!hasPanel && hasSessionExtension(plugin)) return t('dshPluginsSessionExtension');
     if (!hasPanel) {
       return plugin.surface === DshPluginSurface.WebOnly
         ? t('dshPluginsBadgeWebOnly')
@@ -254,7 +259,7 @@ export const DshPluginDetailModal: React.FC<DshPluginDetailModalProps> = ({
           ) : canOpenPanel ? (
             <button
               type="button"
-              onClick={onOpenPanel}
+              onClick={() => onOpenPanel()}
               className={PRIMARY_PILL_BUTTON_CLASS}
             >
               {t('dshPluginsOpenPluginPanel')}
@@ -346,6 +351,20 @@ export const DshPluginDetailModal: React.FC<DshPluginDetailModalProps> = ({
           </p>
         </div>
 
+        {canOpenPanel && plugin.panels && plugin.panels.length > 1 && (
+          <div className="flex flex-wrap gap-2">
+            {plugin.panels.map(panel => (
+              <button
+                key={getDshPluginPanelKey(panel)}
+                type="button"
+                className="rounded-lg border border-border px-2.5 py-1.5 text-xs hover:bg-surface-raised"
+                onClick={() => onOpenPanel(panel)}
+              >
+                {panel.label ?? panel.panelId}
+              </button>
+            ))}
+          </div>
+        )}
         {canShowSidebarSection && (
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface-raised/40 px-3.5 py-3 text-xs">
             <div className="min-w-0">
@@ -360,7 +379,7 @@ export const DshPluginDetailModal: React.FC<DshPluginDetailModalProps> = ({
               {showUpdatePrimary && canOpenPanel && (
                 <button
                   type="button"
-                  onClick={onOpenPanel}
+                  onClick={() => onOpenPanel()}
                   className="rounded-lg border border-border bg-surface px-2.5 py-1.5 font-medium text-foreground transition-colors hover:bg-surface-raised"
                 >
                   {t('dshPluginsOpenPluginPanel')}

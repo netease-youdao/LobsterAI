@@ -12,6 +12,7 @@ internal enum class RLogAction(val suffix: String, val specific: Set<String> = e
     MODEL("model_selected", setOf("model_source", "selection_mode")), AGENT("agent_selected", setOf("agent_kind")),
     VOICE("voice_input", setOf("recording_duration_ms", "has_transcript")),
     PURCHASE("purchase_action", setOf("product_id", "plan_id", "store_environment", "fulfillment_status")),
+    AD("ad_action", setOf("placement", "ad_id", "ad_revision", "creative_type")),
     FEEDBACK("feedback_action", setOf("category", "image_count", "include_logs")),
     SETTINGS("setting_changed", setOf("setting_key", "old_value", "new_value")),
     NAVIGATION("navigation", setOf("section")), RECOMMENDATION("recommendation", setOf("recommendation_id", "example_id")),

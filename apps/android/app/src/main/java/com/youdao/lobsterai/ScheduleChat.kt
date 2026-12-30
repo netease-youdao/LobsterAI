@@ -400,7 +400,7 @@ private fun ColumnScope.ScheduleDialog(store: CloudScheduleStore, draft: Schedul
     if (voiceError) Text(scheduleText("设备语音输入不可用，请改用键盘输入。", "Speech recognition is unavailable. Use the keyboard."),
         Modifier.padding(horizontal = 16.dp), style = LobsterTypography.Caption)
     TaskComposerField(modifier = Modifier.padding(horizontal = 12.dp), text = phrase, onTextChange = { phrase = it },
-        placeholder = scheduleText("例如，每天早上 8 点播报天气", "For example, every day at 08:00 report the weather"),
+        placeholder = scheduleText("输入执行时间和任务内容", "Enter the schedule and task"),
         canSend = enabled, onAttachment = {}, attachmentEnabled = false, onVoice = {
             voiceError = false
             try {

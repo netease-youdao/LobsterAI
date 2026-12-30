@@ -1,5 +1,6 @@
 import './index.css';
 
+import { ArtifactSurfaceSessionAction } from '@shared/dshEngine/artifactSurface';
 import { WordPanelAction, type WordPanelPresentation, WordPanelSessionAction } from '@shared/office/word/constants';
 import React, { useLayoutEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -7,6 +8,7 @@ import { createRoot } from 'react-dom/client';
 import { OfficePreviewActionsContext } from './components/artifacts/renderers/office/common/OfficePreviewActionsContext';
 import { DocxPreview } from './components/artifacts/renderers/office/word/DocxPreview';
 import WordFileEditor from './components/artifacts/renderers/office/word/WordFileEditor';
+import { observeSurfaceDocument, settleSurfaceDocument } from './services/artifactSurfaceDocument';
 import { i18nService } from './services/i18n';
 import { installOfficeAgentBridges, requestOfficeAutoFocus } from './services/office/officeFormats';
 import { closeOpenWordEditor, refreshOpenWordEditor } from './services/office/word/wordEditorSession';
@@ -17,6 +19,10 @@ const ignore = () => {};
 
 function WordDocument({ panel }: { panel: WordPanelPresentation }): React.ReactElement {
   const { token, filePath } = panel;
+  useLayoutEffect(() => {
+    if (!panel.actions.includes(WordPanelAction.Dirty)) return undefined;
+    return observeSurfaceDocument(filePath, dirty => guest.action({ token, action: WordPanelAction.Dirty, dirty }));
+  }, [filePath, panel.actions, token]);
   const context = useMemo(() => {
     const send = (action: WordPanelAction) => () => guest.action({ token, action });
     return { setZoomControls: ignore, setSaveStatus: ignore, documentActions: {
@@ -41,8 +47,16 @@ function WordPanelApp(): React.ReactElement | null {
   useLayoutEffect(() => {
     let active: WordPanelPresentation | null = null;
     const stopAgent = installOfficeAgentBridges();
-    const stopSession = guest.onSession((action, filePath) => action === WordPanelSessionAction.Close
-      ? closeOpenWordEditor(filePath) : refreshOpenWordEditor(filePath));
+    const stopSession = guest.onSession((action, filePath) => {
+      if (action === WordPanelSessionAction.Hold || action === WordPanelSessionAction.Resume) {
+        return settleSurfaceDocument(filePath, action);
+      }
+      if (action === WordPanelSessionAction.Discard || action === WordPanelSessionAction.Save) {
+        return settleSurfaceDocument(filePath, action === WordPanelSessionAction.Discard
+          ? ArtifactSurfaceSessionAction.Discard : ArtifactSurfaceSessionAction.Close);
+      }
+      return action === WordPanelSessionAction.Close ? closeOpenWordEditor(filePath) : refreshOpenWordEditor(filePath);
+    });
     const stopPresent = guest.onPresent(next => {
       if (next) {
         i18nService.setLanguage(next.language, { persist: false });

@@ -207,7 +207,7 @@ export class ApprovalDecisionService {
     this.runTransaction(() => {
       for (const record of this.records()) {
         if (record.state.status !== 'pending' || record.state.resolution.phase !== 'idle') continue;
-        const allowed = this.canOfferRemote(record);
+        const allowed = this.refreshRemoteEligibility(record);
         const requireLocal = !allowed && this.isNativeLive(record.pending.requestId)
           && record.expiresAtMs !== null && record.expiresAtMs <= Date.now()
           ? true : record.state.requiresLocalAction;
@@ -220,7 +220,7 @@ export class ApprovalDecisionService {
     });
   }
 
-  register(registration: ApprovalRegistration): ApprovalState | null {
+  register(registration: ApprovalRegistration, { deferProjection = false }: { deferProjection?: boolean } = {}): ApprovalState | null {
     const binding = this.options.getBinding(registration.pending.sessionId);
     if (!binding) return null;
     const old = this.read(registration.pending.requestId);
@@ -239,11 +239,12 @@ export class ApprovalDecisionService {
       submission: null, continuation: 'not_needed', state: {
         requestId: registration.pending.requestId, sessionId: registration.pending.sessionId, runId: binding.runId,
         approvalVersion: initialVersion, operationDigest, title: registration.description.title, summary: registration.description.summary,
+        ...(deferProjection ? { deferProjection: true } : {}),
         expiresAt: registration.expiresAtMs !== null ? new Date(registration.expiresAtMs).toISOString() : null,
-        remoteAllowed: false, requiresLocalAction: !registration.description.remoteSafe,
+        remoteAllowed: false, requiresLocalAction: deferProjection || !registration.description.remoteSafe,
         status: 'pending', resolvedAt: null, resolution: { phase: 'idle', source: null, confirmedDecision: null, confirmedAt: null },
       } };
-    record.state.remoteAllowed = this.canOfferRemote(record);
+    record.state.remoteAllowed = !deferProjection && this.refreshRemoteEligibility(record);
     this.runTransaction(() => this.save(record, false));
     return clone(record.state);
   }
@@ -394,7 +395,7 @@ export class ApprovalDecisionService {
           if (expired && !this.isNativeLive(record.pending.requestId)) this.close(record, 'expired');
           else {
             record.state.resolution = { phase: 'idle', source: null, confirmedDecision: null, confirmedAt: null };
-            record.state.remoteAllowed = this.canOfferRemote(record);
+            record.state.remoteAllowed = this.refreshRemoteEligibility(record);
             if (expired) record.state.requiresLocalAction = true;
             this.save(record, true);
           }
@@ -469,7 +470,7 @@ export class ApprovalDecisionService {
       else if (current.state.status === 'pending' && (current.state.resolution.phase === 'idle' || (current.needsValidation && !current.submission)) && await this.verifyPending(current)) {
         current.bootId = this.contract?.bootId ?? null;
         current.needsValidation = false; current.state.resolution.phase = 'idle';
-        current.state.remoteAllowed = this.canOfferRemote(current);
+        current.state.remoteAllowed = this.refreshRemoteEligibility(current);
         this.runTransaction(() => this.save(current, true));
       }
     } catch { /* Missing/expired request, timeout and unavailable query never prove non-execution. */ }
@@ -627,11 +628,19 @@ export class ApprovalDecisionService {
       this.options.emitResolved(record.pending.sessionId, record.pending.requestId);
     });
   }
-  private canOfferRemote(record: RecordEntry): boolean {
-    return !record.needsValidation && this.configuration.enabled && this.configuration.projectionSupported && this.supportsDualApproval()
+  private refreshRemoteEligibility(record: RecordEntry): boolean {
+    const allowed = !record.needsValidation && this.configuration.enabled && this.configuration.projectionSupported && this.supportsDualApproval()
       && record.bootId === (this.contract?.bootId ?? null) && record.description.remoteSafe && record.createdAtMs !== null
       && record.expiresAtMs !== null && record.expiresAtMs > Date.now() && record.expiresAtMs > record.createdAtMs
       && this.bindingValid(record);
+    if (!allowed || !record.state.deferProjection) return allowed;
+    // The first remote offer must still match the original live operation, even
+    // when a desktop submission rolls back to idle during a control switch.
+    if (!this.isNativeLive(record.pending.requestId) || this.options.isPolicyCurrent?.(record) !== true) return false;
+    delete record.state.deferProjection;
+    record.state.requiresLocalAction = false;
+    console.debug('[ApprovalDecisionService] Restored pending approval after remote enable', { requestId: record.pending.requestId });
+    return true;
   }
   private bindingValid(record: RecordEntry): boolean {
     const current = this.options.getBinding(record.pending.sessionId);

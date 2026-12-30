@@ -13,6 +13,11 @@ const MAX_PREVIEW_BYTES = 100 * 1024 * 1024;
 type Caller = Pick<IpcMainEvent, 'sender' | 'senderFrame'>;
 type HostOptions = { capture?: LibraryFileAccessPolicy['capture']; getWindow: () => BrowserWindow | null; preload: string; pageUrl: string };
 
+export interface WordPanelExternalCallbacks {
+  onSnapshot?: (dataUrl: string) => void;
+  onAction?: (event: WordPanelEvent) => void;
+}
+
 const owns = (event: Caller, contents?: WebContents | null) => !!contents && !contents.isDestroyed()
   && event.sender === contents && event.senderFrame === contents.mainFrame;
 
@@ -23,6 +28,7 @@ export class WordPanelHost {
   private markReady?: () => void;
   private active?: WordPanelPresentation;
   private activeAccess?: LibraryFileAccessLease;
+  private externalCallbacks?: WordPanelExternalCallbacks;
   private mountedToken?: string;
   private sent?: WordPanelPresentation;
   private focusOnShow = false;
@@ -59,7 +65,9 @@ export class WordPanelHost {
       if (this.view !== view) return;
       clearTimeout(timeout);
       const token = this.active?.token;
+      const external = this.externalCallbacks;
       this.active = undefined;
+      this.externalCallbacks = undefined;
       this.sent = undefined;
       this.view = undefined;
       this.mountedToken = undefined;
@@ -70,7 +78,11 @@ export class WordPanelHost {
       if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
         window.webContents.removeListener('did-navigate', hideOnReload);
         window.contentView.removeChildView(view);
-        if (token) window.webContents.send(WordPanelIpc.Action, { token, action: WordPanelAction.Failed });
+        if (token) {
+          const failureEvent: WordPanelEvent = { token, action: WordPanelAction.Failed };
+          if (external?.onAction) external.onAction(failureEvent);
+          else window.webContents.send(WordPanelIpc.Action, failureEvent);
+        }
       }
       if (!contents.isDestroyed()) contents.close();
       rejectReady(new Error('Word panel renderer stopped'));
@@ -108,7 +120,7 @@ export class WordPanelHost {
     this.contents.send(WordPanelIpc.Present, this.active);
   }
 
-  async present(panel: WordPanelPresentation): Promise<void> {
+  async present(panel: WordPanelPresentation, external?: WordPanelExternalCallbacks): Promise<void> {
     if (typeof panel?.token !== 'string' || !path.isAbsolute(panel.filePath) || path.extname(panel.filePath).toLowerCase() !== '.docx') {
       throw new Error('Invalid Word panel document');
     }
@@ -121,9 +133,25 @@ export class WordPanelHost {
     }
     this.activeAccess = access;
     this.active = panel;
+    this.externalCallbacks = external;
     await this.prepare();
     access?.assertAllowed();
     if (this.active === panel) this.publish();
+  }
+
+  isActiveToken(token: string): boolean {
+    return this.active?.token === token;
+  }
+
+  setBounds(token: string, bounds: WordPanelBounds | null): void {
+    if (this.active?.token !== token) return;
+    this.bounds = bounds && [bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite)
+      && bounds.width > 0 && bounds.height > 0 ? bounds : null;
+    this.position();
+  }
+
+  runSessionAction(action: WordPanelSessionAction, filePath: string): Promise<boolean> {
+    return this.session(action, filePath);
   }
 
   accountChanged(): void {
@@ -136,6 +164,7 @@ export class WordPanelHost {
     if (!this.active || this.active.token !== token) return;
     this.active = undefined;
     this.activeAccess = undefined;
+    this.externalCallbacks = undefined;
     this.sent = undefined;
     this.bounds = null;
     this.mountedToken = undefined;
@@ -149,12 +178,19 @@ export class WordPanelHost {
     const token = this.active?.token;
     if (!this.bounds || !token || this.mountedToken !== token) {
       if (view.getVisible() && token && !this.bounds) {
+        const external = this.externalCallbacks;
         // Keep the document behind the host's drawer or menu while the DOM owns the mouse.
         void view.webContents.capturePage(undefined, { stayHidden: true }).then(image => {
           if (this.active?.token !== token || this.bounds || image.isEmpty()) return;
           this.activeAccess?.assertAllowed();
-          this.options.getWindow()?.webContents.send(WordPanelIpc.Action, { token, action: WordPanelAction.Snapshot,
-            text: `data:image/jpeg;base64,${image.toJPEG(80).toString('base64')}` });
+          const dataUrl = `data:image/jpeg;base64,${image.toJPEG(80).toString('base64')}`;
+          if (external?.onSnapshot) {
+            external.onSnapshot(dataUrl);
+          } else {
+            this.options.getWindow()?.webContents.send(WordPanelIpc.Action, {
+              token, action: WordPanelAction.Snapshot, text: dataUrl,
+            });
+          }
         }).catch(() => {});
         if (view.webContents.isFocused()) this.options.getWindow()?.webContents.focus();
       }
@@ -208,10 +244,8 @@ export class WordPanelHost {
     ipcMain.handle(WordPanelIpc.Present, (event, panel: WordPanelPresentation) => fromApp(event) && this.present(panel));
     ipcMain.on(WordPanelIpc.Hide, (event, token: string) => { if (fromApp(event)) this.hide(token); });
     ipcMain.on(WordPanelIpc.Bounds, (event, token: string, bounds: WordPanelBounds | null) => {
-      if (!fromApp(event) || this.active?.token !== token) return;
-      this.bounds = bounds && [bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite)
-        && bounds.width > 0 && bounds.height > 0 ? bounds : null;
-      this.position();
+      if (!fromApp(event)) return;
+      this.setBounds(token, bounds);
     });
     ipcMain.handle(WordPanelIpc.Session, (event, action: WordPanelSessionAction, filePath: string) =>
       fromApp(event) && this.session(action, filePath));
@@ -232,7 +266,11 @@ export class WordPanelHost {
       if (!fromWord(event) || !panel || message?.token !== panel.token) return;
       if (panel.actions.includes(message.action) || message.action === WordPanelAction.OpenExternal
         || message.action === WordPanelAction.Toast || message.action === WordPanelAction.Shortcut) {
-        this.options.getWindow()?.webContents.send(WordPanelIpc.Action, message);
+        if (this.externalCallbacks?.onAction) {
+          this.externalCallbacks.onAction(message);
+        } else {
+          this.options.getWindow()?.webContents.send(WordPanelIpc.Action, message);
+        }
       }
     });
     ipcMain.handle(WordPanelIpc.ReadPreview, async (event, filePath: string) => {

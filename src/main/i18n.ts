@@ -99,6 +99,16 @@ const translations: Record<LanguageType, Record<string, string>> = {
     sessionDeletionStopUnconfirmed: '尚未确认任务已停止，暂未删除。请稍后重试。',
     sessionDeletionTargetChanged: '任务已变化，请刷新后重新确认删除。',
     coworkSessionCommandBusy: '当前任务正在处理其他操作，请稍后重试。',
+    workbenchUnavailable: '未能确认工作台任务，请重新打开任务后再试。',
+    workbenchSendFailed: '消息未能发送，请检查模型和登录状态后重试。',
+    workbenchReceiptPending: '这条消息已有发送记录，正在等待确认。请先查看原任务的处理状态。',
+    workbenchAttachment: '请查看附件。',
+    workbenchBetterSidebar: 'Better Sidebar · {title}（只读）',
+    workbenchUnsavedCloseTitle: '是否保存对“{title}”的更改？',
+    workbenchUnsavedCloseDetail: '如果不保存，未保存的修改将会丢失。',
+    workbenchUnsavedCloseSave: '保存',
+    workbenchUnsavedCloseDiscard: '不保存',
+    workbenchUnsavedCloseCancel: '取消',
     remoteSessionRecoveryRequired: '模型设置尚未确认，请稍后重试。如果更新仍未完成，可重启桌面应用后重试。原任务不会自动重新执行。',
     remoteTurnStillActive: '上轮回复已结束，仍有待处理的消息或子任务。本次消息未发送，请稍后重试。',
     remoteTurnRecoveryRequired: '上轮任务的执行状态尚未确认。本次操作未生效，请稍后重试。原任务不会自动重新执行。',
@@ -276,6 +286,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
 
     // Cowork error messages (shared with renderer via classifyErrorKey)
     coworkErrorAuthInvalid: 'API 密钥无效或已过期，请检查配置。',
+    workbenchChooseAgent: '请先确认此会话属于哪个智能体。',
     coworkErrorSubagentSummaryFailed: '子任务已完成，但主 Agent 未能恢复汇总。请继续对话以重试汇总。',
     coworkSessionModelOverrideUnavailable:
       '此对话选择的模型 {model} 已不可用（服务商或模型已被移除或停用），已切换回 Agent 默认模型。',
@@ -387,6 +398,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     agentRulesChatReadOnly: '只读会话无法修改当前智能体的角色与规则。',
     deliverFileReadOnly: '只读会话无法写入或交付文件。',
     deliverFileOutsideWorkspace: '将文件交付到当前工作目录之外的位置（例如桌面）。',
+    pdfEditReadOnly: '只读会话无法修改 PDF 文件。',
+    pdfEditOutsideWorkspace: '修改当前工作目录之外的 PDF 文件。',
     skillErrInvalidSource:
       '无效的技能来源。支持 owner/repo、仓库链接、npm 包名、ClawHub 链接或 GitHub tree/blob 链接。',
     skillErrClawhubNotFound: '在 ClawHub 上未找到该技能，请检查链接是否正确。',
@@ -400,10 +413,6 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       '当前团队身份与登录凭证不一致。相关图片和视频任务已停止轮询，请重新登录或重新选择团队身份后再试。',
     enterpriseAccountContextMismatchConfirm: '知道了',
-    terminalCloseTitle: '要关闭终端「{title}」吗？',
-    terminalCloseDetail: '终端中可能有任务正在运行，关闭后将终止这些任务。',
-    terminalKeep: '保留终端',
-    terminalEnd: '结束并关闭',
     teamSkillNoLongerAvailable: '无法确认团队技能当前可用，请刷新技能列表后重试。',
     authAccountChanged: '登录账号已发生变化，请重试。',
     authLoginRequired: '请先登录后再试。',
@@ -756,6 +765,16 @@ const translations: Record<LanguageType, Record<string, string>> = {
     sessionDeletionStopUnconfirmed: 'The task has not been confirmed stopped and was not deleted. Try again shortly.',
     sessionDeletionTargetChanged: 'The task changed. Refresh and confirm deletion again.',
     coworkSessionCommandBusy: 'The task is processing another operation. Try again shortly.',
+    workbenchUnavailable: 'Could not verify the workbench session. Reopen the task and try again.',
+    workbenchSendFailed: 'Could not send the message. Check your model and sign-in status, then retry.',
+    workbenchReceiptPending: 'This message has a pending submission. Check the status in the original task.',
+    workbenchAttachment: 'Please review the attachment.',
+    workbenchBetterSidebar: 'Better Sidebar · {title} (read-only)',
+    workbenchUnsavedCloseTitle: 'Save changes to "{title}"?',
+    workbenchUnsavedCloseDetail: 'Your unsaved changes will be lost if you close without saving.',
+    workbenchUnsavedCloseSave: 'Save',
+    workbenchUnsavedCloseDiscard: "Don't Save",
+    workbenchUnsavedCloseCancel: 'Cancel',
     remoteSessionRecoveryRequired: 'Model settings are still pending. Retry later or restart the app if the update remains pending. The original task will not be replayed.',
     remoteTurnStillActive: 'The last reply ended with messages or subtasks still pending. Your message was not sent. Please retry later.',
     remoteTurnRecoveryRequired: 'The previous task is still being checked. This action did not take effect. Retry later. The original task will not be replayed.',
@@ -943,6 +962,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
 
     // Cowork error messages
     coworkErrorAuthInvalid: 'Invalid or expired API key. Please check your configuration.',
+    workbenchChooseAgent: 'Choose which agent owns this conversation before continuing.',
     coworkErrorSubagentSummaryFailed: 'Subtasks finished, but the main agent could not resume the summary. Send a follow-up to retry.',
     coworkSessionModelOverrideUnavailable:
       "The model {model} selected for this conversation is no longer available because its provider or model was removed or disabled. Switched back to the agent's default model.",
@@ -1064,6 +1084,8 @@ const translations: Record<LanguageType, Record<string, string>> = {
     agentRulesChatReadOnly: 'Updating this agent\'s role and rules requires a writable session.',
     deliverFileReadOnly: 'Delivering files requires a writable session.',
     deliverFileOutsideWorkspace: 'Deliver a file to a location outside the current working folder (such as Desktop).',
+    pdfEditReadOnly: 'Editing PDF files requires a writable session.',
+    pdfEditOutsideWorkspace: 'Modify a PDF file outside the current working folder.',
     skillErrInvalidSource:
       'Invalid skill source. Use owner/repo, repo URL, npm package spec, ClawHub URL, or a GitHub tree/blob URL.',
     skillErrClawhubNotFound: 'Skill not found on ClawHub. Please check the URL.',
@@ -1077,10 +1099,6 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       'Your team identity no longer matches the login credentials. Related image and video polling has stopped. Sign in again or choose a team identity before retrying.',
     enterpriseAccountContextMismatchConfirm: 'OK',
-    terminalCloseTitle: 'Close terminal “{title}”?',
-    terminalCloseDetail: 'Closing will terminate any tasks still running in this terminal.',
-    terminalKeep: 'Keep open',
-    terminalEnd: 'Terminate and close',
     teamSkillNoLongerAvailable: 'Could not verify access to the team skill. Refresh the skill list and try again.',
     authAccountChanged: 'The signed-in account changed. Try again.',
     authLoginRequired: 'Sign in and try again.',

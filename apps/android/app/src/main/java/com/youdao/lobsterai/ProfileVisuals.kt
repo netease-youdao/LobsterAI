@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -67,7 +68,7 @@ internal fun profileCanvas() = if (isLobsterInDarkTheme()) LobsterColors.DarkSur
 internal fun Modifier.profileCard(radius: Int = 18): Modifier {
     val shape = RoundedCornerShape(radius.dp)
     val color = if (isLobsterInDarkTheme()) LobsterColors.DarkElevatedSurface else LobsterColors.ElevatedSurface
-    val borderColor = if (isLobsterInDarkTheme()) LobsterColors.DarkSubtleBorder else LobsterColors.SubtleBorder
+    val borderColor = MaterialTheme.colorScheme.outlineVariant
     return clip(shape).background(color).border(0.5.dp, borderColor, shape)
 }
 
@@ -170,18 +171,26 @@ private fun OpenSourceButton(title: String, @DrawableRes icon: Int, tint: Color,
     }
 }
 
+internal fun ProfileSubscription?.planActionLabel(language: AppLanguage): String =
+    this?.employeeDiscountLabel(language) ?: if (this?.isTrial == true) {
+        storageText("升级", "Upgrade", language)
+    } else {
+        storageText("查看套餐", "View plans", language)
+    }
+
 @Composable
 internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, language: String,
+    subscription: ProfileSubscription?,
     balanceLabel: String, planName: String, languageLabel: String, privacyLabel: String,
     logoutLabel: String, onLanguage: () -> Unit,
     onPrivacy: () -> Unit, onAbout: () -> Unit, onVersion: () -> Unit, onLogout: () -> Unit,
     appearance: AppAppearanceStore? = null, languageCode: AppLanguage = AppLanguage.ENGLISH,
     onFeedback: (() -> Unit)? = null, onFontSize: () -> Unit = {}, onAccountClosure: (() -> Unit)? = null, onUsage: (() -> Unit)? = null,
-    onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null, isFreeUser: Boolean = false,
-    planActionLabel: String? = null,
+    onPurchase: (() -> Unit)? = null, onBilling: (() -> Unit)? = null,
     beforeClearCache: (() -> Unit)? = null, availableAppVersion: String? = null, onTrial: (() -> Unit)? = null,
     isTeam: Boolean = false, team: TeamProfile? = null, openTeam: (String) -> Unit = {},
     balance: @Composable () -> Unit) {
+    val isFreeUser = subscription?.isTrial == true
     val colors = drawerPalette()
     val secondaryText = if (isLobsterInDarkTheme()) LobsterColors.DarkSecondaryText else LobsterColors.SecondaryText
     val fontScale = LocalDensity.current.fontScale
@@ -212,7 +221,7 @@ internal fun ProfileOverview(modifier: Modifier = Modifier, name: String, langua
                     }
                     onPurchase?.let { purchase ->
                         Box(Modifier.heightIn(min = 44.dp).clickable(role = Role.Button, onClick = purchase), contentAlignment = Alignment.Center) {
-                            Text(planActionLabel ?: if (isFreeUser) storageText("升级", "Upgrade", languageCode) else storageText("查看套餐", "View plans", languageCode),
+                            Text(subscription.planActionLabel(languageCode),
                                 maxLines = 1,
                                 style = LobsterTypography.Emphasis, color = if (isFreeUser) primaryActionText() else colors.primary,
                                 modifier = Modifier.background(if (isFreeUser) colors.primary else colors.accountSurface,

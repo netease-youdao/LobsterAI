@@ -1,9 +1,8 @@
-import { type BrowserWindow, dialog, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
+import { type BrowserWindow, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron';
 
 import {
   TerminalError, TerminalFrameType, TerminalIpc, type TerminalResult,
 } from '../../../shared/terminal/constants';
-import { t } from '../../i18n';
 import type { DshBootstrap } from '../../libs/dsh/dshBootstrap';
 import {
   discoverShells, startTerminal, terminalError, type TerminalOwner, TerminalView, type UserTerminal,
@@ -13,6 +12,7 @@ interface TerminalDeps {
   getWindow: () => BrowserWindow | null;
   getBootstrap: () => DshBootstrap;
   epoch: () => string;
+  isArtifactSurface?: (contents: Electron.WebContents) => boolean;
   canUse: (sessionId: string) => boolean;
 }
 
@@ -21,11 +21,11 @@ const unavailable = { ok: false, error: TerminalError.Unavailable } as const;
 
 export function registerTerminalHandlers(deps: TerminalDeps) {
   const tabs = new Map<string, UserTerminal>();
-  const views = new Map<string, TerminalView>();
-  const sender = (event: Event) => {
+  const views = new Map<string, { view: TerminalView; owner: Electron.WebContents }>();
+  const sender = (event: Event, allowSurface = false) => {
     const win = deps.getWindow();
-    return win && !win.isDestroyed() && win.webContents === event.sender
-      && event.senderFrame === win.webContents.mainFrame ? win : undefined;
+    return win && !win.isDestroyed() && (win.webContents === event.sender || (allowSurface && deps.isArtifactSurface?.(event.sender)))
+      && event.senderFrame === event.sender.mainFrame ? win : undefined;
   };
 
   // Keep the DSH peer, the native session id and shell arguments in main.
@@ -42,8 +42,8 @@ export function registerTerminalHandlers(deps: TerminalDeps) {
   };
 
   async function request<T>(event: IpcMainInvokeEvent, sessionId: string,
-    perform: (owner: TerminalOwner, win: BrowserWindow) => Promise<T>): Promise<TerminalResult<T>> {
-    const win = sender(event);
+    perform: (owner: TerminalOwner) => Promise<T>, allowSurface = false): Promise<TerminalResult<T>> {
+    const win = sender(event, allowSurface);
     if (!win) return unavailable;
     try {
       const agentId = resolve(sessionId);
@@ -54,10 +54,10 @@ export function registerTerminalHandlers(deps: TerminalDeps) {
       // drops the old attachment, so the new window can list the same terminals.
       const current = () => epoch === deps.epoch();
       if (!bootstrap.hostManager.hasLiveHost()) await bootstrap.start();
-      if (!current() || sender(event) !== win || resolve(sessionId) !== agentId) return unavailable;
+      if (!current() || sender(event, allowSurface) !== win || resolve(sessionId) !== agentId) return unavailable;
       const client = bootstrap.hostManager.getClient();
-      const value = await perform({ client, sessionId, agentId, current }, win);
-      if (!current() || sender(event) !== win || resolve(sessionId) !== agentId) return unavailable;
+      const value = await perform({ client, sessionId, agentId, current });
+      if (!current() || sender(event, allowSurface) !== win || resolve(sessionId) !== agentId) return unavailable;
       return { ok: true, value };
     } catch (error) {
       return { ok: false, error: terminalError(error) };
@@ -80,7 +80,7 @@ export function registerTerminalHandlers(deps: TerminalDeps) {
     return { ok: true, value: candidates.filter(item => item.owner.current() && item.owner.agentId === agentId)
       .map(item => item.info) };
   });
-  ipcMain.handle(TerminalIpc.Shells, (event, sessionId) => request(event, sessionId, discoverShells));
+  ipcMain.handle(TerminalIpc.Shells, (event, sessionId) => request(event, sessionId, discoverShells, true));
   ipcMain.handle(TerminalIpc.Create, (event, sessionId, shellPath, preferred) =>
     request(event, sessionId, async owner => {
       const terminal = await startTerminal(owner, shellPath, preferred);
@@ -99,30 +99,18 @@ export function registerTerminalHandlers(deps: TerminalDeps) {
       return true;
     }));
   ipcMain.handle(TerminalIpc.Close, (event, sessionId, id) =>
-    request(event, sessionId, async (owner, win) => {
+    request(event, sessionId, async owner => {
       const terminal = owned(sessionId, id);
       if (!terminal) return !tabs.has(id);
       // A restarted Host cannot contain a process owned by the previous client.
       if (terminal.owner.client !== owner.client) terminal.dispose();
-      else {
-        const confirm = await terminal.needsConfirmation();
-        if (owned(sessionId, id) !== terminal) return false;
-        if (confirm) {
-          const answer = await dialog.showMessageBox(win, {
-            type: 'warning', message: t('terminalCloseTitle', { title: terminal.info.title }),
-            detail: t('terminalCloseDetail'), buttons: [t('terminalKeep'), t('terminalEnd')],
-            cancelId: 0, defaultId: 0, noLink: true,
-          });
-          if (answer.response !== 1 || owned(sessionId, id) !== terminal) return false;
-        }
-        await terminal.close();
-      }
+      else await terminal.close();
       tabs.delete(id);
       return true;
     }));
 
   ipcMain.on(TerminalIpc.Attach, (event, sessionId: string, id: string, viewId: string) => {
-    if (!sender(event) || typeof viewId !== 'string' || views.has(viewId)) return;
+    if (!sender(event, true) || typeof viewId !== 'string' || views.has(viewId)) return;
     const terminal = owned(sessionId, id);
     const host = deps.getBootstrap().hostManager;
     if (!terminal || !host.hasLiveHost() || host.getClient() !== terminal.owner.client) {
@@ -131,9 +119,9 @@ export function registerTerminalHandlers(deps: TerminalDeps) {
     }
     terminal.view?.dispose();
     const view = new TerminalView(viewId, terminal, frame => {
-      if (sender(event) && terminal.view === view) event.reply(TerminalIpc.Frame, viewId, frame);
+      if (sender(event, true) && terminal.view === view) event.reply(TerminalIpc.Frame, viewId, frame);
     });
-    views.set(viewId, view);
+    views.set(viewId, { view, owner: event.sender });
     terminal.view = view;
     const detach = () => view.dispose();
     event.sender.once('did-navigate', detach);
@@ -146,14 +134,18 @@ export function registerTerminalHandlers(deps: TerminalDeps) {
       views.delete(viewId);
     });
   });
+  const attached = (event: Event, viewId: string) => {
+    const entry = views.get(viewId);
+    return entry?.owner === event.sender && sender(event, true) ? entry.view : undefined;
+  };
   ipcMain.on(TerminalIpc.Input, (event, viewId, input) => {
-    if (sender(event)) views.get(viewId)?.input(input);
+    attached(event, viewId)?.input(input);
   });
   ipcMain.on(TerminalIpc.Rendered, (event, viewId, seq) => {
-    if (sender(event)) views.get(viewId)?.rendered(seq);
+    attached(event, viewId)?.rendered(seq);
   });
   ipcMain.on(TerminalIpc.Detach, (event, viewId) => {
-    if (sender(event)) views.get(viewId)?.dispose();
+    attached(event, viewId)?.dispose();
   });
 
   // A local deletion can precede removal of the native session journal.

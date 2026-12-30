@@ -81,6 +81,15 @@ class CloudScheduleModelsTest {
         assertTrue(SchedulePageState(items = listOf(occurrence)).reconcile(emptyList()).items.isEmpty())
     }
 
+    @Test fun modelTimeoutOnlySuggestsOpeningAnAccessibleConversation() {
+        val timeout = occurrence.copy(runStatus = "failed", runReason = "UPSTREAM_TIMEOUT")
+        assertEquals(scheduleText("模型响应超时，可打开会话查看进度。",
+            "The model timed out. Open the conversation to check progress."), timeout.statusText(null))
+        assertEquals(scheduleText("模型响应超时", "The model timed out."), timeout.copy(runId = null).statusText(null))
+        assertEquals(scheduleText("需检查上次结果", "Review the previous result"), timeout.copy(needsReview = true).statusText(null))
+        assertEquals(scheduleText("结果已删除", "Result deleted"), timeout.unavailable().statusText(null))
+    }
+
     @Test fun heldResultPageKeepsTailCursorAndUpdatesVisibleRows() {
         val first = occurrence.copy(runStatus = "running", runVersion = "9")
         val old = occurrence.copy(id = "old")

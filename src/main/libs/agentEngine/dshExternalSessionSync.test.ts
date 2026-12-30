@@ -8,6 +8,7 @@ import {
   type CoworkSessionStatus,
   CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
+import { DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
 import {
@@ -16,7 +17,7 @@ import {
   LocalDshSessionBindingStore,
 } from '../dsh/localDshSessionBindingStore';
 import { SessionTitleGenerator } from '../sessionTitleGenerator';
-import { deriveExternalTurnTraceId, DshDurableEventType } from './dshExternalEventTranslator';
+import { deriveExternalTurnTraceId, DshDurableEventType, DshSessionOrigin } from './dshExternalEventTranslator';
 import {
   DshExternalSessionSync,
   type DshExternalSyncClient,
@@ -31,6 +32,7 @@ interface InMemorySession {
   status: CoworkSessionStatus;
   cwd: string;
   agentId: string;
+  permissionPreset?: DshPermissionPreset;
   source: CoworkSessionSource | null;
   parentSessionId?: string | null;
   forkedAt?: number | null;
@@ -50,6 +52,10 @@ function createHarness(options: {
     CREATE TABLE cowork_sessions (
       id TEXT PRIMARY KEY,
       claude_session_id TEXT,
+      source TEXT,
+      agent_id TEXT,
+      permission_preset TEXT,
+      status TEXT,
       scheduled_task_id TEXT,
       updated_at INTEGER NOT NULL DEFAULT 0
     );
@@ -87,6 +93,8 @@ function createHarness(options: {
   };
 
   const coworkStore: DshExternalSyncCoworkStorePort = {
+    assertSessionAccess: vi.fn(),
+    getLatestUserMessage: id => sessions.get(id)?.messages.findLast(message => message.type === 'user') ?? null,
     getSession: (sessionId) => sessions.get(sessionId) ?? null,
     getSessionIdByClaudeSessionId: (claudeSessionId) => {
       for (const s of sessions.values()) {
@@ -103,6 +111,7 @@ function createHarness(options: {
         agentId: agentId ?? 'main',
         source: opts?.source ?? CoworkSessionSource.Desktop,
       });
+      created.permissionPreset = opts?.permissionPreset;
       return { id: created.id, title: created.title, cwd: created.cwd, agentId: created.agentId };
     },
     addMessage: (sessionId, message, timestamp, opts) => {
@@ -147,7 +156,10 @@ function createHarness(options: {
         s.claudeSessionId = updates.claudeSessionId;
         insertDbSession(sessionId, updates.claudeSessionId);
       }
-      if (updates.status !== undefined) s.status = updates.status;
+      if (updates.status !== undefined) {
+        s.status = updates.status;
+        db.prepare('UPDATE cowork_sessions SET status=? WHERE id=?').run(s.status, sessionId);
+      }
     },
     hasStoredMessage: (messageId) => [...sessions.values()].some(s => s.messages.some(message => message.id === messageId)),
     getMaxMessageTimestamp: (sessionId) => {
@@ -209,7 +221,9 @@ function createHarness(options: {
 class FakeDshClient extends EventEmitter {
   listSessions = vi.fn(async () => ({ items: [] as Array<Record<string, unknown>> }));
   getSessionEvents = vi.fn(async () => ({ records: [] as Array<Record<string, unknown>>, hasMore: false }));
-  followSession = vi.fn(async function* () {
+  followSession = vi.fn(async function* (
+    _params: { address: { sessionId: string } }, _signal?: AbortSignal,
+  ): AsyncGenerator<Record<string, unknown>> {
     // default empty
   });
   readSessionAttachment = vi.fn(async () => ({
@@ -226,6 +240,114 @@ async function flushMicrotasks(ticks = 6): Promise<void> {
 }
 
 describe('DshExternalSessionSync', () => {
+  test('only accepts a settled, current desktop binding as a local history snapshot', async () => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    const local = () => h.sync.hasLocalHistory('local', 'dsh:host');
+    h.seedSession({ id: 'local', claudeSessionId: 'dsh:host', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'host' });
+    expect(local()).toBe(false);
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    expect(local()).toBe(false);
+    h.bindingStore.advanceSyncedSeq('host', 5);
+    expect(local()).toBe(true);
+    expect(h.sync.hasLocalHistory('local', 'dsh:old')).toBe(false);
+    h.localActive.add('local');
+    expect(local()).toBe(false);
+    h.localActive.clear();
+    h.internalDsh.add('host');
+    expect(local()).toBe(false);
+    h.internalDsh.clear();
+    const finish = h.sync.beginRollbackBinding('host');
+    expect(local()).toBe(false);
+    finish();
+    await flushMicrotasks();
+    expect(local()).toBe(true);
+    client.listSessions.mockResolvedValue({ items: [
+      { sessionId: 'host', blank: false, running: false, projections: { asOfSeq: 8, values: {} } },
+    ] });
+    await h.sync.reconcileAllSessions(client as unknown as DshExternalSyncClient);
+    expect(local()).toBe(false);
+    h.bindingStore.advanceSyncedSeq('host', 8);
+    expect(local()).toBe(true);
+    h.sync.detachClient();
+    expect(local()).toBe(false);
+  });
+
+  test('skips only a matching live sequence for the selected desktop binding', async () => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    h.seedSession({ id: 'local', claudeSessionId: 'dsh:host', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'host', syncedSeq: 10 });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    const opening = vi.fn().mockResolvedValue(10);
+    await h.sync.reconcileByCoworkSessionId('local', opening);
+    expect(opening).toHaveBeenCalledExactlyOnceWith('host');
+    expect(client.getSessionEvents).not.toHaveBeenCalled();
+    for (const value of [9, 11, undefined]) {
+      await h.sync.reconcileByCoworkSessionId('local', async () => value);
+    }
+    await h.sync.reconcileByCoworkSessionId('local', async () => { throw new Error('offline'); });
+    expect(client.getSessionEvents).toHaveBeenCalledTimes(4);
+    expect(h.bindingStore.getByDshSessionId('host')?.syncedSeq).toBe(10);
+  });
+
+  test.each(['deleted', 'reassigned', 'detached', 'active'])('drops a late sequence when the task is %s', async change => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    h.seedSession({ id: 'local', claudeSessionId: 'dsh:host', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'host', syncedSeq: 10 });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    const next = Promise.withResolvers<number>();
+    const done = h.sync.reconcileByCoworkSessionId('local', () => next.promise);
+    if (change === 'detached') h.sync.detachClient();
+    if (change === 'active') h.localActive.add('local');
+    if (change === 'deleted' || change === 'reassigned') h.bindingStore.deleteByCoworkSessionId('local');
+    if (change === 'reassigned') h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'next' });
+    next.resolve(11);
+    await done;
+    expect(client.getSessionEvents).not.toHaveBeenCalled();
+    expect(h.emitted.messages).toHaveLength(0);
+  });
+
+  test('checks a synchronized log with a one-message page and fetches a gap at the same cursor', async () => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    h.seedSession({ id: 'local', claudeSessionId: 'dsh:host', status: CoworkSessionStatusValue.Completed });
+    h.bindingStore.upsertBinding({ coworkSessionId: 'local', dshSessionId: 'host', syncedSeq: 10 });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    const record = (seq: number) => ({
+      event: {
+        seq, type: DshDurableEventType.AssistantMessage, time: 1000 + seq,
+        data: { message: { content: [{ type: 'text', text: 'Remote answer ' + seq }] } },
+      },
+    });
+    client.getSessionEvents.mockResolvedValueOnce({ records: [record(10)], hasMore: true });
+    await h.sync.reconcileByCoworkSessionId('local');
+    expect(client.getSessionEvents).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'session', sessionId: 'host' }, { maxMessages: 1 },
+    );
+    expect(h.emitted.messages).toHaveLength(0);
+    const tail = { records: [record(13)], hasMore: true, cursor: 13 };
+    client.getSessionEvents.mockResolvedValueOnce(tail).mockRejectedValueOnce(new Error('offline'));
+    await h.sync.reconcileByCoworkSessionId('local');
+    expect(h.bindingStore.getByDshSessionId('host')?.syncedSeq).toBe(10);
+    expect(h.emitted.messages).toHaveLength(0);
+    client.getSessionEvents.mockResolvedValueOnce(tail).mockResolvedValueOnce({
+      records: [record(10), record(11), record(12), record(13)], hasMore: true,
+    });
+    await h.sync.reconcileByCoworkSessionId('local');
+    expect(client.getSessionEvents).toHaveBeenLastCalledWith(
+      { kind: 'session', sessionId: 'host' }, { maxMessages: 100, throughSeq: 13 },
+    );
+    expect(h.emitted.messages.map(item => item.message.content)).toEqual(['Remote answer 11', 'Remote answer 12', 'Remote answer 13']);
+    expect(h.emitted.sessionsChanged).toContainEqual(['local']);
+    expect(h.bindingStore.getByDshSessionId('host')?.syncedSeq).toBe(13);
+  });
   test.each([false, true])('resolves a rollback fork before importing new journals (running=%s)', async (running) => {
     const h = createHarness();
     h.seedSession({ id: 'desktop', claudeSessionId: 'dsh:source', title: 'Existing conversation' });
@@ -454,6 +576,30 @@ describe('DshExternalSessionSync', () => {
     client.getSessionEvents.mockClear();
     await h.sync.reconcileAllSessions(client as unknown as DshExternalSyncClient);
     expect(client.getSessionEvents).not.toHaveBeenCalled();
+  });
+
+  test('links only external manual retries to the same visible turn across replay', async () => {
+    const h = createHarness();
+    const client = new FakeDshClient();
+    const sessionId = 'retry-case';
+    h.sync.recordLocalRequestId(sessionId, 'desktop');
+    client.listSessions.mockResolvedValue({ items: [{ sessionId, cwd: '/work', blank: false, running: false }] });
+    const records = ['first', 'desktop', 'second', 'third'].map((rpcId, i) => ({
+      event: {
+        seq: i + 1, time: 2000 + i, type: DshDurableEventType.UserMessage,
+        data: { source: { kind: i ? 'retry' : 'user', rpcId }, content: i ? [] : [{ type: 'text', text: 'report' }] },
+      },
+    }));
+    client.getSessionEvents.mockResolvedValue({ records, hasMore: false });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(h.bindingStore.getByDshSessionId(sessionId)?.syncedSeq).toBe(4));
+    await h.sync.reconcileAllSessions(client as unknown as DshExternalSyncClient);
+    const [session] = h.sessions.values();
+    expect(session.messages).toHaveLength(1);
+    const traces = [1, 3, 4].map(seq => deriveExternalTurnTraceId(sessionId, seq));
+    expect(session.messages[0].metadata?.llmTrace).toMatchObject({ traceId: traces[0], relatedTraceIds: traces.slice(1) });
+    expect(h.emitted.registeredTurnUsages.map(turn => turn.traceId)).toEqual(traces);
+    h.sync.dispose();
   });
 
   test('suppresses local rpcId echo and skips pre-migration historical messages on first catch-up', async () => {
@@ -1006,10 +1152,113 @@ describe('DshExternalSessionSync', () => {
     const created = [...h.sessions.values()].find((s) => s.claudeSessionId === 'dsh:dsh-main-tie');
     expect(created).toBeDefined();
     expect(created?.agentId).toBe(AgentId.Main);
+    expect(h.bindingStore.pendingAgentIds(created!.id)).toEqual([AgentId.Main, 'app']);
     expect(h.emitted.externalRunTerminations).toContainEqual({
       sessionId: created!.id,
       status: RemoteRunStatus.Succeeded,
     });
+  });
+
+  test('a live plugin room keeps its identity across a late session/added', async () => {
+    const h = createHarness({ agents: [
+      { id: AgentId.Main, workingDirectory: '/work' }, { id: 'research', workingDirectory: '/work' },
+    ] });
+    const client = new FakeDshClient();
+    client.followSession.mockImplementation(async function* () {
+      yield { type: 'snapshot', header: { id: 'room', cwd: '/work', origin: DshSessionOrigin.Side, isSeeded: false }, records: [] };
+      client.emit('remote:api-session/added', { sessionId: 'room', cwd: '/work', origin: DshSessionOrigin.Side, running: true });
+      yield { type: 'event', event: { seq: 1, type: DshDurableEventType.AssistantMessage, time: 1001,
+        data: { message: { content: [{ type: 'text', text: 'Quiz ready' }] } } } };
+      yield { type: 'event', event: { seq: 2, type: DshDurableEventType.TurnEnd, data: {} } };
+    });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    client.emit('remote:api-session/status', 'room', true);
+    await vi.waitFor(() => expect(h.emitted.completes).toHaveLength(1));
+    const [room] = h.sessions.values();
+    expect(room).toMatchObject({ agentId: AgentId.Main, source: CoworkSessionSource.DshExternal,
+      permissionPreset: DshPermissionPreset.ReadOnly });
+    expect(h.bindingStore.pendingAgentIds(room.id)).toBeNull();
+    h.sync.dispose();
+  });
+
+  test('cold plugin rooms ignore a specialist directory, while side chats and forks stay separate', async () => {
+    const h = createHarness({ agents: [
+      { id: AgentId.Main, workingDirectory: '/work' }, { id: 'research', workingDirectory: '/work/sub' },
+    ] });
+    const client = new FakeDshClient();
+    const room = { sessionId: 'room', cwd: '/work/sub', origin: DshSessionOrigin.Side, running: false };
+    client.listSessions.mockResolvedValue({ items: [
+      room, { ...room, sessionId: 'child', parentSessionId: 'parent' }, { ...room, sessionId: 'fork' },
+    ] });
+    const event = { seq: 0, time: 10, type: DshDurableEventType.UserMessage, data: { content: 'Test', source: { kind: 'user' } } };
+    client.getSessionEvents.mockResolvedValueOnce({ records: [{ event }], hasMore: false })
+      .mockResolvedValueOnce({ records: [{ event }, { event: { seq: 1, type: DshDurableEventType.SessionEndSeed, data: { inherited: true } } }], hasMore: false });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(h.sessions.size).toBe(2));
+    const [created, fork] = h.sessions.values();
+    expect(created).toMatchObject({ agentId: AgentId.Main, permissionPreset: DshPermissionPreset.ReadOnly });
+    expect(fork).toMatchObject({ claudeSessionId: 'dsh:fork', agentId: 'research' });
+    expect(h.bindingStore.getByDshSessionId('child')).toBeNull();
+    h.sync.dispose();
+  });
+
+  test('repairs only an accessible, unconfirmed plugin room even with a current watermark', async () => {
+    const h = createHarness({ agents: [
+      { id: AgentId.Main, workingDirectory: '/work' }, { id: 'research', workingDirectory: '/work' },
+    ] });
+    const client = new FakeDshClient();
+    const origin = CoworkSessionSource.DshExternal;
+    const pending = [AgentId.Main, 'research'];
+    const items = ['room', 'other-account', 'confirmed', 'seeded', 'regular'].map(id => {
+      const agentId = id === 'confirmed' ? 'research' : AgentId.Main;
+      h.seedSession({ id, claudeSessionId: 'dsh:' + id, agentId, source: origin });
+      h.db.prepare('UPDATE cowork_sessions SET agent_id=?, source=?, status=? WHERE id=?')
+        .run(agentId, origin, CoworkSessionStatusValue.Completed, id);
+      h.bindingStore.upsertBinding({ coworkSessionId: id, dshSessionId: id, origin, syncedSeq: 15,
+        pendingAgentIds: id === 'confirmed' ? undefined : pending });
+      return { sessionId: id, origin: id === 'regular' ? undefined : DshSessionOrigin.Side,
+        running: false, cwd: '/work', projections: { asOfSeq: 15 } };
+    });
+    h.coworkStore.assertSessionAccess = id => { if (id === 'other-account') throw new Error('Access denied'); };
+    client.listSessions.mockResolvedValue({ items });
+    client.followSession.mockImplementation(async function* ({ address: { sessionId: id } }) {
+      yield { type: 'snapshot', header: { id, origin: DshSessionOrigin.Side, isSeeded: id === 'seeded' } };
+    });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(client.followSession).toHaveBeenCalledTimes(2));
+    expect(client.followSession.mock.calls.map(([params]) => params.address.sessionId)).toEqual(['room', 'seeded']);
+    expect(h.emitted.sessionsChanged).toEqual([['room']]);
+    expect(h.bindingStore.pendingAgentIds('room')).toBeNull();
+    expect(h.db.prepare("SELECT agent_id, permission_preset FROM cowork_sessions WHERE id='room'").get())
+      .toEqual({ agent_id: AgentId.Main, permission_preset: DshPermissionPreset.ReadOnly });
+    for (const id of ['regular', 'other-account', 'seeded']) expect(h.bindingStore.pendingAgentIds(id)).toEqual(pending);
+    expect(h.db.prepare("SELECT agent_id FROM cowork_sessions WHERE id='confirmed'").get()).toEqual({ agent_id: 'research' });
+    expect(client.getSessionEvents).not.toHaveBeenCalled();
+    h.sync.dispose();
+  });
+
+  test('a pending room running at startup is confirmed after its turn on the same stream', async () => {
+    const h = createHarness({ agents: [
+      { id: AgentId.Main, workingDirectory: '/work' }, { id: 'research', workingDirectory: '/work' },
+    ] });
+    const client = new FakeDshClient();
+    const origin = CoworkSessionSource.DshExternal;
+    const pending = [AgentId.Main, 'research'];
+    h.seedSession({ id: 'room', claudeSessionId: 'dsh:room', agentId: AgentId.Main, source: origin });
+    h.db.prepare('UPDATE cowork_sessions SET agent_id=?, source=? WHERE id=?').run(AgentId.Main, origin, 'room');
+    h.bindingStore.upsertBinding({ coworkSessionId: 'room', dshSessionId: 'room', origin, syncedSeq: 1, pendingAgentIds: pending });
+    client.listSessions.mockResolvedValue({ items: [{ sessionId: 'room', origin: DshSessionOrigin.Side, running: true }] });
+    client.followSession.mockImplementation(async function* () {
+      yield { type: 'snapshot', header: { id: 'room', cwd: '/work', origin: DshSessionOrigin.Side, isSeeded: false }, records: [] };
+      expect(h.bindingStore.pendingAgentIds('room')).toEqual(pending);
+      yield { type: 'event', event: { seq: 2, type: DshDurableEventType.TurnEnd, data: {} } };
+    });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(h.emitted.completes).toHaveLength(1));
+    expect(h.bindingStore.pendingAgentIds('room')).toBeNull();
+    expect(client.followSession).toHaveBeenCalledTimes(1);
+    h.sync.dispose();
   });
 
   test('emits external run termination when passive follow observes an aborted turn', async () => {

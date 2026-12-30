@@ -5,9 +5,18 @@ import { i18nService } from '../../services/i18n';
 import type { CoworkContextUsage } from '../../types/cowork';
 import { formatTokenCount } from '../../utils/tokenFormat';
 import PushPinIcon from '../icons/PushPinIcon';
+import Tooltip, {
+  TOOLTIP_DARK_BUBBLE_CLASS_NAME,
+  TooltipAlign,
+  TooltipPosition,
+} from '../ui/Tooltip';
 import ContextUsageIndicator, { ContextUsageIndicatorVariant } from './ContextUsageIndicator';
 import {
+  ANCHORED_POPOVER_EXIT_DURATION_MS,
   type FixedPopoverPlacement,
+  isSameFixedPopoverPlacement,
+  PopoverOriginAlign,
+  PopoverPresenceState,
   resolveFixedPopoverPlacement,
   resolvePopoverBoundaryBounds,
 } from './popoverPlacement';
@@ -32,7 +41,6 @@ export interface SessionTelemetryBarProps {
   compactBlockedReason?: string;
   onCompact?: () => void;
   onToggleVisible?: () => void;
-  onOpenStats?: () => void;
   onContextPopoverOpenChange?: (open: boolean) => void;
   density?: SessionTelemetryDensity;
   className?: string;
@@ -41,6 +49,7 @@ export interface SessionTelemetryBarProps {
 const POPOVER_DESIRED_WIDTH = 264;
 const POPOVER_ESTIMATED_HEIGHT = 216;
 const POPOVER_GAP_PX = 8;
+const TOOLTIP_DELAY_MS = 350;
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 const TelemetryMetricKey = {
@@ -155,7 +164,6 @@ interface TelemetryDetailPillProps {
   dialogTitle: string;
   dialogTitleValue?: string;
   dialogHeaderAction?: React.ReactNode;
-  dialogFooter?: React.ReactNode;
   stabilizeWidth?: boolean;
   open: boolean;
   onToggle: () => void;
@@ -176,19 +184,24 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
   dialogTitle,
   dialogTitleValue,
   dialogHeaderAction,
-  dialogFooter,
   stabilizeWidth = false,
   open,
   onToggle,
   onClose,
   children,
 }) => {
+  const [popoverMounted, setPopoverMounted] = useState(false);
   const [placement, setPlacement] = useState<FixedPopoverPlacement | null>(null);
-  const rootRef = useRef<HTMLSpanElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const latchedWidthRef = useRef<number>(0);
   const lastLabelLengthRef = useRef<number>(0);
+
+  useEffect(() => {
+    setPopoverMounted(false);
+    setPlacement(null);
+  }, [sessionId]);
 
   useIsomorphicLayoutEffect(() => {
     latchedWidthRef.current = 0;
@@ -219,7 +232,7 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
     const anchorRect = anchorEl.getBoundingClientRect();
     const boundary = resolvePopoverBoundaryBounds(anchorEl);
     const centeredRight = anchorRect.left + anchorRect.width / 2 + POPOVER_DESIRED_WIDTH / 2;
-    setPlacement(resolveFixedPopoverPlacement({
+    const nextPlacement = resolveFixedPopoverPlacement({
       anchor: {
         top: anchorRect.top,
         bottom: anchorRect.bottom,
@@ -233,14 +246,28 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
       gap: POPOVER_GAP_PX,
       boundary,
       preferredAlign: 'right',
-    }));
+    });
+    setPlacement((prev) => (isSameFixedPopoverPlacement(prev, nextPlacement) ? prev : nextPlacement));
   }, []);
+
+  useEffect(() => {
+    if (open) {
+      setPopoverMounted(true);
+      return undefined;
+    }
+    if (!popoverMounted) return undefined;
+    const timer = setTimeout(() => {
+      setPopoverMounted(false);
+      setPlacement(null);
+    }, ANCHORED_POPOVER_EXIT_DURATION_MS);
+    return () => clearTimeout(timer);
+  }, [open, popoverMounted]);
 
   useIsomorphicLayoutEffect(() => {
     if (!open) {
-      setPlacement(null);
       return undefined;
     }
+    setPopoverMounted(true);
     updatePlacement();
     window.addEventListener('resize', updatePlacement);
     window.addEventListener('scroll', updatePlacement, true);
@@ -287,48 +314,66 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
       }
     : undefined;
 
+  const tooltipContent = (
+    <>
+      {tooltipLines.map((line, index) => (
+        <React.Fragment key={`${line}-${index}`}>
+          <span className={index === tooltipLines.length - 1 && tooltipLines.length > 1 ? 'text-white/70' : undefined}>
+            {line}
+          </span>
+          {index < tooltipLines.length - 1 && <br />}
+        </React.Fragment>
+      ))}
+    </>
+  );
+
   return (
-    <span
+    <div
       ref={rootRef}
       data-telemetry-metric={metricKey}
-      className="group relative inline-flex shrink-0"
+      className="relative inline-flex shrink-0"
     >
-      <button
-        ref={buttonRef}
-        type="button"
-        onClick={onToggle}
-        aria-label={tooltipLines[0]}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        className={`inline-flex min-h-[22px] max-w-full items-center gap-1.5 rounded-lg px-2 py-px text-[length:var(--lobster-text-sidebarMeta)] leading-5 whitespace-nowrap transition-colors ${
-          open
-            ? 'bg-surface-raised text-foreground'
-            : 'text-secondary hover:bg-surface-raised hover:text-foreground'
-        }`}
+      <Tooltip
+        portal
+        multiline
+        content={tooltipContent}
+        position={TooltipPosition.Top}
+        align={TooltipAlign.Center}
+        delay={TOOLTIP_DELAY_MS}
+        maxWidth="min(260px, calc(100vw - 24px))"
+        disabled={open}
+        bubbleClassName={TOOLTIP_DARK_BUBBLE_CLASS_NAME}
+        className="inline-flex shrink-0"
       >
-        {leadingIndicator}
-        {icon}
-        <span className="truncate tabular-nums">{label}</span>
-      </button>
-      {!open && (
-        <span className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 hidden min-w-max max-w-[min(260px,calc(100vw-24px))] -translate-x-1/2 whitespace-nowrap rounded-xl border border-border bg-surface px-3 py-2 text-left text-[12px] leading-5 text-foreground shadow-popover group-hover:block">
-          {tooltipLines.map((line, index) => (
-            <React.Fragment key={`${line}-${index}`}>
-              <span className={index === tooltipLines.length - 1 && tooltipLines.length > 1 ? 'text-secondary' : undefined}>
-                {line}
-              </span>
-              {index < tooltipLines.length - 1 && <br />}
-            </React.Fragment>
-          ))}
-        </span>
-      )}
-      {open && popoverStyle && typeof document !== 'undefined' && createPortal(
+        <button
+          ref={buttonRef}
+          type="button"
+          onClick={onToggle}
+          aria-label={tooltipLines[0]}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          className={`inline-flex min-h-[22px] max-w-full items-center gap-1.5 rounded-lg px-2 py-px text-[length:var(--lobster-text-sidebarMeta)] leading-5 whitespace-nowrap transition-colors ${
+            open
+              ? 'bg-surface-raised text-foreground'
+              : 'text-secondary hover:bg-surface-raised hover:text-foreground'
+          }`}
+        >
+          {leadingIndicator}
+          {icon}
+          <span className="truncate tabular-nums">{label}</span>
+        </button>
+      </Tooltip>
+      {popoverMounted && popoverStyle && typeof document !== 'undefined' && createPortal(
         <div
           ref={popoverRef}
           role="dialog"
           aria-label={dialogTitle}
+          aria-hidden={!open || undefined}
+          data-state={open ? PopoverPresenceState.Open : PopoverPresenceState.Closed}
+          data-placement={placement?.direction}
+          data-align={PopoverOriginAlign.Center}
           style={popoverStyle}
-          className="z-[70] overflow-y-auto rounded-2xl border border-border bg-surface p-3.5 text-foreground shadow-popover"
+          className="anchored-popover z-[70] overflow-y-auto rounded-2xl border border-border bg-surface p-3.5 text-foreground shadow-popover"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium text-foreground">
@@ -347,15 +392,10 @@ const TelemetryDetailPill: React.FC<TelemetryDetailPillProps> = ({
           <div className="mt-2.5 border-t border-border pt-2.5">
             {children}
           </div>
-          {dialogFooter && (
-            <div className="mt-2.5 border-t border-border pt-2">
-              {dialogFooter}
-            </div>
-          )}
         </div>,
         document.body,
       )}
-    </span>
+    </div>
   );
 };
 
@@ -371,7 +411,6 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
   compactBlockedReason,
   onCompact,
   onToggleVisible,
-  onOpenStats,
   onContextPopoverOpenChange,
   density = SessionTelemetryDensity.Full,
   className = '',
@@ -470,20 +509,6 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
     </button>
   ) : undefined;
 
-  const statsShortcutFooter = onOpenStats ? (
-    <button
-      type="button"
-      onClick={() => {
-        setOpenMetric(null);
-        onOpenStats();
-      }}
-      className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised"
-    >
-      <span>{i18nService.t('coworkSessionViewStatsShortcut')}</span>
-      <span aria-hidden="true" className="text-secondary">→</span>
-    </button>
-  ) : undefined;
-
   const streamingDot = isStreaming ? (
     <span
       className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary animate-pulse motion-reduce:animate-none"
@@ -520,7 +545,6 @@ const SessionTelemetryBar: React.FC<SessionTelemetryBarProps> = ({
             dialogTitle={i18nService.t('coworkSessionSpeedDialogTitle')}
             dialogTitleValue={countsText ?? undefined}
             dialogHeaderAction={pinToggleButton}
-            dialogFooter={statsShortcutFooter}
             stabilizeWidth={isStreaming}
             open={openMetric === TelemetryMetricKey.Speed}
             onToggle={() => setOpenMetric(current => (
@@ -642,7 +666,6 @@ export interface SessionFooterRowProps {
   isStreaming?: boolean;
   showTelemetry?: boolean;
   onToggleTelemetryVisible?: () => void;
-  onOpenStats?: () => void;
 }
 
 /**
@@ -657,7 +680,6 @@ export const SessionFooterRow: React.FC<SessionFooterRowProps> = ({
   isStreaming = false,
   showTelemetry = true,
   onToggleTelemetryVisible,
-  onOpenStats,
 }) => {
   const rowRef = useRef<HTMLDivElement | null>(null);
   const [rowWidth, setRowWidth] = useState<number>(0);
@@ -707,7 +729,6 @@ export const SessionFooterRow: React.FC<SessionFooterRowProps> = ({
             visible={showTelemetry}
             showContextUsage={false}
             onToggleVisible={onToggleTelemetryVisible}
-            onOpenStats={onOpenStats}
             density={layout.telemetryDensity}
           />
         </>

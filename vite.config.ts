@@ -7,6 +7,7 @@ import electron from 'vite-plugin-electron';
 import renderer from 'vite-plugin-electron-renderer';
 
 import { remoteWorkerBuilds } from './remote-workers.config';
+import { buildDiagnostics, withWorkbenchReady } from './vite.build-options';
 
 function buildRevision(): string {
   try {
@@ -111,7 +112,7 @@ export default defineConfig(({ command }) => {
   plugins: [
     react(),
     pdfJsStaticAssetsPlugin(),
-    electron([
+    electron(withWorkbenchReady([
       {
         // 主进程入口文件
         entry: 'src/main/main.ts',
@@ -130,7 +131,7 @@ export default defineConfig(({ command }) => {
             },
           },
           build: {
-            sourcemap: true,
+            ...buildDiagnostics,
             outDir: 'dist-electron',
             minify: productionMinify,
             rollupOptions: {
@@ -153,7 +154,7 @@ export default defineConfig(({ command }) => {
         entry: 'src/main/preload.ts',
         vite: {
           build: {
-            sourcemap: true,
+            ...buildDiagnostics,
             outDir: 'dist-electron',
             minify: productionMinify,
           },
@@ -164,7 +165,7 @@ export default defineConfig(({ command }) => {
         entry: 'src/main/appQuitConfirmationPreload.ts',
         vite: {
           build: {
-            sourcemap: true,
+            ...buildDiagnostics,
             outDir: 'dist-electron',
             minify: productionMinify,
           },
@@ -173,18 +174,18 @@ export default defineConfig(({ command }) => {
       },
       {
         entry: 'src/main/office/word/wordPanelPreload.ts',
-        vite: { build: { sourcemap: true, outDir: 'dist-electron', minify: productionMinify } },
+        vite: { build: { ...buildDiagnostics, outDir: 'dist-electron', minify: productionMinify } },
         onstart() {},
       },
       {
         entry: 'src/main/dshWorkbenchPreload.ts',
-        vite: { build: { sourcemap: true, outDir: 'dist-electron', minify: productionMinify } },
+        vite: { build: { ...buildDiagnostics, outDir: 'dist-electron', minify: productionMinify } },
         onstart() {},
       },
       {
         // Minimal read-only sandboxed preload used by the embedded DSH `<webview>` to report live slot catalogs.
         entry: 'src/main/dshEmbedCatalogPreload.ts',
-        vite: { build: { sourcemap: true, outDir: 'dist-electron', minify: productionMinify } },
+        vite: { build: { ...buildDiagnostics, outDir: 'dist-electron', minify: productionMinify } },
         onstart() {},
       },
       {
@@ -192,7 +193,7 @@ export default defineConfig(({ command }) => {
         entry: 'src/main/browserAnnotationPreload.ts',
         vite: {
           build: {
-            sourcemap: true,
+            ...buildDiagnostics,
             outDir: 'dist-electron',
             minify: productionMinify,
           },
@@ -204,7 +205,7 @@ export default defineConfig(({ command }) => {
         entry: 'src/main/browserCredentials/agentBrowserCredentialPreload.ts',
         vite: {
           build: {
-            sourcemap: true,
+            ...buildDiagnostics,
             outDir: 'dist-electron',
             minify: productionMinify,
           },
@@ -216,7 +217,7 @@ export default defineConfig(({ command }) => {
         entry: 'src/main/browserCredentials/manualCredentialCapturePreload.ts',
         vite: {
           build: {
-            sourcemap: true,
+            ...buildDiagnostics,
             outDir: 'dist-electron',
             minify: productionMinify,
           },
@@ -224,13 +225,13 @@ export default defineConfig(({ command }) => {
         onstart() {},
       },
       ...remoteWorkerBuilds(),
-    ]),
+    ])),
     renderer(),
     {
       name: 'word-panel-dev-refresh',
       apply: 'serve',
       transformIndexHtml(html, context) {
-        if (context.path !== '/word-panel.html') return;
+        if (context.path !== '/word-panel.html' && context.path !== '/artifact-surface.html') return;
         // Vite injects an inline React Refresh preamble and uses a loopback WebSocket in development.
         return html.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'")
           .replace("connect-src 'self'", "connect-src 'self' ws://localhost:* ws://127.0.0.1:*");
@@ -252,7 +253,7 @@ export default defineConfig(({ command }) => {
     target: rendererTarget,
     outDir: 'dist',
     emptyOutDir: true,
-    sourcemap: true,
+    ...buildDiagnostics,
     minify: productionMinify,
     rollupOptions: {
       // library-thumbnail.html is built by vite.thumbnail.config.ts so the
@@ -260,6 +261,7 @@ export default defineConfig(({ command }) => {
       input: {
         main: path.resolve(__dirname, 'index.html'),
         wordPanel: path.resolve(__dirname, 'word-panel.html'),
+        artifactSurface: path.resolve(__dirname, 'artifact-surface.html'),
         desktopCompanion: path.resolve(__dirname, 'desktop-companion.html'),
         companionComposer: path.resolve(__dirname, 'companion-composer.html'),
         companionScreenshot: path.resolve(__dirname, 'companion-screenshot.html'),

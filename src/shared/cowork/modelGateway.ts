@@ -2,8 +2,7 @@ import type { CoworkErrorDetail } from './errorDetail';
 
 export const MODEL_SERVER_ERROR = 'SERVER';
 
-// Keep this aligned with the host's gateway-retry.mjs. A quoted upstream
-// status in the body must never override the actual response status.
+// A quoted upstream status in the body must never override the actual response status.
 export function getGatewayHttpCode(code: unknown, status: unknown, message?: unknown): string | undefined {
   if (code !== MODEL_SERVER_ERROR) return undefined;
   const value = status ?? (typeof message === 'string'

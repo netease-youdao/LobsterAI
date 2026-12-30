@@ -23,7 +23,6 @@ import {
 } from '@deepseek-ai/dsh-llm';
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai';
 import { classifyStreamRejection, guardEmptyStopStream } from './empty-stop-guard.mjs';
-import { createGatewayRetryPolicy } from './gateway-retry.mjs';
 import { isHostIpcUrl } from './host-ipc-client.mjs';
 import {
   applyLobsterRequestHeaders,
@@ -57,7 +56,7 @@ import {
 } from './model-bridge-helpers.mjs';
 import {
   deriveExternalTurnTraceId,
-  extractExternalUserMessageText,
+  externalTurnInput,
 } from './ops-rpc-helpers.mjs';
 import { reviewPlanStream, shouldReviewPlan } from './plan-review-stream.mjs';
 import { getHostState, resolveSessionContext, resolveSessionId } from './shared-state.mjs';
@@ -71,7 +70,6 @@ const DEFAULT_MAX_TOKENS = 32_768;
 const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000;
 const CONNECTION_PROBE_TIMEOUT_MS = 30_000;
 const CONNECTION_PROBE_MAX_TOKENS = 64;
-const retryPolicies = createGatewayRetryPolicy(resolveRetryPolicy);
 const DEFAULT_MAX_REQUEST_IMAGE_BYTES = 20 * 1024 * 1024;
 const DEFAULT_MAX_REQUEST_IMAGES = 50;
 const DEFAULT_REQUEST_IMAGE_BUDGET_COUNT = 20;
@@ -570,9 +568,7 @@ function buildResolvedProfile(
     // This is pi-ai's resolved profile, after requestImageMaxBytes is normalized.
     maxImageBytes: DEFAULT_REQUEST_IMAGE_MAX_BYTES,
     requestImageBudgetCount: DEFAULT_REQUEST_IMAGE_BUDGET_COUNT,
-    retryPolicy: entry.retryPolicy == null
-      ? retryPolicies.defaultPolicy
-      : resolveRetryPolicy(entry.retryPolicy, `lobster-model-bridge: "${provider}"`),
+    retryPolicy: resolveRetryPolicy(entry.retryPolicy ?? undefined, `lobster-model-bridge: "${provider}"`),
     configuredMaxTokens,
     nativeOutputLimitModels,
     verifiedThinkingModels,
@@ -604,7 +600,6 @@ async function* runIterableInRequestContext(requestContextStorage, reqCtx, creat
 
 export function apply(ctx) {
   const state = getHostState(ctx);
-  ctx.on('lobsterai/gateway-retry-policy', retryPolicies.forFailure);
   /** @type {AsyncLocalStorage<{ provider?: string; model?: string; reasoningEffort?: string; purpose?: string; sessionId?: string; outputBudget?: number }>} */
   const requestContextStorage = new AsyncLocalStorage();
   const getRequestContext = () => requestContextStorage.getStore();
@@ -850,12 +845,12 @@ export function apply(ctx) {
     if (!session || !event || event.type !== 'user/message') return;
     if (session.header?.origin === 'subagent') return;
     if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') return;
-    const data = event.data && typeof event.data === 'object' ? event.data : null;
-    if (!data || data.source?.kind !== 'user') return;
+    const input = externalTurnInput(event.data);
+    if (!input) return;
     const sid = typeof session.id === 'string' ? session.id.trim() : '';
     if (!sid || !Number.isInteger(event.seq) || event.seq < 0) return;
 
-    const rpcId = typeof data.source?.rpcId === 'string' ? data.source.rpcId.trim() : '';
+    const { rpcId } = input;
     const existing = state.sessionContexts.get(sid);
     if (existing && typeof existing.requestId === 'string' && existing.requestId.length > 0 && rpcId && existing.requestId === rpcId) {
       if (existing.externalTurnActive) {
@@ -871,13 +866,12 @@ export function apply(ctx) {
 
     const externalTurnTraceId = deriveExternalTurnTraceId(sid, event.seq);
     if (!externalTurnTraceId) return;
-    const externalTurnUserText = extractExternalUserMessageText(data.content ?? data.message?.content);
     state.sessionContexts.set(sid, {
       ...(existing ?? {}),
       dshSessionId: sid,
       externalTurnActive: true,
       externalTurnTraceId,
-      externalTurnUserText,
+      externalTurnUserText: input.text,
     });
   });
 

@@ -1023,6 +1023,33 @@ export class DshTypertClient extends EventEmitter {
   }
 
   /**
+   * Invoke an owner-authenticated JSON RPC route exposed by a standalone DSH
+   * plugin (e.g. `POST /api/dsh-pdf/rpc` from `dsh-darkline-pdf`).
+   */
+  async callPluginRpc<TResult = Record<string, unknown>>(
+    routePath: string,
+    action: string,
+    payload?: unknown,
+    signal?: AbortSignal,
+  ): Promise<TResult> {
+    const res = await this.postWithPeer(routePath, JSON.stringify({ action, payload }), signal);
+
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(res.body) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+    if (res.status < 200 || res.status >= 300 || !parsed || parsed.ok !== true) {
+      const msg = typeof parsed?.error === 'string'
+        ? parsed.error
+        : `DSH plugin RPC "${routePath}:${action}" failed with HTTP ${res.status}`;
+      throw new DshRemoteError(`http/${res.status}`, msg);
+    }
+    return (parsed.result !== undefined ? parsed.result : parsed) as TResult;
+  }
+
+  /**
    * Open a multiplexed Typert Remote stream on `/api/remote.mux`.
    */
   async *openStream<TItem = unknown>(
@@ -1102,8 +1129,38 @@ export class DshTypertClient extends EventEmitter {
 
   // ── Typed Session & Host Convenience RPCs ──────────────────────────────────
 
-  createSession(params: DshSessionCreateParams): Promise<{ sessionId: string; agentPreset?: string }> {
-    return this.call('session/create', { request: params });
+  // An HTTP connection can reset while the Host and its mux remain alive.
+  // Only safe reads and a freshly named blank session opt in. Never replay
+  // arbitrary RPCs here, in particular prompts, tool operations or billing.
+  private async retrySafeRpcOnReset<T>(attempt: (retry: boolean) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const lifetime = this.lifetime.signal;
+    const origin = this.origin;
+    try {
+      return await attempt(false);
+    } catch (error) {
+      if (error instanceof DshRemoteError || (error as NodeJS.ErrnoException | null)?.code !== DshSocketErrorCode.ConnectionReset
+        || lifetime.aborted || signal?.aborted || origin !== this.origin) throw error;
+      return attempt(true);
+    }
+  }
+
+  createSession(params: DshSessionCreateParams, signal?: AbortSignal): Promise<{ sessionId: string; agentPreset?: string }> {
+    const create = (request: DshSessionCreateParams) => this.call<{ sessionId: string; agentPreset?: string }>(
+      'session/create', { request }, signal,
+    );
+    // DSH serializes claims for a given ID and reuses it only while blank.
+    // Mint the same ID format as DSH before the first call, so losing the
+    // reply cannot leave a second, unbound session. A caller-provided ID or
+    // workspace can resolve to another session and is not safe to retry.
+    if (params.sessionId !== undefined || params.workspaceId !== undefined) return create(params);
+    const request = { ...params, sessionId: `session-${randomUUID()}` };
+    return this.retrySafeRpcOnReset(async retry => {
+      const result = await create(request);
+      if (retry && result.sessionId !== request.sessionId) {
+        throw new Error('DSH did not recover the reserved blank session');
+      }
+      return result;
+    }, signal);
   }
 
   promptSession(params: DshSessionPromptParams, beforeSend?: () => void): Promise<{ accepted: boolean }> {
@@ -1132,6 +1189,10 @@ export class DshTypertClient extends EventEmitter {
 
   listCommands(agentId: string, signal?: AbortSignal): Promise<unknown> {
     return this.call('commands/list', { agentId }, signal);
+  }
+
+  listSessionSkills(sessionId: string, signal?: AbortSignal): Promise<{ skills: unknown[] }> {
+    return this.call('skills/list', { request: { sessionId } }, signal);
   }
 
   executeCommand(
@@ -1181,17 +1242,10 @@ export class DshTypertClient extends EventEmitter {
     return this.call('session/state', { request: { sessionId } });
   }
 
-  async getSessionProjections(sessionId: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
-    const read = () => this.call<Record<string, unknown> | null>('session/projections', { request: { sessionId } }, signal);
-    try {
-      return await read();
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | null)?.code !== DshSocketErrorCode.ConnectionReset
-        || this.disposed || signal?.aborted) throw error;
-      // The peer may reset this HTTP connection independently of the mux.
-      // Reading the same projection again cannot submit a second turn.
-      return read();
-    }
+  getSessionProjections(sessionId: string, signal?: AbortSignal): Promise<Record<string, unknown> | null> {
+    return this.retrySafeRpcOnReset(() => this.call<Record<string, unknown> | null>(
+      'session/projections', { request: { sessionId } }, signal,
+    ), signal);
   }
 
   getSessionEvents(
@@ -1235,7 +1289,7 @@ export class DshTypertClient extends EventEmitter {
       isDefault: boolean;
     }>;
   }> {
-    return this.call('agentPresets/list', {});
+    return this.retrySafeRpcOnReset(() => this.call('agentPresets/list', {}));
   }
 
   listSessions(...options: [signal?: AbortSignal]): Promise<{ items: Array<Record<string, unknown>> }> {
@@ -1299,11 +1353,12 @@ export class DshTypertClient extends EventEmitter {
   // ── Plugin Manager RPCs (HMR-backed live profile management) ───────────────
 
   listPluginInventory(): Promise<DshPluginInventory> {
-    return this.call<DshPluginInventory>('pluginInventory/list', {});
+    return this.callOps<DshPluginInventory>(DshOpsAction.PluginRuntimeInventory)
+      .catch(() => this.call<DshPluginInventory>('pluginInventory/list', {}));
   }
 
-  listPluginBundles(): Promise<DshPluginBundleInfo[]> {
-    return this.call<DshPluginBundleInfo[]>('pluginManager/listBundles', {});
+  listPluginBundles(names?: string[]): Promise<DshPluginBundleInfo[]> {
+    return this.call<DshPluginBundleInfo[]>('pluginManager/listBundles', names ? { options: { names } } : {});
   }
 
   inspectPluginSpec(

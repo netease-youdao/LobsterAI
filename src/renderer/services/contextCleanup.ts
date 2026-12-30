@@ -92,19 +92,88 @@ async function refreshRendererStoresAfterCleanup(): Promise<void> {
   ]);
 }
 
-class ContextCleanupClientService {
-  async scan(options?: { idleDays?: number }): Promise<ContextCleanupScanResult | null> {
+const SCAN_CACHE_TTL_MS = 30_000;
+
+interface CachedCleanupScan {
+  key: string;
+  result: ContextCleanupScanResult;
+  fetchedAt: number;
+}
+
+interface InFlightCleanupScan {
+  key: string;
+  epoch: number;
+  promise: Promise<ContextCleanupScanResult | null>;
+}
+
+function resolveScanCacheKey(options?: { idleDays?: number }): string {
+  return options?.idleDays === undefined ? 'default' : String(options.idleDays);
+}
+
+export class ContextCleanupClientService {
+  private cachedScan: CachedCleanupScan | null = null;
+  private inFlightScan: InFlightCleanupScan | null = null;
+  private cacheEpoch = 0;
+
+  getCachedScan(options?: { idleDays?: number }): ContextCleanupScanResult | null {
+    const key = resolveScanCacheKey(options);
+    if (
+      this.cachedScan
+      && this.cachedScan.key === key
+      && Date.now() - this.cachedScan.fetchedAt < SCAN_CACHE_TTL_MS
+    ) {
+      return this.cachedScan.result;
+    }
+    return null;
+  }
+
+  invalidateScanCache(): void {
+    this.cacheEpoch += 1;
+    this.cachedScan = null;
+    this.inFlightScan = null;
+  }
+
+  async scan(options?: { idleDays?: number; force?: boolean }): Promise<ContextCleanupScanResult | null> {
+    const key = resolveScanCacheKey(options);
+    if (!options?.force) {
+      const cached = this.getCachedScan(options);
+      if (cached) return cached;
+      if (this.inFlightScan && this.inFlightScan.key === key) {
+        return this.inFlightScan.promise;
+      }
+    }
+
     const api = window.electron?.contextCleanup;
     if (!api?.scan) return null;
-    try {
-      const response = await api.scan(options);
-      if (response?.success && response.result) {
-        return response.result;
+
+    const requestEpoch = this.cacheEpoch;
+    const ipcOptions = options?.idleDays !== undefined ? { idleDays: options.idleDays } : undefined;
+    let promise: Promise<ContextCleanupScanResult | null>;
+    promise = (async (): Promise<ContextCleanupScanResult | null> => {
+      try {
+        const response = await api.scan(ipcOptions);
+        if (response?.success && response.result) {
+          if (this.cacheEpoch === requestEpoch) {
+            this.cachedScan = {
+              key,
+              result: response.result,
+              fetchedAt: Date.now(),
+            };
+          }
+          return response.result;
+        }
+        return null;
+      } catch {
+        return null;
       }
-      return null;
-    } catch {
-      return null;
-    }
+    })().finally(() => {
+      if (this.inFlightScan?.promise === promise) {
+        this.inFlightScan = null;
+      }
+    });
+
+    this.inFlightScan = { key, epoch: requestEpoch, promise };
+    return promise;
   }
 
   async apply(items: ContextCleanupTargetItem[]): Promise<ContextCleanupApplyResult> {
@@ -121,6 +190,7 @@ class ContextCleanupClientService {
     }
     const result = await api.apply(items);
     if (result.closedCount > 0) {
+      this.invalidateScanCache();
       await refreshRendererStoresAfterCleanup();
     }
     return result;
@@ -133,6 +203,7 @@ class ContextCleanupClientService {
     }
     const result = await api.undo(undoToken);
     if (result.restoredCount > 0) {
+      this.invalidateScanCache();
       await refreshRendererStoresAfterCleanup();
     }
     return result;
@@ -142,7 +213,9 @@ class ContextCleanupClientService {
     const api = window.electron?.contextCleanup;
     if (!api?.dismiss) return null;
     try {
-      return await api.dismiss();
+      const result = await api.dismiss();
+      this.invalidateScanCache();
+      return result;
     } catch {
       return null;
     }

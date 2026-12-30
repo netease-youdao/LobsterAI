@@ -5,15 +5,16 @@ import extractZip from 'extract-zip';
 import fs from 'fs';
 import path from 'path';
 
-import { ComputerUseSkillId } from '../../shared/computerUse/constants';
+import { LEGACY_COMPUTER_USE_ID } from '../../shared/computerUse/constants';
 import { isCliConnectorId } from '../../shared/mcp/cliConnector';
 import {
   CoreSkillId,
   EMAIL_SKILL_CONFIG_DIR_NAME,
+  SKILL_STATE_KEY,
   SkillLoadIssue,
 } from '../../shared/skills/constants';
 import { SkinPackSkillId } from '../../shared/skin/kit';
-import { isComputerUseKitInstalled } from '../computerUse/computerUseKit';
+import { retiredSkillIds } from '../computerUse/retireComputerUseKit';
 import { cpRecursiveSync } from '../fsCompat';
 import { t } from '../i18n';
 import { getElectronNodeRuntimePath } from '../libs/coworkUtil';
@@ -445,7 +446,6 @@ const SKILLS_DIR_NAME = 'SKILLs';
 const SKILL_FILE_NAME = 'SKILL.md';
 const SKILL_META_FILE_NAME = '_meta.json';
 const SKILLS_CONFIG_FILE = 'skills.config.json';
-const SKILL_STATE_KEY = 'skills_state';
 const WATCH_DEBOUNCE_MS = 250;
 
 const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---\r?\n?/;
@@ -1785,13 +1785,12 @@ export class SkillManager {
     // 1. User / marketplace / kit-managed skills from `<userData>/SKILLs`.
     // Reserved core built-in IDs are always served read-only from `bundledRoot`.
     if (fs.existsSync(primaryRoot)) {
+      const retiredCua = retiredSkillIds(store);
       const userDirs = listSkillDirs(primaryRoot);
       userDirs.forEach(dir => {
         const skillId = path.basename(dir);
         if (builtInSkillIds.has(skillId)) return;
-        if (skillId === ComputerUseSkillId.BuiltIn && !isComputerUseKitInstalled(store)) {
-          return;
-        }
+        if (retiredCua.has(skillId)) return;
         if (skillId === SkinPackSkillId.BuiltIn && !isSkinPackKitInstalled(store)) {
           return;
         }
@@ -2762,7 +2761,8 @@ export class SkillManager {
       const prompt = content.trim();
       const defaultEnabled = defaults[id]?.enabled ?? true;
       const canDisable = !alwaysEnabled;
-      const enabled = alwaysEnabled ? true : (state[id]?.enabled ?? defaultEnabled);
+      const enabled = id !== LEGACY_COMPUTER_USE_ID
+        && (alwaysEnabled || (state[id]?.enabled ?? defaultEnabled));
       const loadIssue = resolveSkillLoadIssue(frontmatter, invalidFrontmatter);
       return {
         id,

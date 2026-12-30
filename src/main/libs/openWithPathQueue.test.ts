@@ -145,6 +145,24 @@ describe('collectOpenWithArgv', () => {
     expect(entries.map(entry => entry.path)).toEqual(['C:\\Users\\me\\Downloads\\photo 1.png']);
   });
 
+  test('does not attach Electron preloads to the first Windows prompt', () => {
+    const preload = 'C:\\repo\\scripts\\dsh-workbench\\isolate.cjs';
+    const entries = collectOpenWithArgv(
+      [devElectron, '--no-sandbox', '-r', preload, '--require', 'more.cjs', '.', 'notes.md'],
+      { cwd: 'C:\\repo', appPath: 'C:\\repo', isExistingPath: () => true },
+    );
+
+    expect(entries).toEqual([{ arg: 'notes.md', path: 'C:\\repo\\notes.md' }]);
+  });
+
+  test('keeps user files passed after the app entry or to a packaged app', () => {
+    const file = 'C:\\repo\\scripts\\dsh-workbench\\isolate.cjs';
+    const options = { cwd: 'C:\\repo', isExistingPath: () => true };
+    const expected = [{ arg: file, path: file }];
+    expect(collectOpenWithArgv([devElectron, '.', '-r', file], { ...options, appPath: 'C:\\repo' })).toEqual(expected);
+    expect(collectOpenWithArgv(['LobsterAI.exe', '--require', file], options)).toEqual(expected);
+  });
+
   test('skips the dev app path after Chromium moves the switches ahead of it', () => {
     // A dev login callback, as second-instance delivers it.
     const deepLink = collectOpenWithArgv(

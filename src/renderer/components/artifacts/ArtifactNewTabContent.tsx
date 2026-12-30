@@ -34,28 +34,29 @@ import type { Artifact } from '@/types/artifact';
 import { SubagentSessionStatus, type SubagentSessionSummary } from '@/types/cowork';
 
 import { getSideChatDisplayTitle } from '../cowork/sideChatHelpers';
+import { WorkbenchArtifactTools } from '../dsh/WorkbenchArtifactTools';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SideChatIcon from '../icons/SideChatIcon';
 import TerminalLauncher, { type TerminalLauncherProps } from '../terminal/TerminalLauncher';
 import {
   ArtifactNewTabCardId,
-  ArtifactNewTabMode,
   classifyOmniBarInput,
   dedupeLibraryItemsAgainstSession,
   extractSessionLocalServicePorts,
   filterSessionArtifactsForOmniBar,
   getWorkspaceDisplayName,
+  NEW_TAB_PRIMARY_CARDS,
   OmniBarInputKind,
-  resolveNewTabMode,
-  resolveNewTabOverflowItems,
-  resolveNewTabPrimaryCards,
+  resolveNewTabTools,
 } from './artifactNewTabModel';
 import {
   ArtifactBrowserIcon,
   ArtifactPreviewGlobeIcon,
   WorkspaceFilesIcon,
 } from './ArtifactPreviewIdentity';
+import { ArtifactToolButton } from './ArtifactToolButton';
+import { toggleToolPin, useArtifactToolPins } from './artifactToolPins';
 import { getPreviewCardDescriptor, PreviewCardIconKind } from './previewCardPolicy';
 
 const t = (key: string) => i18nService.t(key);
@@ -127,6 +128,7 @@ function formatShortPath(filePath: string): string {
 
 export interface ArtifactNewTabContentProps {
   sessionId: string;
+  toolPinScope: string | null;
   workingDirectory?: string;
   artifacts: Artifact[];
   subagents: SubagentSessionSummary[];
@@ -142,6 +144,7 @@ export interface ArtifactNewTabContentProps {
   onOpenSubagents?: () => void;
   onOpenWorkspaceChanges?: () => Promise<void> | void;
   terminal?: TerminalLauncherProps;
+  plugins?: React.ComponentProps<typeof WorkbenchArtifactTools>['plugins'];
   onCreateSideChat?: () => void;
   onOpenSideChat?: (sideChatId: string) => void;
   onRenameSideChat?: (sideChatId: string, nextTitle: string) => Promise<boolean> | boolean;
@@ -150,6 +153,7 @@ export interface ArtifactNewTabContentProps {
 
 const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   sessionId,
+  toolPinScope,
   workingDirectory,
   artifacts,
   subagents,
@@ -165,6 +169,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   onOpenSubagents,
   onOpenWorkspaceChanges,
   terminal,
+  plugins,
   onCreateSideChat,
   onOpenSideChat,
   onRenameSideChat,
@@ -174,7 +179,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   const [isOmniFocused, setIsOmniFocused] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [libraryItems, setLibraryItems] = useState<LocalArtifactItem[]>([]);
-  const [gitProbe, setGitProbe] = useState<ProbeGitWorkspaceResponse>(EMPTY_GIT_PROBE);
+  const { pins, update } = useArtifactToolPins(toolPinScope);
   const [localServices, setLocalServices] = useState<LocalWebService[]>([]);
   const [showOverflowMenu, setShowOverflowMenu] = useState(false);
   const [busyCardId, setBusyCardId] = useState<ArtifactNewTabCardId | null>(null);
@@ -192,10 +197,6 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   const sideChatRenameSettledRef = useRef(false);
 
   const language = i18nService.getLanguage();
-  const supportsWorkspaceChanges = Boolean(onOpenWorkspaceChanges);
-  const mode = resolveNewTabMode(gitProbe.isGitRepository && supportsWorkspaceChanges);
-  const workspaceName = useMemo(() => getWorkspaceDisplayName(workingDirectory), [workingDirectory]);
-
   const runningSubagentCount = useMemo(
     () => subagents.filter(item => item.status === SubagentSessionStatus.Running).length,
     [subagents],
@@ -204,18 +205,6 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
     () => sideChats.some(item => item.status === CoworkSideChatStatus.Running),
     [sideChats],
   );
-
-  // Probe whether current session workspace is a Git repository for adaptive Work/Code cards.
-  useEffect(() => {
-    let cancelled = false;
-    setGitProbe(EMPTY_GIT_PROBE);
-    void probeWorkspaceGitStatus({ sessionId, cwd: workingDirectory }).then(result => {
-      if (!cancelled) setGitProbe(result);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [sessionId, workingDirectory]);
 
   const sessionLocalServicePorts = useMemo(
     () => extractSessionLocalServicePorts(artifacts),
@@ -491,15 +480,6 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
           onOpenBrowserUrl();
         }
         return;
-      case ArtifactNewTabCardId.WorkspaceChanges:
-        if (!onOpenWorkspaceChanges) return;
-        setBusyCardId(cardId);
-        try {
-          await onOpenWorkspaceChanges();
-        } finally {
-          setBusyCardId(null);
-        }
-        return;
       case ArtifactNewTabCardId.SideChat:
         onCreateSideChat?.();
         return;
@@ -514,11 +494,6 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
           setBusyCardId(null);
         }
         return;
-      case ArtifactNewTabCardId.RevealWorkspace:
-        if (workingDirectory) {
-          void openWorkspaceDirectoryInSystem(workingDirectory);
-        }
-        return;
     }
   }, [
     busyCardId,
@@ -530,24 +505,18 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
     onOpenFileList,
     onOpenLocalFilePicker,
     onOpenSubagents,
-    onOpenWorkspaceChanges,
-    workingDirectory,
   ]);
 
-  const includeSideChat = Boolean(onCreateSideChat);
-  const primaryCards = useMemo(
-    () => resolveNewTabPrimaryCards(mode, { includeSideChat }),
-    [includeSideChat, mode],
-  );
-  const overflowItems = useMemo(
-    () => resolveNewTabOverflowItems(mode, {
-      isGitRepository: gitProbe.isGitRepository && supportsWorkspaceChanges,
-      hasWorkingDirectory: Boolean(workingDirectory?.trim()),
-      includeSubagents: Boolean(onOpenSubagents),
-      includeSideChat,
-    }),
-    [gitProbe.isGitRepository, includeSideChat, mode, onOpenSubagents, supportsWorkspaceChanges, workingDirectory],
-  );
+  const tools = resolveNewTabTools(pins.tools, Boolean(onCreateSideChat), Boolean(onOpenSubagents));
+  const changePins = (patch: Parameters<typeof update>[0]) => {
+    update(patch);
+    setShowOverflowMenu(false);
+    overflowButtonRef.current?.focus({ preventScroll: true });
+  };
+  const pluginTools = {
+    sessionId, plugins, disabled: busyCardId !== null, pinnedIds: pins.plugins,
+    onPinChange: (ids: string[]) => changePins({ plugins: ids }),
+  };
 
   const quickSessionFiles = useMemo(
     () => filterSessionArtifactsForOmniBar(artifacts, '', QUICK_SESSION_FILES_LIMIT),
@@ -603,17 +572,6 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
             />
           ) : undefined,
         };
-      case ArtifactNewTabCardId.WorkspaceChanges:
-        return {
-          renderIcon: className => <WorkspaceDiffIcon className={className} />,
-          iconColorClassName: 'text-emerald-600 dark:text-emerald-400',
-          label: t('artifactNewTabWorkspaceChanges'),
-          badge: gitProbe.changedFileCount > 0 ? (
-            <span className="rounded-full bg-background/80 px-1.5 py-0.5 text-[11px] font-medium text-secondary">
-              {gitProbe.changedFileCount}
-            </span>
-          ) : undefined,
-        };
       case ArtifactNewTabCardId.SideChat:
         return {
           renderIcon: className => <SideChatIcon className={className} />,
@@ -640,13 +598,18 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
           iconColorClassName: 'text-secondary group-hover:text-foreground',
           label: t('artifactNewTabOpenLocalFile'),
         };
-      case ArtifactNewTabCardId.RevealWorkspace:
-        return {
-          renderIcon: className => <ArrowUpRightIcon className={className} strokeWidth={1.6} />,
-          iconColorClassName: 'text-secondary group-hover:text-foreground',
-          label: t('artifactNewTabRevealWorkspace'),
-        };
     }
+  };
+
+  const renderTool = (id: ArtifactNewTabCardId, pinned: boolean) => {
+    const { label, renderIcon, iconColorClassName, badge } = getCardMeta(id);
+    return (
+      <ArtifactToolButton key={id} label={label} pinned={pinned} disabled={busyCardId !== null}
+        icon={<span className={`shrink-0 ${iconColorClassName}`}>{renderIcon('h-4 w-4')}</span>}
+        badge={badge} onOpen={() => void runCardAction(id)}
+        onTogglePin={() => changePins({ tools: toggleToolPin(pins.tools, id) })}
+      />
+    );
   };
 
   const quickSideChats = useMemo(
@@ -659,11 +622,13 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
   const hasContextualItems = showSideChatSection || showRunningSubagents || localServices.length > 0 || quickSessionFiles.length > 0;
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col overflow-y-auto bg-background">
-      <div className="mx-auto flex w-full max-w-[460px] flex-1 flex-col justify-center px-6 py-10">
+    // Center the cards on whole pixels even when the native and desktop
+    // viewports have different odd and even dimensions.
+    <div data-artifact-new-tab="" className="flex h-full max-h-[round(down,100%,2px)] min-h-0 w-full max-w-[round(down,100%,2px)] min-w-0 flex-1 flex-col overflow-x-hidden overflow-y-auto bg-background">
+      <div className="mx-auto flex w-full max-w-[460px] flex-1 flex-col justify-center px-[min(6%,24px)] py-7 pb-[round(nearest,10%,2px)]">
         {/* Centered Omni-Bar */}
-        <div ref={omniContainerRef} className="relative mb-8">
-          <div className="flex h-11 items-center gap-2.5 rounded-full border border-border/80 bg-background px-4 shadow-[0_1px_4px_rgba(15,23,42,0.04)] transition-all focus-within:border-border focus-within:shadow-[0_4px_16px_rgba(15,23,42,0.08)] dark:bg-surface/60 dark:shadow-none">
+        <div ref={omniContainerRef} className="relative mb-7">
+          <div className="flex h-11 items-center gap-2.5 rounded-full border-[0.5px] border-black/[0.09] bg-background px-4 shadow-[0_2px_10px_rgba(15,23,42,0.045),0_0.5px_1.5px_rgba(15,23,42,0.04)] transition-all hover:border-black/[0.14] hover:shadow-[0_4px_16px_rgba(15,23,42,0.068),0_1px_2px_rgba(15,23,42,0.04)] focus-within:border-black/[0.18] focus-within:shadow-[0_6px_22px_rgba(15,23,42,0.09),0_0_0_3px_rgba(80,132,233,0.1)] dark:border-white/[0.11] dark:bg-white/[0.055] dark:shadow-[0_2px_12px_rgba(0,0,0,0.24)] dark:hover:border-white/[0.16] dark:focus-within:border-white/[0.18]">
             <MagnifyingGlassIcon className="h-4 w-4 shrink-0 text-muted" aria-hidden="true" />
             <input
               ref={omniInputRef}
@@ -783,11 +748,11 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
         </div>
 
         {/* Section Header + Overflow Menu */}
-        <div className="relative mb-3 flex items-center justify-between px-0.5">
-          <span className="text-xs font-medium text-secondary">
+        <div className="relative mb-2.5 flex items-center justify-between px-0.5">
+          <span className="text-[12.5px] font-medium text-muted">
             {t('artifactNewTabOpenSection')}
           </span>
-          <div className="relative">
+          <div className="flex">
             <button
               ref={overflowButtonRef}
               type="button"
@@ -797,6 +762,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
                   ? 'bg-surface-raised text-foreground'
                   : 'text-muted hover:bg-surface-raised hover:text-foreground'
               }`}
+              aria-expanded={showOverflowMenu}
               aria-label={t('artifactNewTabMoreTools')}
               title={t('artifactNewTabMoreTools')}
             >
@@ -806,35 +772,19 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
             {showOverflowMenu && (
               <div
                 ref={overflowMenuRef}
-                className="absolute right-0 top-8 z-30 w-52 overflow-hidden rounded-xl border border-border bg-background p-1.5 shadow-xl dark:bg-surface-raised"
+                className="absolute right-0 top-8 z-30 max-h-[min(50vh,320px)] w-56 max-w-full overflow-y-auto rounded-xl border border-border bg-background p-1.5 shadow-xl dark:bg-surface-raised"
               >
-                {terminal && mode === ArtifactNewTabMode.Work && <TerminalLauncher {...terminal} compact />}
-                {overflowItems.map(cardId => {
-                  const meta = getCardMeta(cardId);
-                  return (
-                    <button
-                      key={cardId}
-                      type="button"
-                      disabled={busyCardId !== null}
-                      onClick={() => void runCardAction(cardId)}
-                      className="group flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] text-foreground transition-colors hover:bg-surface-raised disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-surface"
-                    >
-                      <span className={`flex shrink-0 items-center transition-colors ${meta.iconColorClassName}`}>
-                        {meta.renderIcon('h-4 w-4')}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">{meta.label}</span>
-                      {meta.badge}
-                    </button>
-                  );
-                })}
+                {tools.overflow.map(id => renderTool(id, false))}
+                <WorkbenchArtifactTools {...pluginTools} compact />
+                <span className="hidden px-2.5 py-2 text-xs text-muted only:block">{t('artifactNewTabAllPinned')}</span>
               </div>
             )}
           </div>
         </div>
 
         {/* 2x2 Bento Card Grid */}
-        <div className="grid grid-cols-2 gap-3">
-          {primaryCards.map(cardId => {
+        <div className="grid grid-cols-2 gap-2.5">
+          {NEW_TAB_PRIMARY_CARDS.map(cardId => {
             const meta = getCardMeta(cardId);
             const isBusy = busyCardId === cardId;
             return (
@@ -843,7 +793,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
                 type="button"
                 disabled={busyCardId !== null}
                 onClick={() => void runCardAction(cardId)}
-                className="group flex min-h-[92px] flex-col justify-between rounded-2xl border border-border/60 bg-surface-raised/80 px-4 py-3.5 text-left transition-all hover:border-foreground/15 hover:bg-surface-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/45 disabled:cursor-not-allowed disabled:opacity-60"
+                className="group flex min-h-[84px] min-w-0 flex-col justify-between rounded-2xl border-0 bg-black/[0.038] px-[min(10%,16px)] py-3.5 text-left transition-all hover:bg-black/[0.072] active:scale-[0.982] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/45 disabled:cursor-not-allowed disabled:opacity-60 dark:bg-white/[0.052] dark:hover:bg-white/[0.092]"
               >
                 <div className="flex w-full items-center justify-between gap-2">
                   <span className={`inline-flex transition-colors ${meta.iconColorClassName}`}>
@@ -855,7 +805,7 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
                   </span>
                   {meta.badge}
                 </div>
-                <span className="mt-3 truncate text-[13.5px] font-medium text-foreground">
+                <span className="mt-3 max-w-full truncate text-[13.5px] font-medium text-foreground">
                   {meta.label}
                 </span>
               </button>
@@ -863,7 +813,11 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
           })}
         </div>
 
-        {terminal && mode === ArtifactNewTabMode.Code && <TerminalLauncher {...terminal} />}
+        {terminal && <TerminalLauncher {...terminal} />}
+        <div className="mt-3 grid grid-cols-2 gap-2.5 empty:hidden">
+          {tools.pinned.map(id => renderTool(id, true))}
+          <WorkbenchArtifactTools {...pluginTools} />
+        </div>
 
         {/* Contextual Live Strip (shown only when relevant) */}
         {hasContextualItems && (
@@ -1084,25 +1038,65 @@ const ArtifactNewTabContent: React.FC<ArtifactNewTabContentProps> = ({
         )}
       </div>
 
-      {/* Subtle Workspace Footer */}
-      {workspaceName && workingDirectory && (
-        <div className="flex shrink-0 items-center justify-center px-6 pb-5 pt-2">
-          <button
-            type="button"
-            onClick={() => void openWorkspaceDirectoryInSystem(workingDirectory)}
-            title={workingDirectory}
-            className="inline-flex max-w-full items-center gap-1.5 rounded-full px-3 py-1 text-[11.5px] text-muted transition-colors hover:bg-surface-raised hover:text-secondary"
-          >
-            <FolderIcon className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate">{workspaceName}</span>
-            {gitProbe.isGitRepository && gitProbe.branch && (
-              <span className="shrink-0 opacity-75">· {gitProbe.branch}</span>
-            )}
-          </button>
-        </div>
+      {workingDirectory && (
+        <WorkspaceFooter key={JSON.stringify([toolPinScope, sessionId, workingDirectory])}
+          sessionId={sessionId} cwd={workingDirectory} onReview={onOpenWorkspaceChanges} disabled={busyCardId !== null} />
       )}
     </div>
   );
 };
+
+// Keep the probe local to this keyed footer. A late response from another
+// directory must never paint its branch or bind a review to the new task.
+function WorkspaceFooter({ sessionId, cwd, onReview, disabled }: {
+  sessionId: string;
+  cwd: string;
+  onReview?: ArtifactNewTabContentProps['onOpenWorkspaceChanges'];
+  disabled: boolean;
+}) {
+  const [git, setGit] = useState<ProbeGitWorkspaceResponse>(EMPTY_GIT_PROBE);
+  const [reviewing, setReviewing] = useState(false);
+  useEffect(() => {
+    let active = true;
+    void probeWorkspaceGitStatus({ sessionId, cwd }).then(result => {
+      if (active) setGit(result);
+    });
+    return () => { active = false; };
+  }, [sessionId, cwd]);
+
+  const review = async () => {
+    if (!onReview || reviewing) return;
+    setReviewing(true);
+    try {
+      await onReview();
+    } finally {
+      setReviewing(false);
+    }
+  };
+  const label = t(git.changedFileCount === 1 ? 'artifactNewTabOneChange' : 'artifactNewTabWorkspaceChanges')
+    .replace('{count}', String(git.changedFileCount));
+  return (
+    <div className="flex h-[54px] shrink-0 items-center justify-center px-3 pb-5 pt-2 text-[11.5px] leading-[18px] text-muted">
+      <button type="button" onClick={() => void openWorkspaceDirectoryInSystem(cwd)} title={cwd}
+        className="inline-flex min-w-0 items-center gap-1.5 rounded-full px-2 py-1 hover:bg-surface-raised hover:text-secondary">
+        <FolderIcon className="h-3.5 w-3.5 shrink-0" />
+        <span className="truncate">{getWorkspaceDisplayName(cwd) || cwd}</span>
+        {git.isGitRepository && git.branch && (
+          <span title={git.branch} className="truncate">· {git.branch}</span>
+        )}
+      </button>
+      {git.isGitRepository && (
+        <button type="button" onClick={() => void review()} disabled={!onReview || disabled || reviewing}
+          title={onReview ? t('artifactNewTabReview') : t('artifactNewTabReviewAfterStart')}
+          className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 enabled:hover:bg-surface-raised enabled:hover:text-foreground">
+          {reviewing
+            ? <span className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-current border-t-transparent" />
+            : <WorkspaceDiffIcon className={`h-3.5 w-3.5 ${git.changedFileCount > 0 ? 'text-emerald-600 dark:text-emerald-400' : ''}`} />}
+          {label}
+        </button>
+      )}
+    </div>
+  );
+}
 
 export default ArtifactNewTabContent;

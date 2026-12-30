@@ -8,6 +8,7 @@ import {
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshApprovalPermissionAction,
 } from '../../shared/dshEngine/hostConstants';
+import { ImPeerKind } from '../../shared/platform';
 import { t } from '../i18n';
 import type { PermissionRequest, PermissionResult } from '../libs/agentEngine/types';
 
@@ -143,6 +144,7 @@ interface PendingImApproval {
   request: PermissionRequest;
   route: ActiveImApprovalRoute;
   timer: ReturnType<typeof setTimeout>;
+  acknowledging?: boolean;
 }
 
 function truncateInline(value: string, maxChars: number): string {
@@ -258,7 +260,6 @@ export class ImApprovalRelay {
   private readonly activeRoutesBySession = new Map<string, ActiveImApprovalRoute>();
   private readonly pendingByQueue = new Map<string, PendingImApproval>();
   private readonly pendingByRequestId = new Map<string, PendingImApproval>();
-  private readonly resolvedInternally = new Set<string>();
 
   private readonly onPermissionRequest = (sessionId: string, request: PermissionRequest) => {
     this.handlePermissionRequest(sessionId, request);
@@ -294,7 +295,6 @@ export class ImApprovalRelay {
     this.pendingByQueue.clear();
     this.pendingByRequestId.clear();
     this.activeRoutesBySession.clear();
-    this.resolvedInternally.clear();
   }
 
   registerActiveRoute(route: ActiveImApprovalRoute): void {
@@ -322,7 +322,6 @@ export class ImApprovalRelay {
       return false;
     }
     this.removePending(pending);
-    this.resolvedInternally.add(pending.requestId);
     void Promise.resolve(
       this.deps.runtime.respondToPermission(pending.requestId, {
         behavior: 'deny',
@@ -350,13 +349,14 @@ export class ImApprovalRelay {
 
     // In group chats, only the user who triggered the active turn may approve/deny it.
     if (
-      pending.route.chatType === 'group'
-      && pending.route.requesterSenderId
-      && event.senderId
-      && pending.route.requesterSenderId !== event.senderId
+      pending.route.chatType === ImPeerKind.Group
+      && (!readNonEmptyString(pending.route.requesterSenderId)
+        || pending.route.requesterSenderId !== event.senderId)
     ) {
       return { handled: false, ignoredUnauthorizedSender: true };
     }
+
+    if (pending.acknowledging) return { handled: !!parseImApprovalReply(event.text) };
 
     // Refresh replyContext (e.g. WeChat iLink context_token) synchronously BEFORE
     // unblocking the runtime turn so the final assistant reply uses the freshest token.
@@ -382,8 +382,8 @@ export class ImApprovalRelay {
       };
     }
 
-    this.removePending(pending);
-    this.resolvedInternally.add(pending.requestId);
+    // Keep the timeout and desktop resolution active while the IM network is slow.
+    pending.acknowledging = true;
 
     // Send the acknowledgement BEFORE resuming the turn so the IM user never sees
     // the final assistant response arrive ahead of the approval confirmation ack.
@@ -394,7 +394,11 @@ export class ImApprovalRelay {
         : t('imApprovalDeniedAck');
     await this.sendReplySafe(pending.route, ackText);
 
-    if (pending.route.canAccess?.() === false) decision = ImApprovalDecision.Deny;
+    if (this.pendingByQueue.get(queueKey) !== pending) return { handled: true };
+    this.removePending(pending);
+    if (this.activeRoutesBySession.get(pending.sessionId) !== pending.route || pending.route.canAccess?.() === false) {
+      decision = ImApprovalDecision.Deny;
+    }
     const permissionResult = this.buildPermissionResult(pending.request, decision);
     try {
       await this.deps.runtime.respondToPermission(pending.requestId, permissionResult);
@@ -446,10 +450,10 @@ export class ImApprovalRelay {
       return;
     }
 
+    if (this.pendingByRequestId.has(request.requestId)) return;
     const existing = this.pendingByQueue.get(route.queueKey);
     if (existing) {
       this.removePending(existing);
-      this.resolvedInternally.add(existing.requestId);
       void Promise.resolve(
         this.deps.runtime.respondToPermission(existing.requestId, {
           behavior: 'deny',
@@ -465,7 +469,6 @@ export class ImApprovalRelay {
       const current = this.pendingByRequestId.get(request.requestId);
       if (!current) return;
       this.removePending(current);
-      this.resolvedInternally.add(request.requestId);
       void Promise.resolve(
         this.deps.runtime.respondToPermission(request.requestId, {
           behavior: 'deny',
@@ -496,9 +499,6 @@ export class ImApprovalRelay {
   }
 
   private handlePermissionResolved(requestId: string): void {
-    if (this.resolvedInternally.delete(requestId)) {
-      return;
-    }
     const pending = this.pendingByRequestId.get(requestId);
     if (!pending) {
       return;

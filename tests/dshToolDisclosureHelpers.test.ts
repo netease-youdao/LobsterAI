@@ -49,7 +49,7 @@ describe('tool-disclosure-helpers', () => {
   test('classifies built-in progressive MCP prefixes and scoped host tools while leaving custom MCP & built-ins ungated', async () => {
     const h = await loadHelpers();
 
-    expect(h.resolveCapabilityForToolName('mcp__computer-use__desktop_click')).toBe('computer-use');
+    expect(h.resolveCapabilityForToolName('mcp__computer-use__desktop_click')).toBeNull();
     expect(h.resolveCapabilityForToolName('mcp__lobster-browser__browser_navigate')).toBe('browser');
     expect(h.resolveCapabilityForToolName('mcp__lobster-word__word_edit')).toBe('word');
     expect(h.resolveCapabilityForToolName('mcp__lobster-excel__excel_read')).toBe('excel');
@@ -76,7 +76,7 @@ describe('tool-disclosure-helpers', () => {
     expect(h.resolveCapabilityForSkillName('docx')).toBe('word');
     expect(h.resolveCapabilityForSkillName('XLSX')).toBe('excel');
     expect(h.resolveCapabilityForSkillName(' pptx ')).toBe('ppt');
-    expect(h.resolveCapabilityForSkillName('computer-use')).toBe('computer-use');
+    expect(h.resolveCapabilityForSkillName('computer-use')).toBeNull();
     expect(h.resolveCapabilityForSkillName('skin-creator')).toBe('skin-manage');
     expect(h.resolveCapabilityForSkillName('web-search')).toBeNull();
     expect(h.resolveCapabilityForSkillName('article-writer')).toBeNull();
@@ -93,7 +93,6 @@ describe('tool-disclosure-helpers', () => {
       'mcp__lobster-word__word_write',
       'mcp__lobster-word__word_read',
       'mcp__lobster-browser__navigate',
-      'mcp__computer-use__screenshot',
     ];
 
     expect(h.hasAnyProgressiveToolMounted(mounted)).toBe(true);
@@ -101,7 +100,6 @@ describe('tool-disclosure-helpers', () => {
 
     // Nothing unlocked yet: all built-in progressive MCP tools are denied, custom MCP stays visible.
     expect(h.computeDeniedProgressiveTools(mounted, new Set())).toEqual([
-      'mcp__computer-use__screenshot',
       'mcp__lobster-browser__navigate',
       'mcp__lobster-word__word_read',
       'mcp__lobster-word__word_write',
@@ -109,7 +107,6 @@ describe('tool-disclosure-helpers', () => {
 
     // Unlock word: word tools are admitted, others remain denied.
     expect(h.computeDeniedProgressiveTools(mounted, new Set(['word']))).toEqual([
-      'mcp__computer-use__screenshot',
       'mcp__lobster-browser__navigate',
     ]);
 
@@ -120,7 +117,6 @@ describe('tool-disclosure-helpers', () => {
     expect(h.groupMountedProgressiveTools(mounted)).toEqual({
       word: ['mcp__lobster-word__word_read', 'mcp__lobster-word__word_write'],
       browser: ['mcp__lobster-browser__navigate'],
-      'computer-use': ['mcp__computer-use__screenshot'],
     });
   });
 
@@ -175,12 +171,12 @@ describe('tool-disclosure-helpers', () => {
     const h = await loadHelpers();
 
     const renderedText = h.renderEnableToolsOutput(
-      { capabilities: ['computer-use'] },
-      { ok: true, text: '- computer-use 已启用（2 个工具）\n下一步可直接调用已启用的工具。' },
+      { capabilities: ['browser'] },
+      { ok: true, text: '- browser 已启用（2 个工具）\n下一步可直接调用已启用的工具。' },
     );
     expect(Array.isArray(renderedText)).toBe(true);
     expect(renderedText).toEqual([
-      { type: 'text', text: '- computer-use 已启用（2 个工具）\n下一步可直接调用已启用的工具。' },
+      { type: 'text', text: '- browser 已启用（2 个工具）\n下一步可直接调用已启用的工具。' },
     ]);
     expect(renderedText.some((block) => block.type === 'image')).toBe(false);
 

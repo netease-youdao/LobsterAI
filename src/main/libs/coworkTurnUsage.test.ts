@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { CoworkTurnUsageStatus, getCoworkLlmTrace } from '../../shared/cowork/llmTurnUsage';
+import { CoworkTurnUsageBillingScope, CoworkTurnUsageStatus, getCoworkLlmTrace } from '../../shared/cowork/llmTurnUsage';
 import type { CoworkMessage } from '../coworkStore';
 import { type CoworkTurnUsageEvent, CoworkTurnUsageService, type CoworkTurnUsageServiceDeps } from './coworkTurnUsage';
 import { clearLlmUsageContexts, getLlmUsageHeaders, LlmUsageHeader } from './llmUsageContext';
@@ -56,6 +56,7 @@ type Harness = {
 const createHarness = (options: {
   metadata?: Record<string, unknown>;
   signedIn?: boolean;
+  enterpriseId?: number;
   captureSessionAccess?: CoworkTurnUsageServiceDeps['captureSessionAccess'];
 } = {}): Harness => {
   const message: CoworkMessage = {
@@ -102,6 +103,7 @@ const createHarness = (options: {
     fetchWithAuth,
     hasAuthTokens: () => options.signedIn ?? true,
     getSessionKey: () => harness.owner,
+    getEnterpriseId: () => options.enterpriseId,
     isTurnActive: () => harness.active === true,
     isTraceOwnedByCurrentAccount: () => harness.traceOwnedByCurrentAccount === true,
     buildServerUrl: pathWithQuery => `https://server.test${pathWithQuery}&keyfrom=lobsterai`,
@@ -127,6 +129,69 @@ describe('CoworkTurnUsageService', () => {
       vi.spyOn(console, 'debug').mockImplementation(() => {}),
     ];
     return () => consoleSpies.forEach(spy => spy.mockRestore());
+  });
+
+  const ledgerLocation = {
+    found: true, sessionId: 'external/session+1', turnId: TRACE_ID,
+    startDate: '2026-12-27', endDate: '2026-12-28', snapshotId: '234567:2001',
+  };
+
+  test.each([
+    [CoworkTurnUsageBillingScope.Personal, undefined, '/api/user'],
+    [CoworkTurnUsageBillingScope.Enterprise, 12, '/api/enterprise/12'],
+  ] as const)('refreshes a truncated %s trace from a single complete ledger snapshot', async (billingScope, enterpriseId, path) => {
+    const harness = createHarness({ enterpriseId });
+    harness.stats = null;
+    const partial = { ...summary(1000, 1130.255416), billingScope, displayCreditsUsed: 1130.22,
+      status: CoworkTurnUsageStatus.Partial, observedCompletedRequests: 1260, sessionTpsTenths: 2830 };
+    harness.message.metadata = { ...harness.message.metadata, turnUsage: { ...partial, inputTokens: 1000,
+      totalTokens: 1050, updatedAt: 1 } };
+    const full = { ...summary(1260, 1234.56789), billingScope, displayCreditsUsed: 1234.51 };
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: partial }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: ledgerLocation }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: { summary: full, calls: { total: 1260, items: [{}] } } }));
+    const result = await harness.service.refresh(SESSION_ID, MESSAGE_ID);
+    expect(result).toMatchObject({ ...full, status: CoworkTurnUsageStatus.Settled, sessionTpsTenths: 2830 });
+    expect(harness.message.metadata?.turnUsage).toEqual(result);
+    const urls = harness.fetchWithAuth.mock.calls.map(([url]) => new URL(url));
+    expect(urls.map(url => url.pathname).slice(1)).toEqual([
+      path + '/usage-conversations/locate', path + '/usage-conversations/turn',
+    ]);
+    expect(urls[1].searchParams.get('traceId')).toBe(TRACE_ID);
+    expect(Object.fromEntries(urls[2].searchParams)).toEqual({
+      sessionId: ledgerLocation.sessionId, turnId: TRACE_ID, startDate: ledgerLocation.startDate,
+      endDate: ledgerLocation.endDate, snapshotId: ledgerLocation.snapshotId, pageSize: '1', keyfrom: 'lobsterai',
+    });
+  });
+
+  test('does not query a second ledger page after losing the session during locate', async () => {
+    const harness = createHarness();
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(1000) }))
+      .mockImplementationOnce(async () => {
+        harness.owner = 'account-b';
+        return jsonResponse({ code: 0, data: ledgerLocation });
+      });
+    expect(await harness.service.refresh(SESSION_ID, MESSAGE_ID)).toBeNull();
+    expect(harness.fetchWithAuth).toHaveBeenCalledTimes(2);
+    expect(harness.updateMessage).not.toHaveBeenCalled();
+    expect(harness.events).toHaveLength(0);
+  });
+
+  test.each([
+    { code: 404 },
+    { code: 0, data: { summary: { ...summary(1260), traceId: RELATED_TRACE_ID }, calls: { total: 1260 } } },
+    { code: 0, data: { summary: { ...summary(1260), billingScope: CoworkTurnUsageBillingScope.Enterprise }, calls: { total: 1260 } } },
+    { code: 0, data: { summary: summary(1260), calls: { total: 1261 } } },
+    { code: 0, data: { summary: summary(1260, 0), calls: { total: 1260 } } },
+  ])('keeps a verified lower bound on an unavailable or mismatched ledger (%#)', async detail => {
+    const harness = createHarness();
+    harness.stats = { requests: 1260, completed: 1260 };
+    harness.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(1000) }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: ledgerLocation }))
+      .mockResolvedValueOnce(jsonResponse(detail));
+    expect(await harness.service.refresh(SESSION_ID, MESSAGE_ID)).toMatchObject({
+      status: CoworkTurnUsageStatus.Partial, requestCount: 1000, observedCompletedRequests: 1260, creditsUsed: 12.5,
+    });
   });
 
   test('reads the message once before the request and checks the latest row before saving', async () => {

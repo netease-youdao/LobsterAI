@@ -93,6 +93,76 @@ afterEach(() => {
 });
 
 describe('RemoteBridge sync-only mode and dual-switch invariants', () => {
+  it('updates approval admission immediately on control changes while keeping the verified projection', async () => {
+    const { bridge, store } = createBridgeFixture();
+    const configure = vi.fn();
+    const writes = vi.spyOn(store, 'put');
+    bridge.deps.configureDualApproval = configure;
+    bridge.deps.supportsDualApproval = () => true;
+    await bridge.configure({ cloudSyncEnabled: true, remoteControlEnabled: false });
+    await bridge.refreshCapabilities({
+      enabled: true, protocolVersions: [REMOTE_PROTOCOL_VERSION],
+      capabilities: [RemoteCapability.SameAccountAccess, RemoteCapability.DualApproval],
+      limits: { maxApprovalSummaryBytes: 24576, maxApprovalBytes: 32768 },
+    });
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({
+      enabled: false, projectionSupported: false, syncOnlyApprovals: true,
+    }));
+    expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
+    await bridge.configure({ remoteControlEnabled: true });
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({
+      enabled: true, projectionSupported: true, extendedApprovals: true,
+    }));
+    expect(bridge.advertisedCapabilities()).toContain(RemoteCapability.DualApproval);
+    // A question capability from the previous poll must not outlive the off switch.
+    bridge.questionsSupported = true;
+    await bridge.configure({ remoteControlEnabled: false });
+    expect(configure).toHaveBeenLastCalledWith({
+      enabled: false, projectionSupported: true, questionsEnabled: false, syncOnlyApprovals: true, extendedApprovals: true,
+    });
+    bridge.deps.supportsDualApproval = () => false;
+    await bridge.configure({ remoteControlEnabled: true });
+    expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+    expect(writes.mock.calls.filter(([key]) => key.startsWith('dualApprovalCapability:'))).toHaveLength(1);
+  });
+
+  it('never uses a previous account snapshot to admit approvals before capability discovery', async () => {
+    const { bridge } = createBridgeFixture();
+    bridge.deps.supportsDualApproval = () => true;
+    const configure = vi.fn();
+    bridge.deps.configureDualApproval = configure;
+    await bridge.configure({ cloudSyncEnabled: true, remoteControlEnabled: false });
+    bridge.capabilitySnapshot = { capabilities: [RemoteCapability.DualApproval] };
+    expect(bridge.capabilitiesKnown).toBe(false);
+    await bridge.configure({ remoteControlEnabled: true });
+    expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
+    expect(configure).not.toHaveBeenCalledWith(expect.objectContaining({ enabled: true }));
+  });
+
+  it('keeps approvals local on a failed capability write and retries after the settings commit', async () => {
+    const { bridge, store } = createBridgeFixture();
+    const configure = vi.fn();
+    bridge.deps.configureDualApproval = configure;
+    bridge.deps.supportsDualApproval = () => true;
+    await bridge.configure({ cloudSyncEnabled: true, remoteControlEnabled: false });
+    const support = { enabled: true, protocolVersions: [REMOTE_PROTOCOL_VERSION],
+      capabilities: [RemoteCapability.SameAccountAccess, RemoteCapability.DualApproval] };
+    await bridge.refreshCapabilities(support);
+    const put = store.put.bind(store);
+    const spy = vi.spyOn(store, 'put').mockImplementation((key, value) => {
+      if (key.startsWith('dualApprovalCapability:')) throw new Error('storage unavailable');
+      put(key, value);
+    });
+    await bridge.configure({ remoteControlEnabled: true });
+    expect(bridge.state().remoteControlEnabled).toBe(true);
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false, projectionSupported: false }));
+    expect(bridge.lastCapabilityCheck).toBe(0);
+    spy.mockRestore();
+    await bridge.refreshCapabilities(support);
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: true, projectionSupported: true }));
+  });
+
   it('advertises only session.read + sync capabilities and never calls /commands/claim when cloudSync is ON and remoteControl is OFF', async () => {
     const { bridge, request } = createBridgeFixture({
       authAccessPolicy: AuthAccessPolicy.LoginRequired,

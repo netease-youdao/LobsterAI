@@ -1,0 +1,54 @@
+{
+  "name": "dsh-darkline-pdf",
+  "version": "0.2.0",
+  "license": "MIT",
+  "type": "module",
+  "description": "Standalone DeepSeek Harness (DSH) plugin powered by Darkline (Rust): fast local PDF reading, academic paper analysis, multi-column Markdown/Word/Excel export, offline OCR, and live viewer citation highlights.",
+  "files": [
+    "cordis.patch.yml",
+    "plugins/",
+    "skills/",
+    "README.md",
+    "LICENSE"
+  ],
+  "main": "./plugins/pdf-service.mjs",
+  "exports": {
+    ".": "./plugins/pdf-service.mjs",
+    "./client": "./plugins/ui/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./plugins/*": "./plugins/*",
+    "./skills/*": "./skills/*",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": [
+        "./cordis.patch.yml"
+      ]
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-client-connection": "*",
+    "@deepseek-ai/dsh-home-paths": "*",
+    "@deepseek-ai/dsh-skill": "*",
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "lobsterai",
+    "darkline",
+    "pdf",
+    "academic-paper",
+    "ocr"
+  ]
+}

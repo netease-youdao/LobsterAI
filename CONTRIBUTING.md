@@ -170,9 +170,10 @@ npm run dist:win            # Windows x64
 ```
 
 Each command builds the matching DSH runtime and ships it with the
-LobsterAI host and IM channel bundles. On macOS the runtime is under
-`Contents/Resources/dsh-runtime/`, alongside `dsh-bundles/`, `SKILLs/`, and
-optional `computer-use/`; `afterPack` removes `node_modules/.bin` symlinks
+LobsterAI host and IM channel bundles. On macOS, `app.asar` contains `dsh-runtime/`
+and `dsh-bundles/`. The installer copies `SKILLs/` and any optional
+`dsh-cua/native/` preview components into `Contents/Resources/`.
+`afterPack` removes `node_modules/.bin` symlinks
 inside packaged DSH trees for codesign compatibility, and `dist:mac:arm64` runs
 `dsh:upgrade-check` before packaging. On Windows, `dist:win` runs `predist:win`
 (`dsh:runtime:win-x64`), `verify:installer-patches`, `build:selection-hook`,

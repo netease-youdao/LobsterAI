@@ -110,6 +110,7 @@ const ToastCard: React.FC<ToastCardProps> = ({
   return (
     <div
       className={`non-draggable pointer-events-auto w-fit max-w-[min(36rem,calc(100vw-2rem))] rounded-xl border bg-surface/95 px-3 py-2 text-foreground shadow-popover backdrop-blur-md ${getToneBorderClass(tone)} ${animationClass}`}
+      data-app-toast="true"
       role={isError ? 'alert' : 'status'}
       aria-live={isError ? 'assertive' : 'polite'}
       onMouseEnter={onMouseEnter}

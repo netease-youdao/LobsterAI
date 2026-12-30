@@ -77,12 +77,9 @@
 - id: mcp-resources
   disabled: true
 
-# LobsterAI ships its own Computer Use kit (`mcp__computer-use__*`). DSH
-# 0.3.0-rc.3 enables built-in Computer Use (`ui-cua`) and its `computer-use`
-# skill by default, which overrides LobsterAI's skill, adds ~21K chars to every
-# initial turn, and emits 30s-expiring prompts/first-use notices without native
-# UI support or unpacked native helpers. Disabling `ui-cua` suppresses
-# `cuaEnabled`, keeping all `cua-runtime` children unloaded.
+# Keep the shared bundle safe on unsupported targets. LobsterAI enables
+# ui-cua only in the managed copy after checking the official provider.
+# The live switch belongs to ui-cua.enabled, never to this guard.
 - id: ui-cua
   disabled: true
 
@@ -118,6 +115,11 @@
 - id: agent-preset-registry
   config:
     default: lobsterai
+
+# Match LobsterAI's existing delegation budget when the user has no override.
+- id: subagent
+  config:
+    maxDepth: 4
 
 # ── Context compaction policy ────────────────────────────────────────────────
 # Reserve 8K for pressure checks on small windows. DSH otherwise derives the
@@ -214,6 +216,9 @@
               - id: compaction-basic
                 name: '@lobsterai/dsh-bundle/plugins/compaction-engine.mjs'
                 config:
+                  # Keep LobsterAI’s existing pressure and recent-history policy.
+                  thresholdRatio: 0.8
+                  retainTail: true
                   headroomTokens: 8192
                   maxTokens: 65536
               - id: command-compact
@@ -238,6 +243,8 @@
             name: '@deepseek-ai/dsh-tool-todo'
             config:
               allowParallelInProgress: true
+              reminder:
+                enabled: true
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
@@ -287,5 +294,8 @@
     - id: lobster-workbench
       name: './plugins/workbench/host.mjs'
 
-    - id: client-ui-stats
-      name: '@deepseek-ai/dsh-experimental-client-ui-stats'
+    - id: lobster-product-shell
+      name: './plugins/product-shell/host.mjs'
+
+    - id: lobster-right-sidebar
+      name: './plugins/right-sidebar/host.mjs'

@@ -117,7 +117,6 @@ describe('DSH-style footer telemetry bar and centered footer row', () => {
         showContextUsage: false,
         density: SessionTelemetryDensity.Detailed,
         onToggleVisible: vi.fn(),
-        onOpenStats: vi.fn(),
       }),
     );
     expect(detailedHtml).toContain('data-session-telemetry-bar="true"');
@@ -211,7 +210,6 @@ describe('DSH-style footer telemetry bar and centered footer row', () => {
         isStreaming: false,
         showTelemetry: true,
         onToggleTelemetryVisible: vi.fn(),
-        onOpenStats: vi.fn(),
       }),
     );
     expect(withTelemetry).toContain('data-session-footer-row="true"');

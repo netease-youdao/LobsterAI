@@ -290,7 +290,9 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       onShowCowork();
       // Clear subagent detail view so the main session detail is shown
       window.dispatchEvent(new CustomEvent(CoworkUiEvent.SelectSubagent, { detail: null }));
-      const session = await coworkService.loadSession(task.id);
+      const session = await coworkService.loadSession(task.id, {
+        preferLocalHistory: task.agentId === currentAgentId,
+      });
       if (!session) {
         logTaskNavigationIssue(
           'warn',

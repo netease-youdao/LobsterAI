@@ -34,6 +34,39 @@ function desktopFixture(turn?: { requestId: string; dshSessionId: string; stream
 
 const flush = () => new Promise<void>(resolve => setImmediate(resolve));
 
+test('unchanged cold stops keep retrying but only log changes and periodic reminders', async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+  try {
+    const { request, callOps, stops, settle, run } = desktopFixture();
+    const cold = { status: DshRemoteTurnStatus.Unknown, unknownReason: DshRemoteTurnUnknownReason.ColdRunning,
+      turn: 31, canCancel: false, hasActiveRun: true };
+    callOps.mockResolvedValue(cold);
+    expect(await request()).toBe(false);
+    await vi.advanceTimersByTimeAsync(164_000);
+    expect(callOps).toHaveBeenCalledTimes(7);
+    expect(warn).toHaveBeenCalledOnce();
+    expect(info).toHaveBeenCalledOnce();
+    expect(run.status).toBe(RemoteRunStatus.Reconciling);
+    expect(stops.isPending('s')).toBe(true);
+    expect(settle).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500_000);
+    expect(warn).toHaveBeenCalledTimes(2);
+    callOps.mockResolvedValue({ ...cold, turn: 32 });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(warn).toHaveBeenCalledTimes(3);
+    callOps.mockResolvedValue({ status: DshRemoteTurnStatus.Cancelled, hasActiveRun: false });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(settle).toHaveBeenCalledOnce();
+    expect(stops.isPending('s')).toBe(false);
+  } finally {
+    warn.mockRestore();
+    info.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 test.each([true, false])('follow completion wakes a guarded inspection even if it precedes the receipt (%s)', async early => {
   const stream = Promise.withResolvers<void>();
   const { request, callOps, settle } = desktopFixture({ requestId: 'request', dshSessionId: 'session-1', streamFinished: stream.promise });
@@ -242,7 +275,8 @@ test('repairs a cold interrupted turn for pending desktopStop (with or without l
       CREATE TABLE cowork_messages (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, content TEXT, metadata TEXT, created_at INTEGER, sequence INTEGER);
       INSERT INTO cowork_sessions VALUES ('s1', 'test1', 1, 1, 'idle', 'main');
       INSERT INTO cowork_sessions VALUES ('s2', 'test2', 1, 1, 'idle', 'main');
-      INSERT INTO cowork_sessions VALUES ('s3', 'test3', 1, 1, 'idle', 'main')`);
+      INSERT INTO cowork_sessions VALUES ('s3', 'test3', 1, 1, 'idle', 'main');
+      INSERT INTO cowork_sessions VALUES ('s4', 'test4', 1, 1, 'idle', 'main')`);
     const route = 'https://example.test';
     const owner = { userId: 'owner', scopeKey: 'personal' };
     const remote = new RemoteStore(db);
@@ -275,23 +309,28 @@ test('repairs a cold interrupted turn for pending desktopStop (with or without l
     const s1 = setup('s1', undefined, '');
     const s2 = setup('s2', ['desktop-steer-1', 'desktop-steer-2'], '');
     const s3 = setup('s3', undefined, 'other-run');
+    const s4 = setup('s4', ['desktop-steer-1'], '');
 
     const stranded = [{ id: 'm-steer-2', rpcId: 'desktop-steer-2', content: [{ type: 'text', text: 'follow up' }] }];
+    const interrupted = { status: DshRemoteTurnStatus.Interrupted, turn: 31, hasActiveRun: false };
     const callOps = vi.fn()
-      // s1: CancelDesktopTurn -> cold_running + mayRepair -> Repair -> InspectDesktopTurn -> interrupted
+      // Recheck the interrupted receipt after replay, before removing either marker.
       .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Unknown, unknownReason: DshRemoteTurnUnknownReason.ColdRunning, mayRepairInterruptedTurn: true, hasActiveRun: true })
       .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Interrupted, hasActiveRun: false })
+      .mockResolvedValueOnce(interrupted)
+      .mockResolvedValueOnce(interrupted)
       // s2: CancelDesktopTurn -> cold_running + mayRepair -> Repair (with localSteerIds) -> Inspect -> stranded -> RecoverDesktopSteers -> Inspect -> interrupted
       .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Unknown, unknownReason: DshRemoteTurnUnknownReason.ColdRunning, mayRepairInterruptedTurn: true, hasActiveRun: true })
       .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Interrupted, hasActiveRun: true, stranded })
+      .mockResolvedValueOnce({ ...interrupted, hasActiveRun: true, stranded })
       .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Interrupted, hasActiveRun: false })
+      .mockResolvedValueOnce(interrupted)
+      .mockResolvedValueOnce(interrupted)
       // s3: matching repair but unrelated pendingRunStop stays intact
       .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Unknown, unknownReason: DshRemoteTurnUnknownReason.ColdRunning, mayRepairInterruptedTurn: true, hasActiveRun: true })
       .mockResolvedValueOnce(true)
-      .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Interrupted, hasActiveRun: false });
+      .mockResolvedValueOnce(interrupted)
+      .mockResolvedValueOnce(interrupted);
 
     const client = { callOps } as unknown as DshTypertClient;
     const replay = vi.fn(async () => undefined);
@@ -315,10 +354,10 @@ test('repairs a cold interrupted turn for pending desktopStop (with or without l
     expect(remote.run('s2')?.status).toBe(RemoteRunStatus.Interrupted);
     expect(remote.get('desktopStop:s2')).toBeNull();
     expect(remote.get('pendingRunStop:s2')).toBeNull();
-    expect(callOps).toHaveBeenNthCalledWith(5, DshOpsAction.RepairInterruptedRemoteTurn,
+    expect(callOps).toHaveBeenNthCalledWith(6, DshOpsAction.RepairInterruptedRemoteTurn,
       { sessionId: s2.nativeId, requestId: s2.requestId, localSteerIds: ['desktop-steer-1', 'desktop-steer-2'] },
       expect.any(AbortSignal), expect.any(Function));
-    expect(callOps).toHaveBeenNthCalledWith(7, DshOpsAction.RecoverDesktopSteers,
+    expect(callOps).toHaveBeenNthCalledWith(8, DshOpsAction.RecoverDesktopSteers,
       expect.objectContaining({ sessionId: s2.nativeId, requestId: s2.requestId, expected: stranded }),
       expect.any(AbortSignal), expect.any(Function));
 
@@ -327,6 +366,17 @@ test('repairs a cold interrupted turn for pending desktopStop (with or without l
     expect(remote.get('desktopStop:s3')).toBeNull();
     expect(remote.get('pendingRunStop:s3')).toEqual({ owner, targetId: route, runId: 'other-run' });
     expect(replay).toHaveBeenCalledTimes(3);
+
+    // A previous worker may have committed the repair and lost the RPC reply.
+    callOps.mockResolvedValueOnce(interrupted).mockResolvedValueOnce({ ...interrupted, hasActiveRun: true });
+    expect(await stops.resumePending('s4', s4.requestId)).toBe(false);
+    expect(remote.run('s4')?.status).toBe(RemoteRunStatus.Reconciling);
+    expect(remote.get('desktopStop:s4')).toBeTruthy();
+    expect(remote.get('pendingRunStop:s4')).toBeTruthy();
+    callOps.mockResolvedValueOnce(interrupted).mockResolvedValueOnce(interrupted);
+    expect(await stops.resumePending('s4', s4.requestId)).toBe(true);
+    expect(remote.get('desktopStop:s4')).toBeNull();
+    expect(remote.get('pendingRunStop:s4')).toBeNull();
   } finally {
     db.close();
   }

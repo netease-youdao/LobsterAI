@@ -99,6 +99,7 @@ import {
 import type { BrowserPasskeyRequest } from '../shared/browserWebAccess/passkeys';
 import { normalizeClientBannerPlacement } from '../shared/clientBanner/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import { NATIVE_CHAT_ARGUMENT } from '../shared/computerUse/constants';
 import { CleanupCapabilityKind } from '../shared/contextCleanup/constants';
 import type { ApprovalState } from '../shared/cowork/approval';
 import {
@@ -174,6 +175,7 @@ import {
   DSH_QUESTION_REQUEST_ID_PREFIX,
   DshHostIpc,
   DshHostIpcRoutePrefix,
+  DshHostPhase,
   DshOpsAction,
   isDshApprovalRequestId,
 } from '../shared/dshEngine/hostConstants';
@@ -301,6 +303,7 @@ import { type AutoLaunchStatus, getAutoLaunchStatus, isAutoLaunched, setAutoLaun
 import { BrowserCredentialApprovalService } from './browserCredentials/browserCredentialApprovalService';
 import { BrowserCredentialService } from './browserCredentials/browserCredentialService';
 import { XLoginSession } from './browserXLogin/xLoginSession';
+import { retireComputerUseKit } from './computerUse/retireComputerUseKit';
 import { CapabilityUsageStore } from './contextCleanup/capabilityUsageStore';
 import { ContextCleanupService } from './contextCleanup/contextCleanupService';
 import { readEnvironmentSnapshot } from './conversation/environmentSnapshot';
@@ -400,6 +403,7 @@ import {
   isAllowedDshEmbedWebviewUrl,
   registerDshHostHandlers,
 } from './ipcHandlers/dshHost/handlers';
+import { registerRightSidebarSlotHandlers, type RightSidebarSlotController } from './ipcHandlers/dshHost/rightSidebarSlotHandlers';
 import { registerWorkbenchHandlers } from './ipcHandlers/dshHost/workbenchHandlers';
 import { registerEnterpriseAccountHandlers } from './ipcHandlers/enterpriseAccount';
 import { registerImageCreationHandlers } from './ipcHandlers/imageCreation';
@@ -410,6 +414,7 @@ import { cancelAllMcpOAuthLogins, registerMcpHandlers, syncPkulawEnvironment, sy
 import { registerMigrationV2Handlers } from './ipcHandlers/migrationV2/handlers';
 import { registerNetworkStatusHandler } from './ipcHandlers/network/handlers';
 import { registerOwnershipHandlers } from './ipcHandlers/ownership';
+import { type PdfPanelBridge, registerPdfHandlers } from './ipcHandlers/pdf';
 import { registerPermissionIpcHandlers } from './ipcHandlers/permissions/handlers';
 import { registerPptCreationHandlers } from './ipcHandlers/pptCreation';
 import { registerProviderModelDiscoveryHandlers } from './ipcHandlers/providerModelDiscovery';
@@ -551,6 +556,7 @@ import {
   resolveDesktopUserDataDirectory,
   resolveDevelopmentLaunchContext,
 } from './libs/developmentProtocolContext';
+import { isWebuiChatEnabled } from './libs/dsh/chatSurface';
 import { createDshAccountConfigSync } from './libs/dsh/dshAccountConfigSync';
 import { createDshAgentRulesProvider } from './libs/dsh/dshAgentRulesTool';
 import {
@@ -585,7 +591,11 @@ import {
 import { type LobsterMcpServerRecord, type LobsterProviderConfig, usesLobsterPlanAuth } from './libs/dsh/dshProviderSync';
 import { createDshRemoteAgentSettingsProvider } from './libs/dsh/dshRemoteAgentSettingsTool';
 import { createDshSkillInstallProvider } from './libs/dsh/dshSkillInstallTool';
+import { isWorkbenchPreviewContents } from './libs/dsh/dshWorkbench';
+import { readWorkbenchHistory } from './libs/dsh/workbenchHistory';
 import { workbenchOriginMatches } from './libs/dsh/workbenchPolicy';
+import { WorkbenchRollout } from './libs/dsh/workbenchRollout';
+import type { WorkbenchSubmission } from './libs/dsh/workbenchSubmission';
 import { DshUsageTelemetry } from './libs/dshUsageTelemetry';
 import {
   getExpertStoreUrl,
@@ -831,6 +841,7 @@ import {
 import { OwnershipAssociationService } from './ownershipAssociation';
 import { OwnershipBatchAssociationService } from './ownershipBatchAssociation';
 import { ownershipOperationGate } from './ownershipOperationGate';
+import { DshPdfPluginClient } from './pdf/dshPdfPluginClient';
 import { registerRendererPermissionHandler } from './permissions/rendererPermission';
 import {
   assertImCommandSessionActor,
@@ -2362,6 +2373,7 @@ app.on('ready', () => {
 
 // 添加错误处理
 app.on('render-process-gone', (_event, webContents, details) => {
+  if (isWorkbenchPreviewContents(webContents)) return;
   console.error('Render process gone:', details);
   const shouldReload =
     details.reason === 'crashed' ||
@@ -2422,6 +2434,7 @@ let imCommandModelBridge: {
 } | null = null;
 
 let dshBootstrap: DshBootstrap | null = null;
+let rightSidebarSlots: RightSidebarSlotController | null = null;
 let processMemoryMonitor: ProcessMemoryMonitor | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
 let agentBrowserHost: AgentBrowserHost | null = null;
@@ -2432,6 +2445,16 @@ let browserCredentialApprovalService: BrowserCredentialApprovalService | null = 
 let skillManager: SkillManager | null = null;
 let mcpRuntime: McpRuntime | null = null;
 const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
+let pdfPanelBridge: PdfPanelBridge | null = null;
+let dshPdfPluginClient: DshPdfPluginClient | null = null;
+const getDshPdfPluginClient = (): DshPdfPluginClient => {
+  if (!dshPdfPluginClient) {
+    dshPdfPluginClient = new DshPdfPluginClient({
+      getTransport: () => dshBootstrap?.hostManager ?? null,
+    });
+  }
+  return dshPdfPluginClient;
+};
 let skinRuntimeController: SkinRuntimeController | null = null;
 let imGatewayManager: IMGatewayManager | null = null;
 let imInboundHandler: DshImInboundHandler | undefined;
@@ -2549,6 +2572,7 @@ const getDshBootstrap = (): DshBootstrap => {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
     dshBootstrap = new DshBootstrap({
+      cuaAccount: () => getBrowserAccountScope(),
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       resolveActiveImScheduleDelivery: (sessionId) => imInboundHandler?.resolveActiveImScheduleDelivery(sessionId),
       toolProviders: [
@@ -2619,6 +2643,7 @@ const getDshBootstrap = (): DshBootstrap => {
           getDesktopDir: () => { try { return app.getPath('desktop'); } catch { return null; } },
           getPermissionPreset: id => dshBootstrap?.runtimeAdapter.getEffectivePermissionPreset(id),
           isCloudSyncEnabled: () => remoteBridge?.canCaptureRemoteFiles() === true,
+          userDataDir,
           access: filePath => {
             if (!captureRemoteDeliveryFileAccess) throw new Error(t('libraryFileUnavailable'));
             return captureRemoteDeliveryFileAccess(filePath);
@@ -2653,6 +2678,7 @@ const getDshBootstrap = (): DshBootstrap => {
         messageEdits: storeInstance.messageEdits,
         messageVersions: storeInstance.messageVersions,
         getSession: (sessionId, messageLimit) => storeInstance.getSession(sessionId, messageLimit),
+        getClaudeSessionId: sessionId => storeInstance.getClaudeSessionId(sessionId),
         getSessionIdByClaudeSessionId: claudeSessionId => storeInstance.getSessionIdByClaudeSessionId(claudeSessionId),
         getLatestUserMessage: sessionId => storeInstance.getLatestUserMessage(sessionId),
         getTranscriptPageRows: storeInstance.getTranscriptPageRows.bind(storeInstance),
@@ -2969,6 +2995,7 @@ const getDshBootstrap = (): DshBootstrap => {
       }
     });
     wireCoworkSideChatEvents(dshBootstrap.sideChatManager, canViewCoworkSession);
+    rightSidebarSlots?.attachBootstrap(dshBootstrap);
   }
   return dshBootstrap;
 };
@@ -3013,6 +3040,7 @@ const getAgentBrowserHost = (): AgentBrowserHost => {
       getBrowserConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
       useSystemProxy: () => getUseSystemProxyFromConfig(getStore().get<AppConfigSettings>('app_config')),
       emitState: event => {
+        rightSidebarSlots?.publishAgentBrowserState(event.state);
         for (const window of BrowserWindow.getAllWindows()) {
           if (!window.isDestroyed()) {
             window.webContents.send(BrowserIpc.HostState, event);
@@ -3142,9 +3170,10 @@ const getEngineNotReadyResponse = (status: DshCompatEngineStatus) => {
 };
 
 const bootstrapEngineFlight = createSingleFlightAsyncTracker<DshCompatEngineStatus>();
+let proxyPreferenceReady = Promise.resolve();
 
 const bootstrapOpenClawEngine = async (
-  options: { forceReinstall?: boolean; reason?: string } = {},
+  options: { forceReinstall?: boolean; reason: string; deferExternalSync?: boolean },
 ): Promise<DshCompatEngineStatus> => bootstrapEngineFlight.run(
   async (): Promise<DshCompatEngineStatus> => {
     if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
@@ -3157,11 +3186,9 @@ const bootstrapOpenClawEngine = async (
     await startAskUserServer().catch((err: unknown) => {
       console.error("[DSH] AskUser server startup failed (non-fatal):", err);
     });
-    const resolvedReason = options.reason || "startup";
-    const isInitialStartup = resolvedReason === "startup";
     const syncInitialConfig = () => syncOpenClawConfig({
-      reason: `bootstrap:${resolvedReason}`,
-      deferExternalSync: isInitialStartup,
+      reason: `bootstrap:${options.reason}`,
+      deferExternalSync: options.deferExternalSync,
       skipHostToolsSync: true,
     });
     return options.forceReinstall
@@ -3210,6 +3237,9 @@ type CoworkEngineAdmission = {
 const ensureOpenClawRunningForCowork = async (
   admission: CoworkEngineAdmission = {},
 ): Promise<DshCompatEngineStatus> => {
+  // Auto-reconnecting IM also enters here. Join the startup flight instead of
+  // launching a second path that waits on external MCP and IM handshakes.
+  await proxyPreferenceReady;
   await waitForCoworkAccount(remoteAccountTransition, () => {
     const model = admission.taskModelRef?.trim() || resolveDefaultAgentModelRef();
     const provider = parsePrimaryModelRef(model)?.providerId;
@@ -3228,7 +3258,11 @@ const ensureOpenClawRunningForCowork = async (
   if (bootstrap.isReadyForTurns()) {
     return bootstrap.getEngineStatus();
   }
-  return bootstrapOpenClawEngine({ reason: "ensure-running-for-cowork" });
+  // An IM reconnect or a first send can win the race with automatic startup.
+  return bootstrapOpenClawEngine({
+    reason: 'ensure-running-for-cowork',
+    deferExternalSync: !bootstrap.isInitialConfigSynced(),
+  });
 };
 const getCoworkStore = () => {
   if (!coworkStore) {
@@ -6517,6 +6551,7 @@ if (!gotTheLock) {
   };
   const getRemoteAccountEpoch = (): string => `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`;
   const releaseTerminals = registerTerminalHandlers({
+    isArtifactSurface: contents => rightSidebarSlots?.getTrustedSurfaceContents().includes(contents) ?? false,
     getWindow: () => mainWindow,
     getBootstrap: getDshBootstrap,
     epoch: getRemoteAccountEpoch,
@@ -6854,6 +6889,7 @@ if (!gotTheLock) {
             for (const window of BrowserWindow.getAllWindows()) artifactFileWatcher.releaseOwner(window.webContents);
             officeEditing.accountChanged();
             wordPanel.accountChanged();
+            rightSidebarSlots?.accountChanged();
           },
           () => remoteSessionCommands?.accountChanged(before, next),
           () => remoteBridge?.accountChanged(),
@@ -6979,6 +7015,7 @@ if (!gotTheLock) {
     fetchWithAuth,
     hasAuthTokens: () => Boolean(getAuthTokens()?.accessToken),
     getSessionKey: getAuthSessionKey,
+    getEnterpriseId: () => getPersistedEnterpriseAccountContext(getStore())?.enterpriseId,
     isTurnActive: (sessionId, messageId) => Boolean(coworkEngineRouter?.isSessionActive(sessionId))
       && getCoworkStore().getLatestUserMessage(sessionId)?.id === messageId,
     isTraceOwnedByCurrentAccount,
@@ -7023,6 +7060,7 @@ if (!gotTheLock) {
     fetchWithAuth,
     hasAuthTokens: () => Boolean(getAuthTokens()?.accessToken),
     getSessionKey: getAuthSessionKey,
+    getEnterpriseId: () => getPersistedEnterpriseAccountContext(getStore())?.enterpriseId,
     isTurnActive: (sideChatId, messageId) => Boolean(dshBootstrap?.sideChatManager.isSideChatActive(sideChatId))
       && dshBootstrap?.sideChatStore.getLatestUserMessage(sideChatId)?.id === messageId,
     isTraceOwnedByCurrentAccount,
@@ -8978,12 +9016,15 @@ if (!gotTheLock) {
     get: key => getStore().get(key), set: (key, value) => getStore().set(key, value),
     changed: version => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(ImageEditingIpc.Changed, version);
+      for (const editor of rightSidebarSlots?.getImageEditors(version.sessionId) ?? []) {
+        editor.send(ImageEditingIpc.Changed, version);
+      }
     },
     publish: version => emitMediaTaskMessage(version.sessionId, `[${version.title}](${pathToFileURL(version.filePath)})`, {
       toolResultDetails: { assets: [{ type: 'image', filePath: version.filePath, localPath: version.filePath, filename: version.title }] },
     }),
   });
-  registerImageEditingHandlers(() => mainWindow, imageEditing);
+  registerImageEditingHandlers(() => mainWindow, imageEditing, sessionId => rightSidebarSlots?.getImageEditors(sessionId) ?? []);
   const persistGeneratedImages = (sessionId: string, assets: RemoteGeneratedMediaAsset[], edit?: ImageEditRequest, taskId = '') => mediaDownloads.run(
     `${sessionId}:image:${edit?.id ?? ''}:${taskId}:${JSON.stringify(assets.map(asset => mediaSourceKey(asset.url)))}`, async () => {
       const result = await persistGeneratedImagesImpl(sessionId, assets, edit);
@@ -11370,14 +11411,32 @@ if (!gotTheLock) {
     },
   });
 
-  registerWorkbenchHandlers({
+  const { warmDefaultWorkbench, ensurePluginCatalog } = registerWorkbenchHandlers({
+    commandStages: getAttachmentStageService,
+    defaultCwd: () => resolveAgentDefaultWorkingDirectory() || os.homedir(),
+    submit: (input, turn) => submitContinue(input, undefined, turn),
     getWindow: () => mainWindow,
     getBootstrap: () => dshBootstrap,
+    previewStore: () => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked()
+      ? getCoworkStore() : null,
+    rollout: new WorkbenchRollout({
+      environment: () => ({
+        packaged: app.isPackaged, platform: process.platform, version: app.getVersion(),
+        builtinCua: !!dshBootstrap?.hostManager.cuaSettings,
+        runtime: dshBootstrap?.hostManager.getStatus().runtimeVersion ?? null,
+        account: getBrowserAccountScope(), device: getOrCreateInstallationId() ?? '',
+        disabled: process.env.LOBSTERAI_WORKBENCH_DISABLE === '1',
+      }),
+      read: key => getStore().get(key),
+      write: (key, state) => getStore().set(key, state),
+    }),
     captureAccount: () => captureCoworkPermissionAccount(),
+    waitForAccount: () => remoteAccountTransition.wait(),
     canView: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id),
   });
 
   registerDshHostHandlers({
+    ensurePluginCatalog,
     getMainWindow: () => mainWindow,
     getHostManager: () => getDshBootstrap().hostManager,
     getSessionExtensionRegistry: () => getDshBootstrap().sessionExtensionRegistry,
@@ -11901,12 +11960,16 @@ if (!gotTheLock) {
         browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       },
       senderId?: number,
+      workbenchTurn?: WorkbenchSubmission,
     ) => {
       let launched = false;
       let localReservation: { sessionId: string; runId: string } | undefined;
       const preparation = new AbortController();
       if (isAuthGateBlocked()) {
         return createAuthRequiredIpcError();
+      }
+      if (dshBootstrap?.localDshBindingStore.pendingAgentIds(options.sessionId)) {
+        return { success: false, error: t('workbenchChooseAgent') };
       }
       if (options.retryMessageId && preparingContinuations.has(options.sessionId)) {
         return { success: false, error: t('coworkUnsentRetryUnavailable') };
@@ -11941,13 +12004,16 @@ if (!gotTheLock) {
         if (!await teamSkills.canRunSelection(options.runtimeSkillIds ?? options.activeSkillIds, refreshEnterpriseAccountContext)) {
           return { success: false, error: t('teamSkillNoLongerAvailable') };
         }
-        const continueWorkingDirectory = getCoworkStore().getSession(options.sessionId)?.cwd?.trim();
+        const continueSession = getCoworkStore().getSession(options.sessionId);
+        const continueWorkingDirectory = continueSession?.cwd?.trim();
         if (continueWorkingDirectory) {
           const workingDirectoryCheck = checkTaskWorkingDirectory(continueWorkingDirectory);
           if (workingDirectoryCheck.ok === false) {
             return getWorkingDirectoryUnavailableResponse(workingDirectoryCheck);
           }
         }
+        const preset = modelPresetSelection.prepareFirstTurn(continueSession, Boolean(options.imageAttachments?.length));
+        if (preset) await preset;
         const modelRunGate = await ensureServerModelReadyForRun(
           resolveCoworkRunModelRef({ sessionId: options.sessionId }),
         );
@@ -12012,6 +12078,7 @@ if (!gotTheLock) {
             getCurrentRemoteOwner(),
           );
         }
+        workbenchTurn?.assertCurrent();
         const reservation = reserveCoworkInput(coworkStoreInstance, options.sessionId, options.prompt);
         localReservation = reservation.localReservation;
         const captureEpoch = getRemoteAccountEpoch();
@@ -12153,13 +12220,14 @@ if (!gotTheLock) {
           getRetryableUserMessage(coworkStoreInstance, options.sessionId, options.retryMessageId, submissionOwner(requestAccountScope));
         }
         assertRemoteExecutionPermit();
-        const submission = reservation.prepare(getCurrentRemoteOwner, retryRequestId ?? (options.submissionId ? desktopRequestId(options.submissionId) : undefined), runtime.supportsLocalTurnEvidence());
+        const submission = reservation.prepare(getCurrentRemoteOwner, workbenchTurn?.requestId ?? retryRequestId ?? (options.submissionId ? desktopRequestId(options.submissionId) : undefined), runtime.supportsLocalTurnEvidence());
         const errorEpochBeforeContinue = coworkTurnErrorFallback.captureEpoch(options.sessionId);
         const completion = runtime
           .continueSession(options.sessionId, options.prompt, {
             submissionOwner: submissionOwner(requestAccountScope),
             checkAccount: reservation.tracksPrompt ? () => checkSubmissionAccount(requestAccountScope) : assertDispatchCurrent,
             ...submission.options,
+            ...(workbenchTurn && { workbenchTurn, onAccepted: workbenchTurn.onAccepted }),
             fileBaseline: deferBaseline ? fileBaseline : undefined,
             skipInitialUserMessage: Boolean(retryRequestId),
             localMediaAttachments: options.localMediaAttachments,
@@ -12211,6 +12279,7 @@ if (!gotTheLock) {
           });
 
         await submission.awaitAdmission(completion);
+        await workbenchTurn?.wait(completion);
         const currentUsage = getTaskUsageAnalytics().context(options.sessionId);
         captureCompanionTask?.(currentUsage?.turnId !== previousUsage?.turnId ? currentUsage : undefined);
         const session = getCoworkStore().getSession(options.sessionId);
@@ -12241,7 +12310,8 @@ if (!gotTheLock) {
     }
     return remoteSessionCommands!.submit(options, true, input => startCoworkSession(input, senderId));
   };
-  const submitContinue = (options: Parameters<typeof continueCoworkSession>[0], senderId?: number) => remoteSessionCommands!.submit(options, false, input => continueCoworkSession(input, senderId));
+  const submitContinue = (options: Parameters<typeof continueCoworkSession>[0], senderId?: number, turn?: WorkbenchSubmission) =>
+    remoteSessionCommands!.submit(options, false, input => continueCoworkSession(input, senderId, turn));
   ipcMain.handle(CoworkIpcChannel.SessionStart, (event, options) => submitStart(options, event.sender.id));
   ipcMain.handle(CoworkIpcChannel.SessionContinue, (event, options) => submitContinue({ ...options, editRequest: undefined }, event.sender.id));
 
@@ -12637,9 +12707,15 @@ if (!gotTheLock) {
     },
   });
 
-  ipcMain.handle(CoworkIpcChannel.MarkSessionViewed, async (event, sessionId: string) => {
+  ipcMain.handle(CoworkIpcChannel.MarkSessionViewed, async (event, sessionId: string, syncHistory?: boolean) => {
     try {
       getCoworkStore().remote.assertHistoryReader(sessionId, getCurrentRemoteOwner());
+      if (syncHistory === true && event.sender === mainWindow?.webContents) {
+        const bootstrap = dshBootstrap;
+        void bootstrap?.externalSessionSync?.reconcileByCoworkSessionId(sessionId,
+          id => bootstrap.previewWorkbench.takeOpeningSequence(id))
+          .catch(error => console.debug('[CoworkIPC] Viewed DSH session catch-up skipped:', error));
+      }
       getDesktopNotificationManager().markSessionViewed(sessionId);
       if (event.sender.id === mainWindow?.webContents.id) desktopCompanionManager?.markSessionViewed(sessionId);
       return { success: true };
@@ -12980,10 +13056,13 @@ if (!gotTheLock) {
       canAccessStore: canAccessCoworkIpcStore,
     });
 
-  ipcMain.handle(CoworkIpcChannel.GetSession, async (_event, sessionId: string, options?: { awaitRecovery?: boolean }) => {
+  ipcMain.handle(CoworkIpcChannel.GetSession, async (event, sessionId: string, options?: { awaitRecovery?: boolean; preferLocalHistory?: boolean }) => {
     try {
+      const sync = dshBootstrap?.externalSessionSync;
+      const local = options?.preferLocalHistory === true && !options.awaitRecovery && event.sender === mainWindow?.webContents
+        ? readWorkbenchHistory(getCoworkStore(), sessionId, sync, getCurrentRemoteOwner(), getRemoteAccountEpoch()) : undefined;
       try {
-        await dshBootstrap?.externalSessionSync?.reconcileByCoworkSessionId(sessionId);
+        if (!local) await sync?.reconcileByCoworkSessionId(sessionId);
       } catch (reconcileError) {
         console.debug('[CoworkIPC] External DSH session catch-up skipped:', reconcileError);
       }
@@ -12997,7 +13076,7 @@ if (!gotTheLock) {
           store.remote.assertActor(sessionId, getCurrentRemoteOwner());
         }
       }
-      const session = store.getSession(sessionId);
+      const session = local ?? store.getSession(sessionId);
       if (session) {
         console.log(
           `[CoworkIPC] loaded session ${sessionId}; returned ${session.messages.length} of ${session.totalMessages} messages from offset ${session.messagesOffset}.`,
@@ -13009,6 +13088,7 @@ if (!gotTheLock) {
       const epoch = getRemoteAccountEpoch();
       return {
         success: true,
+        ...(local && { syncHistoryOnView: true }),
         session: session && {
           ...session,
           readOnlyHistory: readOnly,
@@ -16024,7 +16104,11 @@ if (!gotTheLock) {
     getServerApiBaseUrl,
   });
 
-  registerMarkdownEditingHandlers(() => mainWindow, captureLibraryFileAccess);
+  registerMarkdownEditingHandlers(
+    () => mainWindow,
+    captureLibraryFileAccess,
+    () => rightSidebarSlots?.getTrustedSurfaceContents() ?? [],
+  );
   registerArtifactWorkspaceHandlers({
     getSessionCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
     capture: captureLibraryFileAccess,
@@ -16035,6 +16119,37 @@ if (!gotTheLock) {
     pageUrl: isDev ? new URL('word-panel.html', DEV_SERVER_URL).href : pathToFileURL(path.join(__dirname, '../dist/word-panel.html')).href,
   });
   officeEditing.register(() => mainWindow, wordPanel, captureLibraryFileAccess);
+  rightSidebarSlots = registerRightSidebarSlotHandlers({
+    getWindow: () => mainWindow,
+    getBootstrap: () => dshBootstrap,
+    getCoworkStore: () => (accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() ? getCoworkStore() : null),
+    getWordPanel: () => wordPanel,
+    getOfficeEditing: () => officeEditing,
+    getAgentBrowser: () => getAgentBrowserHost(),
+    captureFileAccess: captureLibraryFileAccess,
+    canView: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id),
+    getAppearance: () => {
+      const theme = getInitialTheme();
+      const lang = getLanguage();
+      return { language: lang === 'en' ? 'en' : 'zh', theme, dark: theme === 'dark' };
+    },
+    browserPreload: BROWSER_ANNOTATION_PRELOAD_PATH,
+    artifactSurfacePreload: path.join(__dirname, 'preload.js'),
+    artifactSurfacePageUrl: isDev
+      ? new URL('artifact-surface.html', DEV_SERVER_URL).href
+      : pathToFileURL(path.join(__dirname, '../dist/artifact-surface.html')).href,
+  });
+  if (dshBootstrap) rightSidebarSlots.attachBootstrap(dshBootstrap);
+  const pdfClient = getDshPdfPluginClient();
+  pdfPanelBridge = registerPdfHandlers({
+    getWindow: () => mainWindow,
+    pluginClient: pdfClient,
+    capture: captureLibraryFileAccess,
+  });
+  pdfClient.startEventLoop({
+    onNavigate: payload => pdfPanelBridge?.notifyNavigate(payload),
+    onDocumentUpdated: payload => pdfPanelBridge?.notifyDocumentUpdated(payload),
+  });
 
   // ---- artifact file watching ----
   const artifactFileWatcher = new ArtifactFileWatcher<WebContents>({
@@ -16603,6 +16718,7 @@ if (!gotTheLock) {
         sandbox: true,
         webSecurity: true,
         preload: PRELOAD_PATH,
+        additionalArguments: isWebuiChatEnabled() ? [] : [NATIVE_CHAT_ARGUMENT],
         backgroundThrottling: false,
         devTools: isDev,
         spellcheck: false,
@@ -17037,6 +17153,7 @@ if (!gotTheLock) {
     const browserHost = agentBrowserHost;
     agentBrowserHost = null;
     await finishRemoteShutdown().catch(error => console.warn('[RemoteControl] Shutdown reconciliation deferred', error));
+    dshPdfPluginClient?.stopEventLoop();
     // Stop the primary DSH host child process in parallel with local cleanup.
     const dshStopped = dshBootstrap?.stop().then((): null => null, error => {
       console.error('[DSH] Failed to stop DSH host:', error);
@@ -17062,6 +17179,8 @@ if (!gotTheLock) {
     webSearchHost?.dispose();
 
     // Stop all IM gateways gracefully.
+    imInboundHandler?.dispose();
+    imInboundHandler = undefined;
     if (imGatewayManager) {
       currentAppCleanupStep = 'im-gateways';
       await imGatewayManager.stopAll().catch(err => {
@@ -17333,6 +17452,11 @@ if (!gotTheLock) {
       { userDataDir: app.getPath('userData'), authAccessPolicyResult },
     );
     resolvedCloudSyncDefaultPolicy = cloudSyncDefaultPolicyResult.policy;
+    // Overlap proxy detection with local startup, before the first window or IM can request a turn.
+    const appConfig = getStore().get<AppConfigSettings>('app_config');
+    proxyPreferenceReady = applyProxyPreference(getUseSystemProxyFromConfig(appConfig)).catch(error => {
+      console.warn('[Main] Startup proxy preference resolution failed (falling back to DIRECT):', error);
+    });
     resolveAndPersistScheduledTaskRetentionPolicy(store.getDatabase(), {
       userDataDir: app.getPath('userData'),
       authAccessPolicyResult,
@@ -17345,6 +17469,7 @@ if (!gotTheLock) {
         authAccessPolicy: resolvedAuthAccessPolicy, cloudSyncDefaultPolicy: resolvedCloudSyncDefaultPolicy,
       }).catch(error => console.warn('[RemoteSecurity] Startup history recovery deferred', error));
     }
+    retireComputerUseKit(store, app.getPath('userData'));
     initializeSessionExecutionCore();
     initializeRemoteControl();
     const libraryLocalStore = new LibraryLocalStore(store.getDatabase());
@@ -17693,14 +17818,6 @@ if (!gotTheLock) {
     bindCoworkRuntimeForwarder();
     bindOpenClawStatusForwarder();
 
-    // Resolve system proxy asynchronously so it never blocks createWindow();
-    // DSH bootstrap chains onto `proxyPreferenceReady` so the child still
-    // inherits resolved proxy env vars without delaying first paint.
-    const appConfig = getStore().get<AppConfigSettings>('app_config');
-    const proxyPreferenceReady = applyProxyPreference(getUseSystemProxyFromConfig(appConfig)).catch(error => {
-      console.warn('[Main] Startup proxy preference resolution failed (falling back to DIRECT):', error);
-    });
-
     const runAgentModelMigration = () => {
       const defaultAgentModelRef = resolveDefaultAgentModelRef();
       const backfilledAgentModels = getCoworkStore().backfillEmptyAgentModels(defaultAgentModelRef);
@@ -17745,7 +17862,7 @@ if (!gotTheLock) {
       if (isAuthGateBlocked()) return;
       remoteStartupReady = true;
       startRemoteForCurrentAccount();
-      await bootstrapOpenClawEngine({ reason });
+      await bootstrapOpenClawEngine({ reason, deferExternalSync: true });
       await getCoworkEngineRouter().probeRemoteDecisions();
       if (isAuthGateBlocked()) return;
       remoteBridge?.runtimeCapabilitiesChanged();
@@ -17811,16 +17928,10 @@ if (!gotTheLock) {
       startUrl: process.env.ELECTRON_START_URL,
     });
 
-    if (developmentHttpCacheCleared) {
-      profiler.mark('developmentHttpCache');
-      await developmentHttpCacheCleared;
-      profiler.measure('developmentHttpCache');
-    }
-
-    profiler.mark('createWindow');
-    console.log('[Main] initApp: creating window');
-    createWindow();
-    profiler.measure('createWindow');
+    // Boot in parallel with renderer cache maintenance. Neither waits on the other.
+    getDshBootstrap().hostManager.on('phaseChange', phase => {
+      if (phase === DshHostPhase.Ready && isWebuiChatEnabled()) warmDefaultWorkbench();
+    });
     if (isWindows && !isAutoLaunched() && !hasRenderedFirstFrame) deferStartupHistory();
     if (!isAuthGateBlocked()) {
       authGateLifecycle.markServicesActive(true);
@@ -17831,6 +17942,18 @@ if (!gotTheLock) {
     } else {
       console.log('[AuthGate] Deferring DSH host, scheduler, and IM startup until authentication completes');
     }
+
+    if (developmentHttpCacheCleared) {
+      profiler.mark('developmentHttpCache');
+      await developmentHttpCacheCleared;
+      profiler.measure('developmentHttpCache');
+    }
+
+    profiler.mark('createWindow');
+    console.log('[Main] initApp: creating window');
+    createWindow();
+    profiler.measure('createWindow');
+    if (isWebuiChatEnabled() && getDshBootstrap().hostManager.isReady()) warmDefaultWorkbench();
     desktopCompanionManager = new DesktopCompanionManager({
       enginePhase: getDshBootstrap().getEngineStatus().phase,
       authGateBlocked: isAuthGateBlocked(),

@@ -4,6 +4,12 @@ import { UsageFailureCode } from '../../../shared/analytics/usage';
 import { ToolOutcome } from '../../../shared/cowork/toolOutcome';
 import { dshToolResultMetadata } from './dshRemoteResultMetadata';
 
+test('projects a Deep View display hint without retaining any plugin grant or URL', () => {
+  const meta = { owner: 'deep-view', launchUrl: 'private', $editor: { token: 'secret' } };
+  expect(dshToolResultMetadata({ meta })).toEqual({ isFinal: true, isError: false, viewOwner: 'deep-view' });
+  expect(dshToolResultMetadata({ meta: { ...meta, owner: 'other' } })).toEqual({ isFinal: true, isError: false });
+});
+
 test('retains only known native edit codes for analytics and transcript replay', () => {
   const codes = [
     ['FS_EDIT_NOT_FOUND', UsageFailureCode.EditNoMatch],

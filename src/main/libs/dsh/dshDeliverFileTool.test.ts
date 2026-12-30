@@ -55,6 +55,7 @@ describe('dshDeliverFileTool and delivery witness', () => {
   } = {}) {
     const cwd = makeDir('deliver-cwd-');
     const desktop = makeDir('deliver-desktop-');
+    const userDataDir = makeDir('deliver-user-data-');
     const db = new Database(':memory:');
     disposers.push(() => db.close());
     db.exec(`
@@ -88,6 +89,7 @@ describe('dshDeliverFileTool and delivery witness', () => {
       getDesktopDir: () => desktop,
       getPermissionPreset: () => options.permissionPreset ?? DshPermissionPreset.WorkspaceWrite,
       isCloudSyncEnabled: () => cloudSync,
+      userDataDir,
       access,
     });
     const witness = createDshDeliveryWitnessHandler({
@@ -104,7 +106,7 @@ describe('dshDeliverFileTool and delivery witness', () => {
         coworkSessionId: 's1',
         callId,
       }) as Promise<DeliverFileResult>;
-    return { cwd, desktop, db, remote, provider, witness, ledger, deliver };
+    return { cwd, desktop, userDataDir, db, remote, provider, witness, ledger, deliver };
   }
 
   it('delivers from per-run staging directory as eligible and verifies sha256', async () => {
@@ -183,6 +185,7 @@ describe('dshDeliverFileTool and delivery witness', () => {
       remote,
       getSessionCwd: () => cwd,
       getDesktopDir: () => null,
+      userDataDir: makeDir('deliver-user-data-old-'),
       isCloudSyncEnabled: () => true,
     });
     const res = await provider.execute(
@@ -288,6 +291,33 @@ describe('dshDeliverFileTool and delivery witness', () => {
     const ro = setup({ permissionPreset: DshPermissionPreset.ReadOnly });
     fs.writeFileSync(path.join(ro.cwd, 'a.pptx'), 'x');
     await expect(ro.deliver({ source: 'a.pptx', destination: 'b.pptx' })).rejects.toThrow(/writable/i);
+  });
+
+  it('retains the original Office file before overwrite delivery', async () => {
+    const { cwd, userDataDir, deliver } = setup();
+    const source = path.join(cwd, 'replacement.xlsx');
+    const destination = path.join(cwd, 'report.xlsx');
+    fs.writeFileSync(source, 'new-workbook');
+    fs.writeFileSync(destination, 'original-workbook');
+
+    await deliver({ source, destination: 'report.xlsx', overwrite: true });
+
+    const originalPath = path.join(userDataDir, 'sheet-drafts', 'originals', sha256(destination) + '.xlsx');
+    expect(fs.readFileSync(destination, 'utf8')).toBe('new-workbook');
+    expect(fs.readFileSync(originalPath, 'utf8')).toBe('original-workbook');
+  });
+
+  it('does not overwrite an Office file when its original backup cannot be created', async () => {
+    const { cwd, userDataDir, deliver } = setup();
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+    fs.writeFileSync(userDataDir, 'not-a-directory');
+    const source = path.join(cwd, 'replacement.xlsx');
+    const destination = path.join(cwd, 'report.xlsx');
+    fs.writeFileSync(source, 'new-workbook');
+    fs.writeFileSync(destination, 'original-workbook');
+
+    await expect(deliver({ source, destination: 'report.xlsx', overwrite: true })).rejects.toThrow();
+    expect(fs.readFileSync(destination, 'utf8')).toBe('original-workbook');
   });
 
   it('filters witness requests by tool whitelist, origin, symlink, and hidden/env paths', async () => {

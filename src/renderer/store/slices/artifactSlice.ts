@@ -1,9 +1,11 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit';
 
+import { type ArtifactActiveTab, ArtifactContentView, type ArtifactPreviewTab, type ArtifactSpecialTab } from '../../../shared/artifactPreview/tabs';
 import {
   ShareDeploymentCandidateSource,
   type ShareDeploymentProjectCandidate,
 } from '../../../shared/shareDeployment/constants';
+import type { SessionBrowserTabsState } from '../../components/artifacts/browserPreviewTabs';
 import {
   dedupeArtifactsForDisplay,
   dedupeArtifactsWithinMessages,
@@ -13,45 +15,26 @@ import {
   resolveArtifactIdForDisplay,
   shouldPreferArtifactForDisplay,
 } from '../../services/artifactParser';
-import { type Artifact, ArtifactTypeValue } from '../../types/artifact';
+import { type Artifact, ArtifactTypeValue, CoworkArtifactScope } from '../../types/artifact';
 import { resetAccountSessionData } from '../accountSessionBoundary';
 import type { RootState } from '../index';
 
 const DEFAULT_PANEL_WIDTH = 560;
 const MIN_PANEL_WIDTH = 180;
 const MAX_PANEL_WIDTH = 1000;
-// Keep the active session plus a small LRU window of recently visited sessions
-// warm so back-and-forth switching stays instant while browsing dozens of
-// historical sessions never accumulates unbounded artifact payloads in Redux.
+// Keep the active session, sessions with open preview tabs, plus a small LRU
+// window of recently visited sessions warm so back-and-forth switching stays
+// instant while browsing dozens of historical sessions never accumulates
+// unbounded artifact payloads in Redux.
 export const MAX_CACHED_ARTIFACT_SESSIONS = 4;
 export const MAX_INACTIVE_ARTIFACT_CONTENT_BYTES = 16 * 1024 * 1024;
 
-export const ArtifactContentView = {
-  Preview: 'preview',
-  Code: 'code',
-} as const;
-export type ArtifactContentView = typeof ArtifactContentView[keyof typeof ArtifactContentView];
-
-export const ArtifactSpecialTab = {
-  NewTab: 'newTab',
-  FileList: 'fileList',
-  Browser: 'browser',
-  AgentBrowser: 'agentBrowser',
-  Subagents: 'subagents',
-  UserAttachment: 'userAttachment',
-  Terminal: 'terminal',
-  SideChat: 'sideChat',
-} as const;
-export type ArtifactSpecialTab = typeof ArtifactSpecialTab[keyof typeof ArtifactSpecialTab];
-
-export type ArtifactActiveTab = ArtifactContentView;
-
-export interface ArtifactPreviewTab {
-  id: string;
-  artifactId: string;
-  contentView: ArtifactContentView;
-  openedAt: number;
-}
+export {
+  type ArtifactActiveTab,
+  ArtifactContentView,
+  type ArtifactPreviewTab,
+  ArtifactSpecialTab,
+} from '../../../shared/artifactPreview/tabs';
 
 export interface AddArtifactPayload {
   sessionId: string;
@@ -66,7 +49,16 @@ interface UpdateLocalServiceProjectMetadataPayload {
   projectCandidates: ShareDeploymentProjectCandidate[];
 }
 
+interface HomeTabHandoff {
+  sessionId: string;
+  special: ArtifactSpecialTab;
+  browsers: SessionBrowserTabsState;
+  filesOpen: boolean;
+  guideOpen: boolean;
+}
+
 interface ArtifactState {
+  handoff?: HomeTabHandoff;
   artifactsBySession: Record<string, Artifact[]>;
   previewTabsBySession: Record<string, ArtifactPreviewTab[]>;
   activePreviewTabIdBySession: Record<string, string | null>;
@@ -114,6 +106,9 @@ const pruneInactiveSessionArtifacts = (state: ArtifactState, protectedSessionId?
   const keepIds = new Set<string>();
   if (protectedSessionId) keepIds.add(protectedSessionId);
   if (state.activeSessionId) keepIds.add(state.activeSessionId);
+  for (const [sessionId, tabs] of Object.entries(state.previewTabsBySession)) {
+    if (tabs.length > 0) keepIds.add(sessionId);
+  }
 
   // Sync access order with existing session keys.
   const presentKeys = Object.keys(state.artifactsBySession);
@@ -329,6 +324,30 @@ const artifactSlice = createSlice({
   name: 'artifact',
   initialState,
   reducers: {
+    adoptHomeTabs(state, action: PayloadAction<HomeTabHandoff>) {
+      const home = CoworkArtifactScope.Home;
+      const { sessionId, browsers } = action.payload;
+      if (!sessionId || sessionId === home || !state.panelOpenBySession[home]) return;
+      const tabs = state.previewTabsBySession[home] ?? [];
+      const ids = new Set(tabs.map(tab => tab.artifactId));
+      for (const tab of browsers.tabs) if (tab.htmlPreviewArtifactId) ids.add(tab.htmlPreviewArtifactId);
+      const moved = (state.artifactsBySession[home] ?? []).filter(item => ids.has(item.id));
+      const existing = state.artifactsBySession[sessionId] ?? [];
+      state.artifactsBySession[sessionId] = [
+        ...existing, ...moved.filter(item => !existing.some(other => other.id === item.id)).map(item => ({ ...item, sessionId })),
+      ];
+      state.artifactsBySession[home] = (state.artifactsBySession[home] ?? []).filter(item => !ids.has(item.id));
+      state.previewTabsBySession[sessionId] = tabs;
+      state.activePreviewTabIdBySession[sessionId] = state.activePreviewTabIdBySession[home] ?? null;
+      delete state.previewTabsBySession[home];
+      delete state.activePreviewTabIdBySession[home];
+      setPanelOpen(state, home, false);
+      setPanelOpen(state, sessionId, true);
+      state.handoff = action.payload;
+    },
+    consumeHomeTabs(state, action: PayloadAction<string>) {
+      if (state.handoff?.sessionId === action.payload) delete state.handoff;
+    },
     setSessionArtifacts(state, action: PayloadAction<{ sessionId: string; artifacts: Artifact[] }>) {
       const artifacts = dedupeArtifactsWithinMessages(action.payload.artifacts);
       state.artifactsBySession[action.payload.sessionId] = artifacts;
@@ -636,6 +655,8 @@ const artifactSlice = createSlice({
 });
 
 export const {
+  adoptHomeTabs,
+  consumeHomeTabs,
   setSessionArtifacts,
   touchArtifactSession,
   addArtifact,

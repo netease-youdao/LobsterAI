@@ -21,6 +21,8 @@ import {
 import { parseLocalServiceArtifactsFromMessages } from './localServiceContextParser';
 import { isDelimitedTextFile } from './office/sheet/sheetPreview';
 
+const ToolMessage = { Use: 'tool_use', Result: 'tool_result' } as const;
+
 /**
  * Detect artifacts from a session transcript.
  *
@@ -77,6 +79,10 @@ export function collectSessionArtifacts(
   const pushMediaFileArtifact = (artifact: Artifact, seenFilePaths: Set<string>) => {
     pushFileArtifactIfNew(absolutize(artifact), seenFilePaths);
   };
+  // Long histories contain hundreds of calls. Keep the same first-match
+  // pairing as Array.find without rescanning the transcript twice per tool.
+  const calls = new Map<string, CoworkMessage>();
+  const results = new Map<string, CoworkMessage>();
   let turn: CoworkMessage[] = [];
   const explicitReplies = new Map<string, boolean>();
   const finishTurn = (): void => {
@@ -84,6 +90,9 @@ export function collectSessionArtifacts(
     if (reply && !reply.metadata?.isStreaming) explicitReplies.set(reply.id, hasSuccessfulFileProducer(turn));
   };
   for (const message of messages) {
+    const id = message.metadata?.toolUseId;
+    if (id && message.type === ToolMessage.Use && !calls.has(id)) calls.set(id, message);
+    if (id && message.type === ToolMessage.Result && !results.has(id)) results.set(id, message);
     if (message.type === 'user') { finishTurn(); turn = []; }
     else turn.push(message);
   }
@@ -140,7 +149,7 @@ export function collectSessionArtifacts(
       detected.push(...parseRemoteImageArtifactsFromText(msg.content, msg.id, sessionId, 'artifact-remote-assistant'));
     }
 
-    if (msg.type === 'tool_result') {
+    if (msg.type === ToolMessage.Result) {
       const seenFilePaths = new Set<string>();
       const toolMediaArtifacts = parseToolResultMediaArtifacts(msg, sessionId);
       if (toolMediaArtifacts.length > 0) {
@@ -165,9 +174,7 @@ export function collectSessionArtifacts(
       // Other tools (e.g. Bash running `find`) may output many file paths in their
       // results that should NOT become artifacts.
       const toolUseId = msg.metadata?.toolUseId;
-      const pairedToolUse = toolUseId
-        ? messages.find(m => m.type === 'tool_use' && m.metadata?.toolUseId === toolUseId)
-        : undefined;
+      const pairedToolUse = toolUseId ? calls.get(toolUseId) : undefined;
       const toolName = pairedToolUse?.metadata?.toolName
         ? String(pairedToolUse.metadata.toolName)
         : '';
@@ -213,11 +220,11 @@ export function collectSessionArtifacts(
 
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (msg.type === 'tool_use') {
+    if (msg.type === ToolMessage.Use) {
       const toolUseId = msg.metadata?.toolUseId;
       const toolResult = toolUseId
-        ? messages.find(m => m.type === 'tool_result' && m.metadata?.toolUseId === toolUseId)
-        : messages[i + 1]?.type === 'tool_result' ? messages[i + 1] : undefined;
+        ? results.get(toolUseId)
+        : messages[i + 1]?.type === ToolMessage.Result ? messages[i + 1] : undefined;
       const toolArtifact = parseToolArtifact(msg, toolResult, sessionId);
       if (toolArtifact && toolArtifact.filePath) {
         const resolved = absolutize(toolArtifact);

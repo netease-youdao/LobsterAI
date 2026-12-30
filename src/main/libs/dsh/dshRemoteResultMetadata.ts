@@ -1,5 +1,6 @@
 import { UsageFailureCode } from '../../../shared/analytics/usage';
 import { ToolOutcome } from '../../../shared/cowork/toolOutcome';
+import { ViewCard } from '../../../shared/dshEngine/viewCard';
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' ? value as Record<string, unknown> : {};
@@ -39,6 +40,7 @@ export function dshToolResultMetadata(data: Record<string, unknown>) {
     ...(toolOutcome ? { toolOutcome } : {}),
     isError: Boolean(toolOutcome || host.isError || record(data.message).isError || data.isError),
     ...(toolFailureCode ? { toolFailureCode } : {}),
+    ...(meta.owner === ViewCard.Owner ? { viewOwner: ViewCard.Owner } : {}),
     ...(details ? { toolResultDetails: details } : {}),
   };
 }

@@ -1,12 +1,42 @@
-import type { AssistantTurnItem } from '@/components/cowork/messageDisplayUtils';
-import { isBashLikeToolName, normalizeToolName } from '@/components/cowork/messageDisplayUtils';
+import { type AssistantTurnItem, type ConversationTurn, getTurnMessageIds, getTurnTrailingReplyMessageIds,
+  isBashLikeToolName, normalizeToolName } from '@/components/cowork/messageDisplayUtils';
 import {
+  dedupeArtifactsForDisplay,
   getArtifactIdentityKeys,
   hasToolResultMediaAssets,
   normalizeArtifactFilePath,
   shouldParseFilePathsFromToolResult,
 } from '@/services/artifactParser';
 import { type Artifact, ArtifactMediaOriginType, ArtifactTypeValue } from '@/types/artifact';
+
+// Only a single visible image needs its natural size before the first paint.
+// Grid tiles have fixed boxes. Decoding a video's folded reference images
+// here blocks the player and the document cards on invisible thumbnails.
+export function singleImagesForLayout(turns: readonly ConversationTurn[], artifacts: readonly Artifact[]) {
+  if (!artifacts.some(item => item.type === ArtifactTypeValue.Image)) return [];
+  const media = new Map<string, Artifact[]>();
+  for (const item of artifacts) {
+    if (item.type !== ArtifactTypeValue.Image && item.type !== ArtifactTypeValue.Video) continue;
+    const list = media.get(item.messageId);
+    if (list) list.push(item);
+    else media.set(item.messageId, [item]);
+  }
+  const singles: Artifact[] = [];
+  for (const turn of turns) {
+    const raw = Array.from(getTurnMessageIds(turn)).flatMap(id => media.get(id) ?? []);
+    if (!raw.length) continue;
+    const cards = dedupeArtifactsForDisplay(raw);
+    const images = cards.filter(item => item.type === ArtifactTypeValue.Image);
+    if (!images.length) continue;
+    const videos = cards.filter(item => item.type === ArtifactTypeValue.Video);
+    const primary = videos.length ? partitionTurnMediaForDisplay({
+      videoArtifacts: videos, imageArtifacts: images, rawArtifacts: raw, turnItems: turn.assistantItems,
+      trailingReplyMessageIds: getTurnTrailingReplyMessageIds(turn),
+    }).primaryImages : images;
+    if (primary.length === 1) singles.push(primary[0]);
+  }
+  return singles;
+}
 
 export const VideoLoadState = {
   Idle: 'idle',

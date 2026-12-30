@@ -39,6 +39,23 @@ xcodebuild test \
   -destination 'platform=iOS Simulator,id=SIMULATOR_UDID'
 ```
 
+### 自动化测试期间保持亮屏
+
+用 `--automation-keep-awake` 启动 Debug 包。定时任务 UI 测试已自动传入该参数。若用 Release 配置单独打测试包，仅在这次构建时加上 `OTHER_SWIFT_FLAGS='$(inherited) -DLOBSTER_UI_TESTING'`。常规 Release 包会忽略该启动参数。
+
+使用 Appium 时，将以下配置合入 iOS 会话，测试结束后删除会话。新启动的进程会收到参数。结束会话会终止测试进程并保留应用数据。
+
+```json
+{
+  "appium:noReset": true,
+  "appium:forceAppLaunch": true,
+  "appium:shouldTerminateApp": true,
+  "appium:processArguments": { "args": ["--automation-keep-awake"] }
+}
+```
+
+测试进程失去焦点时会恢复先前的自动锁屏行为，回到前台后再次保持亮屏。此功能不会修改系统的自动锁定设置，也不能解锁已锁定的手机。
+
 ## 开发与贡献
 
 仅开发 iOS 时，可在仓库根目录运行以下命令启用提交审计。已启用桌面端 Husky 的检出目录会自动执行审计。已有自定义钩子时，可在原 pre-commit 中调用 `apps/ios/.githooks/pre-commit`。

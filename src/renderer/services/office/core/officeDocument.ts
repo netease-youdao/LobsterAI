@@ -56,7 +56,7 @@ export interface OfficeDocumentFile {
  * each snapshot would pin every version of the file in memory.
  */
 function packageInfoOf<TInfo extends OfficePackageInfo>(snapshot: OfficeFileSnapshot<TInfo>): TInfo {
-  const { bytes: _bytes, filePath: _filePath, version: _version, inUse: _inUse, ...rest } = snapshot as OfficeFileSnapshot<TInfo> & Partial<OfficeOpenResult<TInfo>>;
+  const { bytes: _bytes, filePath: _filePath, version: _version, inUse: _inUse, originalCopyPath: _originalCopyPath, ...rest } = snapshot as OfficeFileSnapshot<TInfo> & Partial<OfficeOpenResult<TInfo>>;
   const { sessionId: _sessionId, recovery: _recovery, ...info } = rest;
   return info as unknown as TInfo;
 }
@@ -96,6 +96,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     this.durableRevision = this.revision;
     this.baseVersion = file.recovery?.baseVersion ?? file.version;
     this.packageInfo = packageInfoOf(file);
+    this.retainedOriginalPath = file.originalCopyPath;
     this.state = {
       ready: false, status: OfficeSaveState.Loading, draftSafe: true, restored: false,
       needsResolution: Boolean(file.recovery), readOnlyReasons: file.readOnly, inUse: Boolean(file.inUse),
@@ -153,6 +154,15 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     this.schedule();
   };
 
+  private closePending = false;
+
+  setClosePending(pending: boolean): void {
+    if (this.closePending === pending) return;
+    this.closePending = pending;
+    if (pending) clearTimeout(this.timer);
+    else if (this.dirty && this.state.status === OfficeSaveState.Pending) this.schedule();
+  }
+
   private schedule(): void {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => { void this.flush(); }, this.options.autosaveDelayMs);
@@ -190,6 +200,9 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
         }
         this.durableRevision = checkpoint.revision;
         this.publish({});
+        // A close prompt may outlive the debounce. Keep the durable draft,
+        // but do not replace the source file before a decision arrives.
+        if (this.closePending) return;
         if (this.state.needsResolution) {
           this.publish({ status: OfficeSaveState.Conflict, errorCode: undefined });
           if (this.unsafe) continue;
@@ -252,6 +265,7 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
         return;
       }
       const inUse = Boolean(result.value.inUse);
+      this.retainedOriginalPath = result.value.originalCopyPath;
       const released = this.state.inUse && !inUse;
       if (inUse !== this.state.inUse) this.publish({ inUse });
       if (result.value.version === this.baseVersion) {

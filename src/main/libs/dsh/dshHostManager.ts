@@ -4,7 +4,7 @@
 // 1. Preparing LobsterAI's isolated App-Owned Profile (`<userData>/dsh-profile`)
 //    and `dsh` CLI shim.
 // 2. Running Electron Main's authenticated local loopback bridge for host tools
-//    (Memory, Office, Browser, Credentials, Computer Use, Media, Decision),
+//    (Memory, Office, Browser, Credentials, Media, Decision),
 //    tool pre-execution approval evaluation, and IM channel callbacks.
 // 3. Spawning, supervising, authenticating (`DshTypertClient`), and auto-replaying
 //    synced state (providers, MCP servers, skills policy, host tools) on restarts.
@@ -22,6 +22,7 @@ import { createInterface } from 'readline';
 import type { SubagentCollaborationMode } from '../../../shared/agent/constants';
 import {
   DEFAULT_DSH_PERMISSION_PRESET,
+  DSH_BRIDGE_CUA_PATH,
   DSH_BRIDGE_DELIVERY_WITNESS_PATH,
   DSH_BRIDGE_SUBAGENT_BINDING_PATH,
   DSH_BRIDGE_WEB_SEARCH_PATH,
@@ -65,6 +66,9 @@ import { removeTreeNoFollowSync } from '../removeTreeNoFollow';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../supervisedProcess';
 import { ensureWin32AppStartingGuardScript } from '../win32AppStartingGuard';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { cuaTrialPatch } from './cuaExperiment';
+import type { CuaPresentation } from './cuaPresentation';
+import type { CuaSettings } from './cuaSettings';
 import { createConfigRetry, isConfigConnectionReset } from './dshConfigRetry';
 import { BundleDirectory, managedBundlePaths, prepareManagedBundles } from './dshManagedBundles';
 import {
@@ -89,6 +93,7 @@ import { DshTypertClient } from './dshTypertClient';
 import {
   backupAndQuarantineWorkspaceIndex,
   isWorkspaceRegistryStorageFailure,
+  preserveLegacyWorkspaceStorage,
 } from './dshWorkspaceIndexRecovery';
 import { PluginRecovery } from './pluginRecovery';
 
@@ -274,6 +279,7 @@ export type DshBridgeSubagentBindingHandler = (
 ) => Promise<void> | void;
 
 export interface DshHostSessionContext {
+  desktopComputerUse?: boolean;
   sessionTitle?: { channelTitle?: string; desktopTitle: string };
   remoteAllowedAgentIds?: readonly string[] | null;
   remoteRequestId?: string | null;
@@ -453,6 +459,8 @@ export interface DshChildEnvAdditions {
 }
 
 export interface DshHostManagerOptions {
+  cuaSettings?: CuaSettings;
+  presentation?: CuaPresentation;
   /** Electron userData directory (e.g. `app.getPath('userData')`). */
   userDataDir: string;
   /** Bundled DSH runtime directory containing `lib/bin.js` and `node_modules/`. */
@@ -843,6 +851,8 @@ export class DshHostManager extends EventEmitter {
     });
   }
 
+  get cuaSettings() { return this.options.cuaSettings; }
+
   getStatus(): DshHostStatus {
     return {
       phase: this.phase,
@@ -916,6 +926,18 @@ export class DshHostManager extends EventEmitter {
       hostBundleDir: this.activeHostBundleDir,
       channelsBundleDir: this.activeChannelsBundleDir,
     });
+  }
+
+  /**
+   * Call an owner-authenticated HTTP RPC route registered by a DSH plugin.
+   */
+  async callPluginRpc<TResult = Record<string, unknown>>(
+    routePath: string,
+    action: string,
+    payload?: unknown,
+    signal?: AbortSignal,
+  ): Promise<TResult> {
+    return this.getClient().callPluginRpc<TResult>(routePath, action, payload, signal);
   }
 
   getNodeToolchain(): DshNodeToolchain | null {
@@ -1401,8 +1423,12 @@ export class DshHostManager extends EventEmitter {
   // ── Internal Boot & Supervision ────────────────────────────────────────────
 
   private prepareBundleCopies(refresh: boolean): void {
+    const settings = this.cuaSettings;
     this.activeChannelsBundleDir = prepareManagedBundles(
       this.dshHomeDir, this.options.hostBundleDir, this.options.channelsBundleDir, refresh,
+      settings ? original => cuaTrialPatch(
+        original, settings.initialEnabled(), !!this.options.presentation,
+      ) : undefined,
     );
     this.channelsUnavailable = !!this.options.channelsBundleDir && !this.activeChannelsBundleDir;
   }
@@ -1436,6 +1462,7 @@ export class DshHostManager extends EventEmitter {
       assertProfileDirectory(path.dirname(this.profileDir));
       fs.mkdirSync(this.dshHomeDir, { recursive: true, mode: 0o700 });
       fs.mkdirSync(this.workspacesDir, { recursive: true });
+      preserveLegacyWorkspaceStorage(this.dshHomeDir, this.profileDir);
       const recovery = new DshProfileRecovery(this.profileDir, this.runtimeVersion);
       preparingProfile = !fallback;
       const manualBase = !fallback && await this.pluginRecovery.beforeBoot(options.restorePlugins);
@@ -1551,6 +1578,7 @@ export class DshHostManager extends EventEmitter {
       });
       await client.connect(launchUrl);
       await checkHostHealth(client, this.activeHostBundleDir, profileBundle);
+      if (!this.isBaseProfile()) await this.cuaSettings?.bindAccount(client);
       if (this.activeChannelsBundleDir) this.channelsUnavailable = !await checkChannelsHealth(client);
       await this.pluginRecovery.verify(client);
       const healthyAt = performance.now();
@@ -1952,6 +1980,7 @@ export class DshHostManager extends EventEmitter {
       });
 
       child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+        this.options.presentation?.close(child.pid);
         if (typeof child.pid === 'number' && typeof clearDshHostPidRecord === 'function') {
           clearDshHostPidRecord(this.hostPidFilePath, child.pid);
         }
@@ -2138,6 +2167,12 @@ export class DshHostManager extends EventEmitter {
 
     const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
     try {
+      if (pathname === DSH_BRIDGE_CUA_PATH && this.options.presentation) {
+        const result = await this.options.presentation.control(this.child?.pid, body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(result));
+        return;
+      }
       if (typeof body.remoteRequestId === 'string' && (pathname === '/dsh-bridge/tool-execute'
         || pathname === '/dsh-bridge/approval-evaluate'
         || pathname === DSH_BRIDGE_DELIVERY_WITNESS_PATH)) {

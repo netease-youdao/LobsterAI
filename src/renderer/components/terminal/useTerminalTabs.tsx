@@ -1,6 +1,6 @@
 import { CommandLineIcon } from '@heroicons/react/24/outline';
 import { TerminalError, type TerminalTab } from '@shared/terminal/constants';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { i18nService } from '@/services/i18n';
@@ -10,6 +10,7 @@ import { activateArtifactTerminalTab, ArtifactSpecialTab } from '@/store/slices/
 
 import ArtifactPreviewTabItem from '../cowork/ArtifactPreviewTabItem';
 import { type ArtifactTabActionTarget, artifactTabMenuActions } from '../cowork/artifactTabActions';
+import { useTerminalShortcut } from './useTerminalShortcut';
 
 const TerminalScreen = lazy(() => import('./TerminalScreen'));
 const notify = (error: TerminalError) => window.dispatchEvent(
@@ -35,7 +36,7 @@ export function useTerminalTabs({ sessionId, selected, select, showNewTab }: Tab
   const creating = useRef(false);
   const closing = useRef(new Set<string>());
   const ready = state.session === sessionId && state.generation === generation;
-  const tabs = ready ? state.tabs : [];
+  const tabs = ready ? state.tabs.filter(tab => !closing.current.has(tab.id)) : [];
   const current = tabs.find(tab => tab.id === active.current.get(sessionId ?? '')) ?? tabs[tabs.length - 1];
 
   useLayoutEffect(() => {
@@ -86,18 +87,7 @@ export function useTerminalTabs({ sessionId, selected, select, showNewTab }: Tab
     activate(result.value.id);
   }, [sessionId, generation, showNewTab, activate]);
 
-  useEffect(() => {
-    if (!sessionId) return;
-    const shortcut = (event: KeyboardEvent) => {
-      if (!event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.code !== 'Backquote'
-        || event.repeat || event.isComposing || event.defaultPrevented || document.querySelector('[aria-modal="true"]')) return;
-      event.preventDefault();
-      event.stopPropagation();
-      void create();
-    };
-    window.addEventListener('keydown', shortcut, true);
-    return () => window.removeEventListener('keydown', shortcut, true);
-  }, [sessionId, create]);
+  useTerminalShortcut(sessionId ? create : undefined);
 
   const update = useCallback((info: TerminalTab) => {
     setState(previous => {
@@ -111,15 +101,22 @@ export function useTerminalTabs({ sessionId, selected, select, showNewTab }: Tab
   const close = async (id: string) => {
     if (!sessionId || closing.current.has(id)) return false;
     const key = request.current;
+    // DSH removes the tab immediately. Don't project it back into the dock
+    // while its shell is shutting down, even when it was the last tab.
     closing.current.add(id);
+    setState(previous => ({ ...previous }));
     const result = await terminalService.close(sessionId, id);
     closing.current.delete(id);
+    const closed = result.ok && result.value;
+    setState(previous => {
+      if (previous.session !== sessionId || previous.generation !== generation) return previous;
+      return { ...previous, tabs: closed ? previous.tabs.filter(tab => tab.id !== id) : previous.tabs };
+    });
     if (key !== request.current) return false;
     if (!result.ok) notify(result.error);
-    if (!result.ok || !result.value) return false;
+    if (!closed) return false;
     scroll.current.delete(id);
     if (active.current.get(sessionId) === id) active.current.delete(sessionId);
-    setState(previous => ({ ...previous, tabs: previous.tabs.filter(tab => tab.id !== id) }));
     return true;
   };
 
@@ -163,6 +160,7 @@ export function useTerminalTabs({ sessionId, selected, select, showNewTab }: Tab
     // Redux may reopen the panel one render before React commits the new tab.
     empty: !sessionId || (ready && !busy && !current),
     launcher: sessionId ? { sessionId, create, busy } : undefined,
+    surface: sessionId && current ? { sessionId, id: current.id, title: current.title, onUpdate: update, onCreate: create } : undefined,
     panel: sessionId && current && selected ? (
       <Suspense fallback={<div className="m-auto text-sm text-muted">{i18nService.t('loading')}</div>}>
         <TerminalScreen key={current.id} id={current.id} sessionId={sessionId} onUpdate={update}

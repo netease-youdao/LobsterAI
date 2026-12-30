@@ -13,6 +13,31 @@ import java.io.IOException
 
 @RunWith(AndroidJUnit4::class)
 class WechatCheckoutContractTest {
+    @Test fun upgradeBreakdownIncludesOnlyTheWaivedPortionOfUsedBonus() {
+        val credits = JSONObject().put("base", "70000").put("bonus", "14000")
+        val settlement = JSONObject().put("baseCreditsUsed", "600").put("bonusCreditsUsed", "142.380092")
+            .put("waivedBonusCredits", "100").put("carriedCredits", "642.380092").put("availableCredits", "83357.619908")
+        val quote = requireNotNull(WechatUpgradeCredits.read(settlement, credits))
+        assertEquals("84000", quote.plan.toPlainString())
+        assertEquals("742.380092", quote.used.toPlainString())
+        assertEquals("100", quote.waived.toPlainString())
+        assertEquals("83357.619908", quote.available.toPlainString())
+        val restored = requireNotNull(WechatUpgradeCredits.read(settlement, null))
+        assertEquals(0, restored.plan.compareTo(quote.plan))
+        assertNull(WechatUpgradeCredits.read(settlement.put("waivedBonusCredits", "150"), credits))
+    }
+
+    @Test fun upgradeBreakdownDoesNotInventMissingAmountsOrInferPlanFromCappedZero() {
+        val credits = JSONObject().put("base", "5000").put("bonus", "0")
+        val settlement = JSONObject().put("baseCreditsUsed", "6000").put("bonusCreditsUsed", "0")
+            .put("waivedBonusCredits", "0").put("carriedCredits", "6000").put("availableCredits", "0")
+        assertNotNull(WechatUpgradeCredits.read(settlement, credits))
+        assertNull(WechatUpgradeCredits.read(settlement, null))
+        assertNull(WechatUpgradeCredits.read(settlement.put("availableCredits", "1"), credits))
+        settlement.remove("bonusCreditsUsed")
+        assertNull(WechatUpgradeCredits.read(settlement, null))
+    }
+
     @Test fun recoversOriginalOrderAndKeepsAgreementCancellationSeparate() = runBlocking {
         assumeTrue(BuildConfig.WECHAT_TEST_APP_ID.isNotBlank())
         val context = InstrumentationRegistry.getInstrumentation().targetContext

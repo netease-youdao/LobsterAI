@@ -36,7 +36,7 @@ function fixture(responses) {
   })};
   const view=runInNewContext(script,{...billing,http,accountService,localPreview:false,AppStorage:{get:()=> 'en'},
     businessFormsConnection:()=>state.active,sameBusinessLogin:(a,b)=>a.login===b.login});
-  Object.assign(view,{source:state.active,formConnection:state.active,name:'Example',tax:'',enterprise:false,special:false,
+  Object.assign(view,{source:state.active,formConnection:state.active,name:'Example',tax:'',enterprise:false,
     selected:[order.orderNo],rows:[order],orders:[order],panel:'填写开票信息',sheetOpen:true,submitting:false,
     action:'submit',email:detail.email,errors:{},getUIContext:()=>({getFocusController:()=>({requestFocus:key=>state.focus=key})})});
   return {view,state,conn,accountService};
@@ -136,4 +136,16 @@ test('offline failures, server messages and field errors retain the Android retr
   assert.equal(view.notice,'订单状态发生变化');
   await view.loadDetail(order);
   assert.equal(view.detailError,'无法查看该发票');
+});
+
+test('switching headers clears tax data and historical special invoices remain readable',async()=>{
+  const {view}=fixture([{code:0,data:{...detail,headerType:'enterprise',invoiceType:'special'}}]);
+  view.chooseHeader(true);
+  view.tax='123456789012345';
+  view.errors.tax='invalid';
+  view.chooseHeader(false);
+  assert.equal(view.draft().tax,'');
+  assert.equal(view.errors.tax,'');
+  await view.loadDetail(order);
+  assert.equal(view.detail.invoiceType,'special');
 });

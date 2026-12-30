@@ -1,6 +1,8 @@
 import path from 'path';
 import { defineConfig } from 'vite';
 
+import { buildDiagnostics } from './vite.build-options';
+
 // The library thumbnail page is built separately from the main renderer so its
 // chunk graph never shares modules with the application entry chunk. In a
 // combined build Rollup keeps dependencies that the app imports statically (for
@@ -26,7 +28,7 @@ export default defineConfig({
     assetsDir: 'library-preview-assets',
     // The main renderer build runs first and owns the dist directory.
     emptyOutDir: false,
-    sourcemap: true,
+    ...buildDiagnostics,
     minify: false,
     rollupOptions: {
       input: {

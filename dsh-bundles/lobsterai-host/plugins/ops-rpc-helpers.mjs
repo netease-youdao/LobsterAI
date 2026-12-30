@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
 
 /**
  * Pure helpers for `@lobsterai/dsh-bundle` ops RPC session context binding.
@@ -28,6 +30,18 @@ export function deriveExternalTurnTraceId(dshSessionId, seq) {
   return /^0+$/.test(hex) ? `1${hex.slice(1)}` : hex;
 }
 
+// An empty retry is a new user decision. Transport re-deliveries carry the
+// same journal sequence, so the trace remains stable across reconnections.
+export function externalTurnInput(data) {
+  const source = data?.source;
+  const content = data?.content ?? data?.message?.content;
+  const rpcId = typeof source?.rpcId === 'string' ? source.rpcId.trim() : '';
+  if (source?.kind === 'user') return { rpcId, text: extractExternalUserMessageText(content) };
+  if (source?.kind === 'retry' && rpcId && Array.isArray(content) && content.length === 0) {
+    return { rpcId, text: '' };
+  }
+}
+
 /**
  * Extract plain user prompt text from a DSH `user/message` content payload
  * (trimmed and bounded to 200 code points for usage-ledger metadata headers).
@@ -54,8 +68,14 @@ export function extractExternalUserMessageText(content) {
  * `# Plan Mode` never stick into subsequent execution turns.
  */
 export function mergeBoundSessionContext(prev, payload, validPermissionPresets = VALID_PERMISSION_PRESETS) {
-  const base = prev && typeof prev === 'object' ? prev : {};
   const p = payload && typeof payload === 'object' ? payload : {};
+  // A directory match is provisional. Only a complete Cowork binding can
+  // replace it, and it must not inherit the inferred persona or privileges.
+  const claimed = prev?.externalDefaultFallback === true
+    && typeof p.coworkSessionId === 'string' && p.coworkSessionId.trim()
+    && typeof p.agentId === 'string' && p.agentId.trim()
+    && validPermissionPresets.has(p.permissionPreset);
+  const base = !claimed && prev && typeof prev === 'object' ? prev : {};
   const nextPreset = typeof p.permissionPreset === 'string' && validPermissionPresets.has(p.permissionPreset)
     ? p.permissionPreset
     : undefined;
@@ -137,6 +157,7 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     ...mediaTurnInstructionPatch,
     ...(typeof p.executionMode === 'string' ? { executionMode: p.executionMode } : {}),
     ...(typeof p.memoryEnabled === 'boolean' ? { memoryEnabled: p.memoryEnabled } : {}),
+    ...(typeof p.desktopComputerUse === 'boolean' ? { desktopComputerUse: p.desktopComputerUse } : {}),
     ...(typeof p.sideChat === 'boolean' ? { sideChat: p.sideChat } : {}),
     ...(nextPreset ? { permissionPreset: nextPreset } : {}),
     permissionPresetExplicit,
@@ -169,10 +190,15 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
   };
 }
 
-function normalizeDirPath(raw, platform = process.platform) {
-  if (typeof raw !== 'string') return '';
-  const trimmed = raw.trim().replace(/[\\/]+$/, '');
-  if (!trimmed) return '';
+function normalizeDirPath(raw, platform, resolveLinks) {
+  if (typeof raw !== 'string' || !raw.trim()) return '';
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  let resolved = pathImpl.resolve(raw.trim());
+  // DSH reports canonical paths, while desktop agents can still use a symlink.
+  if (resolveLinks && platform === process.platform && pathImpl.isAbsolute(raw.trim())) {
+    try { resolved = realpathSync.native(resolved); } catch { /* Offline workspace. */ }
+  }
+  const trimmed = resolveLinks && resolved === pathImpl.parse(resolved).root ? resolved : resolved.replace(/[\\/]+$/, '');
   return platform === 'win32' ? trimmed.toLowerCase() : trimmed;
 }
 
@@ -190,33 +216,42 @@ export function resolveFallbackAgentContextForExternalSession(
   state,
   cwd,
   platform = process.platform,
+  header,
 ) {
   const agents = state?.agents instanceof Map ? state.agents : new Map();
-  const normalizedCwd = normalizeDirPath(cwd, platform);
+  const standalone = header?.origin === 'side' && !header.parentSession && header.isSeeded === false;
+  const normalizedCwd = normalizeDirPath(cwd, platform, standalone);
   const sep = platform === 'win32' ? '\\' : '/';
 
   let matchedSpec = null;
   let bestLen = -1;
+  let ambiguous = false;
   if (normalizedCwd) {
     for (const spec of agents.values()) {
-      if (!spec || typeof spec !== 'object') continue;
-      const specDir = normalizeDirPath(spec.workingDirectory, platform);
+      if (!spec || typeof spec !== 'object' || spec.enabled === false) continue;
+      const specDir = normalizeDirPath(spec.workingDirectory, platform, standalone);
       if (!specDir) continue;
-      if (normalizedCwd === specDir) {
-        if (spec.id !== 'main' || matchedSpec === null) {
-          matchedSpec = spec;
-          bestLen = Number.MAX_SAFE_INTEGER;
-        }
-        continue;
-      }
       const prefix = specDir.endsWith(sep) ? specDir : `${specDir}${sep}`;
-      if (normalizedCwd.startsWith(prefix) && specDir.length > bestLen) {
+      if (normalizedCwd !== specDir && !normalizedCwd.startsWith(prefix)) continue;
+      if (specDir.length > bestLen) {
         matchedSpec = spec;
         bestLen = specDir.length;
+        ambiguous = false;
+      } else if (specDir.length === bestLen && spec.id !== matchedSpec?.id) {
+        ambiguous = true;
       }
     }
   }
 
+  // Standalone plugin conversations use main even when the active DSH
+  // workspace belongs to a specialist. Never borrow that agent's context.
+  if (ambiguous || (standalone && matchedSpec?.id !== 'main')) {
+    return {
+      agentId: 'main', workspaceDir: typeof cwd === 'string' ? cwd.trim() : '', allowedSkillIds: [],
+      permissionPreset: 'read-only', permissionPresetExplicit: true,
+      memoryEnabled: false, externalDefaultFallback: true,
+    };
+  }
   if (!matchedSpec) {
     matchedSpec = agents.get('main') ?? null;
   }

@@ -1,8 +1,9 @@
 import Database from 'better-sqlite3';
 import { describe, expect, test, vi } from 'vitest';
 
-import { CoworkSessionSource } from '../../../shared/cowork/constants';
+import { CoworkSessionSource, CoworkSessionStatusValue } from '../../../shared/cowork/constants';
 import { CoworkMessageEditPhase } from '../../../shared/cowork/messageEdit';
+import { DSH_SESSION_ID_PREFIX, DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
 import {
   ensureLocalDshSessionBindingsTable,
   LocalDshExcludedReason,
@@ -38,6 +39,37 @@ function createTestDb(): Database.Database {
 }
 
 describe('LocalDshSessionBindingStore', () => {
+  test('only an idle ambiguous import can be confirmed once and always starts read-only', () => {
+    const db = createTestDb();
+    db.exec(`ALTER TABLE cowork_sessions ADD COLUMN agent_id TEXT;
+      ALTER TABLE cowork_sessions ADD COLUMN source TEXT;
+      ALTER TABLE cowork_sessions ADD COLUMN status TEXT;
+      ALTER TABLE cowork_sessions ADD COLUMN permission_preset TEXT;
+      ALTER TABLE local_dsh_session_bindings DROP COLUMN pending_agent_ids;`);
+    const local = 'local';
+    const native = 'native';
+    const origin = CoworkSessionSource.DshExternal;
+    const choices = ['a', 'b'];
+    db.prepare('INSERT INTO cowork_sessions(id, source, status, claude_session_id) VALUES(?, ?, ?, ?)')
+      .run(local, origin, CoworkSessionStatusValue.Running, DSH_SESSION_ID_PREFIX + native);
+    const store = new LocalDshSessionBindingStore(db);
+    const binding = { coworkSessionId: local, dshSessionId: native, origin };
+    store.upsertBinding({ ...binding, pendingAgentIds: choices });
+    store.upsertBinding(binding);
+    expect(store.pendingAgentIds(local)).toEqual(choices);
+    expect(store.confirmAgent(local, native, choices[0])).toBe(false);
+    db.prepare('UPDATE cowork_sessions SET status=?').run(CoworkSessionStatusValue.Completed);
+    expect(store.confirmAgent(local, native, 'outsider')).toBe(false);
+    expect(store.confirmAgent(local, 'old', choices[0])).toBe(false);
+    expect(store.confirmAgent(local, native, choices[1])).toBe(true);
+    expect(store.confirmAgent(local, native, choices[0])).toBe(false);
+    store.upsertBinding({ ...binding, pendingAgentIds: choices });
+    expect(store.pendingAgentIds(local)).toBeNull();
+    expect(db.prepare('SELECT agent_id, permission_preset FROM cowork_sessions').get())
+      .toEqual({ agent_id: choices[1], permission_preset: DshPermissionPreset.ReadOnly });
+    db.close();
+  });
+
   test('migrates an existing binding and scopes title receipts to its native session', () => {
     const db = createTestDb();
     db.prepare('INSERT INTO cowork_sessions (id) VALUES (?)').run('cw');

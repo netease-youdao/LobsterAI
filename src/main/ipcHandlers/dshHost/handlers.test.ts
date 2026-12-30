@@ -16,12 +16,13 @@ import {
   DshPermissionPreset,
   DshPluginApplicationStatus,
   DshPluginAvailability,
-  DshPluginPanelKind,
+  DshPluginHealth,
   DshPluginSurface,
   DshPluginUpdateKind,
   DshPluginUpdateOutcomeKind,
 } from '../../../shared/dshEngine/hostConstants';
 import { DshProfileRecoveryState, RecoveryAction, RecoveryError, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
+import { SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
 import type { DshHostManager } from '../../libs/dsh/dshHostManager';
 import type {
   DshPluginBundleInfo,
@@ -29,10 +30,10 @@ import type {
   DshPluginUpdateResult,
   DshPluginVersionList,
 } from '../../libs/dsh/dshTypertClient';
+import { SessionExtensionRegistry } from '../../libs/dsh/sessionExtensionRegistry';
 import {
   buildEnrichedPluginEntries,
   classifyBundleSurface,
-  extractPanelMetadataFromClientSource,
   isAllowedDshEmbedWebviewUrl,
   normalizePluginUpdateOutcome,
   readInstalledProfilePlugins,
@@ -346,6 +347,35 @@ describe('setProfilePluginEnabled', () => {
 });
 
 describe('registerDshHostHandlers plugin IPC', () => {
+  test('only the desktop session guide requests missing sidebar registrations from the current inventory', async () => {
+    const registry = new SessionExtensionRegistry();
+    const ensurePluginCatalog = vi.fn(() => true);
+    const win = { isDestroyed: () => false, webContents: { mainFrame: {} } };
+    const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+    const manager = { getStatus: () => ({}), getClient: vi.fn() };
+    registerDshHostHandlers({
+      getMainWindow: () => win as unknown as BrowserWindow,
+      getHostManager: () => manager as unknown as DshHostManager,
+      getSessionExtensionRegistry: () => registry, ensurePluginCatalog,
+      getRuntimeDir: () => '', getExecutablePath: () => process.execPath,
+    });
+    const list = registeredHandlers.get(SessionExtensionIpc.List)!;
+    const guide = { discoverSidebarTabs: true };
+    const inventory = { runtimeVersion: '1', safeMode: false };
+    registry.syncPlugins({ ...inventory, plugins: [] });
+    await list(event, guide);
+    const plugins = [{ name: 'studio', enabled: true, managed: false, modules: ['shelf'] }];
+    registry.syncPlugins({ ...inventory, plugins });
+    await list(event);
+    await list({ ...event, senderFrame: {} }, guide);
+    expect(ensurePluginCatalog).not.toHaveBeenCalled();
+    await list(event, guide);
+    expect(ensurePluginCatalog).toHaveBeenCalledOnce();
+    registry.updateRuntimeCatalog({ views: [], tabs: [], hasTabsInfo: true, pluginSlots: [], headerActionCount: 0 });
+    await list(event, guide);
+    expect(ensurePluginCatalog).toHaveBeenCalledOnce();
+    expect(manager.getClient).not.toHaveBeenCalled();
+  });
 
   test('desktop selection is top-frame only, rechecks source and never uses the CLI or enables a plugin', async () => {
     const home = createTempDir();
@@ -667,6 +697,49 @@ describe('registerDshHostHandlers plugin IPC', () => {
 });
 
 describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
+  test('keeps a rejected package in settings without advertising its unregistered client slots', () => {
+    const profileDir = createTempDir();
+    const name = '@acme/design';
+    const dir = path.join(profileDir, 'node_modules', name);
+    fs.mkdirSync(path.join(dir, 'locale'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+      name, version: '1.0.0', exports: { './client': './client.js' },
+      dsh: { client: { platform: 'web', slots: { conversationViews: [{ id: 'design' }] } } },
+    }));
+    fs.writeFileSync(path.join(dir, 'locale', 'zh.json'), JSON.stringify({ meta: { title: '设计' } }));
+    fs.writeFileSync(path.join(dir, 'client.js'), 'ctx.slots.inject("main", { id: "design" })');
+    const list = (version: string) => buildEnrichedPluginEntries({
+      profileDir,
+      fallbackPlugins: [{ name, specifier: '^1.0.0', managed: false, enabled: true }],
+      liveBundles: [{
+        name, version, availability: 'profile', official: false, enabled: true, installed: true,
+        removable: true, optional: false, rows: [], overrides: [],
+        error: { code: 'incompatible-version', diagnostic: 'requires a different DSH version' },
+      }],
+    })[0];
+    const entry = list('1.0.0');
+    expect(entry).toMatchObject({
+      enabled: true, removable: true, title: { zh: '设计' }, health: DshPluginHealth.Failed,
+      errorCode: 'incompatible-version', isThemePlugin: false, surface: DshPluginSurface.Native,
+    });
+    expect(entry.panelId).toBeUndefined();
+    expect(entry.sessionCapabilities).toBeUndefined();
+    expect(list('1.0.1').title).toBeUndefined();
+  });
+
+  test('treats manifest hints and code as insufficient evidence of a registered UI', () => {
+    const localDir = createTempDir();
+    fs.writeFileSync(path.join(localDir, 'package.json'), JSON.stringify({
+      name: 'sample', version: '1.0.0', exports: { './client': './client.js' },
+      dsh: { client: { platform: 'web', slots: { conversationViews: [{ id: 'inactive' }] } } },
+    }));
+    const inspect = () => classifyBundleSurface({ localDir, rows: [{ moduleName: './client', rowId: 'other' }] });
+    const expected = { surface: DshPluginSurface.WebOnly, hasWebClient: true, hasHostCapability: false, isThemePlugin: false };
+    expect(inspect()).toEqual(expected);
+    fs.writeFileSync(path.join(localDir, 'client.js'), 'if (false) ctx.slots.inject("main", cb)');
+    expect(inspect()).toEqual(expected);
+  });
+
   test('classifies native host, hybrid host+web, and web-only theme bundles accurately', () => {
     const profileDir = createTempDir();
     const nm = path.join(profileDir, 'node_modules');
@@ -875,103 +948,6 @@ describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
     expect(validateOptionalRegistryUrl('not a url')).toBe(false);
   });
 
-  test('extracts panelId and localized panelLabel from dsh-media-desk style client bundles', () => {
-    const mediaDeskClient = `
-      var Pt = "media-desk";
-      e.slots.register({name:"main",key:Pt},Gn);
-      e.slots.register({name:"sidebar.panellist",id:Pt,order:5,label:()=>n("\\u81EA\\u5A92\\u4F53\\u5DE5\\u4F5C\\u53F0")},Wn);
-    `;
-    expect(extractPanelMetadataFromClientSource(mediaDeskClient)).toEqual({
-      panelId: 'media-desk',
-      panelKind: DshPluginPanelKind.Main,
-      panelLabel: { en: '自媒体工作台', zh: '自媒体工作台' },
-    });
-
-    // Literal main key + i18n dotted key in label wrapper skips raw i18n key.
-    const i18nClient = `
-      ctx.slots.register({ name: 'main', key: 'forge-board' }, Board);
-      ctx.slots.register({ name: 'sidebar.panellist', id: 'forge-board', label: () => t('sidebar.forge') }, Icon);
-    `;
-    expect(extractPanelMetadataFromClientSource(i18nClient)).toEqual({
-      panelId: 'forge-board',
-      panelKind: DshPluginPanelKind.Main,
-    });
-
-    // tsdown / rolldown / oxc minified bundle using backtick template literals (e.g. dsh-context).
-    const tsdownBacktickClient =
-      'let Xd=`dsh-context`;function Zd(e,t,n,r,i){return[e.slots.inject(`main`,()=>e.slots.register({name:`main`,key:Xd,locale:i},n)),e.slots.inject(`sidebar.panellist`,()=>e.slots.register({name:`sidebar.panellist`,id:Xd,order:20,label:()=>r(`ov.title`),locale:i},w))]}';
-    expect(extractPanelMetadataFromClientSource(tsdownBacktickClient)).toEqual({
-      panelId: 'dsh-context',
-      panelKind: DshPluginPanelKind.Main,
-    });
-
-    // settings.section plugin (e.g. dsh-pocket): detects section id, marks SettingsSection,
-    // and skips single-word translator keys like translate("section").
-    const pocketClient = `
-      ctx.slots.inject(
-        "settings.section",
-        () => ctx.slots.register(
-          {
-            name: "settings.section",
-            id: "pocket",
-            order: 1,
-            label: () => translate("section"),
-            inject: () => ({ rpcCall, t: translate })
-          },
-          PocketSettingsTab
-        )
-      );
-    `;
-    expect(extractPanelMetadataFromClientSource(pocketClient, 'dsh-pocket')).toEqual({
-      panelId: 'pocket',
-      panelKind: DshPluginPanelKind.SettingsSection,
-    });
-
-    // settings.section plugin with direct localized label retains panelLabel.
-    const labeledSettingsClient = `
-      ctx.slots.inject('settings.section', () =>
-        ctx.slots.register({ id: 'remote-sync', name: 'settings.section', label: () => '远程同步' }, Tab)
-      );
-    `;
-    expect(extractPanelMetadataFromClientSource(labeledSettingsClient)).toEqual({
-      panelId: 'remote-sync',
-      panelKind: DshPluginPanelKind.SettingsSection,
-      panelLabel: { en: '远程同步', zh: '远程同步' },
-    });
-
-    // Built-in reserved settings.section ids are never misclassified as plugin panels.
-    const reservedSettingsClient = `
-      ctx.slots.register({ name: 'settings.section', id: 'general' }, GeneralPatch);
-    `;
-    expect(extractPanelMetadataFromClientSource(reservedSettingsClient, 'custom-patch')).toEqual({});
-
-    // Non-panel client plugin (no main, sidebar.panellist, plugins.tab, or settings.section slot) yields empty metadata.
-    const widgetOnly = `ctx.slots.register({ name: 'sidebar.footer.action', id: 'badge' }, Badge);`;
-    expect(extractPanelMetadataFromClientSource(widgetOnly, 'widget-row')).toEqual({});
-
-    // plugins.tab plugin (e.g. plugin market / discovery catalog): extracts tab id and marks PluginsTab.
-    const pluginsTabClient = `
-      const NS = 'discover-market';
-      ctx.slots.inject('plugins.tab', () => ctx.slots.register({
-        name: 'plugins.tab',
-        id: NS,
-        order: -1,
-        label: () => '插件发现',
-      }, DiscoverTab));
-    `;
-    expect(extractPanelMetadataFromClientSource(pluginsTabClient, 'discover-row')).toEqual({
-      panelId: 'discover-market',
-      panelKind: DshPluginPanelKind.PluginsTab,
-      panelLabel: { en: '插件发现', zh: '插件发现' },
-    });
-
-    // Built-in reserved plugins.tab id (`installed`) is skipped.
-    const reservedPluginsTabClient = `
-      ctx.slots.register({ name: 'plugins.tab', id: 'installed' }, InstalledPatch);
-    `;
-    expect(extractPanelMetadataFromClientSource(reservedPluginsTabClient, 'custom-patch')).toEqual({});
-  });
-
   test('does not misclassify theme-consuming dual-face plugins like dshmarket as Web Theme Only', () => {
     const profileDir = createTempDir();
     const pkgDir = path.join(profileDir, 'node_modules', 'dshmarket');
@@ -1034,15 +1010,13 @@ describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
       hasHostCapability: true,
       hasWebClient: true,
       isThemePlugin: false,
-      panelId: 'dsh-market',
-      panelKind: DshPluginPanelKind.Main,
     });
   });
 
-  test('distinguishes pure-web theme providers from theme-consuming panel and overlay plugins', () => {
+  test('uses manifest entrypoints for web and hybrid display hints without inspecting calls', () => {
     const profileDir = createTempDir();
 
-    // 1. Pure-web panel plugin injecting ui-theme only to read light/dark mode keeps its panel.
+    // Injecting the theme service alone does not identify a theme provider.
     const panelDir = path.join(profileDir, 'node_modules', 'dsh-catalog-tab');
     fs.mkdirSync(path.join(panelDir, 'client'), { recursive: true });
     fs.writeFileSync(
@@ -1080,12 +1054,9 @@ describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
       hasHostCapability: false,
       hasWebClient: true,
       isThemePlugin: false,
-      panelId: 'catalog-tab',
-      panelKind: DshPluginPanelKind.PluginsTab,
-      panelLabel: { en: 'Catalog', zh: 'Catalog' },
     });
 
-    // 2. Real theme provider calling ctx.theme.register() is classified as Web Theme Only even without "theme" in name.
+    // An unregistered theme in the client source is not a manifest hint.
     const themeDir = path.join(profileDir, 'node_modules', 'dsh-sakura');
     fs.mkdirSync(path.join(themeDir, 'client'), { recursive: true });
     fs.writeFileSync(
@@ -1121,10 +1092,10 @@ describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
       surface: DshPluginSurface.WebOnly,
       hasHostCapability: false,
       hasWebClient: true,
-      isThemePlugin: true,
+      isThemePlugin: false,
     });
 
-    // 3. shell.overlay-only companion (like dsh-plugin-whale-pet) stays WebOnly without panelId.
+    // A bundle with both host and client exports has both entrypoints.
     const overlayDir = path.join(profileDir, 'node_modules', 'dsh-plugin-whale-pet');
     fs.mkdirSync(path.join(overlayDir, 'lib'), { recursive: true });
     fs.writeFileSync(
@@ -1154,14 +1125,14 @@ describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
         profileDir,
       }),
     ).toEqual({
-      surface: DshPluginSurface.WebOnly,
-      hasHostCapability: false,
+      surface: DshPluginSurface.Hybrid,
+      hasHostCapability: true,
       hasWebClient: true,
       isThemePlugin: false,
     });
   });
 
-  test('classifies webServer dual-face plugin as Hybrid with extracted panel metadata', () => {
+  test('classifies webServer dual-face plugin as Hybrid', () => {
     const profileDir = createTempDir();
     const pkgDir = path.join(profileDir, 'node_modules', 'dsh-media-desk');
     fs.mkdirSync(path.join(pkgDir, 'src'), { recursive: true });
@@ -1209,13 +1180,10 @@ describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
       hasHostCapability: true,
       hasWebClient: true,
       isThemePlugin: false,
-      panelId: 'media-desk',
-      panelKind: DshPluginPanelKind.Main,
-      panelLabel: { en: '自媒体工作台', zh: '自媒体工作台' },
     });
   });
 
-  test('classifies dsh-pocket settings.section dual-face plugin as Hybrid with SettingsSection panel metadata', () => {
+  test('classifies dsh-pocket settings.section dual-face plugin as Hybrid', () => {
     const profileDir = createTempDir();
     const pkgDir = path.join(profileDir, 'node_modules', 'dsh-pocket');
     fs.mkdirSync(path.join(pkgDir, 'lib'), { recursive: true });
@@ -1263,8 +1231,6 @@ describe('classifyBundleSurface & buildEnrichedPluginEntries', () => {
       hasHostCapability: true,
       hasWebClient: true,
       isThemePlugin: false,
-      panelId: 'pocket',
-      panelKind: DshPluginPanelKind.SettingsSection,
     });
   });
 

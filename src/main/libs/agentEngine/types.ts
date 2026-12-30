@@ -233,6 +233,7 @@ export type CoworkStartOptions = {
 };
 
 export type CoworkContinueOptions = {
+  workbenchTurn?: import('../dsh/workbenchSubmission').WorkbenchSubmission;
   /** Desktop file discovery must finish before the native turn can write to the workspace. */
   fileBaseline?: Promise<void>;
   imPlatform?: RetainedImPlatform;

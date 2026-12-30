@@ -279,6 +279,28 @@ beforeEach(() => {
   setupDb();
 });
 
+test('authorizes visible deliverable destinations without matching code or filename substrings', () => {
+  insertSession('delivery');
+  insertMessage('link', 'delivery', 'assistant',
+    '[成片](file:///work/My%20Files/成片.mp4) [网页](dist/index.html) `[example](hidden.png)`', null, 1);
+  expect(store.hasDocumentMention('delivery', '/work/My Files/成片.mp4')).toBe(true);
+  expect(store.hasDocumentMention('delivery', 'dist/index.html')).toBe(true);
+  expect(store.hasDocumentMention('delivery', 'index.html')).toBe(false);
+  expect(store.hasDocumentMention('delivery', 'hidden.png')).toBe(false);
+});
+
+test('matches partially escaped Office links only in the active conversation', () => {
+  insertSession('slides');
+  insertSession('other');
+  const path = '/work/My Files/老人与海.pptx';
+  const content = '下载 [演示](file:///work/My%20Files/老人与海.pptx)';
+  insertMessage('link', 'slides', 'assistant', content, null, 1);
+  insertMessage('tool', 'other', 'tool_result', content, null, 1);
+  expect(store.hasDocumentMention('slides', path)).toBe(true);
+  expect(store.hasDocumentMention('slides', '/work/Other Files/老人与海.pptx')).toBe(false);
+  expect(store.hasDocumentMention('other', path)).toBe(false);
+});
+
 test('getSession returns all messages when one has corrupt metadata', () => {
   const sid = 'sess-1';
   insertSession(sid);
@@ -2668,6 +2690,43 @@ test('agent transaction preserves deleted artifact IDs after commit', () => {
   });
 });
 
+
+test('binding lookup reads only the current stored ID, including a clear or deletion', () => {
+  const id = 'binding';
+  const write = db.prepare('UPDATE cowork_sessions SET claude_session_id = ? WHERE id = ?');
+  insertSession(id);
+  expect(store.getClaudeSessionId(id)).toBeNull();
+  write.run('dsh:first', id);
+  expect(store.getClaudeSessionId(id)).toBe('dsh:first');
+  write.run('dsh:second', id);
+  expect(store.getClaudeSessionId(id)).toBe('dsh:second');
+  write.run(null, id);
+  expect(store.getClaudeSessionId(id)).toBeNull();
+  write.run('dsh:third', id);
+  db.prepare('DELETE FROM cowork_sessions WHERE id = ?').run(id);
+  expect(store.getClaudeSessionId(id)).toBeNull();
+});
+
+test('sidebar lookup rebinds the actor and rechecks ownership and visibility on every read', () => {
+  const id = 'sidebar';
+  const owner = { userId: 'a', scopeKey: 'personal' };
+  insertSession(id);
+  expect(store.getVisibleSidebarSession(id, null)?.id).toBe(id);
+  store.remote.transaction(() => store.remote.assignNew(id, owner, 'local_create'));
+  expect(store.getVisibleSidebarSession(id, null)).toBeNull();
+  expect(store.getVisibleSidebarSession(id, owner)?.id).toBe(id);
+  expect(store.getVisibleSidebarSession(id, { ...owner, userId: 'b' })).toBeNull();
+  expect(store.getVisibleSidebarSession(id, { ...owner, scopeKey: 'other' })).toBeNull();
+  store.remote.transaction(() => {
+    db.prepare("UPDATE cowork_sessions SET scheduled_task_id = 'clock' WHERE id = ?").run(id);
+    expect(store.getVisibleSidebarSession(id, owner)).toBeNull();
+    db.prepare("UPDATE cowork_sessions SET pinned = 1, title = 'renamed' WHERE id = ?").run(id);
+  });
+  expect(store.getVisibleSidebarSession(id, owner)?.title).toBe('renamed');
+  // An out-of-band edit quarantines the session even for the previous owner.
+  db.prepare("UPDATE cowork_sessions SET title = 'external' WHERE id = ?").run(id);
+  expect(store.getVisibleSidebarSession(id, owner)).toBeNull();
+});
 
 test('session visibility is applied before pagination, counts, search and recent directories', () => {
   const owner = { userId: 'a', scopeKey: 'personal' };

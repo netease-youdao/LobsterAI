@@ -3,7 +3,7 @@
 //    `lobster_memory_get`, `lobster_memory_save`) and `LobsterScheduler`
 //    (`lobster_schedule`)
 // 2. Pluggable native host tool providers (Office, In-App Browser, Credentials,
-//    Computer Use, Media Generation, Decision)
+//    Media Generation, Decision)
 // 3. `tools/pre-execute` approval policy evaluation combining `commandSafety.ts`,
 //    session `executionMode`, and persistent `allow-always` rules.
 
@@ -20,6 +20,7 @@ import type { Schedule, ScheduledTask, ScheduledTaskInput } from '../../../sched
 import {
   DSH_AGENT_RULES_TOOL,
   DSH_DELIVER_FILE_TOOL,
+  DSH_PDF_TOOL,
   DSH_SKILL_INSTALL_TOOL,
   DshAgentRulesAction,
   DshPermissionPreset,
@@ -237,6 +238,37 @@ export function evaluateDshToolApproval(
       return { kind: 'allow' };
     }
     return { kind: 'ask', reason: t('deliverFileOutsideWorkspace') };
+  }
+
+  if (toolName === DSH_PDF_TOOL.Edit) {
+    if (request.permissionPreset === DshPermissionPreset.ReadOnly) {
+      return { kind: 'deny', reason: t('pdfEditReadOnly') };
+    }
+    if (request.permissionPreset === DshPermissionPreset.FullAccess) {
+      return { kind: 'allow' };
+    }
+    const pdfArgs = (request.args && typeof request.args === 'object')
+      ? (request.args as { outputPath?: unknown; path?: unknown })
+      : null;
+    const targetCandidate = typeof pdfArgs?.outputPath === 'string' && pdfArgs.outputPath.trim()
+      ? pdfArgs.outputPath
+      : pdfArgs?.path;
+    if (isDeliverDestinationInsideWorkspace({ destination: targetCandidate }, request.effectiveWorkdir)) {
+      return { kind: 'allow' };
+    }
+    if (
+      allowRules?.isToolAllowedAlways({
+        toolName,
+        args: request.args,
+        sessionId: request.sessionId,
+        coworkSessionId: request.coworkSessionId,
+        agentId: request.agentId,
+        scopeKey,
+      })
+    ) {
+      return { kind: 'allow' };
+    }
+    return { kind: 'ask', reason: t('pdfEditOutsideWorkspace') };
   }
 
   // Explicit DSH `danger-full-access` preset sets DSH approvalPolicy='never' and

@@ -108,9 +108,19 @@ function publishCopy(destination: string, files: Map<string, Buffer>): void {
   }
 }
 
-function prepareCopy(source: string, destination: string, name: string, refresh: boolean): void {
+type PatchTransform = (original: string) => string;
+
+function prepareCopy(
+  source: string, destination: string, name: string, refresh: boolean, transform?: PatchTransform,
+): void {
   checkBundle(source, name);
   const files = readSource(source);
+  // Verify the selected configuration as part of the same managed copy. A
+  // subsequent launch with the default provider restores the shipped bytes.
+  if (transform) {
+    const file = 'cordis.patch.yml';
+    files.set(file, Buffer.from(transform(files.get(file)!.toString('utf8'))));
+  }
   if (!refresh && matchesSource(destination, files)) return;
   publishCopy(destination, files);
   console.log('[DshStartup] Rebuilt managed bundle', { name });
@@ -119,13 +129,14 @@ function prepareCopy(source: string, destination: string, name: string, refresh:
 /** Called only with the host stopped, before restoring or editing the profile. */
 export function prepareManagedBundles(
   home: string, host: string, channels: string | null | undefined, refresh: boolean,
+  transformHostPatch?: PatchTransform,
 ) {
   const paths = managedBundlePaths(home);
   try {
     assertProfileDirectory(home);
     assertProfileDirectory(paths.root);
     fs.mkdirSync(paths.root, { recursive: true, mode: 0o700 });
-    prepareCopy(host, paths.host, DSH_HOST_BUNDLE_NAME, refresh);
+    prepareCopy(host, paths.host, DSH_HOST_BUNDLE_NAME, refresh, transformHostPatch);
   } catch (error) {
     if (error instanceof DshStartupError) throw error;
     const code = (error as NodeJS.ErrnoException).code ?? 'invalid';

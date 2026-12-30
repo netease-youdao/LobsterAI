@@ -11,12 +11,10 @@ import {
   DshPluginApplicationStatus,
   DshPluginAvailability,
   DshPluginHealth,
-  DshPluginPanelKind,
   DshPluginSurface,
   DshPluginUpdateKind,
   DshPluginUpdateOutcomeKind,
 } from '../../../shared/dshEngine/hostConstants';
-import type { DshPluginSessionCapabilities } from '../../../shared/dshEngine/sessionExtensions';
 import type {
   DshLocalizedText,
   DshPluginBundleInfo,
@@ -26,22 +24,17 @@ import type {
   DshPluginUpdateResult,
 } from '../../libs/dsh/dshTypertClient';
 import { pluginHealth } from '../../libs/dsh/pluginHealth';
+import type { PluginUi } from '../../libs/dsh/pluginSlots';
 import {
   type DshProfilePluginInfo,
   isManagedDshBundle,
 } from './pluginOperations';
-import {
-  extractSessionCapabilitiesFromClientSource,
-  hasAnySessionCapabilities,
-  mergeSessionCapabilities,
-} from './sessionExtensionScanner';
-
 export interface LocalizedTextMap {
   en?: string;
   zh?: string;
 }
 
-export interface DshEnrichedPluginEntry extends DshProfilePluginInfo {
+export interface DshEnrichedPluginEntry extends DshProfilePluginInfo, PluginUi {
   version?: string;
   title?: LocalizedTextMap;
   description?: LocalizedTextMap;
@@ -53,10 +46,7 @@ export interface DshEnrichedPluginEntry extends DshProfilePluginInfo {
   removable?: boolean;
   surface: DshPluginSurface;
   isThemePlugin: boolean;
-  panelId?: string;
-  panelKind?: DshPluginPanelKind;
-  panelLabel?: LocalizedTextMap;
-  sessionCapabilities?: DshPluginSessionCapabilities;
+  modules?: string[];
   errorCode?: string;
   errorMessage?: string;
   rowCount?: number;
@@ -64,21 +54,11 @@ export interface DshEnrichedPluginEntry extends DshProfilePluginInfo {
   health?: DshPluginHealth;
 }
 
-export interface DshPluginPanelMetadata {
-  panelId?: string;
-  panelKind?: DshPluginPanelKind;
-  panelLabel?: LocalizedTextMap;
-}
-
 export interface DshPluginSurfaceClassification {
   surface: DshPluginSurface;
   hasHostCapability: boolean;
   hasWebClient: boolean;
   isThemePlugin: boolean;
-  panelId?: string;
-  panelKind?: DshPluginPanelKind;
-  panelLabel?: LocalizedTextMap;
-  sessionCapabilities?: DshPluginSessionCapabilities;
   heuristicOnly?: boolean;
 }
 
@@ -153,7 +133,6 @@ export interface DshPluginUpdateOutcome {
 const THEME_SERVICE_PACKAGE = '@deepseek-ai/dsh-client-ui-theme';
 const THEME_HINT_PATTERN =
   /\b(?:theme|themes|skin|skins|palette|color-?scheme|dark-?mode|light-?mode)\b|皮肤|主题|配色|换肤/i;
-const THEME_REGISTRATION_PATTERN = /\btheme\s*\??\.\s*(?:register|overrideTokens)\s*\(/;
 const WEB_UI_ONLY_NAME_PATTERN = /(?:^|[/-])(?:client-ui|web-ui|web-theme|ui-theme|ui-skin)(?:[/-]|$)/i;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -204,297 +183,6 @@ export function extractPackageNameFromModule(moduleName: string): string | null 
   return parts[0] || null;
 }
 
-const HOST_ENTRY_SIGNAL_PATTERN =
-  /\b(?:tools|commands|subagent|mcpManager|systemPrompt|llm|webServer|connection\.fetch|fetch\.register)\b/;
-
-const MAX_CLIENT_BUNDLE_INSPECT_BYTES = 4 * 1024 * 1024;
-const RESERVED_MAIN_PANEL_IDS = new Set(['conversation', 'plugins']);
-const RESERVED_PLUGINS_TAB_IDS = new Set(['installed']);
-const RESERVED_SETTINGS_SECTION_IDS = new Set([
-  'general',
-  'account',
-  'models',
-  'plugins',
-  'agent-presets',
-  'archived-sessions',
-]);
-const I18N_KEY_PATTERN =
-  /^(?:[a-z][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)*|[A-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)+)$/;
-
-function resolveClientEntryRelPath(manifest: Record<string, unknown>): string | null {
-  if (!isRecord(manifest.exports)) return null;
-  const clientExport = manifest.exports['./client'];
-  if (typeof clientExport === 'string' && clientExport.trim()) {
-    return clientExport.trim();
-  }
-  if (isRecord(clientExport) && typeof clientExport.default === 'string' && clientExport.default.trim()) {
-    return clientExport.default.trim();
-  }
-  return null;
-}
-
-function decodeJsStringLiteral(raw: string): string {
-  try {
-    // Escape unescaped double quotes if the source used single quotes or backticks,
-    // then decode standard JS/JSON unicode and escape sequences safely.
-    const normalized = raw
-      .replace(/\\'/g, "'")
-      .replace(/\\`/g, '`')
-      .replace(/(?<!\\)"/g, '\\"');
-    const parsed: unknown = JSON.parse(`"${normalized}"`);
-    return typeof parsed === 'string' ? parsed.trim() : raw.trim();
-  } catch {
-    return raw
-      .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex: string) => String.fromCharCode(parseInt(hex, 16)))
-      .trim();
-  }
-}
-
-function resolveIdentifierStringLiteral(source: string, identifier: string): string | null {
-  const escaped = identifier.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const declPattern = new RegExp(
-    `(?:\\b(?:var|let|const)\\s+|[,;]\\s*)${escaped}\\s*=\\s*(['"\`])([^'"\`\\\\\\r\\n$]+)\\1`,
-  );
-  const match = declPattern.exec(source);
-  return match?.[2] ? decodeJsStringLiteral(match[2]) : null;
-}
-
-function normalizeValidPanelId(
-  candidate: string | null | undefined,
-  reservedIds: ReadonlySet<string> = RESERVED_MAIN_PANEL_IDS,
-): string | undefined {
-  if (!candidate) return undefined;
-  const trimmed = candidate.trim();
-  if (!trimmed || reservedIds.has(trimmed)) return undefined;
-  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) return undefined;
-  return trimmed;
-}
-
-function extractSlotPropertyString(
-  source: string,
-  block: string,
-  propName: 'key' | 'id',
-): string | null {
-  const literalMatch = new RegExp(`\\b${propName}\\s*:\\s*(['"\`])([^'"\`\\\\\\r\\n$]+)\\1`).exec(block);
-  if (literalMatch?.[2]) {
-    return decodeJsStringLiteral(literalMatch[2]);
-  }
-  const identMatch = new RegExp(`\\b${propName}\\s*:\\s*([A-Za-z_$][A-Za-z0-9_$]*)`).exec(block);
-  if (identMatch?.[1]) {
-    return resolveIdentifierStringLiteral(source, identMatch[1]);
-  }
-  return null;
-}
-
-function extractSlotLabel(block: string): LocalizedTextMap | undefined {
-  if (!block) return undefined;
-  // Match `label: "Text"`, `label: () => "Text"`, or `label: () => fn("Text")`
-  // across single, double, and backtick quotes.
-  const labelCallMatch =
-    /\blabel\s*:\s*(?:\(\s*\)\s*=>\s*)?([A-Za-z_$][A-Za-z0-9_$.]*)\s*\(\s*(['"`])((?:\\.|(?!\2)[^\\\r\n])+)\2/.exec(
-      block,
-    );
-  const labelDirectMatch =
-    /\blabel\s*:\s*(?:\(\s*\)\s*=>\s*)?(['"`])((?:\\.|(?!\1)[^\\\r\n])+)\1/.exec(block);
-  const rawLabel = labelDirectMatch?.[2] ?? labelCallMatch?.[3];
-  const isWrappedCall = !labelDirectMatch && Boolean(labelCallMatch);
-  if (!rawLabel) return undefined;
-  const decoded = decodeJsStringLiteral(rawLabel);
-  if (!decoded || (isWrappedCall && I18N_KEY_PATTERN.test(decoded))) {
-    return undefined;
-  }
-  return { en: decoded, zh: decoded };
-}
-
-export function extractPanelMetadataFromClientSource(
-  source: string,
-  fallbackRowId?: string,
-): DshPluginPanelMetadata {
-  if (!source) return {};
-
-  let panelId: string | undefined;
-  let panelKind: DshPluginPanelKind | undefined;
-  let panelLabel: LocalizedTextMap | undefined;
-
-  // 1. Inspect `main` slot registration object block (supports ', ", and tsdown/oxc ` quotes,
-  //    as well as arbitrary property ordering such as `{ name: `main`, locale: i, key: Xd }` or `{ key: 'x', name: 'main' }`).
-  const mainEntryMatch =
-    /\{[^{}]{0,200}\bname\s*:\s*(['"`])main\1[^}]{0,300}/.exec(source)
-    ?? /\bname\s*:\s*(['"`])main\1[^}]{0,300}/.exec(source);
-  const mainBlock = mainEntryMatch?.[0] ?? '';
-
-  const rawMainKey = mainBlock ? extractSlotPropertyString(source, mainBlock, 'key') : null;
-  if (rawMainKey) {
-    panelId = normalizeValidPanelId(rawMainKey, RESERVED_MAIN_PANEL_IDS);
-  }
-
-  // 2. Inspect `sidebar.panellist` registration block (`id` and optional `label`).
-  const sidebarEntryMatch =
-    /\{[^{}]{0,200}\bname\s*:\s*(['"`])sidebar\.panellist\1[^}]{0,400}/.exec(source)
-    ?? /\bname\s*:\s*(['"`])sidebar\.panellist\1[^}]{0,400}/.exec(source);
-  const sidebarBlock = sidebarEntryMatch?.[0] ?? '';
-
-  const rawSidebarId = !panelId && sidebarBlock
-    ? extractSlotPropertyString(source, sidebarBlock, 'id')
-    : null;
-  if (rawSidebarId) {
-    panelId = normalizeValidPanelId(rawSidebarId, RESERVED_MAIN_PANEL_IDS);
-  }
-
-  const hasMainPanelRegistration =
-    Boolean(panelId)
-    || (!rawMainKey && !rawSidebarId && (
-      Boolean(mainBlock)
-      || Boolean(sidebarBlock)
-      || /\bslots\.inject\s*\(\s*(['"`])(?:main|sidebar\.panellist)\1/.test(source)
-    ));
-
-  if (!panelId && hasMainPanelRegistration && fallbackRowId) {
-    panelId = normalizeValidPanelId(fallbackRowId, RESERVED_MAIN_PANEL_IDS);
-  }
-
-  if (panelId) {
-    panelKind = DshPluginPanelKind.Main;
-    panelLabel = extractSlotLabel(sidebarBlock);
-  } else {
-    // 3. Inspect `plugins.tab` registration block for marketplace / plugin-directory
-    //    tabs contributed to DSH's Plugins page (e.g. `dshmarket` or `ui-plugin-market`).
-    const pluginsTabEntryMatch =
-      /\{[^{}]{0,200}\bname\s*:\s*(['"`])plugins\.tab\1[^}]{0,400}/.exec(source)
-      ?? /\bname\s*:\s*(['"`])plugins\.tab\1[^}]{0,400}/.exec(source);
-    const pluginsTabBlock = pluginsTabEntryMatch?.[0] ?? '';
-
-    const rawPluginsTabId = pluginsTabBlock
-      ? extractSlotPropertyString(source, pluginsTabBlock, 'id')
-      : null;
-    if (rawPluginsTabId) {
-      panelId = normalizeValidPanelId(rawPluginsTabId, RESERVED_PLUGINS_TAB_IDS);
-    }
-
-    const hasPluginsTabRegistration =
-      Boolean(panelId)
-      || (!rawPluginsTabId && (
-        Boolean(pluginsTabBlock)
-        || /\bslots\.inject\s*\(\s*(['"`])plugins\.tab\1/.test(source)
-      ));
-
-    if (!panelId && hasPluginsTabRegistration && fallbackRowId) {
-      panelId = normalizeValidPanelId(fallbackRowId, RESERVED_PLUGINS_TAB_IDS);
-    }
-
-    if (panelId) {
-      panelKind = DshPluginPanelKind.PluginsTab;
-      panelLabel = extractSlotLabel(pluginsTabBlock);
-    }
-  }
-
-  if (!panelId) {
-    // 4. Inspect `settings.section` registration block for plugins whose dedicated
-    //    UI is contributed as a DSH Settings tab (e.g. `dsh-pocket`, `dsh-our-free-model`).
-    const settingsEntryMatch =
-      /\{[^{}]{0,200}\bname\s*:\s*(['"`])settings\.section\1[^}]{0,400}/.exec(source)
-      ?? /\bname\s*:\s*(['"`])settings\.section\1[^}]{0,400}/.exec(source);
-    const settingsBlock = settingsEntryMatch?.[0] ?? '';
-
-    const rawSettingsId = settingsBlock
-      ? extractSlotPropertyString(source, settingsBlock, 'id')
-      : null;
-    if (rawSettingsId) {
-      panelId = normalizeValidPanelId(rawSettingsId, RESERVED_SETTINGS_SECTION_IDS);
-    }
-
-    const hasSettingsSectionRegistration =
-      Boolean(panelId)
-      || (!rawSettingsId && (
-        Boolean(settingsBlock)
-        || /\bslots\.inject\s*\(\s*(['"`])settings\.section\1/.test(source)
-      ));
-
-    if (!panelId && hasSettingsSectionRegistration && fallbackRowId) {
-      panelId = normalizeValidPanelId(fallbackRowId, RESERVED_SETTINGS_SECTION_IDS);
-    }
-
-    if (panelId) {
-      panelKind = DshPluginPanelKind.SettingsSection;
-      panelLabel = extractSlotLabel(settingsBlock);
-    }
-  }
-
-  return {
-    ...(panelId ? { panelId, ...(panelKind ? { panelKind } : {}) } : {}),
-    ...(panelLabel ? { panelLabel } : {}),
-  };
-}
-
-function readClientEntrySource(
-  pkgDir: string | null,
-  manifest: Record<string, unknown>,
-): string | null {
-  if (!pkgDir) return null;
-  const clientRel = resolveClientEntryRelPath(manifest);
-  if (!clientRel) return null;
-  const clientPath = path.resolve(pkgDir, clientRel);
-  if (!clientPath.startsWith(path.resolve(pkgDir))) return null;
-  try {
-    if (!fs.existsSync(clientPath)) return null;
-    const stat = fs.statSync(clientPath);
-    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_CLIENT_BUNDLE_INSPECT_BYTES) {
-      return null;
-    }
-    return fs.readFileSync(clientPath, 'utf8');
-  } catch {
-    return null;
-  }
-}
-
-function getPanelKindPriority(kind: DshPluginPanelKind | undefined): number {
-  switch (kind) {
-    case DshPluginPanelKind.Main:
-      return 3;
-    case DshPluginPanelKind.PluginsTab:
-      return 2;
-    case DshPluginPanelKind.SettingsSection:
-      return 1;
-    default:
-      return 0;
-  }
-}
-
-function detectHostEntryCapability(pkgDir: string | null, manifest: Record<string, unknown>): boolean {
-  if (!pkgDir) return false;
-  let mainRel: string | null = null;
-  if (typeof manifest.main === 'string' && manifest.main.trim()) {
-    mainRel = manifest.main.trim();
-  } else if (isRecord(manifest.exports)) {
-    const rootExport = manifest.exports['.'];
-    if (typeof rootExport === 'string' && rootExport.trim()) {
-      mainRel = rootExport.trim();
-    } else if (isRecord(rootExport) && typeof rootExport.default === 'string' && rootExport.default.trim()) {
-      mainRel = rootExport.default.trim();
-    }
-  }
-  if (!mainRel) return false;
-  const mainPath = path.resolve(pkgDir, mainRel);
-  if (!mainPath.startsWith(path.resolve(pkgDir))) return false;
-  try {
-    if (!fs.existsSync(mainPath)) return false;
-    const stat = fs.statSync(mainPath);
-    if (!stat.isFile() || stat.size === 0) return false;
-    // Read up to 32 KiB to look for Host service/tool/route registrations.
-    const fd = fs.openSync(mainPath, 'r');
-    try {
-      const buf = Buffer.alloc(Math.min(stat.size, 32 * 1024));
-      const readBytes = fs.readSync(fd, buf, 0, buf.length, 0);
-      const snippet = buf.subarray(0, readBytes).toString('utf8');
-      return HOST_ENTRY_SIGNAL_PATTERN.test(snippet);
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return false;
-  }
-}
-
 function readPackageFromRoots(
   pkgName: string,
   nodeModulesRoots: readonly string[],
@@ -508,116 +196,15 @@ function readPackageFromRoots(
   return null;
 }
 
-function inspectPackageManifestSurface(
-  manifest: Record<string, unknown>,
-  pkgDir: string | null = null,
-  fallbackRowId?: string,
-): {
-  hasWebClient: boolean;
-  hasHostCapability: boolean;
-  isThemePlugin: boolean;
-  panelMeta: DshPluginPanelMetadata;
-  sessionCapabilities?: DshPluginSessionCapabilities;
-} {
+// Manifest fields are descriptive hints for install/offline presentation only.
+// A web client can register any number of views after loading, including none.
+function inspectPackageManifestSurface(manifest: Record<string, unknown>) {
   const dsh = isRecord(manifest.dsh) ? manifest.dsh : null;
   const client = dsh && isRecord(dsh.client) ? dsh.client : null;
-  const platform = typeof client?.platform === 'string' ? client.platform.trim().toLowerCase() : '';
-  const hasWebClient = platform === 'web';
-
-  const injectList = Array.isArray(client?.inject)
-    ? client.inject.filter((item): item is string => typeof item === 'string')
-    : [];
-  const deps = isRecord(manifest.dependencies) ? Object.keys(manifest.dependencies) : [];
-  const peers = isRecord(manifest.peerDependencies) ? Object.keys(manifest.peerDependencies) : [];
-
-  const referencesThemeService =
-    injectList.includes(THEME_SERVICE_PACKAGE)
-    || deps.includes(THEME_SERVICE_PACKAGE)
-    || peers.includes(THEME_SERVICE_PACKAGE);
-
-  const pkgName = typeof manifest.name === 'string' ? manifest.name : '';
-  const pkgDesc = typeof manifest.description === 'string' ? manifest.description : '';
-  const hasThemeNameOrDescHint =
-    THEME_HINT_PATTERN.test(pkgName) || THEME_HINT_PATTERN.test(pkgDesc);
-
-  const hasHostEntry = hasWebClient ? detectHostEntryCapability(pkgDir, manifest) : true;
-  const clientSource = hasWebClient ? readClientEntrySource(pkgDir, manifest) : null;
-  const panelMeta = clientSource
-    ? extractPanelMetadataFromClientSource(clientSource, fallbackRowId)
-    : {};
-  const registersTheme = clientSource !== null && THEME_REGISTRATION_PATTERN.test(clientSource);
-
-  // Distinguish actual theme providers (`ctx.theme.register` / `overrideTokens`) from
-  // UI plugins (such as `dshmarket`) that only inject `@deepseek-ai/dsh-client-ui-theme`
-  // to read the active light/dark palette. When client source is absent (manifest-only
-  // stub), fall back to package metadata heuristics.
-  let isThemePlugin = false;
-  if (hasWebClient && !hasHostEntry) {
-    if (clientSource !== null) {
-      isThemePlugin = registersTheme || (hasThemeNameOrDescHint && !panelMeta.panelId);
-    } else {
-      isThemePlugin = referencesThemeService || hasThemeNameOrDescHint;
-    }
-  }
-
-  const hasHostCapability = !hasWebClient || (!isThemePlugin && hasHostEntry);
-
-  const sessionCapabilities = hasWebClient && !isThemePlugin
-    ? extractSessionCapabilitiesFromClientSource(clientSource ?? '', manifest)
-    : undefined;
-
-  return {
-    hasWebClient,
-    hasHostCapability,
-    isThemePlugin,
-    panelMeta: isThemePlugin ? {} : panelMeta,
-    ...(sessionCapabilities && hasAnySessionCapabilities(sessionCapabilities) ? { sessionCapabilities } : {}),
-  };
-}
-
-function extractPatchRowSpecs(
-  bundleDir: string,
-  manifest: Record<string, unknown>,
-): Array<{ rowId?: string; moduleName: string }> {
-  const dsh = isRecord(manifest.dsh) ? manifest.dsh : null;
-  const bundle = dsh && isRecord(dsh.bundle) ? dsh.bundle : null;
-  const rawPatches = typeof bundle?.patch === 'string'
-    ? [bundle.patch]
-    : Array.isArray(bundle?.patch)
-      ? bundle.patch.filter((item): item is string => typeof item === 'string')
-      : [];
-
-  const rows: Array<{ rowId?: string; moduleName: string }> = [];
-  for (const relPatch of rawPatches) {
-    const patchPath = path.resolve(bundleDir, relPatch);
-    if (!patchPath.startsWith(path.resolve(bundleDir))) continue;
-    try {
-      if (!fs.existsSync(patchPath)) continue;
-      const content = fs.readFileSync(patchPath, 'utf8');
-      let pendingRowId: string | undefined;
-      for (const line of content.split(/\r?\n/)) {
-        const idMatch = /^\s*(?:-\s*)?id:\s*['"]?([^'"#\r\n]+?)['"]?\s*$/.exec(line);
-        if (idMatch?.[1]) {
-          pendingRowId = idMatch[1].trim();
-          continue;
-        }
-        const nameMatch = /^\s*(?:-\s*)?name:\s*['"]?([^'"#\r\n]+?)['"]?\s*$/.exec(line);
-        if (nameMatch?.[1]) {
-          const value = nameMatch[1].trim();
-          if (value && !value.startsWith('cordis:')) {
-            rows.push({
-              ...(pendingRowId ? { rowId: pendingRowId } : {}),
-              moduleName: value,
-            });
-          }
-          pendingRowId = undefined;
-        }
-      }
-    } catch {
-      // Best-effort static inspection.
-    }
-  }
-  return rows;
+  const hasWebClient = client?.platform === 'web';
+  const hasHostCapability = !hasWebClient || Boolean(manifest.main || (isRecord(manifest.exports) && manifest.exports['.']));
+  const isThemePlugin = !hasHostCapability && THEME_HINT_PATTERN.test(String(manifest.name ?? ''));
+  return { hasWebClient, hasHostCapability, isThemePlugin };
 }
 
 export function detectThemeOrWebUiHint(
@@ -656,8 +243,8 @@ export function detectThemeOrWebUiHint(
 
 /**
  * Classifies whether a DSH bundle provides native Host capabilities, a hybrid
- * of Host + DSH Web panel, or DSH Web-only UI / theme extensions that cannot
- * take effect on LobsterAI's native Electron UI.
+ * of Host + DSH Web panel, or web-only UI. These are presentation hints.
+ * Only a runtime slot registration can supply a navigation target.
  */
 export function classifyBundleSurface(options: {
   name?: string;
@@ -678,77 +265,26 @@ export function classifyBundleSurface(options: {
     nodeModulesRoots.push(path.join(options.runtimeDir, 'node_modules'));
   }
 
-  let bundleManifest: Record<string, unknown> | null = null;
-  let bundleDir: string | null = null;
-  if (options.localDir) {
-    bundleDir = options.localDir;
-    bundleManifest = readJsonFileSafe(path.join(options.localDir, 'package.json'));
-  } else if (options.name) {
-    for (const root of nodeModulesRoots) {
-      const candidateDir = path.join(root, ...options.name.split('/'));
-      const manifest = readJsonFileSafe(path.join(candidateDir, 'package.json'));
-      if (manifest) {
-        bundleDir = candidateDir;
-        bundleManifest = manifest;
-        break;
-      }
-    }
-  }
-
-  const rowSpecs: Array<{ rowId?: string; moduleName: string }> =
-    options.rows && options.rows.length > 0
-      ? options.rows.map((row) => ({ rowId: row.rowId, moduleName: row.moduleName }))
-      : (bundleDir && bundleManifest ? extractPatchRowSpecs(bundleDir, bundleManifest) : []);
+  const bundleManifest = options.localDir
+    ? readJsonFileSafe(path.join(options.localDir, 'package.json'))
+    : options.name ? readPackageFromRoots(options.name, nodeModulesRoots)?.manifest : undefined;
 
   let hasHostCapability = false;
   let hasWebClient = false;
   let isThemePlugin = false;
   let inspectedConcreteRows = false;
-  let panelId: string | undefined;
-  let panelKind: DshPluginPanelKind | undefined;
-  let panelLabel: LocalizedTextMap | undefined;
-  let sessionCapabilities: DshPluginSessionCapabilities | undefined;
-
-  for (const rowSpec of rowSpecs) {
+  for (const rowSpec of options.rows ?? []) {
     const trimmed = rowSpec.moduleName.trim();
     if (!trimmed || trimmed.startsWith('cordis:')) continue;
     inspectedConcreteRows = true;
 
     const pkgName = extractPackageNameFromModule(trimmed);
-    const resolved = pkgName
-      ? readPackageFromRoots(pkgName, nodeModulesRoots)
-      : (bundleManifest ? { dir: bundleDir ?? '', manifest: bundleManifest } : null);
-
-    if (resolved) {
-      const info = inspectPackageManifestSurface(
-        resolved.manifest,
-        resolved.dir || null,
-        rowSpec.rowId,
-      );
-      if (info.hasWebClient) {
-        hasWebClient = true;
-        if (info.isThemePlugin) {
-          isThemePlugin = true;
-        } else {
-          const { panelMeta } = info;
-          const shouldAdopt =
-            Boolean(panelMeta.panelId)
-            && (!panelId || getPanelKindPriority(panelMeta.panelKind) > getPanelKindPriority(panelKind));
-          if (shouldAdopt && panelMeta.panelId) {
-            panelId = panelMeta.panelId;
-            panelKind = panelMeta.panelKind;
-            panelLabel = panelMeta.panelLabel;
-          } else if (panelMeta.panelLabel && !panelLabel) {
-            panelLabel = panelMeta.panelLabel;
-          }
-          if (info.sessionCapabilities) {
-            sessionCapabilities = mergeSessionCapabilities(sessionCapabilities, info.sessionCapabilities);
-          }
-        }
-      }
-      if (info.hasHostCapability) {
-        hasHostCapability = true;
-      }
+    const manifest = pkgName ? readPackageFromRoots(pkgName, nodeModulesRoots)?.manifest : bundleManifest;
+    if (manifest) {
+      const info = inspectPackageManifestSurface(manifest);
+      hasWebClient ||= info.hasWebClient;
+      hasHostCapability ||= info.hasHostCapability;
+      isThemePlugin ||= info.isThemePlugin;
     } else if (WEB_UI_ONLY_NAME_PATTERN.test(trimmed)) {
       hasWebClient = true;
       if (THEME_HINT_PATTERN.test(trimmed)) isThemePlugin = true;
@@ -758,25 +294,14 @@ export function classifyBundleSurface(options: {
   }
 
   if (!inspectedConcreteRows && bundleManifest) {
-    const selfInfo = inspectPackageManifestSurface(bundleManifest, bundleDir);
+    const selfInfo = inspectPackageManifestSurface(bundleManifest);
     if (selfInfo.hasWebClient) {
       hasWebClient = true;
       hasHostCapability = selfInfo.hasHostCapability;
       isThemePlugin = selfInfo.isThemePlugin;
       inspectedConcreteRows = true;
-      if (!selfInfo.isThemePlugin) {
-        const { panelMeta } = selfInfo;
-        if (panelMeta.panelId) {
-          panelId = panelMeta.panelId;
-          panelKind = panelMeta.panelKind;
-        }
-        if (panelMeta.panelLabel) panelLabel = panelMeta.panelLabel;
-        if (selfInfo.sessionCapabilities) {
-          sessionCapabilities = mergeSessionCapabilities(sessionCapabilities, selfInfo.sessionCapabilities);
-        }
-      }
     } else {
-      // Check bundle's own dependencies for theme/client-ui hints when patch has no insert rows.
+      // For offline display, only the manifest is available.
       const depNames = Object.keys(
         isRecord(bundleManifest.dependencies) ? bundleManifest.dependencies : {},
       );
@@ -792,44 +317,12 @@ export function classifyBundleSurface(options: {
     return detectThemeOrWebUiHint(options.name, options.description);
   }
 
-  const panelFields = !isThemePlugin
-    ? {
-        ...(panelId ? { panelId, ...(panelKind ? { panelKind } : {}), ...(panelLabel ? { panelLabel } : {}) } : {}),
-        ...(sessionCapabilities && hasAnySessionCapabilities(sessionCapabilities) ? { sessionCapabilities } : {}),
-      }
-    : {};
-
-  if (hasWebClient && !hasHostCapability) {
-    const themeFlag =
-      isThemePlugin
-      || (!panelId && (
-        THEME_HINT_PATTERN.test(options.name ?? '')
-        || THEME_HINT_PATTERN.test(options.description ?? '')
-      ));
-    return {
-      surface: DshPluginSurface.WebOnly,
-      hasHostCapability: false,
-      hasWebClient: true,
-      isThemePlugin: themeFlag,
-      ...(themeFlag ? {} : panelFields),
-    };
-  }
-
-  if (hasWebClient && hasHostCapability) {
-    return {
-      surface: DshPluginSurface.Hybrid,
-      hasHostCapability: true,
-      hasWebClient: true,
-      isThemePlugin: false,
-      ...panelFields,
-    };
-  }
-
   return {
-    surface: DshPluginSurface.Native,
-    hasHostCapability: true,
-    hasWebClient: false,
-    isThemePlugin: false,
+    surface: !hasWebClient ? DshPluginSurface.Native :
+      hasHostCapability ? DshPluginSurface.Hybrid : DshPluginSurface.WebOnly,
+    hasHostCapability,
+    hasWebClient,
+    isThemePlugin: !hasHostCapability && isThemePlugin,
   };
 }
 
@@ -865,6 +358,16 @@ function readLocalPackageLocaleMeta(pkgDir: string): {
   };
 }
 
+// RC.1 omits metadata and registrations when the package fails its version
+// check. Only use the matching local install for the settings label. Never
+// derive runnable slots from a client which the Host refused to import.
+function rejectedBundleMeta(profileDir: string, bundle: DshPluginBundleInfo) {
+  if (!bundle.installed || !/^(?:@[\w-][\w.-]*\/)?[\w-][\w.-]*$/.test(bundle.name)) return;
+  const pkg = readPackageFromRoots(bundle.name, [path.join(profileDir, 'node_modules')]);
+  if (!pkg || pkg.manifest.name !== bundle.name || pkg.manifest.version !== bundle.version) return;
+  return readLocalPackageLocaleMeta(pkg.dir);
+}
+
 /**
  * Merges live DSH `pluginManager/listBundles` results (when available) with
  * profile manifest fallback entries into LobsterAI's enriched plugin list.
@@ -894,15 +397,18 @@ export function buildEnrichedPluginEntries(options: {
       seen.add(bundle.name);
 
       const fallback = fallbackByName.get(bundle.name);
-      const title = normalizeLocalizedText(bundle.meta?.title);
+      const rejected = bundle.error?.code === 'incompatible-version';
+      const local = rejected && fallback && !managed ? rejectedBundleMeta(options.profileDir, bundle) : undefined;
+      const title = normalizeLocalizedText(bundle.meta?.title) ?? local?.title;
       const description =
         normalizeLocalizedText(bundle.meta?.description)
+        ?? local?.description
         ?? (bundle.description?.trim() ? { en: bundle.description.trim() } : undefined);
 
-      const surfaceInfo: DshPluginSurfaceClassification = managed
+      const surfaceInfo: DshPluginSurfaceClassification = managed || rejected
         ? {
             surface: DshPluginSurface.Native,
-            hasHostCapability: true,
+            hasHostCapability: managed,
             hasWebClient: false,
             isThemePlugin: false,
           }
@@ -930,10 +436,7 @@ export function buildEnrichedPluginEntries(options: {
         removable: !managed && bundle.removable,
         surface: surfaceInfo.surface,
         isThemePlugin: surfaceInfo.isThemePlugin,
-        ...(surfaceInfo.panelId ? { panelId: surfaceInfo.panelId } : {}),
-        ...(surfaceInfo.panelKind ? { panelKind: surfaceInfo.panelKind } : {}),
-        ...(surfaceInfo.panelLabel ? { panelLabel: surfaceInfo.panelLabel } : {}),
-        ...(surfaceInfo.sessionCapabilities ? { sessionCapabilities: surfaceInfo.sessionCapabilities } : {}),
+        ...(!managed && !rejected ? { modules: bundle.rows.map(row => row.moduleName) } : {}),
         ...(bundle.error?.code ? { errorCode: bundle.error.code } : {}),
         ...(bundle.error?.diagnostic ? { errorMessage: bundle.error.diagnostic } : {}),
         rowCount: bundle.rows.length,
@@ -985,10 +488,6 @@ function enrichFallbackEntry(
     removable: true,
     surface: surfaceInfo.surface,
     isThemePlugin: surfaceInfo.isThemePlugin,
-    ...(surfaceInfo.panelId ? { panelId: surfaceInfo.panelId } : {}),
-    ...(surfaceInfo.panelKind ? { panelKind: surfaceInfo.panelKind } : {}),
-    ...(surfaceInfo.panelLabel ? { panelLabel: surfaceInfo.panelLabel } : {}),
-    ...(surfaceInfo.sessionCapabilities ? { sessionCapabilities: surfaceInfo.sessionCapabilities } : {}),
   };
 }
 

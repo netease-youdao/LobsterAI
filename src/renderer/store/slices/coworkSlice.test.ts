@@ -18,6 +18,7 @@ import coworkReducer, {
   addMessage,
   addPendingSteer,
   addSession,
+  adoptHomeDraft,
   appendBtwEntry,
   appendNewerMessages,
   applyRemoteCompletionRead,
@@ -1470,4 +1471,20 @@ test('renaming or deleting a parent session updates parentSessionTitle on forked
   expect(state.sessions.find((session) => session.id === 'fork-1')?.parentSessionTitle).toBeNull();
   expect(state.currentSession?.parentSessionTitle).toBeNull();
   expect(state.currentSession?.parentSessionAgentId).toBeNull();
+});
+
+test('opening a Home tool moves the unsent draft once and preserves unrelated tasks', () => {
+  const initial = coworkReducer(undefined, { type: 'init' });
+  const state = coworkReducer({
+    ...initial,
+    draftPrompts: { __home__: 'unfinished', other: 'saved' },
+    draftSkillIds: { __home__: ['selected'] },
+    draftAttachments: { __home__: [] },
+    homeDraftDirectory: { agentId: 'main', cwd: '/workspace' },
+  }, adoptHomeDraft('new'));
+  expect(state.draftPrompts).toEqual({ new: 'unfinished', other: 'saved' });
+  expect(state.draftSkillIds).toEqual({ new: ['selected'] });
+  expect(state.draftAttachments).toEqual({ new: [] });
+  expect(state.homeDraftDirectory).toBeUndefined();
+  expect(coworkReducer(state, adoptHomeDraft('other')).draftPrompts).toEqual(state.draftPrompts);
 });

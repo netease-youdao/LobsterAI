@@ -11,7 +11,7 @@
 // - `DshChannelsBridge` (retained IM platforms via `@lobsterai/dsh-channels`)
 // - Shared DSH plugin workbench (embedded and standalone)
 import type Database from 'better-sqlite3';
-import { app, BrowserWindow, safeStorage, session } from 'electron';
+import { app, BrowserWindow, safeStorage, session, sharedTexture } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -23,6 +23,7 @@ import type {
   ScheduledTaskRunEvent,
   ScheduledTaskStatusEvent,
 } from '../../../scheduledTask/types';
+import { AgentId } from '../../../shared/agent/constants';
 import { type CleanupCapabilityKind } from '../../../shared/contextCleanup/constants';
 import {
   CoworkIpcChannel,
@@ -31,9 +32,11 @@ import {
 } from '../../../shared/cowork/constants';
 import {
   DSH_HOST_PID_FILENAME,
+  DSH_PDF_DARKLINE_SEARCH_DIRS_ENV,
   DSH_PERMISSION_PRESET_KV_KEY,
   DSH_PROFILE_DIR_NAME,
   DSH_SESSION_ID_PREFIX,
+  DshHostIpc,
   DshHostPhase,
   DshOpsAction,
   type DshPermissionPreset,
@@ -46,6 +49,7 @@ import {
   type SessionExtensionCatalogSnapshot,
   SessionExtensionIpc,
 } from '../../../shared/dshEngine/sessionExtensions';
+import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
@@ -55,7 +59,7 @@ import {
 import { OpenClawRepairStage } from '../../../shared/openclawEngine/repair';
 import { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkForkSessionOptions, CoworkSession, CoworkStore } from '../../coworkStore';
-import { t } from '../../i18n';
+import { getLanguage, t } from '../../i18n';
 import {
   type DshChannelInstanceConfig,
   DshChannelsBridge,
@@ -133,6 +137,11 @@ import {
 } from '../loopbackSelfTest';
 import { appendPythonRuntimeToEnv } from '../pythonRuntime';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { isWebuiChatEnabled } from './chatSurface';
+import { officialCuaEnabled, prepareCuaExperiment } from './cuaExperiment';
+import { CuaPresentation } from './cuaPresentation';
+import { CuaSettings } from './cuaSettings';
+import { probeWindowsAdapter } from './cuaWindowsAdapter';
 import { createConfigBatch } from './dshConfigRetry';
 import { DshDelegatedMemoryRecorder } from './dshDelegatedMemoryRecorder';
 import { DshDelegatedRunPromoter } from './dshDelegatedRunPromoter';
@@ -173,6 +182,7 @@ import {
   LocalDshSessionDeletions,
 } from './localDshSessionDeletions';
 import { SessionExtensionRegistry } from './sessionExtensionRegistry';
+import { WorkbenchEditorLinks } from './workbenchEditorLinks';
 
 export interface DshCompatEngineStatus {
   phase: OpenClawEnginePhase;
@@ -239,6 +249,7 @@ export interface DshBootstrapStartOptions {
 }
 
 export interface DshBootstrapOptions {
+  cuaAccount?: () => string;
   resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
   resolveActiveImScheduleDelivery?: ResolveActiveImScheduleDelivery;
   userDataDir: string;
@@ -543,6 +554,14 @@ function resolveDshChildEnvAdditions(
     console.warn('[DshBootstrap] Failed to resolve bundled Python runtime env:', error);
   }
 
+  const darklineSearchDirs = [
+    process.resourcesPath ? path.join(process.resourcesPath, 'darkline') : '',
+    path.join(app.getAppPath(), 'vendor', 'darkline', 'current'),
+  ].filter(Boolean);
+  if (darklineSearchDirs.length > 0) {
+    extraEnv[DSH_PDF_DARKLINE_SEARCH_DIRS_ENV] = darklineSearchDirs.join(path.delimiter);
+  }
+
   return {
     nodeShimDir,
     npmBinDir,
@@ -620,6 +639,11 @@ export class DshBootstrap {
     dispose: () => void;
   };
   readonly workbench: DshWorkbench;
+  // Never replace a detached or embedded plugin window when previewing the shell.
+  readonly previewWorkbench: DshWorkbench;
+  readonly nativePresentation?: CuaPresentation;
+  private catalogClient?: DshWorkbench;
+  private catalogTimeout?: ReturnType<typeof setTimeout>;
   readonly sessionExtensionRegistry: SessionExtensionRegistry;
   private lastImInstances: DshChannelInstanceConfig[] | null = null;
   private startPromise: Promise<DshCompatEngineStatus> | null = null;
@@ -643,17 +667,30 @@ export class DshBootstrap {
 
   constructor(options: DshBootstrapOptions) {
     this.options = options;
-    this.workbench = new DshWorkbench(
-      options.ecosystemWindowTitle ?? 'DeepSeek Harness',
-      (payload) => {
-        this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
-      },
-    );
     const bundled = options.runtimePaths ?? resolveBundledDshPaths({
       isPackaged: app.isPackaged,
       appRootDir: app.getAppPath(),
       resourcesDir: process.resourcesPath,
     });
+    const trial = officialCuaEnabled(app.isPackaged, app.getAppPath())
+      ? prepareCuaExperiment(app.getAppPath(), bundled.hostBundleDir) : undefined;
+    const presentation = trial?.native && process.env.LOBSTERAI_DSH_CAST !== '0' ? new CuaPresentation(
+      trial.native, sharedTexture, () => app.getGPUFeatureStatus().gpu_compositing?.startsWith('enabled') === true,
+      undefined, process.platform === 'win32' ? probeWindowsAdapter : undefined,
+    ) : undefined;
+    const editorLinks = new WorkbenchEditorLinks(options.db, safeStorage);
+    this.workbench = new DshWorkbench(
+      options.ecosystemWindowTitle ?? 'DeepSeek Harness',
+      (payload) => {
+        this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+      },
+      undefined,
+      editorLinks,
+    );
+    this.nativePresentation = isWebuiChatEnabled() ? undefined : presentation;
+    this.previewWorkbench = new DshWorkbench('LobsterAI',
+      payload => this.sessionExtensionRegistry.updateRuntimeCatalog(payload),
+      this.nativePresentation ? undefined : presentation, editorLinks, bundled.runtimeDir);
     this.runtimeDir = bundled.runtimeDir;
     this.hostBundleDir = bundled.hostBundleDir;
     this.channelsBundleDir = bundled.channelsBundleDir;
@@ -665,6 +702,8 @@ export class DshBootstrap {
 
     this.kvStorage = createSqliteKvStoragePort(options.db);
     this.sessionExtensionRegistry = new SessionExtensionRegistry({
+      sidebarScope: () => ({ account: options.cuaAccount?.() ?? '', locale: getLanguage() }),
+      onSlotsChanged: () => this.broadcastScheduledTaskEvent(DshHostIpc.PluginsChanged, {}),
       kvStorage: this.kvStorage,
       onChanged: (snapshot) => {
         this.broadcastSessionExtensionsChanged(snapshot);
@@ -731,6 +770,8 @@ export class DshBootstrap {
     });
 
     this.hostManager = new DshHostManager({
+      cuaSettings: trial ? new CuaSettings(this.kvStorage, options.cuaAccount) : undefined,
+      presentation,
       userDataDir: options.userDataDir,
       runtimeDir: this.runtimeDir,
       hostBundleDir: this.hostBundleDir,
@@ -929,6 +970,7 @@ export class DshBootstrap {
     if (typeof options.coworkStore.createSession === 'function') {
       const createSessionFn = options.coworkStore.createSession;
       const externalStorePort: DshExternalSyncCoworkStorePort = {
+        assertSessionAccess: id => options.coworkStore.remote?.assertActor(id, options.coworkStore.remoteCreationOwner?.() ?? null),
         getSession: (sessionId, messageLimit) => {
           const s = options.coworkStore.getSession(sessionId, messageLimit);
           if (!s) return null;
@@ -978,6 +1020,7 @@ export class DshBootstrap {
           }
         },
         hasStoredMessage: options.coworkStore.hasStoredMessage,
+        getLatestUserMessage: options.coworkStore.getLatestUserMessage,
         suppressLegacyDshReimport: options.coworkStore.suppressLegacyDshReimport,
         getMaxMessageTimestamp: options.coworkStore.getMaxMessageTimestamp,
         listAgents: options.coworkStore.listAgents,
@@ -1083,6 +1126,9 @@ export class DshBootstrap {
     this.hostManager.on('phaseChange', (_phase, hostStatus: DshHostStatus) => {
       if (hostStatus.phase !== DshHostPhase.Ready) {
         this.workbench.dispose();
+        this.previewWorkbench.dispose();
+        this.closeCatalogClient();
+        this.sessionExtensionRegistry.resetPluginSlots();
         if (this.hostManager.isBaseProfile?.()) {
           this.sessionExtensionRegistry.syncPlugins({
             runtimeVersion: hostStatus.runtimeVersion,
@@ -1104,6 +1150,10 @@ export class DshBootstrap {
     });
 
     this.hostManager.on('pluginsChanged', () => {
+      if (!this.previewWorkbench.hasLiveClient && !this.workbench.hasLiveClient) {
+        this.closeCatalogClient();
+        this.sessionExtensionRegistry.resetPluginSlots();
+      }
       void this.refreshSessionExtensions();
     });
 
@@ -1293,10 +1343,32 @@ export class DshBootstrap {
     return this.getPermissionPreset(normalizedSessionId);
   }
 
+  // Reuse the active client. If it was released on idle or the workbench
+  // isn't rolled out, let a sandboxed, unmounted client load the same modules.
+  // It never receives a conversation, editor, CUA presentation or file grant.
+  ensurePluginCatalog(owner: BrowserWindow, url: string, current: () => boolean): boolean {
+    if (this.previewWorkbench.hasLiveClient || this.workbench.hasLiveClient || this.catalogClient?.hasLiveClient) return true;
+    this.closeCatalogClient();
+    const client = new DshWorkbench('LobsterAI', payload => {
+      if (this.catalogClient !== client || !current()) return;
+      this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+    }, undefined, undefined, this.runtimeDir);
+    this.catalogClient = client;
+    // Allow asynchronous registrations, but bound lifetime even if loading fails.
+    this.catalogTimeout = setTimeout(() => this.closeCatalogClient(), 20_000);
+    return client.warm(owner, url, current, WebUiSource.Catalog);
+  }
+
+  private closeCatalogClient(): void {
+    clearTimeout(this.catalogTimeout);
+    this.catalogClient?.dispose();
+    this.catalogClient = undefined;
+  }
+
   async refreshSessionExtensions(): Promise<SessionExtensionCatalogSnapshot> {
     try {
       const status = this.hostManager.getStatus();
-      const { plugins, hmrAvailable } = await listEnrichedPlugins(this.hostManager, status.profileDir, this.runtimeDir);
+      const { plugins, hmrAvailable } = await listEnrichedPlugins(this.hostManager, status.profileDir, this.runtimeDir, true);
       const safeMode = Boolean(this.hostManager.isBaseProfile?.());
       return this.sessionExtensionRegistry.syncPlugins({
         runtimeVersion: status.runtimeVersion ?? '',
@@ -2065,7 +2137,10 @@ export class DshBootstrap {
           agent => agent.workingDirectory || this.options.getDefaultCwd(agent.id),
         ))];
         const knownSessions = this.listActiveDshSessionsForWorkspaceSync();
-        batch.add(() => manager.syncAgents(agents, workspaceDirectories, knownSessions));
+        const roster = agents.map(agent => agent.id === AgentId.Main && !agent.workingDirectory?.trim()
+          ? { ...agent, workingDirectory: this.options.getDefaultCwd(agent.id) }
+          : agent);
+        batch.add(() => manager.syncAgents(roster, workspaceDirectories, knownSessions));
       }
 
       let needsReauthIds: string[] = [];
@@ -2204,6 +2279,9 @@ export class DshBootstrap {
 
   closeEcosystemWindow(): void {
     this.workbench.dispose();
+    this.previewWorkbench.dispose();
+    this.closeCatalogClient();
+    this.sessionExtensionRegistry.resetPluginSlots();
   }
 
   private async executeScheduledTask(

@@ -15,6 +15,97 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  # Keep the full audits below and block newly introduced high/critical advisories.
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check whether GitHub can compare the dependency graph
+        id: graph
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          status=$(curl -sS -o /dev/null -w '%{http_code}' --retry 2 --max-time 30 \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/dependency-graph/compare/$BASE...$HEAD?per_page=1")
+          case "$status" in
+            200) echo "scanner=github" >> "$GITHUB_OUTPUT" ;;
+            403) echo "scanner=osv" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Dependency graph returned HTTP $status"; exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        if: steps.graph.outputs.scanner == 'github'
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        id: github-review
+        if: steps.graph.outputs.scanner == 'github'
+        with:
+          fail-on-severity: high
+          fail-on-scopes: runtime, development, unknown
+
+      # Without dependency-graph access, compare the base and merge trees at
+      # the same path. No PR code runs and both reports live outside checkout.
+      - uses: actions/checkout@v4
+        if: steps.graph.outputs.scanner == 'osv'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: source
+          persist-credentials: false
+      - name: Scan target dependencies with OSV
+        if: steps.graph.outputs.scanner == 'osv'
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+        # The scanner exits nonzero on existing findings. Require both reports below.
+        continue-on-error: true
+        with:
+          scan-args: |-
+            --format=json
+            --output=base.json
+            --recursive
+            ./source
+      - uses: actions/checkout@v4
+        if: steps.graph.outputs.scanner == 'osv'
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - name: Scan proposed dependencies with OSV
+        if: steps.graph.outputs.scanner == 'osv'
+        uses: google/osv-scanner-action/osv-scanner-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+        continue-on-error: true
+        with:
+          scan-args: |-
+            --format=json
+            --output=merged.json
+            --recursive
+            ./source
+      - name: Require two complete OSV reports
+        if: steps.graph.outputs.scanner == 'osv'
+        run: |
+          for report in base.json merged.json; do
+            jq -e '.results | type == "array"' "$report" > /dev/null
+          done
+      - name: Block newly introduced vulnerabilities
+        id: osv-review
+        if: steps.graph.outputs.scanner == 'osv'
+        uses: google/osv-scanner-action/osv-reporter-action@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+        with:
+          scan-args: |-
+            --output=results.sarif
+            --old=base.json
+            --new=merged.json
+            --gh-annotations=true
+            --fail-on-vuln=true
+      - name: Require a successful dependency review
+        env:
+          GITHUB_REVIEW: ${{ steps.github-review.outcome }}
+          OSV_REVIEW: ${{ steps.osv-review.outcome }}
+        run: test "$GITHUB_REVIEW" = success || test "$OSV_REVIEW" = success
+
   # ========== 密钥泄露检测 ==========
   secrets-scan:
     runs-on: ubuntu-latest
@@ -98,3 +189,20 @@ jobs:
       
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
+
+  security-required:
+    needs: [secrets-scan, dependency-audit, skills-audit, codeql, dependency-review]
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require all security jobs to complete successfully
+        env:
+          CHECK_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          node <<'NODE'
+          const results = JSON.parse(process.env.CHECK_RESULTS);
+          for (const name of ['secrets-scan', 'dependency-audit', 'skills-audit', 'codeql', 'dependency-review']) {
+            if (results[name]?.result !== 'success') throw new Error('Security check did not pass: ' + name);
+          }
+          NODE

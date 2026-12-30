@@ -41,20 +41,31 @@ internal object ConversationMessageSpacing {
         else -> false
     }
 
+    private fun toolBeforeAnswer(tool: CloudTimelineRow?, question: CloudTimelineRow?): Boolean =
+        tool?.section == "activity" && tool.steps.lastOrNull()?.section == "tools" &&
+            question?.section == "questions" && question.item.isAnsweredCloudQuestion() &&
+            tool.runId != null && tool.runId == question.runId
+
     internal fun cloudRowSpacing(
         entries: List<CloudTimelineRow>,
         index: Int,
+        activeRunId: String? = null,
     ): Pair<Dp, Dp> {
         val current = entries[index]
         val role = if (current.section == "messages") current.item.field("role") else null
         if (current.section == "messages" && role == "user") {
             return UserTop to UserBottom
         }
-        if (current.section == "questions" || !isCloudResponseSection(current.section, role)) {
-            return DefaultTop to DefaultBottom
-        }
         val prev = entries.getOrNull(index - 1)
         val next = entries.getOrNull(index + 1)
+        if (current.section == "questions" && current.item.isAnsweredCloudQuestion()) {
+            val beforeStatus = next == null && activeRunId != null && current.runId == activeRunId
+            return (if (toolBeforeAnswer(prev, current)) 0.dp else DefaultTop) to
+                (if (beforeStatus) 0.dp else DefaultBottom)
+        }
+        if (!isCloudResponseSection(current.section, role)) {
+            return DefaultTop to DefaultBottom
+        }
         val sameResponseAsPrev = prev != null &&
             isCloudResponseSection(prev.section, if (prev.section == "messages") prev.item.field("role") else null) &&
             (prev.runId == null || current.runId == null || prev.runId == current.runId)
@@ -66,7 +77,11 @@ internal object ConversationMessageSpacing {
             prev.section == "process" -> ResponseSectionGap
             else -> CloudResponseSectionGap
         }
-        val bottom = if (sameResponseAsNext) 0.dp else AssistantBottom
+        val bottom = when {
+            toolBeforeAnswer(current, next) -> 4.dp
+            sameResponseAsNext -> 0.dp
+            else -> AssistantBottom
+        }
         return top to bottom
     }
 }

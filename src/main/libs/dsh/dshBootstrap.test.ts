@@ -13,6 +13,7 @@ const cronBackfillMock = vi.hoisted(() => vi.fn(async () => ({
 })));
 
 vi.mock('electron', () => ({
+  sharedTexture: {},
   app: {
     isPackaged: false,
     getAppPath: () => process.cwd(),
@@ -27,6 +28,12 @@ vi.mock('electron', () => ({
     decryptString: (b: Buffer) => b.toString('utf8'),
   },
 }));
+
+vi.mock('./cuaExperiment', () => ({
+  officialCuaEnabled: vi.fn(() => false),
+  prepareCuaExperiment: () => ({ native: 'native' }),
+}));
+vi.mock('./cuaPresentation', () => ({ CuaPresentation: class {} }));
 
 vi.mock('../dshOrphanReaper', () => ({
   reapOrphanedDshRuntimes: orphanReapMock,
@@ -60,6 +67,7 @@ import {
 import { OpenClawRepairStage } from '../../../shared/openclawEngine/repair';
 import { type DecisionModelConfig, DEFAULT_DECISION_MODEL_CONFIG } from '../decisionModelConfig';
 import { type LoopbackBlockCheck, LoopbackSelfTestOutcome } from '../loopbackSelfTest';
+import { officialCuaEnabled } from './cuaExperiment';
 import {
   createSingleFlightAsyncTracker,
   DshBootstrap,
@@ -128,6 +136,31 @@ afterEach(() => {
   vi.clearAllMocks();
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  { enabled: true, native: true },
+  { enabled: false, native: true },
+  { enabled: true, native: false, chat: 'webui' },
+  { enabled: true, native: true, chat: 'webui', disabled: '1' },
+  { enabled: true, native: true, cast: '0' },
+])('selects exactly one Host texture receiver for the active chat surface %j', async options => {
+  vi.stubEnv('LOBSTERAI_DSH_CHAT', options.chat);
+  vi.stubEnv('LOBSTERAI_WORKBENCH_DISABLE', options.disabled);
+  vi.stubEnv('LOBSTERAI_DSH_CAST', options.cast);
+  vi.mocked(officialCuaEnabled).mockReturnValueOnce(options.enabled);
+  const { bootstrap, db } = createTestBootstrap();
+  try {
+    const receiver = bootstrap.hostManager['options'].presentation;
+    expect(!!receiver).toBe(options.enabled && options.cast !== '0');
+    expect(bootstrap.nativePresentation).toBe(options.native ? receiver : undefined);
+    expect(bootstrap.previewWorkbench['presentation']).toBe(options.native ? undefined : receiver);
+    expect(bootstrap.workbench['presentation']).toBeUndefined();
+  } finally {
+    vi.unstubAllEnvs();
+    await bootstrap.stop();
+    db.close();
   }
 });
 

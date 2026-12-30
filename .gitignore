@@ -17,6 +17,7 @@ vendor/openclaw-runtime/
 vendor/openclaw-plugins/
 vendor/dsh-runtime/
 vendor/dsh-dist/
+vendor/darkline/
 
 # Tar archives generated during Windows packaging
 build-tar/
@@ -27,7 +28,6 @@ resources/MinGit-*.zip
 resources/PortableGit-*.7z.exe
 resources/python-win/
 resources/python-*.zip
-resources/computer-use/*.zip
 
 # SKILLs runtime files
 SKILLs/**/.connection

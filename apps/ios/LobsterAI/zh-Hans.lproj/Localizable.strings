@@ -1015,6 +1015,8 @@
 "iap.purchase.preparing" = "正在准备订阅…";
 "iap.purchase.confirming" = "正在确认订阅…";
 "iap.purchase.waiting" = "订阅待确认";
+"iap.purchase.syncing" = "正在同步订阅权益…";
+"iap.purchase.sync_notice" = "Apple 订阅已成功，权益正在同步，请勿重复购买。";
 "iap.purchase.approval" = "等待 Apple 确认";
 "iap.purchase.review" = "订阅待核实";
 "iap.purchase.loading" = "正在加载订阅…";
@@ -1076,6 +1078,15 @@
 "iap.change.scheduled_date" = "当前继续享用%@，%@将于下次续订（%@）生效。";
 "iap.change.upgrade_hint" = "使用原 Apple 账户升级后立即生效。如有退款，Apple 按剩余时长计算。";
 "iap.upgrade.estimate_at" = "使用原 Apple 账户升级后立即生效。按 %@ 的剩余时长估算退款，积分用量和升级时间都会影响结算。";
+"iap.upgrade.details_title" = "升级后预计可用积分";
+"iap.upgrade.hide_details" = "收起明细";
+"iap.upgrade.show_details" = "展开明细";
+"iap.upgrade.plan_credits" = "新套餐积分";
+"iap.upgrade.expected_bonus" = "预计补发";
+"iap.upgrade.expected_freeze" = "预计冻结";
+"iap.upgrade.no_adjustment" = "预计无需调整";
+"iap.upgrade.expected_total" = "本次预计到账";
+"iap.upgrade.rules" = "查看升级折算规则";
 "iap.upgrade.preview_bonus" = "预计补发 %@ 积分，升级后本期可用 %@ 积分";
 "iap.upgrade.preview_freeze" = "预计冻结 %@ 积分，升级后本期可用 %@ 积分";
 "iap.upgrade.even" = "预计无需调整，升级后本期可用 %@ 积分";
@@ -2407,6 +2418,7 @@
 "cloud.tool.process" = "执行过程 · %lld 步";
 "cloud.tool.processFailures" = "执行过程 · %lld 步，%lld 步失败";
 "cloud.answer.answered" = "已回答";
+"cloud.answer.imageQuote" = "生成图片 · %@ · 最多 %@ 积分";
 "正在思考" = "正在思考";
 "正在分析" = "正在分析";
 "正在梳理要点" = "正在梳理要点";
@@ -2759,6 +2771,7 @@
 "cloud.schedule.agent.afterResume" = "启用后预计首次执行 %@";
 "cloud.schedule.agent.zoneChange" = "任务时区与当前设备不同，请核对执行时间。";
 "cloud.schedule.agent.review" = "确认定时任务";
+"cloud.schedule.agent.tapToCreate" = "请在卡片上点「创建并启用」完成确认。";
 "cloud.schedule.agent.accepted" = "已受理本次运行";
 "cloud.schedule.agent.cancelled" = "操作已取消";
 "cloud.schedule.agent.more" = "查看全部 %ld 个任务";
@@ -2770,7 +2783,7 @@
 "cloud.schedule.agentTag.notice" = "对话和定时执行可能消耗积分";
 "cloud.schedule.agentTag.busy" = "请等当前请求完成后再新建定时任务。";
 "cloud.schedule.dialogHeading" = "想定时做什么？";
-"cloud.schedule.dialogPlaceholder" = "例如，每天早上 8 点播报天气";
+"cloud.schedule.dialogPlaceholder" = "输入执行时间和任务内容";
 "cloud.schedule.discard" = "放弃本次修改？";
 "cloud.schedule.discardAction" = "放弃";
 "cloud.schedule.discardMessage" = "未保存的内容将丢失。";
@@ -2787,8 +2800,8 @@
 "cloud.schedule.enterPrompt" = "请输入任务指令";
 "cloud.schedule.enterprise" = "当前企业空间";
 "cloud.schedule.example1" = "每天 08:30，整理三条 AI 新闻";
-"cloud.schedule.example2" = "每周五 17:00，推荐周末活动";
-"cloud.schedule.example3" = "每月 1 日 09:00，列出复盘提纲";
+"cloud.schedule.example2" = "每周五 17:00，推荐三部适合周末看的科幻电影";
+"cloud.schedule.example3" = "每月 1 日 09:00，汇总上月国内航天发射动态";
 "cloud.schedule.expand" = "展开";
 "cloud.schedule.expired" = "本次确认已过期，请重新确认后再运行。";
 "cloud.schedule.failed" = "服务暂时不可用，请稍后重试。";
@@ -2877,6 +2890,8 @@
 "cloud.schedule.runFailed" = "执行失败";
 "cloud.schedule.runMessage" = "本次运行可能消耗积分，不改变原定计划。如果下次计划时间到达时仍在运行，该次自动执行会跳过。";
 "cloud.schedule.runOnce" = "立即运行";
+"cloud.schedule.modelTimeout" = "模型响应超时";
+"cloud.schedule.modelTimeoutDetails" = "模型响应超时，可打开会话查看进度。";
 "cloud.schedule.runTimeout" = "已达到执行时长上限";
 "cloud.schedule.running" = "运行中";
 "cloud.schedule.save" = "保存修改";
@@ -3049,13 +3064,14 @@
 "iap.refund.section" = "订阅隐私";
 "iap.refund.settings_title" = "Apple 退款审核信息授权";
 "iap.refund.title" = "Apple 退款与积分";
-"iap.refund.consent_short" = "向 Apple 提供退款审核信息（可选）";
-"iap.refund.consent" = "同意在申请退款时向 Apple 提供订阅交付情况和基于积分用量的退款建议（可选）";
+"iap.refund.consent_short" = "向 Apple 提供退款审核信息";
+"iap.refund.consent" = "同意在申请退款时向 Apple 提供订阅交付情况和基于积分用量的退款建议。取消勾选不影响购买。";
 "iap.refund.details" = "了解详情";
+"iap.refund.details_inline" = "（%@）";
 "iap.refund.selected" = "已勾选";
 "iap.refund.unselected" = "未勾选";
 "iap.refund.agree_action" = "同意提供退款信息并%@";
-"iap.refund.privacy" = "当你向 Apple 申请订阅退款时，LobsterAI 可向 Apple 提交该笔订阅的交付情况、购买前是否提供功能介绍或试用，以及根据积分用量作出的退款建议。不会发送对话、文件内容或任务详情。退款由 Apple 决定。\n\n此项可选，关闭不影响购买和已购权益。如需更改，请前往「我的」→「隐私与权限」→「Apple 退款审核信息授权」。积分抵扣需另行确认。";
+"iap.refund.privacy" = "当你向 Apple 申请订阅退款时，LobsterAI 可向 Apple 提交该笔订阅的交付情况、购买前是否提供功能介绍或试用，以及根据积分用量作出的退款建议。不会发送对话、文件内容或任务详情。退款由 Apple 决定。\n\n此项可选，取消勾选不影响购买和已购权益。下次进入订阅页时可能会再次默认勾选。如需保持关闭，请前往「我的」→「隐私与权限」→「Apple 退款审核信息授权」。积分抵扣需另行确认。";
 "iap.refund.load_error" = "暂时无法读取退款审核授权，请重试。";
 "iap.refund.save_error" = "暂时无法确认修改结果，请刷新核对。";
 "iap.refund.checkout" = "已确认退款积分抵扣。后续符合条件的付费周期最多抵扣 %@，可在「了解详情」中暂停。";

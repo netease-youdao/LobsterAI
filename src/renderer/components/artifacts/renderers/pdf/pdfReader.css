@@ -1,0 +1,216 @@
+/* Darkline-inspired PDF Reader styles (Verdigris theme, concentric capsules, pdfjs-dist v4 TextLayer) */
+
+.lobster-pdf-root {
+  --dl-primary: #218467;
+  --dl-primary-hover: #1b6f56;
+  --dl-accent: #0a7659;
+  --dl-accent-soft: rgba(10, 118, 89, 0.13);
+  --dl-selection: rgba(10, 118, 89, 0.24);
+  --dl-canvas: #ececee;
+  --dl-pill-bg: rgba(250, 250, 250, 0.92);
+  --dl-pill-border: rgba(0, 0, 0, 0.10);
+  --dl-pill-shadow: 0 6px 24px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.06);
+  --dl-paper-shadow: 0 2px 12px rgba(0, 0, 0, 0.10), 0 0 0 0.5px rgba(0, 0, 0, 0.06);
+}
+
+.dark .lobster-pdf-root {
+  --dl-primary: #006f53;
+  --dl-primary-hover: #008262;
+  --dl-accent: #3fcfa4;
+  --dl-accent-soft: rgba(63, 207, 164, 0.16);
+  --dl-selection: rgba(63, 207, 164, 0.28);
+  --dl-canvas: #161618;
+  --dl-pill-bg: rgba(34, 34, 38, 0.92);
+  --dl-pill-border: rgba(255, 255, 255, 0.12);
+  --dl-pill-shadow: 0 10px 28px rgba(0, 0, 0, 0.48), 0 1px 2px rgba(0, 0, 0, 0.30);
+  --dl-paper-shadow: 0 4px 20px rgba(0, 0, 0, 0.45), 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+}
+
+.lobster-pdf-root.lobster-pdf-theme-sepia {
+  --dl-canvas: #e9e2d2;
+}
+
+.lobster-pdf-root.lobster-pdf-theme-dark {
+  --dl-canvas: #121214;
+  --dl-accent: #3fcfa4;
+  --dl-selection: rgba(63, 207, 164, 0.28);
+}
+
+.lobster-pdf-canvas {
+  background-color: var(--dl-canvas);
+}
+
+/* Primary Verdigris button matching Darkline chrome.rs submit sheen */
+.dl-btn-primary {
+  background-color: var(--dl-primary);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.dl-btn-primary:hover {
+  background-color: var(--dl-primary-hover);
+}
+
+/* Concentric capsule bar (DESIGN.md: R_outer = H/2, inset = 4px, R_inner = R_outer - 4px) */
+.dl-capsule-bar {
+  height: 40px;
+  padding: 4px;
+  border-radius: 20px;
+  background-color: var(--dl-pill-bg);
+  border: 1px solid var(--dl-pill-border);
+  box-shadow: var(--dl-pill-shadow);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+
+.dl-capsule-btn {
+  height: 30px;
+  border-radius: 15px;
+  transition: background-color 100ms ease-out, color 100ms ease-out;
+}
+
+.dl-capsule-btn:hover {
+  transition-duration: 0ms;
+}
+
+.dl-accent-ring {
+  box-shadow: 0 0 0 2px var(--dl-accent);
+}
+
+.dl-accent-text {
+  color: var(--dl-accent);
+}
+
+.dl-accent-soft-bg {
+  background-color: var(--dl-accent-soft);
+  color: var(--dl-accent);
+}
+
+.lobster-pdf-page {
+  position: relative;
+  margin-left: auto;
+  margin-right: auto;
+  background-color: #ffffff;
+  box-shadow: var(--dl-paper-shadow);
+  border-radius: 3px;
+  overflow: hidden;
+  user-select: text;
+}
+
+.lobster-pdf-theme-sepia .lobster-pdf-page canvas {
+  filter: sepia(0.24) contrast(0.97) brightness(0.97);
+}
+
+.lobster-pdf-theme-dark .lobster-pdf-page {
+  background-color: #181a1e;
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.55);
+}
+
+.lobster-pdf-theme-dark .lobster-pdf-page canvas {
+  filter: invert(0.88) hue-rotate(180deg) contrast(0.94) brightness(0.96);
+}
+
+.lobster-pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  text-align: initial;
+  -webkit-text-size-adjust: none;
+  text-size-adjust: none;
+  transform-origin: 0 0;
+  z-index: 2;
+}
+
+.lobster-pdf-text-layer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.lobster-pdf-text-layer > :not(.markedContent),
+.lobster-pdf-text-layer .markedContent span:not(.markedContent) {
+  z-index: 1;
+}
+
+.lobster-pdf-text-layer span.markedContent {
+  top: 0;
+  height: 0;
+}
+
+.lobster-pdf-text-layer ::selection {
+  background: var(--dl-selection);
+}
+
+.lobster-pdf-text-layer br::selection {
+  background: transparent;
+}
+
+.lobster-pdf-text-layer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+}
+
+.lobster-pdf-overlay-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.lobster-pdf-pointer-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+@keyframes lobster-pdf-pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(10, 118, 89, 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(10, 118, 89, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(10, 118, 89, 0);
+  }
+}
+
+.lobster-pdf-citation-rect {
+  position: absolute;
+  border: 2px solid var(--dl-accent);
+  background-color: rgba(10, 118, 89, 0.18);
+  border-radius: 3px;
+  animation: lobster-pdf-pulse-ring 1.5s ease-out 3;
+}
+
+/* Darkline viewer.rs search highlights: amber hits, ember current hit */
+.lobster-pdf-search-rect {
+  position: absolute;
+  background-color: rgba(245, 158, 11, 0.38);
+  border-radius: 2px;
+}
+
+.lobster-pdf-search-rect-active {
+  background-color: rgba(234, 88, 12, 0.48);
+  outline: 1.5px solid #ea580c;
+}
+
+.lobster-pdf-highlight-rect {
+  position: absolute;
+  border-radius: 2px;
+  mix-blend-mode: multiply;
+}
+
+.lobster-pdf-theme-dark .lobster-pdf-highlight-rect {
+  mix-blend-mode: screen;
+  opacity: 0.34;
+}

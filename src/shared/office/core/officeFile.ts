@@ -31,6 +31,8 @@ export type OfficeFileSnapshot<TInfo extends OfficePackageInfo> = TInfo & {
   version: string;
   /** Another program, such as Excel or WPS, holds the file open, so saving waits (Windows). */
   inUse?: boolean;
+  /** Private immutable copy retained before an external replacement. */
+  originalCopyPath?: string;
 };
 
 export interface OfficeCheckpoint {

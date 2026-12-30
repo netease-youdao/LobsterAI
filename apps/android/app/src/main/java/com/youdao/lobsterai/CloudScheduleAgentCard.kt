@@ -16,7 +16,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -66,7 +65,8 @@ internal fun ScheduleBubbleLabel() {
 
 @Composable
 internal fun CloudScheduleAgentCard(
-    ws: CloudWorkspace, reference: ScheduleCardReference, visible: Boolean, showSchedule: (String) -> Unit,
+    ws: CloudWorkspace, reference: ScheduleCardReference, visible: Boolean, showCreationHint: Boolean = false,
+    showSchedule: (String) -> Unit,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val lifecycleState by lifecycle.currentStateFlow.collectAsState()
@@ -81,7 +81,8 @@ internal fun CloudScheduleAgentCard(
     }
     val card = reference.card
     Surface(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).testTag("schedule.agent.card"),
-        shape = RoundedCornerShape(18.dp), border = BorderStroke(.5.dp, modalBorderColor())) {
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(.5.dp, if (isLobsterInDarkTheme()) scheduleDarkDivider else modalBorderColor())) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val icon = when (card.action) {
@@ -100,7 +101,7 @@ internal fun CloudScheduleAgentCard(
                 if (card.action != ScheduleAgentAction.CANCELLED) {
                     ScheduleAgentDefinition(card, plan)
                     if (card.action == ScheduleAgentAction.REVIEW) {
-                        ScheduleReviewActions(ws, key, reference, interactive)
+                        ScheduleReviewActions(ws, key, reference, interactive, showCreationHint)
                     } else if (plan.scheduleId != null && card.operation != ScheduleAgentOperation.DELETE) {
                         Row(Modifier.fillMaxWidth().testTag("schedule.agent.detail")
                             .clickable(enabled = interactive, role = Role.Button) { open(plan.scheduleId) }
@@ -135,8 +136,8 @@ private fun ScheduleAgentDefinition(card: ScheduleAgentResult, plan: ScheduleAge
     )
     Text(info.joinToString("\n"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.SecondaryBody)
     card.prompt?.let {
-        Text(it, style = LobsterTypography.Body, maxLines = if (card.action == ScheduleAgentAction.REVIEW) Int.MAX_VALUE else 3,
-            overflow = TextOverflow.Ellipsis)
+        if (card.action == ScheduleAgentAction.REVIEW) Text(it, style = LobsterTypography.Body)
+        else ExpandableSchedulePrompt(it)
     }
     card.warnings.mapNotNull(::scheduleWarningMessage).forEach { Text(it, style = LobsterTypography.SecondaryBody) }
 }
@@ -165,6 +166,7 @@ private fun ScheduleAgentList(plans: List<ScheduleAgentPlan>, enabled: Boolean, 
 @Composable
 private fun ScheduleReviewActions(
     ws: CloudWorkspace, key: ScheduleDecisions.Key, reference: ScheduleCardReference, interactive: Boolean,
+    showCreationHint: Boolean,
 ) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val scope = rememberCoroutineScope()
@@ -175,7 +177,7 @@ private fun ScheduleReviewActions(
     var now by remember(key, interactive) { mutableStateOf(Instant.now()) }
     LaunchedEffect(key, interactive) {
         while (interactive && card.valid(now)) {
-            val expiry = requireNotNull(card.expiresAt)
+            val expiry = requireNotNull(card.reviewDeadline)
             delay(if (expiry > now.plusSeconds(10)) 10_000L else (expiry.toEpochMilli() - now.toEpochMilli()).coerceAtLeast(1))
             now = Instant.now()
         }
@@ -183,7 +185,8 @@ private fun ScheduleReviewActions(
     val current = ws.run?.field("id") == reference.run
     val succeeded = ws.run?.field("status") == "succeeded"
     if (!current || (!succeeded && !ws.active) || !card.valid(now) && pending == null) {
-        Text(scheduleText("本次确认已失效，请在对话中重新提出请求。",
+        Text(if (current && card.operation == ScheduleAgentOperation.CREATE) scheduleCreationExpired
+            else scheduleText("本次确认已失效，请在对话中重新提出请求。",
             "This request is no longer active. Ask again to review the latest settings."), style = LobsterTypography.Caption)
         return
     }
@@ -203,8 +206,13 @@ private fun ScheduleReviewActions(
         scheduleText("结果尚未确认，请重试同一操作或查看定时任务列表。", "Result unconfirmed. Retry the same action or check Scheduled tasks.")
     else error
     if (message != null) Text(message, style = LobsterTypography.SecondaryBody, color = MaterialTheme.colorScheme.error)
+    if (showCreationHint && ready && message == null) {
+        Text(scheduleText("请点击下方「创建并启用」完成确认。", "Tap “Create and enable” below to confirm."),
+            style = LobsterTypography.SecondaryBody, color = MaterialTheme.colorScheme.onSurface)
+    }
     val actions: @Composable (Modifier) -> Unit = { modifier ->
-        PromptAction(cancel, false, ready && pending?.approve != true, modifier.testTag("schedule.agent.cancel")) { decide(false) }
+        PromptAction(cancel, false, ready && pending?.approve != true, modifier.testTag("schedule.agent.cancel"),
+            borderColor = if (isLobsterInDarkTheme()) scheduleDarkOutline else modalBorderColor()) { decide(false) }
         PromptAction(operation.label, true, ready && pending?.approve != false, modifier.testTag("schedule.agent.confirm")) {
             if (deleting || operation == ScheduleAgentOperation.RUN) confirmSensitive = true else decide(true)
         }

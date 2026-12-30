@@ -15,6 +15,7 @@ import { coworkService } from '../../../services/cowork';
 import { i18nService } from '../../../services/i18n';
 import type { CoworkPermissionRequest, CoworkPermissionResult } from '../../../types/cowork';
 import { stripQuestionRecommendation } from '../questionOptionLabel';
+import { presentComputerUseQuestion } from './computerUseQuestion';
 import { readInteractionDraft, saveInteractionDraft } from './interactionDraft';
 import MediaConfirmationCard from './MediaConfirmationCard';
 import PlanReviewCard from './PlanReviewCard';
@@ -88,7 +89,8 @@ export function QuestionDockCard(props: QuestionDockCardProps) {
   if (planReviewQuestion) {
     return <PlanReviewCard {...props} question={planReviewQuestion} />;
   }
-  return <StandardQuestionDockCard {...props} />;
+  const request = presentComputerUseQuestion(props.request, i18nService.getLanguage(), t);
+  return <StandardQuestionDockCard {...props} request={request} />;
 }
 
 function StandardQuestionDockCard({ request, queueCount = 1, onRespond, onMinimize, hidden = false }: QuestionDockCardProps) {

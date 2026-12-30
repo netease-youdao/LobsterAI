@@ -3,6 +3,12 @@
 export const DSH_PROFILE_DIR_NAME = 'dsh-profile';
 export const DSH_PROFILE_NAME = 'lobsterai';
 export const DSH_ECOSYSTEM_PARTITION = 'persist:dsh-ecosystem';
+export const DshAdvancedPluginPanel = {
+  Subagent: 'subagent',
+  AgentLoop: 'agent-loop',
+  Shell: 'shell',
+} as const;
+export type DshAdvancedPluginPanel = typeof DshAdvancedPluginPanel[keyof typeof DshAdvancedPluginPanel];
 export const DSH_HOST_BUNDLE_NAME = '@lobsterai/dsh-bundle';
 export const DSH_CHANNELS_BUNDLE_NAME = '@lobsterai/dsh-channels';
 export const DSH_BASE_BUNDLE_NAME = '@deepseek-ai/dsh-base';
@@ -53,11 +59,24 @@ export const HTML_RENDER_LIMITS = {
 } as const;
 export const DSH_DELEGATE_AGENT_TOOL = 'delegate_agent';
 export const DSH_DELIVER_FILE_TOOL = 'lobster_deliver_file' as const;
+export const DSH_PDF_PLUGIN_NAME = 'dsh-darkline-pdf' as const;
+export const DSH_PDF_RPC_ROUTE = '/api/dsh-pdf/rpc' as const;
+export const DSH_PDF_DARKLINE_SEARCH_DIRS_ENV = 'DARKLINE_SEARCH_DIRS' as const;
+export const DSH_PDF_TOOL = {
+  Inspect: 'pdf_inspect',
+  Read: 'pdf_read',
+  Search: 'pdf_search',
+  Export: 'pdf_export',
+  Edit: 'pdf_edit',
+  Show: 'pdf_show',
+} as const;
+export type DSH_PDF_TOOL = typeof DSH_PDF_TOOL[keyof typeof DSH_PDF_TOOL];
 export const DSH_ARTIFACTS_DIR_ENV = 'DSH_ARTIFACTS_DIR' as const;
 export const DSH_DELEGATE_MAX_DEPTH = 4;
 export const DSH_BRIDGE_SUBAGENT_BINDING_PATH = '/dsh-bridge/subagent-binding';
 export const DSH_BRIDGE_WEB_SEARCH_PATH = '/dsh-bridge/web-search';
 export const DSH_BRIDGE_DELIVERY_WITNESS_PATH = '/dsh-bridge/delivery-witness';
+export const DSH_BRIDGE_CUA_PATH = '/dsh-bridge/cua';
 export const DSH_BRIDGE_ASK_USER_PATH = '/dsh-bridge/ask-user';
 
 export const LOBSTER_HOST_IPC_HOSTNAME = 'lobsterai.ipc' as const;
@@ -157,7 +176,6 @@ export const DshOpsAction = {
   ApplyModelOperation: 'applyModelOperation',
   InspectModelOperation: 'inspectModelOperation',
   InspectRemoteTurn: 'inspectRemoteTurn',
-  InspectUserTerminal: 'inspectUserTerminal',
   InspectSessionIdle: 'inspectSessionIdle',
   RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
   RecoverDesktopSteers: 'recoverDesktopSteers',
@@ -168,6 +186,7 @@ export const DshOpsAction = {
   InspectBoundDesktopTurn: 'inspectBoundDesktopTurn',
   InspectDesktopTurn: 'inspectDesktopTurn',
   PluginToolChoices: 'pluginToolChoices',
+  PluginRuntimeInventory: 'pluginRuntimeInventory',
   WorkbenchModelSource: 'workbenchModelSource',
   PluginRecoveryIdle: 'pluginRecoveryIdle',
   BindSessionContext: 'bindSessionContext',
@@ -204,6 +223,7 @@ export type DshSessionIdleReason = typeof DshSessionIdleReason[keyof typeof DshS
 export const DshStepContextSource = {
   CuaActivity: 'cua-activity',
   PtcMode: 'ptc-mode',
+  TodoReminder: 'todo-reminder',
 } as const;
 export type DshStepContextSource = typeof DshStepContextSource[keyof typeof DshStepContextSource];
 
@@ -303,7 +323,6 @@ export const DshSearchPolicy = {
 export type DshSearchPolicy = typeof DshSearchPolicy[keyof typeof DshSearchPolicy];
 
 export const DshProgressiveCapability = {
-  ComputerUse: 'computer-use',
   Browser: 'browser',
   Word: 'word',
   Excel: 'excel',
@@ -325,6 +344,7 @@ export const DshPluginPanelKind = {
   Main: 'main',
   SettingsSection: 'settings-section',
   PluginsTab: 'plugins-tab',
+  PluginsItem: 'plugins-item',
 } as const;
 export type DshPluginPanelKind = typeof DshPluginPanelKind[keyof typeof DshPluginPanelKind];
 
@@ -402,6 +422,8 @@ export type DshPluginUpdateOutcomeKind =
   typeof DshPluginUpdateOutcomeKind[keyof typeof DshPluginUpdateOutcomeKind];
 
 export const DshHostIpc = {
+  SelectDesktopSession: 'dshHost:selectDesktopSession',
+  LeaveDesktopSession: 'dshHost:leaveDesktopSession',
   GetStatus: 'dshHost:getStatus',
   GetSessionRecovery: 'dshHost:getSessionRecovery',
   ConnectionChanged: 'dshHost:connectionChanged',
@@ -411,6 +433,7 @@ export const DshHostIpc = {
   CloseEcosystemView: 'dshHost:closeEcosystemView',
   PluginRecovery: 'dshHost:pluginRecovery',
   ListPlugins: 'dshHost:listPlugins',
+  ComputerUse: 'dshHost:computerUse',
   ListDesktopPlugins: 'dshHost:listDesktopPlugins',
   ListPluginModels: 'dshHost:listPluginModels',
   ListAgentPresets: 'dshHost:listAgentPresets',

@@ -9,6 +9,7 @@ import {
   DSH_BASE_BUNDLE_NAME,
   DSH_CHANNELS_BUNDLE_NAME,
   DSH_HOST_BUNDLE_NAME,
+  DSH_PDF_PLUGIN_NAME,
   DSH_PROFILE_NAME,
   DSH_WEB_APP_BUNDLE_NAME,
 } from '../../../shared/dshEngine/hostConstants';
@@ -101,6 +102,93 @@ describe('mergeAppOwnedProfileManifest', () => {
     expect(result.manifest.dependencies?.['@xmanrui/dsh-im']).toBe('1.2.0');
     expect(result.manifest.dependencies?.[DSH_HOST_BUNDLE_NAME]).toContain('/new/lobsterai/dsh-bundles/lobsterai-host');
     expect(result.manifest.dependencies?.[DSH_CHANNELS_BUNDLE_NAME]).toContain('/new/lobsterai/dsh-bundles/lobsterai-channels');
+  });
+
+  test('prunes stale legacy app-seeded file: plugins while preserving valid or user-installed plugins', () => {
+    const existing = {
+      name: 'lobsterai-dsh-profile',
+      private: true,
+      type: 'module',
+      dependencies: {
+        [DSH_HOST_BUNDLE_NAME]: 'file:/app/dsh-bundles/lobsterai-host',
+        [DSH_PDF_PLUGIN_NAME]: 'file:/missing/dsh-bundles/dsh-darkline-pdf',
+        'dsh-valid-local': 'file:/existing/local/plugin',
+        'dsh-registry-plugin': '^1.0.0',
+      },
+      dsh: {
+        profile: {
+          bundles: [
+            DSH_BASE_BUNDLE_NAME,
+            DSH_WEB_APP_BUNDLE_NAME,
+            DSH_HOST_BUNDLE_NAME,
+            DSH_PDF_PLUGIN_NAME,
+            'dsh-valid-local',
+            'dsh-registry-plugin',
+          ],
+        },
+        seededPlugins: [DSH_PDF_PLUGIN_NAME, 'dsh-registry-plugin'],
+      },
+    };
+
+    const merged = mergeAppOwnedProfileManifest(existing, {
+      hostBundleDir: '/app/dsh-bundles/lobsterai-host',
+      isSeededFileTargetMissing: (localPath) => localPath.startsWith('/missing/'),
+    });
+
+    expect(merged.prunedSeededPlugins).toEqual([DSH_PDF_PLUGIN_NAME]);
+    expect(merged.bundles).not.toContain(DSH_PDF_PLUGIN_NAME);
+    expect(merged.manifest.dependencies?.[DSH_PDF_PLUGIN_NAME]).toBeUndefined();
+    expect(merged.bundles).toContain('dsh-valid-local');
+    expect(merged.bundles).toContain('dsh-registry-plugin');
+    expect(merged.manifest.dependencies?.['dsh-registry-plugin']).toBe('^1.0.0');
+    expect(merged.manifest.dsh?.seededPlugins).toEqual(['dsh-registry-plugin']);
+  });
+});
+
+describe('ensureAppOwnedProfile stale seeded link cleanup', () => {
+  test('removes dangling symlink and manifest entry for a missing legacy seeded plugin', () => {
+    const root = createTempDir();
+    const profileDir = path.join(root, 'profile');
+    const hostBundleDir = path.join(root, 'host');
+    fs.mkdirSync(hostBundleDir, { recursive: true });
+    fs.mkdirSync(path.join(profileDir, 'node_modules'), { recursive: true });
+
+    const missingTarget = path.join(root, 'removed', 'dsh-bundles', DSH_PDF_PLUGIN_NAME);
+    const danglingLink = path.join(profileDir, 'node_modules', DSH_PDF_PLUGIN_NAME);
+    fs.symlinkSync(missingTarget, danglingLink, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const manifestPath = path.join(profileDir, 'package.json');
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        name: 'lobsterai-dsh-profile',
+        private: true,
+        type: 'module',
+        dependencies: {
+          [DSH_HOST_BUNDLE_NAME]: `file:${hostBundleDir.replace(/\\/g, '/')}`,
+          [DSH_PDF_PLUGIN_NAME]: `file:${missingTarget.replace(/\\/g, '/')}`,
+        },
+        dsh: {
+          profile: {
+            bundles: [
+              DSH_BASE_BUNDLE_NAME,
+              DSH_WEB_APP_BUNDLE_NAME,
+              DSH_HOST_BUNDLE_NAME,
+              DSH_PDF_PLUGIN_NAME,
+            ],
+          },
+          seededPlugins: [DSH_PDF_PLUGIN_NAME],
+        },
+      }, null, 2),
+    );
+
+    const res = ensureAppOwnedProfile({ profileDir, hostBundleDir });
+    expect(res.bundles).not.toContain(DSH_PDF_PLUGIN_NAME);
+    expect(fs.lstatSync(danglingLink, { throwIfNoEntry: false })).toBeUndefined();
+
+    const updated = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    expect(updated.dependencies[DSH_PDF_PLUGIN_NAME]).toBeUndefined();
+    expect(updated.dsh.seededPlugins).toBeUndefined();
   });
 });
 

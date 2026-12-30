@@ -32,6 +32,7 @@ import { useSidebarAdBanners } from './useSidebarAdBanners';
 
 interface SidebarExperienceSlotProps {
   hidden?: boolean;
+  exposureBlocked?: boolean;
   onVisibleChange?: (visible: boolean) => void;
 }
 
@@ -64,6 +65,7 @@ const isFocusVisibleTarget = (target: EventTarget | null): boolean => (
 
 const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
   hidden = false,
+  exposureBlocked,
   onVisibleChange,
 }) => {
   const {
@@ -354,6 +356,7 @@ const SidebarExperienceSlot: React.FC<SidebarExperienceSlotProps> = ({
                 <SidebarAdBanner
                   banner={item.banner}
                   hidden={hidden || !isActive}
+                  exposureBlocked={exposureBlocked}
                   fillHeight={showCarouselControls}
                   closeLabel={closeLabel}
                   enterDirection={isActive ? enterDirection : null}

@@ -26,6 +26,9 @@ import {
   type DshPluginUpdateStep,
 } from '../../shared/dshEngine/hostConstants';
 import { RECOVERABLE_PLUGINS, RecoveryAction } from '../../shared/dshEngine/pluginRecovery';
+import type { DshPluginPanel } from '../../shared/dshEngine/pluginSlots';
+import type { DshPluginSessionCapabilities } from '../../shared/dshEngine/sessionExtensions';
+import { WEB_UI_LOG_TAG, webUiDiagnostic, WebUiPhase, type WebUiSource, WebUiSurface } from '../../shared/dshEngine/webUiDiagnostics';
 import type { Model } from '../store/slices/modelSlice';
 
 export const DSH_PERMISSION_PRESET_CHANGED_EVENT = 'dsh:permissionPresetChanged';
@@ -99,6 +102,7 @@ export interface DshEmbeddedPluginTarget {
   name: string;
   panelId: string;
   panelKind?: DshPluginPanelKind;
+  panelModule?: string;
   title: string;
   icon?: string;
 }
@@ -389,7 +393,11 @@ export interface DshPluginEntry {
   isThemePlugin?: boolean;
   panelId?: string;
   panelKind?: DshPluginPanelKind;
+  panelModule?: string;
   panelLabel?: DshPluginLocalizedText;
+  panels?: DshPluginPanel[];
+  catalogPending?: boolean;
+  sessionCapabilities?: DshPluginSessionCapabilities;
   errorCode?: string;
   errorMessage?: string;
   rowCount?: number;
@@ -695,7 +703,22 @@ export function mapDshPluginModelsToStoreModels(
   });
 }
 
+export function logWebUi(source: WebUiSource, phase: WebUiPhase, target?: string, surface: WebUiSurface = WebUiSurface.Embed) {
+  try {
+    window.electron?.log?.fromRenderer?.('info', WEB_UI_LOG_TAG, webUiDiagnostic(surface, source, phase, target));
+  } catch {
+    // Diagnostics must never block opening or recovering a plugin.
+  }
+}
+
 export const dshHostService = {
+  get nativeChat() { return !!globalThis.window?.electron?.dshHost?.nativeChat; },
+  get cast() { return window.electron?.dshHost?.cast; },
+  selectDesktopSession(key: string, localId: string) {
+    const host = window.electron.dshHost;
+    host.selectDesktopSession(key, localId);
+    return () => host.leaveDesktopSession(key);
+  },
   get workbench() { return window.electron.dshHost.workbench; },
   async getStatus(): Promise<DshHostStatusSnapshot | null> {
     const status = await window.electron.dshHost.getStatus();
@@ -724,7 +747,8 @@ export const dshHostService = {
     return window.electron.dshHost.getWebUrl();
   },
 
-  openEcosystemView(): Promise<{ ok: boolean; error?: string }> {
+  openEcosystemView(source: WebUiSource): Promise<{ ok: boolean; error?: string }> {
+    logWebUi(source, WebUiPhase.Request, undefined, WebUiSurface.Window);
     return window.electron.dshHost.openEcosystemView();
   },
 
@@ -746,16 +770,17 @@ export const dshHostService = {
     return res;
   },
 
+  computerUse(enabled?: boolean) { return window.electron.dshHost.computerUse(enabled); },
   listDesktopPlugins() { return window.electron.dshHost.listDesktopPlugins(); },
 
-  listPlugins(): Promise<{
+  listPlugins(options?: { extensionsOnly?: boolean }): Promise<{
     ok: boolean;
     profileDir?: string;
     cliShimPath?: string | null;
     hmrAvailable?: boolean;
     plugins: DshPluginEntry[];
   }> {
-    return window.electron.dshHost.listPlugins();
+    return window.electron.dshHost.listPlugins(options);
   },
 
   listPluginModels(options?: { forceRefresh?: boolean }): Promise<DshPluginModelsResult> {

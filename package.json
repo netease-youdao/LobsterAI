@@ -8,7 +8,7 @@
   "license": "MIT",
   "version": "2026.12.25",
   "dsh": {
-    "version": "0.3.0-rc.5",
+    "version": "0.4.0-rc.2",
     "npm": "@deepseek-ai/dsh",
     "pnpm": "11.28.5",
     "runtimes": {
@@ -40,7 +40,8 @@
   "scripts": {
     "dev": "npm run build:previews && vite",
     "prebuild": "node scripts/generate-keyfrom-build-info.cjs && node scripts/word-third-party-notices.cjs && node scripts/sheet-third-party-notices.cjs",
-    "build": "tsc && cross-env NODE_OPTIONS=--max-old-space-size=6144 vite build && npm run build:previews",
+    "build": "tsc && npm run build:bundle",
+    "build:bundle": "cross-env NODE_OPTIONS=--max-old-space-size=6144 vite build && npm run build:previews",
     "build:previews": "vite build --config vite.thumbnail.config.ts",
     "lint": "eslint src/",
     "format": "prettier --write .",
@@ -59,6 +60,7 @@
     "electron:dev": "npm run dsh:runtime:host && rimraf dist-electron && npm run compile:electron && npm run build:previews && concurrently --kill-others \"vite --port 5175 --strictPort\" \"npm run wait:electron:dev && npm run start:electron\"",
     "electron:dev:inspect": "cross-env ELECTRON_OPEN_DEVTOOLS=1 npm run electron:dev",
     "electron:dev:dsh": "npm run electron:dev",
+    "electron:dev:dsh-cua": "cross-env LOBSTERAI_DSH_CUA=1 npm run electron:dev:dsh",
     "postinstall": "patch-package --error-on-fail",
     "pack": "npm run setup:python-runtime && npm run build && npm run compile:electron && npm run build:skills && electron-builder --dir --config scripts/electron-builder-config.cjs",
     "dist": "npm run setup:python-runtime && npm run build && npm run compile:electron && npm run build:skills && electron-builder --config scripts/electron-builder-config.cjs",
@@ -78,6 +80,7 @@
     "generate:tray-icons": "node scripts/generate-tray-icons.js",
     "setup:mingit": "node scripts/setup-mingit.js",
     "setup:python-runtime": "node scripts/setup-python-runtime.js",
+    "setup:darkline": "node scripts/setup-darkline.cjs",
     "verify:installer-patches": "node scripts/verify-installer-patches.cjs",
     "build:selection-hook": "node scripts/build-selection-hook.cjs",
     "dsh:runtime:host": "node scripts/dsh-runtime-host.cjs",
@@ -90,13 +93,13 @@
     "dsh:runtime:url": "node scripts/set-dsh-runtime-url.cjs",
     "dsh:runtime:verify-urls": "node scripts/verify-dsh-runtime-urls.cjs",
     "dsh:e2e": "node scripts/e2e-dsh-foundation.cjs",
+    "dsh:workbench:e2e": "node scripts/dsh-workbench/run.cjs",
     "regenerate:icon": "bash scripts/regenerate-mac-icon.sh",
     "fix:mac-icon": "bash scripts/fix-mac-icon-display.sh",
     "verify:word-licenses": "node scripts/word-third-party-notices.cjs",
     "verify:sheet-licenses": "node scripts/sheet-third-party-notices.cjs"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.27.1",
     "better-sqlite3": "^13.0.3",
     "bufferutil": "^4.1.0",
     "cheerio": "^1.2.0",
@@ -108,8 +111,7 @@
     "react": "^18.2.0",
     "react-dom": "^18.2.0",
     "selection-hook": "2.1.2",
-    "utf-8-validate": "^6.0.6",
-    "zod": "^4.3.6"
+    "utf-8-validate": "^6.0.6"
   },
   "overrides": {
     "@electron/osx-sign": {
@@ -298,6 +300,7 @@
     "@lezer/common": "^1.5.2",
     "@lezer/highlight": "^1.2.3",
     "@lezer/markdown": "^1.6.3",
+    "@modelcontextprotocol/sdk": "^1.27.1",
     "@nodesecure/js-x-ray": "^14.2.0",
     "@reduxjs/toolkit": "^2.2.1",
     "@replit/codemirror-indentation-markers": "^6.5.3",
@@ -427,6 +430,7 @@
     "wait-on": "^7.2.0",
     "xlsx": "^0.18.5",
     "yaml": "2.9.1",
-    "yazl": "^3.3.1"
+    "yazl": "^3.3.1",
+    "zod": "^4.3.6"
   }
 }

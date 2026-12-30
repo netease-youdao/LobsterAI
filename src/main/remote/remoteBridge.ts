@@ -5,7 +5,7 @@ import { resolve } from 'path';
 
 import { AgentId, AgentOwnerKind } from '../../shared/agent/constants';
 import { AuthAccessPolicy } from '../../shared/auth/constants';
-import type { ApprovalDecisionOutcome, RemoteInteractionConfiguration } from '../../shared/cowork/approval';
+import { type ApprovalDecisionOutcome, RemoteApprovalBytes, type RemoteInteractionConfiguration } from '../../shared/cowork/approval';
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
 import type { OwnershipTarget, OwnershipTaskSync } from '../../shared/ownership/types';
 import { RemoteAgentSettings } from '../../shared/remote/agentSettings';
@@ -1074,6 +1074,24 @@ export class RemoteBridge {
       }
     }
     this.displaySettings = { key: this.displaySettingsKey(), value: settings }; this.displaySnapshot.invalidate(); this.contentSnapshot.invalidate();
+    if (wasRemoteControl !== nextRemoteControl) {
+      // Apply the verified capability immediately so the first approval cannot race the next poll.
+      this.lastCapabilityCheck = 0;
+      if (this.capabilitiesKnown) {
+        try {
+          this.syncDualApprovalCapability();
+        } catch {
+          // Settings are already committed. Keep new decisions local until the next verified refresh.
+          this.dualApprovalSupported = false;
+          this.configureRuntimeInteractions();
+          remoteLogMessage('warn', '[RemoteBridge] Approval capability refresh deferred', { enabled: nextRemoteControl });
+        }
+      }
+      remoteLogMessage('debug', '[RemoteBridge] Remote control changed', {
+        enabled: nextRemoteControl, capabilitiesKnown: this.capabilitiesKnown,
+        dualApproval: this.dualApprovalSupported, projection: this.declaredDualApproval,
+      });
+    }
     if (nextCloudSync && nextRemoteControl && !wasRemoteControl && this.capabilitySnapshot?.capabilities?.includes(RemoteAgentSettings.Capability)) {
       this.agentSettings?.configure(true);
     }
@@ -2061,14 +2079,7 @@ export class RemoteBridge {
       if (supported.includes(RemoteCapability.AgentSelection)) this.agentCapabilities.push(RemoteCapability.AgentSelection);
     }
 
-    const dualKey = this.targetKey('dualApprovalCapability');
-    const dualEnabled = this.supportsCommand('approval_response') && this.deps.supportsDualApproval?.() === true && supported.includes(RemoteCapability.DualApproval);
-    this.dualApprovalSupported = dualEnabled;
-    // This is a protocol declaration, not an admission flag. Never erase in-flight extended state.
-    this.declaredDualApproval = this.deps.store.get<boolean>(dualKey) === true || dualEnabled;
-    if (this.declaredDualApproval) this.deps.store.put(dualKey, true);
-    this.deps.store.setApprovalProjectionSupported(this.declaredDualApproval);
-    this.configureRuntimeInteractions();
+    this.syncDualApprovalCapability();
     if (!previouslyKnown || previousProjectionVersion !== this.projectionVersion || previous !== this.projectionCapabilitySignature()) {
       captureRemoteTelemetry({ remoteOwnerId: this.owner?.userId, ownerScopeId: this.owner?.scopeKey }).emit(RemoteBridgeTelemetry.Capability, {
         domain: 'control', fromState: previouslyKnown ? 'ready' : 'unknown', toState: 'ready', reason: 'STATE_CHANGED', projectionVersion: this.projectionVersion,
@@ -2086,9 +2097,37 @@ export class RemoteBridge {
     this.commandCapabilitySignature = commandSignature;
     if (this.registration && (commandChanged || previous !== this.projectionCapabilitySignature())) this.queueControl(this.settings());
   }
+  private syncDualApprovalCapability(): void {
+    const dualKey = this.targetKey('dualApprovalCapability');
+    const capabilities = this.capabilitySnapshot?.capabilities;
+    const wasSupported = this.dualApprovalSupported;
+    this.dualApprovalSupported = this.supportsCommand(RemoteCommandKind.ApprovalResponse)
+      && this.deps.supportsDualApproval?.() === true
+      && Array.isArray(capabilities) && capabilities.includes(RemoteCapability.DualApproval);
+    // Keep the historical format for in-flight approvals even when new decisions are disabled.
+    const previouslyDeclared = this.deps.store.get<boolean>(dualKey) === true;
+    if (!previouslyDeclared && this.dualApprovalSupported) this.deps.store.put(dualKey, true);
+    this.declaredDualApproval = previouslyDeclared || this.dualApprovalSupported;
+    this.deps.store.setApprovalProjectionSupported(this.declaredDualApproval);
+    this.configureRuntimeInteractions();
+    if (wasSupported !== this.dualApprovalSupported) {
+      remoteLogMessage('debug', '[RemoteBridge] Approval capability changed', {
+        enabled: this.dualApprovalSupported, projection: this.declaredDualApproval,
+      });
+    }
+  }
   private configureRuntimeInteractions(): void {
+    const limits = this.capabilitySnapshot?.limits;
+    const syncOnlyApprovals = !this.dualApprovalSupported && this.capabilitiesKnown && this.sameAccountAccess
+      && this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.DualApproval) === true
+      && !this.disablingLocally && !this.revocationOnly() && this.settings().enabled && !this.isRemoteControlActive()
+      && this.deps.supportsDualApproval?.() === true && (this.deps.supportsCommand?.(RemoteCommandKind.ApprovalResponse) ?? true);
+    const extendedApprovals = (this.dualApprovalSupported || syncOnlyApprovals)
+      && Number.isSafeInteger(limits?.maxApprovalSummaryBytes) && limits.maxApprovalSummaryBytes >= RemoteApprovalBytes.Summary
+      && Number.isSafeInteger(limits?.maxApprovalBytes) && limits.maxApprovalBytes >= RemoteApprovalBytes.Record;
     this.deps.configureDualApproval?.({ enabled: this.dualApprovalSupported, projectionSupported: this.declaredDualApproval,
-      questionsEnabled: this.questionsSupported });
+      questionsEnabled: this.questionsSupported && this.isRemoteControlActive(),
+      ...(syncOnlyApprovals ? { syncOnlyApprovals } : {}), ...(extendedApprovals ? { extendedApprovals } : {}) });
   }
   private applyProjectionCapabilities(): void {
     if (!this.capabilitiesKnown || !this.owner || !this.registration) return;

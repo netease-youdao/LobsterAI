@@ -160,7 +160,20 @@ import { CompanionPermissionGuideIpc } from '../shared/desktopCompanion/permissi
 import { CompanionResultIpc } from '../shared/desktopCompanion/results';
 import { CompanionScreenshotIpc } from '../shared/desktopCompanion/screenshot';
 import { DialogIpc } from '../shared/dialog/constants';
+import {
+  ARTIFACT_SURFACE_ARGUMENT,
+  type ArtifactSurfaceEvent,
+  type ArtifactSurfaceGuestBridge,
+  ArtifactSurfaceIpc,
+  type ArtifactSurfacePresentation,
+  type ArtifactSurfaceSessionAction,
+} from '../shared/dshEngine/artifactSurface';
 import { DshHostIpc } from '../shared/dshEngine/hostConstants';
+import {
+  type RightSidebarFallbackActionEvent,
+  type RightSidebarLayoutState,
+  RightSidebarSlotIpc,
+} from '../shared/dshEngine/rightSidebarSlots';
 import {
   type SessionExtensionCatalogSnapshot,
   SessionExtensionIpc,
@@ -282,14 +295,17 @@ import type {
 } from '../shared/skin/types';
 import { SubscriptionTrialIpc } from '../shared/subscriptionTrial/constants';
 import { type TerminalBridge, TerminalIpc } from '../shared/terminal/constants';
+import { artifactSurfacePreload } from './artifactSurfacePreload';
 import { createMessageSpeechBridge } from './conversation/messageSpeechPreload';
 import { createLanguageToolsBridge } from './desktopCompanion/languageToolsPreload';
 import { createImageEditingBridge } from './imageEditingPreload';
 import { NimQrLoginIpc } from './ipcHandlers/nimQrLogin';
+import { nativeCastApi, nativeChat } from './libs/dsh/nativeCastPreload';
 import { createOfficeBridges } from './office/officePreloadBridges';
 import { createWordPanelBridge } from './office/word/wordPanelPreloadBridge';
 import { OpenClawSessionIpc } from './openclawSession/constants';
 import { OpenClawSessionPolicyIpc } from './openclawSessionPolicy/constants';
+import { createPdfBridge } from './pdf/pdfPreloadBridge';
 
 // Apply per-window zoom only when the main process asks (after initial paint for the main window).
 // Calling webFrame.setZoomFactor() unconditionally during preload on a hidden (`show: false`)
@@ -301,7 +317,7 @@ ipcRenderer.on(WindowIpcChannel.ApplyZoom, (_event, zoomFactor: unknown) => {
 });
 
 // 暴露安全的 API 到渲染进程
-contextBridge.exposeInMainWorld('electron', {
+const desktopApi = {
   messageSpeech: createMessageSpeechBridge(),
   desktopCompanion: {
     reportAnalytics: event => ipcRenderer.invoke(DesktopCompanionIpc.ReportAnalytics, event),
@@ -520,10 +536,11 @@ contextBridge.exposeInMainWorld('electron', {
       mcpServers?: unknown[] | null;
       connectors?: unknown[] | null;
     }) =>
-      ipcRenderer.invoke('kits:install', params),
-    uninstall: (kitId: string) => ipcRenderer.invoke('kits:uninstall', kitId),
-    listInstalled: () => ipcRenderer.invoke('kits:listInstalled'),
+      ipcRenderer.invoke(KitIpcChannel.Install, params),
+    uninstall: (kitId: string) => ipcRenderer.invoke(KitIpcChannel.Uninstall, kitId),
+    listInstalled: () => ipcRenderer.invoke(KitIpcChannel.ListInstalled),
   },
+  pdf: createPdfBridge(ipcRenderer),
   skin: {
     getActive: (): Promise<SkinGetActiveResponse> => ipcRenderer.invoke(SkinIpc.GetActive),
     list: (): Promise<SkinListResponse> => ipcRenderer.invoke(SkinIpc.List),
@@ -972,7 +989,7 @@ contextBridge.exposeInMainWorld('electron', {
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
-      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
+      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides' | 'artifact_pdf'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides' | 'artifact_pdf'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       agentId?: string;
       modelOverride?: string;
@@ -1003,7 +1020,7 @@ contextBridge.exposeInMainWorld('electron', {
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
-      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
+      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides' | 'artifact_pdf'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides' | 'artifact_pdf'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       localInput?: import('../shared/cowork/inputAttachments').CoworkLocalInput;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
@@ -1116,10 +1133,10 @@ contextBridge.exposeInMainWorld('electron', {
       forkedFromMessageId?: string | null;
       title?: string;
     }) => ipcRenderer.invoke(CoworkIpcChannel.ForkSession, options),
-    getSession: (sessionId: string, options?: { awaitRecovery?: boolean }) =>
+    getSession: (sessionId: string, options?: { awaitRecovery?: boolean; preferLocalHistory?: boolean }) =>
       ipcRenderer.invoke(CoworkIpcChannel.GetSession, sessionId, options),
-    markSessionViewed: (sessionId: string) =>
-      ipcRenderer.invoke(CoworkIpcChannel.MarkSessionViewed, sessionId),
+    markSessionViewed: (sessionId: string, syncHistory?: boolean) =>
+      ipcRenderer.invoke(CoworkIpcChannel.MarkSessionViewed, sessionId, syncHistory),
     setActiveSession: (sessionId: string | null) =>
       ipcRenderer.invoke(CoworkIpcChannel.SetActiveSession, sessionId),
     seedNewUserWelcomeTask: (options: { title: string; content: string }) =>
@@ -2214,9 +2231,56 @@ contextBridge.exposeInMainWorld('electron', {
     },
   } satisfies TerminalBridge,
   dshHost: {
+    nativeChat,
+    cast: nativeCastApi(),
+    selectDesktopSession: (key: string, localId: string) => ipcRenderer.send(DshHostIpc.SelectDesktopSession, key, localId),
+    leaveDesktopSession: (key: string) => ipcRenderer.send(DshHostIpc.LeaveDesktopSession, key),
     workbench: {
+      agentChoices: id => ipcRenderer.invoke(WorkbenchIpc.AgentChoices, id),
+      confirmAgent: (id, agentId) => ipcRenderer.invoke(WorkbenchIpc.ConfirmAgent, id, agentId),
+      preferences: () => ipcRenderer.invoke(WorkbenchIpc.Preferences),
+      updatePreferences: input => ipcRenderer.invoke(WorkbenchIpc.UpdatePreferences, input),
+      preview: request => ipcRenderer.invoke(WorkbenchIpc.Preview, request),
+      homeShells: target => ipcRenderer.invoke(WorkbenchIpc.HomeShells, target),
+      prepareHomeTool: (...args) => ipcRenderer.invoke(WorkbenchIpc.PrepareHomeTool, ...args),
+      openPreviewTab: (viewId, tabId, placement) => ipcRenderer.invoke(WorkbenchIpc.OpenPreviewTab, viewId, tabId, placement),
+      warmPreview: () => ipcRenderer.invoke(WorkbenchIpc.WarmPreview),
+      releaseIdlePreview: () => ipcRenderer.invoke(WorkbenchIpc.ReleaseIdlePreview),
+      onPreviewWarmed: listener => {
+        const handler = () => listener();
+        ipcRenderer.on(WorkbenchIpc.PreviewWarmed, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewWarmed, handler); };
+      },
+      commitPreview: id => ipcRenderer.send(WorkbenchIpc.CommitPreview, id),
+      closePreview: () => ipcRenderer.send(WorkbenchIpc.ClosePreview),
+      closePlugin: viewId => ipcRenderer.invoke(WorkbenchIpc.ClosePlugin, viewId),
+      followPreviewSubmission: viewId => ipcRenderer.send(WorkbenchIpc.PreviewSubmitted, viewId),
+      syncPreviewTurnMeta: (viewId, state) => ipcRenderer.send(WorkbenchIpc.PreviewTurnMeta, viewId, state),
+      listPreviewCommands: target => ipcRenderer.invoke(WorkbenchIpc.ListPreviewCommands, target),
+      runPreviewCommand: (target, line, files) => ipcRenderer.invoke(WorkbenchIpc.RunPreviewCommand, target, line, files),
+      coverPreview: (id, covered) => ipcRenderer.invoke(WorkbenchIpc.CoverPreview, id, covered),
+      onPreviewStarted: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, ...args: Parameters<typeof listener>) => listener(...args);
+        ipcRenderer.on(WorkbenchIpc.PreviewStarted, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewStarted, handler); };
+      },
+      onPreviewInteraction: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, ...args: Parameters<typeof listener>) => listener(...args);
+        ipcRenderer.on(WorkbenchIpc.PreviewInteraction, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewInteraction, handler); };
+      },
+      onPreviewAction: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, ...args: Parameters<typeof listener>) => listener(...args);
+        ipcRenderer.on(WorkbenchIpc.PreviewAction, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewAction, handler); };
+      },
+      onPreviewTurnCommand: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, ...args: Parameters<typeof listener>) => listener(...args);
+        ipcRenderer.on(WorkbenchIpc.PreviewTurnCommand, handler);
+        return () => { ipcRenderer.removeListener(WorkbenchIpc.PreviewTurnCommand, handler); };
+      },
       open: request => ipcRenderer.invoke(WorkbenchIpc.Open, request),
-      resize: (id, top) => ipcRenderer.send(WorkbenchIpc.Resize, id, top),
+      resize: (id, top, left, bottom, right) => ipcRenderer.send(WorkbenchIpc.Resize, id, top, left, bottom, right),
       hide: id => ipcRenderer.send(WorkbenchIpc.Hide, id),
       detach: id => ipcRenderer.invoke(WorkbenchIpc.Detach, id),
       commands: id => ipcRenderer.invoke(WorkbenchIpc.Commands, id),
@@ -2226,6 +2290,36 @@ contextBridge.exposeInMainWorld('electron', {
         const handler = (_event: Electron.IpcRendererEvent, id: string) => listener(id);
         ipcRenderer.on(WorkbenchIpc.Closed, handler);
         return () => { ipcRenderer.removeListener(WorkbenchIpc.Closed, handler); };
+      },
+      replyArtifactTab: (viewId, token, requestId, ok) =>
+        ipcRenderer.send(ArtifactSurfaceIpc.Result, viewId, token, requestId, ok),
+      resumeArtifactEditor: update => ipcRenderer.invoke(ArtifactSurfaceIpc.ResumeEditor, update),
+      syncArtifactTab: (viewId, update) => ipcRenderer.send(ArtifactSurfaceIpc.Sync, viewId, update),
+      toggleRightSidebar: viewId => ipcRenderer.send(RightSidebarSlotIpc.ToggleFromRenderer, viewId),
+      openRightSidebarWord: (viewId, filePath) => ipcRenderer.invoke(RightSidebarSlotIpc.OpenWordDocument, viewId, filePath),
+      openRightSidebarFile: (viewId, filePath) => ipcRenderer.invoke(RightSidebarSlotIpc.OpenFile, viewId, filePath),
+      openRightSidebarFiles: viewId => ipcRenderer.invoke(RightSidebarSlotIpc.OpenFiles, viewId),
+      openRightSidebarAgentBrowser: viewId => ipcRenderer.invoke(RightSidebarSlotIpc.OpenAgentBrowser, viewId),
+      onRightSidebarLayout: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, viewId: string, layout: RightSidebarLayoutState) =>
+          listener(viewId, layout);
+        ipcRenderer.on(RightSidebarSlotIpc.LayoutChanged, handler);
+        return () => { ipcRenderer.removeListener(RightSidebarSlotIpc.LayoutChanged, handler); };
+      },
+      onRightSidebarFallbackAction: listener => {
+        const handler = (_event: Electron.IpcRendererEvent, action: RightSidebarFallbackActionEvent) =>
+          listener(action);
+        ipcRenderer.on(RightSidebarSlotIpc.FallbackAction, handler);
+        return () => { ipcRenderer.removeListener(RightSidebarSlotIpc.FallbackAction, handler); };
+      },
+      onArtifactSurfaceAction: listener => {
+        const handler = (
+          _event: Electron.IpcRendererEvent,
+          coworkSessionId: string,
+          action: import('../shared/dshEngine/artifactSurface').ArtifactSurfaceEvent,
+        ) => listener(coworkSessionId, action);
+        ipcRenderer.on(ArtifactSurfaceIpc.Action, handler);
+        return () => { ipcRenderer.removeListener(ArtifactSurfaceIpc.Action, handler); };
       },
     } satisfies WorkbenchApi,
     getStatus: () => ipcRenderer.invoke(DshHostIpc.GetStatus),
@@ -2241,7 +2335,8 @@ contextBridge.exposeInMainWorld('electron', {
     closeEcosystemView: () => ipcRenderer.invoke(DshHostIpc.CloseEcosystemView),
     pluginRecovery: (action: import('../shared/dshEngine/pluginRecovery').RecoveryAction) =>
       ipcRenderer.invoke(DshHostIpc.PluginRecovery, action),
-    listPlugins: () => ipcRenderer.invoke(DshHostIpc.ListPlugins),
+    listPlugins: (options?: { extensionsOnly?: boolean }) => ipcRenderer.invoke(DshHostIpc.ListPlugins, options),
+    computerUse: (enabled?: boolean) => ipcRenderer.invoke(DshHostIpc.ComputerUse, enabled),
     listDesktopPlugins: () => ipcRenderer.invoke(DshHostIpc.ListDesktopPlugins),
     listPluginModels: (options?: { forceRefresh?: boolean }) =>
       ipcRenderer.invoke(DshHostIpc.ListPluginModels, options),
@@ -2338,7 +2433,7 @@ contextBridge.exposeInMainWorld('electron', {
         ipcRenderer.removeListener(DshHostIpc.PluginsChanged, handler);
       };
     },
-    listSessionExtensions: () => ipcRenderer.invoke(SessionExtensionIpc.List),
+    listSessionExtensions: (options?: { discoverSidebarTabs?: boolean }) => ipcRenderer.invoke(SessionExtensionIpc.List, options),
     onSessionExtensionsChanged: (listener: (catalog: SessionExtensionCatalogSnapshot) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, catalog: SessionExtensionCatalogSnapshot) =>
         listener(catalog);
@@ -2360,4 +2455,53 @@ contextBridge.exposeInMainWorld('electron', {
     dismissReport: () => ipcRenderer.invoke(MigrationV2Ipc.DismissReport),
     openBackupDir: () => ipcRenderer.invoke(MigrationV2Ipc.OpenBackupDir),
   },
-});
+};
+
+const isArtifactSurface = process.argv.includes(ARTIFACT_SURFACE_ARGUMENT);
+if (isArtifactSurface) {
+  if (process.isMainFrame) contextBridge.exposeInMainWorld('electron', artifactSurfacePreload(desktopApi));
+} else {
+  contextBridge.exposeInMainWorld('electron', desktopApi);
+}
+
+export type DesktopPreloadApi = typeof desktopApi;
+
+if (process.isMainFrame && isArtifactSurface) {
+  const pending = new Map<string, (ok: boolean) => void>();
+  ipcRenderer.on(ArtifactSurfaceIpc.Result, (_event, requestId: string, ok: boolean) => pending.get(requestId)?.(ok));
+  const artifactSurfaceGuest: ArtifactSurfaceGuestBridge = {
+    call: event => new Promise<boolean>(resolve => {
+      const requestId = crypto.randomUUID();
+      const finish = (ok: boolean) => {
+        clearTimeout(timeout);
+        pending.delete(requestId);
+        resolve(ok);
+      };
+      const timeout = setTimeout(() => finish(false), 30_000);
+      pending.set(requestId, finish);
+      ipcRenderer.send(ArtifactSurfaceIpc.Action, { ...event, requestId });
+    }),
+    ready: () => ipcRenderer.send(ArtifactSurfaceIpc.Ready),
+    presented: token => ipcRenderer.send(ArtifactSurfaceIpc.Presented, token),
+    action: (event: ArtifactSurfaceEvent) => ipcRenderer.send(ArtifactSurfaceIpc.Action, event),
+    onPresent: listener => {
+      const handler = (_event: Electron.IpcRendererEvent, panel: ArtifactSurfacePresentation | null) => listener(panel);
+      ipcRenderer.on(ArtifactSurfaceIpc.Present, handler);
+      return () => { ipcRenderer.removeListener(ArtifactSurfaceIpc.Present, handler); };
+    },
+    onSession: listener => {
+      const handler = async (
+        event: Electron.IpcRendererEvent,
+        request: { action: ArtifactSurfaceSessionAction; filePath: string },
+      ) => {
+        const [port] = event.ports;
+        try { port.postMessage(await listener(request.action, request.filePath)); }
+        catch { port.postMessage(null); }
+        finally { port.close(); }
+      };
+      ipcRenderer.on(ArtifactSurfaceIpc.Session, handler);
+      return () => { ipcRenderer.removeListener(ArtifactSurfaceIpc.Session, handler); };
+    },
+  };
+  contextBridge.exposeInMainWorld('artifactSurfaceGuest', artifactSurfaceGuest);
+}

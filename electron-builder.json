@@ -105,6 +105,11 @@
       "filter": ["NOTICE.txt", "manifest.json"]
     },
     {
+      "from": "resources/pdf-licenses",
+      "to": "licenses/pdf",
+      "filter": ["NOTICE.txt"]
+    },
+    {
       "from": ".keyfrom-build",
       "to": "keyfrom",
       "filter": [
@@ -209,13 +214,6 @@
         ]
       },
       {
-        "from": "resources/computer-use",
-        "to": "computer-use",
-        "filter": [
-          "*.zip"
-        ]
-      },
-      {
         "from": "resources/skin-pack",
         "to": "skin-pack",
         "filter": [
@@ -316,6 +314,7 @@
     "vendor/dsh-runtime/current/node_modules/koffi/**",
     "vendor/dsh-runtime/current/node_modules/@vscode/ripgrep*/**",
     "vendor/dsh-runtime/current/node_modules/@deepseek-ai/node-addon-system*/**",
+    "vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-cua-macos/native/bin/**",
     "vendor/dsh-runtime/current/node_modules/@deepseek-ai/dsh-sandbox-windows-acl/**",
     "vendor/dsh-runtime/current/node_modules/node-addon-require-builtin*/**",
     "vendor/dsh-runtime/current/**/*.node",

@@ -20,6 +20,7 @@ import {
 } from '../../services/artifactWorkspace';
 import { i18nService } from '../../services/i18n';
 import { requestOfficeAutoFocus } from '../../services/office/officeFormats';
+import { subscribePdfQuickPrompt } from '../../services/pdf/pdfNavigationBus';
 import {
   loadWorkspaceFileArtifact,
   resolveWorkspaceFileOpenTarget,
@@ -32,6 +33,7 @@ import {
   activateArtifactNewTab,
   activateArtifactPreviewTab,
   addLinkedFileArtifact,
+  adoptHomeTabs,
   type ArtifactPreviewTab,
   ArtifactSpecialTab,
   closeArtifactPreviewTab,
@@ -1072,6 +1074,25 @@ export function useHomeArtifactPanel({
     promptInputRef.current?.submit();
   }, [promptInputRef]);
 
+  useEffect(() => {
+    if (!isActive) return undefined;
+    return subscribePdfQuickPrompt(payload => {
+      if (payload.snippet) {
+        handleAddSelectedTextSnippet(payload.snippet);
+      }
+      if (payload.prompt.trim()) {
+        promptInputRef.current?.setValue(payload.prompt, 'template');
+      }
+      requestAnimationFrame(() => {
+        if (payload.autoSubmit) {
+          promptInputRef.current?.submit();
+        } else {
+          promptInputRef.current?.focus();
+        }
+      });
+    });
+  }, [handleAddSelectedTextSnippet, isActive, promptInputRef]);
+
   const handleClosePanel = useCallback(() => {
     dispatch(closePanel({ sessionId: HOME_SESSION_ID }));
   }, [dispatch]);
@@ -1228,6 +1249,17 @@ export function useHomeArtifactPanel({
     contentRowRef,
     promptInputAreaRef,
     artifactTabsScrollRef,
+    adoptForSession: (sessionId: string) => {
+      if (!isPanelOpen || !mountedRef.current) return;
+      dispatch(adoptHomeTabs({
+        sessionId, browsers: browserTabsRef.current, special: activeSpecialPreviewTab,
+        filesOpen: isFileListPreviewTabOpen, guideOpen: isNewTabPreviewTabOpen,
+      }));
+      updateBrowserTabs(() => EMPTY_SESSION_BROWSER_TABS_STATE);
+      setActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
+      setIsFileListPreviewTabOpen(false);
+      setIsNewTabPreviewTabOpen(false);
+    },
     homeArtifacts,
     artifactTabsWithArtifacts,
     activeArtifactPreviewTab,

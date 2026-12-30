@@ -540,6 +540,20 @@ struct IAPSyncResult: Decodable {
 }
 
 struct IAPEntitlements: Decodable {
+    func renewalAfterTrial(environment: String, originalID: String?, planID: String?, productID: String?,
+                           trialEnd: Date?, now: Date = Date()) -> Source? {
+        guard self.environment == environment, membership.active,
+              let originalID, !originalID.isEmpty, let planID, !planID.isEmpty,
+              let productID, !productID.isEmpty, let trialEnd, trialEnd <= now else { return nil }
+        return membership.sources.first { source in
+            guard source.provider == "apple", source.active, source.originalTransactionId == originalID,
+                  source.planId == planID, source.currentProductId == productID,
+                  let start = source.currentPeriodStart.flatMap(IAPPurchaseContext.date),
+                  let end = source.entitlementExpiresAt.flatMap(IAPPurchaseContext.date) else { return false }
+            return start >= trialEnd.addingTimeInterval(-1) && start <= now && end > now
+        }
+    }
+
     struct Credits: Decodable { let remaining: String }
     struct Membership: Decodable {
         let active: Bool
@@ -605,8 +619,9 @@ struct IAPEntitlements: Decodable {
 
         struct Preview: Equatable {
             let transactionId: String
+            let planCredits: Decimal
             let adjustment: Decimal
-            let available: Decimal
+            var available: Decimal { planCredits + adjustment }
 
             var summary: String {
                 let total = IAPDisplay.credits(NSDecimalNumber(decimal: available).stringValue)
@@ -637,7 +652,7 @@ struct IAPEntitlements: Decodable {
             var rounded = Decimal()
             NSDecimalRound(&rounded, &value, 0, .plain)
             let adjustment = difference < 0 ? -min(total, rounded) : rounded
-            return Preview(transactionId: transactionId, adjustment: adjustment, available: total + adjustment)
+            return Preview(transactionId: transactionId, planCredits: total, adjustment: adjustment)
         }
 
         var settledMessage: String? {

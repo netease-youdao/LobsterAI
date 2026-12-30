@@ -1,3 +1,4 @@
+import { TranscriptView } from '@shared/dshEngine/transcriptView';
 import { ProviderName } from '@shared/providers';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
@@ -283,6 +284,43 @@ describe('configService theme persistence', () => {
       theme: 'dark',
       themeId: 'ocean',
     });
+  });
+});
+
+describe('desktop work details', () => {
+  test.each([
+    [undefined, TranscriptView.Standard],
+    ['unknown', TranscriptView.Standard],
+    ['compact', TranscriptView.Compact],
+    ['standard', TranscriptView.Standard],
+    ['detailed', TranscriptView.Standard],
+    ['verbose', TranscriptView.Detailed],
+  ] as const)('migrates the stored preference %s to the three desktop choices', async (transcriptView, expected) => {
+    const { configService, storeData } = await loadConfigServiceWithStoredConfig({
+      ...defaultConfig, transcriptView,
+    } as AppConfig);
+    await configService.init();
+    expect(configService.getConfig().transcriptView).toBe(expected);
+    expect(storeData[CONFIG_KEYS.APP_CONFIG]).toMatchObject({ transcriptView: expected });
+  });
+
+  test('defaults to standard and retains the selection across restart', async () => {
+    expect(defaultConfig.transcriptView).toBe(TranscriptView.Standard);
+    const { configService, storeData } = await loadConfigServiceWithStoredConfig(defaultConfig);
+    await configService.init();
+    await configService.updateConfig({ transcriptView: TranscriptView.Detailed });
+    await configService.updateConfig({ useSystemProxy: true });
+    const restarted = await loadConfigServiceWithStoredConfig(storeData[CONFIG_KEYS.APP_CONFIG] as AppConfig);
+    await restarted.configService.init();
+    expect(restarted.configService.getConfig().transcriptView).toBe(TranscriptView.Detailed);
+  });
+
+  test('a failed save leaves the previously applied presentation in place', async () => {
+    const { configService, setItem } = await loadConfigServiceWithStoredConfig(defaultConfig);
+    await configService.init();
+    setItem.mockRejectedValueOnce(new Error('save failed'));
+    await expect(configService.updateConfig({ transcriptView: TranscriptView.Compact })).rejects.toThrow('save failed');
+    expect(configService.getConfig().transcriptView).toBe(TranscriptView.Standard);
   });
 });
 

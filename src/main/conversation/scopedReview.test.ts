@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -37,6 +37,24 @@ test('unstaged, staged, commit and branch retain exact matching dual-side source
   const branch = await store.create({ sessionId: 's', scope: ReviewScope.Branch, reference: 'HEAD^' });
   expect(branch.content).toBe(commit.content);
   await expect(store.create({ sessionId: 's', scope: ReviewScope.Commit, reference: '--output=/tmp/foo' })).rejects.toThrow('Invalid');
+});
+test.each([false, true])('on-demand review respects sparse checkout and leaves the index intact (sparse index %s)', async sparseIndex => {
+  const { cwd, git, store } = setup();
+  const tracked = 'visible/[sample] file.txt';
+  mkdirSync(path.join(cwd, 'visible'));
+  mkdirSync(path.join(cwd, 'hidden'));
+  writeFileSync(path.join(cwd, tracked), 'before\n');
+  writeFileSync(path.join(cwd, 'hidden/other.txt'), 'untouched\n');
+  git('add', '.');
+  git('commit', '-qm', 'sparse fixture');
+  git('sparse-checkout', 'init', '--cone', ...(sparseIndex ? ['--sparse-index'] : []));
+  git('sparse-checkout', 'set', 'visible');
+  writeFileSync(path.join(cwd, tracked), 'after\n');
+  const index = path.join(cwd, '.git/index');
+  const original = readFileSync(index);
+  const review = await store.create({ sessionId: 's', scope: ReviewScope.Unstaged });
+  expect(review.workspaceChanges?.files).toEqual([{ path: tracked, status: 'M', added: 1, removed: 1 }]);
+  expect(readFileSync(index)).toEqual(original);
 });
 test('a changed workspace rejects a stale source request; immutable commit reads remain valid', async () => {
   const { cwd, store } = setup();

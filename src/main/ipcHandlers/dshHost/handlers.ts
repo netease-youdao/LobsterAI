@@ -25,6 +25,7 @@ import {
   SessionExtensionIpc,
 } from '../../../shared/dshEngine/sessionExtensions';
 import { t } from '../../i18n';
+import { isWebuiChatEnabled } from '../../libs/dsh/chatSurface';
 import type { DshHostManager } from '../../libs/dsh/dshHostManager';
 import type { DshNodeToolchain } from '../../libs/dsh/dshProfileManager';
 import type {
@@ -63,10 +64,8 @@ export {
   type DshEnrichedPluginEntry,
   type DshPluginInspectResult,
   type DshPluginMutationOutcome,
-  type DshPluginPanelMetadata,
   type DshPluginSurfaceClassification,
   type DshPluginUpdateOutcome,
-  extractPanelMetadataFromClientSource,
   isAllowedDshEmbedWebviewUrl,
   normalizePluginChangeOutcome,
   normalizePluginUpdateOutcome,
@@ -123,6 +122,7 @@ export interface DshHostIpcDeps {
   getMainWindow?: () => BrowserWindow | null;
   getHostManager: () => DshHostManager | null;
   getSessionExtensionRegistry?: () => SessionExtensionRegistry | null;
+  ensurePluginCatalog?: () => boolean;
   getRecoveryTask?: (sessionId: string) => DshSessionRecovery | null;
   getRuntimeDir: () => string;
   getExecutablePath: () => string;
@@ -160,8 +160,10 @@ export async function listEnrichedPlugins(
   manager: DshHostManager,
   profileDir: string,
   runtimeDir: string,
+  extensionsOnly = false,
 ): Promise<{ plugins: DshEnrichedPluginEntry[]; hmrAvailable: boolean }> {
-  const fallbackPlugins = readInstalledProfilePlugins(profileDir);
+  const profile = readInstalledProfilePlugins(profileDir);
+  const fallbackPlugins = extensionsOnly ? profile.filter(plugin => !plugin.managed) : profile;
   const client = getLivePluginClient(manager);
   if (!client) {
     return {
@@ -177,7 +179,10 @@ export async function listEnrichedPlugins(
   const inventory = client.listPluginInventory?.().catch((): undefined => undefined);
   let liveBundles: DshPluginBundleInfo[] | null = null;
   try {
-    liveBundles = await client.listPluginBundles();
+    // Managed bundles cannot contribute sidebar or session extensions. Their
+    // per-row translations are expensive to resolve while the Host is starting.
+    const names = extensionsOnly && profile.length ? fallbackPlugins.map(plugin => plugin.name) : undefined;
+    liveBundles = names ? await client.listPluginBundles(names) : await client.listPluginBundles();
   } catch (error) {
     console.warn('[DSH Host] pluginManager/listBundles failed; falling back to profile manifest:', error);
   }
@@ -289,8 +294,9 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     manager: DshHostManager,
     profileDir: string,
     runtimeDir: string,
+    extensionsOnly = false,
   ): Promise<{ plugins: DshEnrichedPluginEntry[]; hmrAvailable: boolean }> => {
-    const result = await listEnrichedPlugins(manager, profileDir, runtimeDir);
+    const result = await listEnrichedPlugins(manager, profileDir, runtimeDir, extensionsOnly);
     const registry = deps.getSessionExtensionRegistry?.();
     if (registry) {
       const status = typeof manager.getStatus === 'function' ? manager.getStatus() : null;
@@ -301,6 +307,18 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         safeMode,
         provisional: !result.hmrAvailable && !safeMode,
       });
+      if (result.hmrAvailable && !safeMode) {
+        // Inventory reads from the transcript/sidebar must never boot a hidden Chromium client.
+        // Opening the plugin manager or changing a plugin explicitly asks for live slots.
+        const pending = !extensionsOnly && registry.needsPluginCatalog && deps.ensurePluginCatalog?.();
+        result.plugins = extensionsOnly && !isWebuiChatEnabled()
+          ? registry.withSidebarSlots(result.plugins) : registry.withPluginSlots(result.plugins);
+        if (pending) {
+          for (const plugin of result.plugins) {
+            if (!plugin.managed && plugin.enabled) plugin.catalogPending = true;
+          }
+        }
+      }
     }
     return result;
   };
@@ -311,7 +329,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     runtimeDir: string,
   ): Promise<void> => {
     if (!inFlightExtensionListRefresh) {
-      inFlightExtensionListRefresh = loadEnrichedPlugins(manager, profileDir, runtimeDir)
+      inFlightExtensionListRefresh = loadEnrichedPlugins(manager, profileDir, runtimeDir, true)
         .then((): void => undefined)
         .finally(() => {
           inFlightExtensionListRefresh = null;
@@ -378,6 +396,15 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
   };
   const registerChange = registerPluginRecovery(deps.getHostManager, event =>
     !deps.isAuthGateBlocked?.() && (!deps.getMainWindow || !!canReadDesktop(event)));
+  ipcMain.handle(DshHostIpc.ComputerUse, async (event, enabled?: boolean) => {
+    if (!canReadDesktop(event) || (enabled !== undefined && typeof enabled !== 'boolean')) return null;
+    const manager = deps.getHostManager();
+    if (!manager?.cuaSettings) return null;
+    const client = getLivePluginClient(manager);
+    if (!client) throw new Error('Computer Use unavailable');
+    return manager.cuaSettings.access(client, () => !!canReadDesktop(event)
+      && manager === deps.getHostManager() && client === getLivePluginClient(manager), enabled);
+  });
   ipcMain.handle(DshHostIpc.ListDesktopPlugins, async event => {
     const unavailable: DesktopPluginList = { ok: false, plugins: [] };
     if (!canReadDesktop(event)) return unavailable;
@@ -387,7 +414,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     return canReadDesktop(event) && manager === deps.getHostManager() ? list : unavailable;
   });
 
-  ipcMain.handle(DshHostIpc.ListPlugins, async () => {
+  ipcMain.handle(DshHostIpc.ListPlugins, async (_event, options?: { extensionsOnly?: boolean }) => {
     const manager = deps.getHostManager();
     if (!manager) return { ok: false, plugins: [], hmrAvailable: false };
     const status = manager.getStatus();
@@ -395,6 +422,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
       manager,
       status.profileDir,
       deps.getRuntimeDir(),
+      options?.extensionsOnly === true,
     );
     return {
       ok: true,
@@ -405,7 +433,7 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
     };
   });
 
-  ipcMain.handle(SessionExtensionIpc.List, async () => {
+  ipcMain.handle(SessionExtensionIpc.List, async (event, options?: { discoverSidebarTabs?: boolean }) => {
     const manager = deps.getHostManager();
     const registry = deps.getSessionExtensionRegistry?.();
     if (!manager || !registry) {
@@ -421,6 +449,9 @@ export function registerDshHostHandlers(deps: DshHostIpcDeps): void {
         void runCoalescedExtensionRefresh(manager, status.profileDir, runtimeDir).catch((error) => {
           console.warn('[DSH Host] Failed to refresh session extensions:', error);
         });
+      } else if (options?.discoverSidebarTabs === true && registry.needsPluginCatalog && canReadDesktop(event)) {
+        // The open session guide can request live tabs without a full plugin inventory scan.
+        deps.ensurePluginCatalog?.();
       }
       return { ok: true, catalog: current };
     }

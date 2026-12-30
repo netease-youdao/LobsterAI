@@ -3,7 +3,7 @@
  *
  * Subclasses DSH's `BasicCompactionEngine` directly in `preset-lobsterai`'s
  * isolated `compaction` group so BOTH automatic compaction (`agent/pre-step`,
- * `agent/request`, `agent/request-error`) and manual `/compact` (`compactNow`)
+ * `agent/request`, `agent/request-finish`) and manual `/compact` (`compactNow`)
  * share one unified, session-window-aware engine with:
  * - Explicit `agent.session.id` window lookup (never relying on ambient
  *   `currentInitiator()`, which is `undefined` during manual `/compact`)
@@ -129,7 +129,9 @@ function resolvePolicy(config, target) {
     summarizationProvider: override?.summarizationProvider ?? config.summarizationProvider,
     summarizationModel: override?.summarizationModel ?? config.summarizationModel,
     maxTokens: override?.maxTokens ?? config.maxTokens,
-    compactionRetries: override?.compactionRetries ?? config.compactionRetries,
+    // RC.1 removed compactionRetries. LobsterAI still allows one extra
+    // bounded pressure pass after a successful but insufficient reduction.
+    compactionRetries: 1,
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
   };
 }
@@ -305,7 +307,7 @@ function selectFullHistoryBalancedRange(session) {
 }
 
 export class LobsterCompactionEngine extends BasicCompactionEngine {
-  static inject = ['llm', 'tokenMeter', 'sessions', 'agents', 'attachments'];
+  static inject = [...BasicCompactionEngine.inject, 'agents', 'attachments'];
   static Config = BasicCompactionEngine.Config;
 
   constructor(ctx, config = {}) {
@@ -521,8 +523,12 @@ export class LobsterCompactionEngine extends BasicCompactionEngine {
       if (agent !== undefined) this.overflowRetries.delete(agent);
     });
 
-    ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
-      if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE || signal.aborted) return next();
+    ctx.on('agent/request-finish', async ({ agent, reason, signal }, next) => {
+      // A partial max-tokens answer is committed by the loop's continuation
+      // path. Only provider-confirmed overflows may retry the entire request.
+      if (signal.aborted || (reason.kind !== 'error' && reason.kind !== 'aborted')) return next();
+      const { failure } = reason;
+      if (failure.code !== CONTEXT_WINDOW_EXCEEDED_CODE) return next();
       // Pressure already tried to summarize this history twice in this step. If
       // the main request also overflows, let the caller see that failure instead
       // of starting the entire paid summary over. A new step can try again.

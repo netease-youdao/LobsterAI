@@ -12,10 +12,20 @@ export type SessionExtensionKind =
 export const BuiltinSessionViewId = {
   Chat: 'chat',
   Trajectory: 'trajectory',
-  Stats: 'stats',
 } as const;
 export type BuiltinSessionViewId =
   typeof BuiltinSessionViewId[keyof typeof BuiltinSessionViewId];
+
+export const DSH_SESSION_VIEW_PANEL_KIND = 'session-view';
+
+// Older desktop profiles can still have the experimental inspector in their pins and catalog.
+export const RETIRED_STATS_VIEW_ID = 'stats';
+export const DSH_CONTEXT_PLUGIN = 'dsh-context';
+export const DshContextViewId = { Context: 'context', Fleet: 'fleet' } as const;
+
+export function isDshContextView(id: string): boolean {
+  return id === DshContextViewId.Context || id === DshContextViewId.Fleet;
+}
 
 export const SessionExtensionIpc = {
   List: 'dshHost:sessionExtensions:list',
@@ -50,6 +60,25 @@ export const SESSION_EXTENSION_ID_PATTERN = /^[\w@][\w@./-]{0,159}$/;
 
 export function isValidSessionExtensionId(value: unknown): value is string {
   return typeof value === 'string' && SESSION_EXTENSION_ID_PATTERN.test(value);
+}
+
+export const SESSION_CONTEXT_TAB = DSH_CONTEXT_PLUGIN;
+// Only the read-only explorer is granted access to the current workspace.
+export const BETTER_SIDEBAR_PREFIX = 'dsh-better-sidebar:';
+export const BETTER_SIDEBAR_FILES = BETTER_SIDEBAR_PREFIX + 'files';
+
+// The product sidebar grants Better Sidebar read-only file access only.
+export function isPreviewSidebarTab(id: string): boolean {
+  return !id.startsWith(BETTER_SIDEBAR_PREFIX) || id === BETTER_SIDEBAR_FILES;
+}
+
+// Scoped packages and DSH plugins can qualify a pane id with their namespace.
+// A colon is never accepted in conversation ids or as a generic URL scheme.
+const QUALIFIED_PANE_ID = /^(?:@[a-z0-9][\w.-]*\/|dsh-)[a-z0-9][\w.-]*:[a-z0-9][\w-]*$/i;
+
+export function isValidSidebarTabId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 160
+    && (SESSION_EXTENSION_ID_PATTERN.test(value) || QUALIFIED_PANE_ID.test(value));
 }
 
 export type SessionExtensionLocale = 'zh' | 'en';
@@ -112,6 +141,18 @@ export interface SessionExtensionItem {
   verifiedAtRuntime: boolean;
 }
 
+// Match the default conversation.view contribution in dsh-client-ui-trajectory.
+export const DSH_TRAJECTORY_VIEW: SessionExtensionItem = {
+  id: BuiltinSessionViewId.Trajectory,
+  kind: SessionExtensionKind.ConversationView,
+  label: 'Trajectory',
+  localizedLabel: { en: 'Trajectory', zh: '轨迹' },
+  builtin: true,
+  order: 10,
+  targetKey: BuiltinSessionViewId.Trajectory,
+  verifiedAtRuntime: true,
+};
+
 export interface SessionExtensionCatalogSnapshot {
   version: number;
   runtimeVersion: string;
@@ -119,6 +160,8 @@ export interface SessionExtensionCatalogSnapshot {
   items: SessionExtensionItem[];
   hasWorkbenchFeatures: boolean;
   runtimeCalibrated: boolean;
+  /** An enabled conversation plugin needs its first live registration report. */
+  needsSessionViewDiscovery?: boolean;
   /** True when built from pre-boot fallback metadata before live DSH host plugins load. */
   provisional?: boolean;
 }
@@ -127,7 +170,6 @@ export interface DshSessionExtensionSettings {
   enabled: boolean;
   builtinViews: {
     trajectory: boolean;
-    stats: boolean;
   };
   pinnedViewIds: string[];
   alwaysShowWorkbench: boolean;
@@ -136,8 +178,7 @@ export interface DshSessionExtensionSettings {
 export const DEFAULT_DSH_SESSION_EXTENSION_SETTINGS: DshSessionExtensionSettings = {
   enabled: true,
   builtinViews: {
-    trajectory: false,
-    stats: false,
+    trajectory: true,
   },
   pinnedViewIds: [],
   alwaysShowWorkbench: false,

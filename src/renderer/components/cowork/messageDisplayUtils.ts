@@ -1185,6 +1185,12 @@ const readReconnectCount = (value: unknown): string => (
 export const getModelReconnectMessageLabel = (message: CoworkMessage): string => {
   const attempt = readReconnectCount(message.metadata?.attempt);
   const max = readReconnectCount(message.metadata?.maxAttempts);
+  if (message.metadata?.retryId) {
+    const { status, retryStarted, maxAttempts } = message.metadata;
+    const key = status === ModelReconnectStatus.Retrying ? 'coworkDshRetrying'
+      : status === ModelReconnectStatus.Stopped && !retryStarted ? 'coworkDshRetryCancelled' : 'coworkDshRetried';
+    return i18nService.t(key).replace('{attempt}', attempt).replace('{max}', maxAttempts === 0 ? '∞' : max);
+  }
   const code = getGatewayHttpCode(message.metadata?.errorCode, message.metadata?.httpCode);
   if (code) return gatewayRetryLabel(message.metadata?.status, code, attempt, max, key => i18nService.t(key));
   switch (message.metadata?.status) {
@@ -1938,17 +1944,18 @@ const countActivityCategories = (items: ConsolidatedItem[]): ActivityCategoryCou
 /**
  * Natural-language summary for a collapsed activity group, e.g.
  * "运行了 3 个命令、读取了 2 个文件" / "Ran 3 commands, read 2 files".
- * A group with a single step shows that concrete action ("Read App.tsx")
- * instead, even with thoughts folded around it; "调用了 1 次工具" would
- * only hide which tool it was.
+ * Compact keeps the count even for one step so a file name or command
+ * doesn't appear as soon as the tool finishes. Other views name the step.
  */
-export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[]): string => {
+export const getActivityGroupHeaderLabel = (items: ConsolidatedItem[], compact = false): string => {
   const allSteps = items.filter((item) => item.type !== 'assistant');
   const workSteps = allSteps.filter((item) => !isAuxiliaryActivityStep(item));
   // A run of nothing but plan updates or output waits still names its last one.
-  const steps = workSteps.length > 0 ? workSteps : allSteps.slice(-1);
-  if (steps.length === 1) {
-    return getActivityStepDoneLabel(steps[0]);
+  if (!workSteps.length && allSteps.length) {
+    return getActivityStepDoneLabel(allSteps[allSteps.length - 1]);
+  }
+  if (!compact && workSteps.length === 1) {
+    return getActivityStepDoneLabel(workSteps[0]);
   }
   const counts = countActivityCategories(items);
   const segment = (count: number, oneKey: string, manyKey: string): string =>

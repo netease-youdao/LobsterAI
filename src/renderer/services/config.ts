@@ -15,6 +15,7 @@ import {
 } from '@shared/providers';
 
 import { normalizeBrowserWebAccessConfig } from '../../shared/browserWebAccess/constants';
+import { resolveTranscriptView } from '../../shared/dshEngine/transcriptView';
 import { normalizeNotificationSettings } from '../../shared/notifications/constants';
 import { isUrlOnDomain } from '../../shared/url/hostname';
 import {
@@ -804,6 +805,7 @@ const hydrateStoredConfig = (storedConfig: AppConfig): AppConfig => {
       storedConfig.codeFontSizeMigrationVersion ?? 0,
       CODE_FONT_SIZE_MIGRATION_VERSION,
     ),
+    transcriptView: resolveTranscriptView(storedConfig.transcriptView),
     // One-time forced reset to the current default (see
     // ARTIFACT_AUTO_PREVIEW_MIGRATION_VERSION); afterwards the stored choice wins.
     artifactAutoPreviewEnabled:
@@ -885,7 +887,7 @@ class ConfigService {
     const stored = await localStore.getItemStrict<AppConfig>(CONFIG_KEYS.APP_CONFIG);
     const base = stored ? hydrateStoredConfig(stored) : this.config;
 
-    this.config = omitLegacyVoiceInputConfig({
+    const next = omitLegacyVoiceInputConfig({
       ...base,
       ...newConfig,
       ...(normalizedProviders ? { providers: normalizedProviders } : {}),
@@ -910,6 +912,7 @@ class ConfigService {
         FontPreferences.CodeFontSizeMin,
         FontPreferences.CodeFontSizeMax,
       ),
+      transcriptView: resolveTranscriptView(newConfig.transcriptView ?? base.transcriptView),
       artifactAutoPreviewEnabled: resolveArtifactAutoPreviewEnabled(
         newConfig.artifactAutoPreviewEnabled ?? base.artifactAutoPreviewEnabled,
       ),
@@ -924,7 +927,8 @@ class ConfigService {
         newConfig.notificationSettings ?? base.notificationSettings,
       ),
     } as AppConfig);
-    await localStore.setItem(CONFIG_KEYS.APP_CONFIG, this.config);
+    await localStore.setItem(CONFIG_KEYS.APP_CONFIG, next);
+    this.config = next;
     window.dispatchEvent(new CustomEvent(ConfigServiceEvent.Updated));
   }
 

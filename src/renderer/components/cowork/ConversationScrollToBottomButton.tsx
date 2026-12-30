@@ -53,6 +53,8 @@ export interface ConversationScrollToBottomButtonProps {
   scrollContainerRef: React.RefObject<HTMLElement | null>;
   onClick: () => void;
   onWheel: (event: React.WheelEvent<HTMLButtonElement>) => void;
+  /** Lifts the control clear of the low-credit float pinned above the input area. */
+  raised?: boolean;
 }
 
 const ConversationScrollToBottomButton: React.FC<ConversationScrollToBottomButtonProps> = ({
@@ -61,6 +63,7 @@ const ConversationScrollToBottomButton: React.FC<ConversationScrollToBottomButto
   scrollContainerRef,
   onClick,
   onWheel,
+  raised = false,
 }) => {
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const [isHovered, setIsHovered] = useState(false);
@@ -207,7 +210,10 @@ const ConversationScrollToBottomButton: React.FC<ConversationScrollToBottomButto
   return (
     <div
       ref={overlayRef}
-      className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex items-center justify-center px-3"
+      className={`pointer-events-none absolute inset-x-0 z-20 flex items-center justify-center px-3 transition-[bottom] duration-200 ease-out motion-reduce:transition-none ${
+        // bottom-12 clears the float: its height (h-8) plus the gap below it (pb-2) and 0.5rem of air.
+        raised ? 'bottom-12' : 'bottom-3'
+      }`}
     >
       <button
         type="button"

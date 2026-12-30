@@ -1,34 +1,38 @@
-// Three-layer session extension registry for the DSH host:
-// 1. Static prescan metadata attached to enriched plugin entries (zero webview boot)
-// 2. Host plugin health/enablement filtering (and safe-mode suppression)
-// 3. Runtime slot catalog calibration reported by verified DSH main frames,
-//    persisted as display-only metadata in SQLite `kv` keyed by fingerprint.
+// Join the Host inventory to the active DSH client's slot registrations.
+// Only display metadata can survive a restart. Runtime permissions and
+// conversation capabilities always come from current registrations.
 
 import { createHash } from 'node:crypto';
 
 import { DshPluginHealth } from '../../../shared/dshEngine/hostConstants';
+import { PluginSlotKind, type RuntimePluginSlot, sanitizePluginSlots } from '../../../shared/dshEngine/pluginSlots';
 import {
   BuiltinSessionViewId,
+  DSH_CONTEXT_PLUGIN,
   DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY,
+  DSH_TRAJECTORY_VIEW,
   type DshPluginSessionCapabilities,
+  isDshContextView,
   type LocalizedLabelMap,
+  RETIRED_STATS_VIEW_ID,
   type RuntimeSessionCatalogPayload,
+  SESSION_CONTEXT_TAB,
   type SessionExtensionCatalogSnapshot,
   type SessionExtensionItem,
   SessionExtensionKind,
   type SessionExtensionLocale,
   UNATTRIBUTED_HEADER_ACTIONS_ID,
 } from '../../../shared/dshEngine/sessionExtensions';
+import { projectPluginSlots } from './pluginSlots';
 import { sanitizeRuntimeSessionCatalog } from './workbenchPolicy';
 
+const SIDEBAR_CACHE_KEY = 'dsh.plugins.sidebarDisplay';
 const DEFAULT_LOCALE_BUCKET = 'default';
 const DEFAULT_PLUGIN_VIEW_ORDER = 100;
-const BUILTIN_TRAJECTORY_ORDER = 20;
-const BUILTIN_STATS_ORDER = 40;
-const BUILTIN_VIEW_IDS = new Set<string>([
+const RESERVED_VIEW_IDS = new Set<string>([
   BuiltinSessionViewId.Chat,
   BuiltinSessionViewId.Trajectory,
-  BuiltinSessionViewId.Stats,
+  RETIRED_STATS_VIEW_ID,
 ]);
 const BUILTIN_PACKAGE_PREFIX = '@deepseek-ai/';
 
@@ -41,6 +45,7 @@ export interface SessionExtensionKvPort {
 export interface RegistryPluginInput {
   name: string;
   managed: boolean;
+  modules?: readonly string[];
   enabled: boolean;
   version?: string;
   title?: LocalizedLabelMap;
@@ -119,31 +124,6 @@ export function computeSessionExtensionFingerprint(
   return `${runtimeVersion}:${digest}`;
 }
 
-function buildBuiltinItems(): SessionExtensionItem[] {
-  return [
-    {
-      id: BuiltinSessionViewId.Trajectory,
-      kind: SessionExtensionKind.ConversationView,
-      label: 'Trajectory',
-      localizedLabel: { en: 'Trajectory', zh: '轨迹' },
-      builtin: true,
-      order: BUILTIN_TRAJECTORY_ORDER,
-      targetKey: BuiltinSessionViewId.Trajectory,
-      verifiedAtRuntime: true,
-    },
-    {
-      id: BuiltinSessionViewId.Stats,
-      kind: SessionExtensionKind.ConversationView,
-      label: 'Stats',
-      localizedLabel: { en: 'Stats', zh: '统计' },
-      builtin: true,
-      order: BUILTIN_STATS_ORDER,
-      targetKey: BuiltinSessionViewId.Stats,
-      verifiedAtRuntime: true,
-    },
-  ];
-}
-
 function pickDefaultLabel(localized: LocalizedLabelMap | undefined, fallback: string): string {
   return localized?.zh?.trim() || localized?.en?.trim() || fallback;
 }
@@ -160,6 +140,11 @@ function mergeLocalized(
   };
 }
 
+function sidebarSlots(raw: unknown) {
+  return (sanitizePluginSlots(raw) ?? []).filter(slot =>
+    slot.kind === PluginSlotKind.Main || slot.kind === PluginSlotKind.SettingsSection || slot.kind === PluginSlotKind.PluginsTab);
+}
+
 function snapshotSignature(snapshot: SessionExtensionCatalogSnapshot): string {
   return JSON.stringify({
     runtimeVersion: snapshot.runtimeVersion,
@@ -167,12 +152,18 @@ function snapshotSignature(snapshot: SessionExtensionCatalogSnapshot): string {
     items: snapshot.items,
     hasWorkbenchFeatures: snapshot.hasWorkbenchFeatures,
     runtimeCalibrated: snapshot.runtimeCalibrated,
+    needsSessionViewDiscovery: snapshot.needsSessionViewDiscovery,
     provisional: Boolean(snapshot.provisional),
   });
 }
 
 export class SessionExtensionRegistry {
+  private slots?: RuntimePluginSlot[];
+  private earlyCatalog?: RuntimeSessionCatalogPayload;
+  private slotLocale?: SessionExtensionLocale;
+  private readonly onSlotsChanged?: () => void;
   private readonly kv?: SessionExtensionKvPort;
+  private readonly sidebarScope?: () => { account: string; locale: SessionExtensionLocale };
   private readonly onChanged?: (snapshot: SessionExtensionCatalogSnapshot) => void;
   private runtimeVersion = '';
   private pluginsFingerprint = '';
@@ -189,19 +180,79 @@ export class SessionExtensionRegistry {
 
   constructor(options: {
     kvStorage?: SessionExtensionKvPort;
+    sidebarScope?: () => { account: string; locale: SessionExtensionLocale };
+    onSlotsChanged?: () => void;
     onChanged?: (snapshot: SessionExtensionCatalogSnapshot) => void;
   } = {}) {
     this.kv = options.kvStorage;
+    this.sidebarScope = options.sidebarScope;
+    this.onSlotsChanged = options.onSlotsChanged;
     this.onChanged = options.onChanged;
     this.snapshot = {
       version: 0,
       runtimeVersion: '',
       pluginsFingerprint: '',
-      items: buildBuiltinItems(),
+      items: [{ ...DSH_TRAJECTORY_VIEW }],
       hasWorkbenchFeatures: false,
       runtimeCalibrated: false,
     };
     this.lastSignature = snapshotSignature(this.snapshot);
+  }
+
+  get needsPluginCatalog(): boolean {
+    return !this.safeMode && !this.provisional && !this.slots
+      && this.plugins.some(plugin => plugin.modules && isActivePlugin(plugin));
+  }
+
+  withPluginSlots<T extends RegistryPluginInput>(plugins: readonly T[]) {
+    return projectPluginSlots(plugins, this.safeMode ? [] : this.slots ?? [], this.slotLocale);
+  }
+
+  // Do not run a hidden Chromium client to discover sidebar labels at boot.
+  // The embed client still verifies the exact live module, kind and panel ID on
+  // every click. Never use this snapshot for commands, tools or editor grants.
+  private sidebarIdentity() {
+    if (!this.sidebarScope || !this.runtimeVersion || this.safeMode || this.provisional) return;
+    const { account, locale } = this.sidebarScope();
+    if (!account) return;
+    const modules = this.plugins.filter(isActivePlugin).map(p =>
+      JSON.stringify([p.name, p.version, p.modules?.slice().sort()])).sort();
+    return createHash('sha256').update(JSON.stringify([account, locale, this.pluginsFingerprint, modules])).digest('hex');
+  }
+
+  withSidebarSlots<T extends RegistryPluginInput>(plugins: readonly T[]) {
+    if (this.slots || !this.kv) return this.withPluginSlots(plugins);
+    const scope = this.sidebarIdentity();
+    if (scope) {
+      try {
+        const cached: unknown = JSON.parse(this.kv.get(SIDEBAR_CACHE_KEY) ?? 'null');
+        if (isRecord(cached) && cached.scope === scope) {
+          return projectPluginSlots(plugins, sidebarSlots(cached.panels));
+        }
+      } catch {
+        // Invalid or unavailable caches simply leave the sidebar empty.
+      }
+    }
+    return this.withPluginSlots(plugins);
+  }
+
+  private saveSidebarSlots() {
+    if (!this.slots || !this.kv) return;
+    const scope = this.sidebarIdentity();
+    if (!scope || (this.slotLocale && this.slotLocale !== this.sidebarScope?.().locale)) return;
+    try {
+      this.kv.set(SIDEBAR_CACHE_KEY, JSON.stringify({ scope, panels: sidebarSlots(this.slots) }));
+    } catch {
+      // Display metadata is optional.
+    }
+  }
+
+  resetPluginSlots(): void {
+    this.earlyCatalog = undefined;
+    if (!this.slots) return;
+    this.slots = undefined;
+    this.slotLocale = undefined;
+    this.onSlotsChanged?.();
   }
 
   getSnapshot(): SessionExtensionCatalogSnapshot {
@@ -234,12 +285,14 @@ export class SessionExtensionRegistry {
     const nextFingerprint = computeSessionExtensionFingerprint(nextVersion, options.plugins, options.safeMode);
     const nextInstalledFingerprint = computeInstalledPluginFingerprint(nextVersion, options.plugins, options.safeMode);
     const fingerprintChanged = nextFingerprint !== this.pluginsFingerprint;
+    const becameLive = !nextProvisional && (!this.hasAuthoritativeSync || this.safeMode);
     const allowInstalledFallback = nextProvisional || hasUnsettledPluginLiveness(options.plugins);
 
     this.runtimeVersion = nextVersion;
     this.pluginsFingerprint = nextFingerprint;
     this.installedFingerprint = nextInstalledFingerprint;
     this.safeMode = options.safeMode;
+    if (this.safeMode) this.resetPluginSlots();
     this.provisional = nextProvisional;
     if (!nextProvisional) {
       this.hasAuthoritativeSync = true;
@@ -254,15 +307,45 @@ export class SessionExtensionRegistry {
       }
     }
 
+    if (!nextProvisional && this.earlyCatalog) {
+      this.applyRuntimeCatalog(this.earlyCatalog);
+      this.saveSidebarSlots();
+      this.earlyCatalog = undefined;
+    }
     this.rebuildAndNotify();
+    // A slow Host can come up after the sidebar's startup retries have ended.
+    if (becameLive && this.needsPluginCatalog) this.onSlotsChanged?.();
     return this.snapshot;
   }
 
   updateRuntimeCatalog(rawPayload: unknown): SessionExtensionCatalogSnapshot | null {
-    if (this.safeMode || !this.pluginsFingerprint) return null;
+    if (this.safeMode) return null;
     const sanitized = sanitizeRuntimeSessionCatalog(rawPayload);
     if (!sanitized) return null;
 
+    // The workbench may finish loading before pluginManager/listBundles.
+    // Store the report independently and join it when inventory arrives.
+    // An embedded panel reports only conversation views. It cannot remove
+    // registrations or overwrite the complete active workbench inventory.
+    if (this.slots && !sanitized.hasTabsInfo) return this.snapshot;
+    const slots = sanitized.hasTabsInfo
+      ? sanitizePluginSlots((rawPayload as { pluginSlots?: unknown }).pluginSlots)?.filter(slot =>
+          slot.kind !== PluginSlotKind.RightSidebarTab || sanitized.tabs.some(tab => tab.id === slot.id))
+      : undefined;
+    if (slots && (this.slotLocale !== sanitized.locale || JSON.stringify(slots) !== JSON.stringify(this.slots))) {
+      this.slots = slots;
+      this.slotLocale = sanitized.locale;
+      this.saveSidebarSlots();
+      this.onSlotsChanged?.();
+    }
+    if (slots && (!this.pluginsFingerprint || this.provisional)) this.earlyCatalog = sanitized;
+    if (!this.pluginsFingerprint) return null;
+    this.applyRuntimeCatalog(sanitized);
+    this.rebuildAndNotify();
+    return this.snapshot;
+  }
+
+  private applyRuntimeCatalog(sanitized: RuntimeSessionCatalogPayload): void {
     const bucket: RuntimeLocaleBucket = sanitized.locale ?? DEFAULT_LOCALE_BUCKET;
     const previous = this.runtimeByLocale[bucket];
     // Preserve previously verified right-sidebar tabs when the update arrives from
@@ -278,8 +361,6 @@ export class SessionExtensionRegistry {
     this.runtimeByLocale = { ...this.runtimeByLocale, [bucket]: merged };
     this.latestBucket = bucket;
     this.persistRuntimeCache();
-    this.rebuildAndNotify();
-    return this.snapshot;
   }
 
   private hydrateRuntimeCache(allowInstalledFallback: boolean): void {
@@ -317,7 +398,7 @@ export class SessionExtensionRegistry {
         this.persistRuntimeCache();
       }
     } catch {
-      // Ignore malformed cache entries; static scan continues cleanly.
+      // Ignore malformed cache entries; wait for a live catalog.
     }
   }
 
@@ -348,7 +429,7 @@ export class SessionExtensionRegistry {
   }
 
   private buildSnapshot(): SessionExtensionCatalogSnapshot {
-    const items: SessionExtensionItem[] = buildBuiltinItems();
+    const items: SessionExtensionItem[] = [{ ...DSH_TRAJECTORY_VIEW }];
     if (this.safeMode) {
       return {
         version: this.version,
@@ -360,40 +441,44 @@ export class SessionExtensionRegistry {
       };
     }
 
-    const activePlugins = this.plugins.filter(
-      (plugin) => !plugin.managed && plugin.enabled && plugin.health !== DshPluginHealth.Failed,
-    );
+    const activePlugins = this.withPluginSlots(this.plugins).filter(isActivePlugin);
+    // A cached or late client report may outlive the plugin. Its tab and two
+    // conversation views can be toggled independently in dsh-context.
+    const contextPlugin = activePlugins.find(plugin => plugin.name === DSH_CONTEXT_PLUGIN
+      && !this.provisional && plugin.activeRowCount !== 0 && plugin.health !== DshPluginHealth.Disabled);
 
-    const staticViewById = new Map<string, {
+    const viewById = new Map<string, {
       plugin: RegistryPluginInput;
       label?: LocalizedLabelMap;
       order?: number;
     }>();
-    const staticTabById = new Map<string, {
+    const tabById = new Map<string, {
       plugin: RegistryPluginInput;
       kind?: string;
       label?: LocalizedLabelMap;
     }>();
-    const staticHeaderPlugins: RegistryPluginInput[] = [];
+    const headerPlugins: RegistryPluginInput[] = [];
     let hasWorkbenchFeatures = false;
 
     for (const plugin of activePlugins) {
       const cap = plugin.sessionCapabilities;
       if (!cap) continue;
       for (const view of cap.conversationViews ?? []) {
-        if (BUILTIN_VIEW_IDS.has(view.id) || view.id.startsWith(BUILTIN_PACKAGE_PREFIX)) continue;
-        if (!staticViewById.has(view.id)) {
-          staticViewById.set(view.id, { plugin, label: view.label, order: view.order });
+        if (RESERVED_VIEW_IDS.has(view.id) || view.id.startsWith(BUILTIN_PACKAGE_PREFIX)) continue;
+        if (isDshContextView(view.id) && plugin !== contextPlugin) continue;
+        if (!viewById.has(view.id)) {
+          viewById.set(view.id, { plugin, label: view.label, order: view.order });
         }
       }
       for (const tab of cap.rightSidebarTabs ?? []) {
         if (tab.id.startsWith(BUILTIN_PACKAGE_PREFIX)) continue;
-        if (!staticTabById.has(tab.id)) {
-          staticTabById.set(tab.id, { plugin, kind: tab.kind, label: tab.label });
+        if (tab.id === SESSION_CONTEXT_TAB && plugin !== contextPlugin) continue;
+        if (!tabById.has(tab.id)) {
+          tabById.set(tab.id, { plugin, kind: tab.kind, label: tab.label });
         }
       }
       if (cap.hasHeaderActions) {
-        staticHeaderPlugins.push(plugin);
+        headerPlugins.push(plugin);
       }
       if (cap.hasWorkbenchFeatures) {
         hasWorkbenchFeatures = true;
@@ -416,8 +501,9 @@ export class SessionExtensionRegistry {
         }
       }
       for (const view of primaryRuntime.views) {
-        if (BUILTIN_VIEW_IDS.has(view.id)) continue;
-        const attribution = staticViewById.get(view.id);
+        if (RESERVED_VIEW_IDS.has(view.id)) continue;
+        const attribution = viewById.get(view.id);
+        if (isDshContextView(view.id) && (!contextPlugin || (this.slots && !attribution))) continue;
         const localized = localizedViews.get(view.id) ?? attribution?.label;
         items.push({
           id: view.id,
@@ -435,7 +521,7 @@ export class SessionExtensionRegistry {
         });
       }
     } else {
-      for (const [id, meta] of staticViewById.entries()) {
+      for (const [id, meta] of viewById.entries()) {
         items.push({
           id,
           kind: SessionExtensionKind.ConversationView,
@@ -464,7 +550,8 @@ export class SessionExtensionRegistry {
       }
       const primaryTabs = primaryRuntime?.hasTabsInfo ? primaryRuntime.tabs : tabsBucket.tabs;
       primaryTabs.forEach((tab, index) => {
-        const attribution = staticTabById.get(tab.id);
+        const attribution = tabById.get(tab.id);
+        if (tab.id === SESSION_CONTEXT_TAB && (!contextPlugin || (this.slots && !attribution))) return;
         const localized = localizedTabs.get(tab.id) ?? attribution?.label;
         items.push({
           id: tab.id,
@@ -483,7 +570,7 @@ export class SessionExtensionRegistry {
       });
     } else {
       let index = 0;
-      for (const [id, meta] of staticTabById.entries()) {
+      for (const [id, meta] of tabById.entries()) {
         items.push({
           id,
           kind: SessionExtensionKind.RightSidebarTab,
@@ -503,8 +590,8 @@ export class SessionExtensionRegistry {
     // 3. Session header actions / utilities (cannot embed arbitrary third-party React into renderer)
     if (primaryRuntime) {
       if (primaryRuntime.headerActionCount > 0) {
-        if (staticHeaderPlugins.length > 0) {
-          staticHeaderPlugins.forEach((plugin, index) => {
+        if (headerPlugins.length > 0) {
+          headerPlugins.forEach((plugin, index) => {
             items.push({
               id: `header-actions/${plugin.name}`,
               kind: SessionExtensionKind.HeaderActionGroup,
@@ -529,7 +616,7 @@ export class SessionExtensionRegistry {
         }
       }
     } else {
-      staticHeaderPlugins.forEach((plugin, index) => {
+      headerPlugins.forEach((plugin, index) => {
         items.push({
           id: `header-actions/${plugin.name}`,
           kind: SessionExtensionKind.HeaderActionGroup,
@@ -553,6 +640,8 @@ export class SessionExtensionRegistry {
       items,
       hasWorkbenchFeatures,
       runtimeCalibrated,
+      ...(contextPlugin?.modules && !runtimeCalibrated && this.needsPluginCatalog
+        ? { needsSessionViewDiscovery: true } : {}),
       ...(this.provisional ? { provisional: true } : {}),
     };
   }

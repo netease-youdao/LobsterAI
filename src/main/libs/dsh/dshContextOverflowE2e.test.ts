@@ -18,6 +18,7 @@ import {
   OpenClawThinkingLevel,
 } from '../../../shared/providers';
 import { DshRuntimeAdapter } from '../agentEngine/dshRuntimeAdapter';
+import { DshStreamDropFailureCode } from '../agentEngine/dshTurnFailure';
 import { DshHostManager } from './dshHostManager';
 import { buildDshProvidersPayload } from './dshProviderSync';
 
@@ -1639,7 +1640,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     ['invalid_api_key', 'authentication_error', 'AUTH'],
     ['content_filter', 'invalid_request_error', 'CONTENT_REFUSED'],
     ['insufficient_quota', 'insufficient_quota', 'QUOTA'],
-    ['incomplete_response', 'server_error', null],
+    ['incomplete_response', 'server_error', DshStreamDropFailureCode.StreamClosed],
   ] as const)('keeps HTTP 200 SSE error %s through the real SDK and retry policy', async (code, type, terminalCode) => {
     let attempts = 0;
     const sid = await createBoundSession({
@@ -1658,14 +1659,13 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
       },
     });
     const result = await runPromptTurn(manager!, sid, 'Check stream failure', `stream-${code}`);
-    expect(attempts).toBe(terminalCode ? 1 : 2);
-    expect(result.turnEndReason).toMatchObject(terminalCode
-      ? { kind: 'error', error: { code: terminalCode } }
-      : { kind: 'completed' });
-    expect(result.assistantTexts).toEqual(terminalCode ? [] : ['Recovered.']);
+    expect(attempts).toBe(1);
+    expect(result.turnEndReason).toMatchObject({ kind: 'error', error: { code: terminalCode } });
+    expect(result.assistantTexts).toEqual([]);
   }, 30_000);
 
-  test('malformed tool arguments retry at most three times without executing or blocking the next turn', async () => {
+  test('malformed tool arguments respect the default DSH retry limit without executing or blocking the next turn', async () => {
+    const maxRetries = 5;
     const coworkSessionId = 'cw-invalid-tool-arguments';
     let attempts = 0;
     let failuresRemaining = 1;
@@ -1690,11 +1690,11 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: context overflow & Lobs
     expect(attempts).toBe(2);
 
     attempts = 0;
-    failuresRemaining = 5;
-    const exhausted = await runPromptTurn(manager!, sid, 'Stop at the limit', 'invalid-repeated', 2);
+    failuresRemaining = maxRetries + 1;
+    const exhausted = await runPromptTurn(manager!, sid, 'Stop at the limit', 'invalid-repeated', 2, 30_000);
     expect(exhausted.turnEndReason).toMatchObject({ kind: 'error', error: { code: 'INVALID_TOOL_ARGUMENTS' } });
     expect(exhausted.toolCallCount).toBe(0);
-    expect(attempts).toBe(4);
+    expect(attempts).toBe(maxRetries + 1);
 
     attempts = 0;
     failuresRemaining = 0;

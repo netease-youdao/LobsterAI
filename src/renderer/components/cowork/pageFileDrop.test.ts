@@ -325,6 +325,20 @@ describe('createPageFileDropController', () => {
     controller.dispose();
   });
 
+  test('keeps a file drag active across a stationary pointer event when the native chat hides', () => {
+    const { windowTarget, activeChanges, droppedBatches, controller } = setup();
+    const file = { name: 'agenda.txt' } as File;
+    windowTarget.dispatch('dragenter', makeDragEvent());
+    windowTarget.dispatch('dragover', makeDragEvent());
+    windowTarget.dispatch('pointermove', { movementX: 0, movementY: 0, buttons: 0 });
+    expect(activeChanges).toEqual([true]);
+
+    windowTarget.dispatch('drop', makeDragEvent({ dataTransfer: { files: [file], types: ['Files'] } }));
+    expect(activeChanges).toEqual([true, false]);
+    expect(droppedBatches).toEqual([[file]]);
+    controller.dispose();
+  });
+
   test('self-heals overlay on blur, dragend, hidden tab, Escape, pointer activity, and dispose', () => {
     const { windowTarget, documentTarget, activeChanges, controller } = setup();
 
@@ -341,9 +355,9 @@ describe('createPageFileDropController', () => {
     activate();
     windowTarget.dispatch('keydown', { key: 'Escape' });
     activate();
-    windowTarget.dispatch('pointermove', {});
+    windowTarget.dispatch('pointermove', { movementX: 1, movementY: 0 });
     activate();
-    windowTarget.dispatch('pointerdown', {});
+    windowTarget.dispatch('pointerdown', { movementX: 0, movementY: 0 });
 
     expect(activeChanges).toEqual([
       true, false,

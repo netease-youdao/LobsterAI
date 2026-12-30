@@ -3,6 +3,7 @@ import { describe, expect, test } from 'vitest';
 import {
   DSH_BASE_BUNDLE_NAME,
   DSH_HOST_BUNDLE_NAME,
+  DshAdvancedPluginPanel,
   DshHostPhase,
   DshPluginHealth,
   DshPluginPanelKind,
@@ -16,9 +17,12 @@ import {
   buildDshEmbeddedPluginUrl,
   canOpenEmbeddedPluginPanel,
   canOpenInFullDshView,
+  currentEmbeddedPanel,
   formatPluginVersion,
   formatRegistryDisplayName,
+  getAdvancedPluginPanels,
   getDshPluginPanelKey,
+  getSettingsPlugins,
   getSidebarOrderablePlugins,
   getSidebarPluginPanels,
   hasEmbeddablePluginPanel,
@@ -29,10 +33,10 @@ import {
   MAX_VISIBLE_SIDEBAR_PLUGIN_PANELS,
   NPMMIRROR_REGISTRY,
   OFFICIAL_NPM_REGISTRY,
-  partitionPlugins,
   partitionSidebarPluginPanels,
   pinPluginToSidebarOrder,
   PluginCardStatusTone,
+  pluginOwnsPanel,
   RegistryPreset,
   resolveEffectiveRegistryUrl,
   resolveHostPhaseLabelKey,
@@ -51,7 +55,26 @@ import {
 const identityT = (key: string) => key;
 
 describe('pluginViewModel', () => {
-  test('partitions user plugins and managed core components cleanly', () => {
+  test('advanced settings offer only the three built-in configuration pages and match localized searches', () => {
+    const labels: Record<string, string> = {
+      advancedSettings: '高级设置', subagentPanelTitle: '子智能体', dshAgentLoopTitle: 'Agent 循环', terminalLabel: '终端',
+    };
+    const panels = (query: string) => getAdvancedPluginPanels(query, key => labels[key]);
+    const all = panels('');
+    expect(all.map(item => item.panelId)).toEqual([
+      DshAdvancedPluginPanel.Subagent, DshAdvancedPluginPanel.AgentLoop, DshAdvancedPluginPanel.Shell,
+    ]);
+    expect(all.every(item => item.panelKind === DshPluginPanelKind.PluginsItem
+      && item.panelModule === `@deepseek-ai/dsh-client-ui-settings-${item.panelId}`)).toBe(true);
+    expect(panels('高级')).toEqual(all);
+    expect(panels(' 子智能体 ')).toEqual([all[0]]);
+    expect(panels('AGENT LOOP')).toEqual([all[1]]);
+    expect(panels('终端')).toEqual([all[2]]);
+    expect(panels('web-search')).toEqual([]);
+    expect(panels('会话标题')).toEqual([]);
+  });
+
+  test('settings exclude managed bundles even when pinned and keep disabled user plugins', () => {
     const plugins: DshPluginEntry[] = [
       { name: DSH_BASE_BUNDLE_NAME, specifier: 'bundled', managed: true, enabled: true },
       { name: '@acme/tools', specifier: '^1.0.0', managed: false, enabled: true },
@@ -59,9 +82,9 @@ describe('pluginViewModel', () => {
       { name: '@acme/disabled', specifier: '^2.0.0', managed: false, enabled: false },
     ];
 
-    const { userPlugins, coreComponents } = partitionPlugins(plugins);
-    expect(userPlugins.map((p) => p.name)).toEqual(['@acme/tools', '@acme/disabled']);
-    expect(coreComponents.map((p) => p.name)).toEqual([DSH_BASE_BUNDLE_NAME, DSH_HOST_BUNDLE_NAME]);
+    const ordered = getSettingsPlugins(plugins, [DSH_HOST_BUNDLE_NAME, '@acme/disabled']);
+    expect(ordered.map(plugin => plugin.name)).toEqual(['@acme/disabled', '@acme/tools']);
+    expect(getSettingsPlugins(plugins.filter(plugin => plugin.managed), [])).toEqual([]);
   });
 
   test('resolves localized titles, descriptions, and core component friendly names', () => {
@@ -228,6 +251,29 @@ describe('pluginViewModel', () => {
     ]);
   });
 
+  test('uses runtime labels, order and exact identity including secondary panels', () => {
+    const panel = { panelKind: DshPluginPanelKind.Main, panelId: 'first', panelModule: 'ui', sidebar: true };
+    const next = { ...panel, panelId: 'next' };
+    const a = { name: 'a', specifier: '1', enabled: true, managed: false,
+      ...panel, panels: [{ ...panel, label: 'Learn', order: 10 }, { ...next, label: 'Board', order: 11 }] };
+    const b = { ...a, name: 'b', panelId: 'early', panels: [{ ...panel, panelId: 'early', order: 1 }] };
+    expect(sortPluginsByDisplayOrder([a, b], []).map(p => p.name)).toEqual(['b', 'a']);
+    const ordered = sortPluginsByDisplayOrder([b, a], ['a']);
+    const items = getSidebarPluginPanels(ordered, 'en', key => key);
+    expect(items.map(item => item.title)).toEqual(['Learn', 'Board', 'b']);
+    expect(resolveSidebarPluginPlacement(ordered).b).toBe(SidebarPluginPlacement.Overflow);
+    const second = items[1];
+    expect(pluginOwnsPanel(a, second)).toBe(true);
+    expect(pluginOwnsPanel(a, { ...second, panelModule: 'other' })).toBe(false);
+    expect(pluginOwnsPanel(a, { ...second, name: 'b' })).toBe(false);
+    const url = buildDshEmbeddedPluginUrl('http://127.0.0.1/', { ...second, language: 'zh', theme: 'light' });
+    expect(currentEmbeddedPanel(url, url, getDshPluginPanelKey(second))?.get('panelModule')).toBe('ui');
+    expect(currentEmbeddedPanel(url, url, getDshPluginPanelKey(panel))).toBeNull();
+    const web = { enabled: true, surface: DshPluginSurface.WebOnly };
+    expect(canOpenInFullDshView({ ...web, sessionCapabilities: { hasWorkbenchFeatures: true } })).toBe(false);
+    expect(canOpenInFullDshView({ ...web, catalogPending: true })).toBe(false);
+  });
+
   test('partitions sidebar plugin panels within the 2-slot budget', () => {
     const panels = [
       { name: 'plugin-a', panelId: 'panel-a', title: 'Plugin A' },
@@ -316,6 +362,18 @@ describe('pluginViewModel', () => {
       'panel-1': SidebarPluginPlacement.Pinned,
       'panel-2': SidebarPluginPlacement.Pinned,
     });
+  });
+
+  test('matches ready and draft reports only to the selected embedded panel at this Host', () => {
+    const base = 'http://127.0.0.1:4321/';
+    const url = base + '#lobster-embed=1&panel=gallery&composer=product';
+    const get = (actual?: string, key = 'main:gallery') => currentEmbeddedPanel(actual, base + '?token=example', key);
+    expect(get(url)?.get('composer')).toBe('product');
+    expect(get(url + '&panelKind=plugins-tab', 'plugins-tab:gallery')).toBeTruthy();
+    for (const other of [undefined, 'invalid', base, url + '&full=1', url + '&panelKind=plugins-tab',
+      url.replace('4321', '4322'), url.replace('gallery', 'stats'), url.replace('embed=1', 'embed=0')]) {
+      expect(get(other)).toBeNull();
+    }
   });
 
   test('builds chromeless embed hashes and URLs preserving auth token query', () => {

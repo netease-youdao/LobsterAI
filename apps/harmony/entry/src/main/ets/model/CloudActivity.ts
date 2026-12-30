@@ -9,6 +9,7 @@ export interface ActivityRow extends CloudTimelineItem {
   processMessage?:boolean;
   sectionKey?:string;
   sectionKind?:string;
+  endsWithTool?:boolean;
   activityTool?:string;
   rowTop?:number;
   rowBottom?:number;
@@ -116,6 +117,7 @@ export function cloudActivityRows(timeline:CloudTimelineItem[],runId:string|unde
       if (inProcess || s.steps) {
         for (let j=start;j<rows.length;j++) {
           rows[j] = Object.assign({},rows[j],{sectionKey:inProcess ? process : s.key,
+            endsWithTool:!!s.steps && !!s.steps[s.steps.length-1]?.tool,
             sectionKind:inProcess ? 'process' : 'activity'});
         }
       }

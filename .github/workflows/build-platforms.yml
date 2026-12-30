@@ -4,17 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       build_macos:
-        description: 'Build macOS'
+        description: 'Build a standalone macOS DMG artifact'
         required: true
-        default: true
+        default: false
         type: boolean
       build_windows:
         description: 'Build Windows'
-        required: true
-        default: true
-        type: boolean
-      build_linux:
-        description: 'Build Linux'
         required: true
         default: true
         type: boolean
@@ -22,13 +17,23 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
-  # ========== macOS 构建 ==========
+  dsh-regression:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/dsh-workbench.yml
+
+  # macOS packaging is opt-in and independent of the tag pipeline.
   build-macos:
-    if: ${{ github.event_name == 'push' || inputs.build_macos }}
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,17 +48,8 @@ jobs:
       
       - run: npm install
       
-      # 设置 OpenClaw runtime (如果需要)
-      - name: Setup OpenClaw Runtime
-        run: |
-          if [ -d "vendor/openclaw-runtime/current" ]; then
-            echo "✓ OpenClaw runtime found"
-          else
-            echo "⚠ OpenClaw runtime not found, build may fail"
-          fi
-      
       - name: Build macOS
-        run: npm run dist:mac
+        run: npm run dist:mac -- --publish never
         env:
           # 签名环境变量 (如果有证书)
           CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -66,6 +62,7 @@ jobs:
         with:
           name: macos-build
           path: release/*.dmg
+          if-no-files-found: error
           retention-days: 7
 
   # ========== Windows 构建 ==========
@@ -92,7 +89,7 @@ jobs:
           LOBSTERAI_PORTABLE_PYTHON_ARCHIVE: ${{ secrets.WINDOWS_PYTHON_ARCHIVE }}
       
       - name: Build Windows
-        run: npm run dist:win
+        run: npm run dist:win -- --publish never
         env:
           CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
@@ -101,63 +98,35 @@ jobs:
         with:
           name: windows-build
           path: release/*.exe
-          retention-days: 7
-
-  # ========== Linux 构建 ==========
-  build-linux:
-    if: ${{ github.event_name == 'push' || inputs.build_linux }}
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24.x'
-      - uses: actions/cache@v4
-        with:
-          path: ~/.npm
-          key: npm-${{ runner.os }}-${{ hashFiles('package.json') }}
-          restore-keys: npm-${{ runner.os }}-
-      
-      - name: Install Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 xdg-utils libatspi2.0-0 libuuid1 libsecret-1-0
-      
-      - run: npm install
-      
-      - name: Build Linux
-        run: npm run dist:linux
-      
-      - uses: actions/upload-artifact@v4
-        with:
-          name: linux-build
-          path: |
-            release/*.AppImage
-            release/*.deb
+          if-no-files-found: error
           retention-days: 7
 
   # ========== 创建 Release ==========
   create-release:
-    needs: [build-macos, build-windows, build-linux]
+    needs: [build-windows, dsh-regression]
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    if: >-
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&
+      needs.build-windows.result == 'success' && needs.dsh-regression.result == 'success'
     steps:
-      - uses: actions/checkout@v4
-      
-      - name: Download All Artifacts
+      - name: Download Windows installer
         uses: actions/download-artifact@v4
         with:
-          path: artifacts
+          name: windows-build
+          path: artifacts/windows-build
       
-      - name: Create Release
-        uses: softprops/action-gh-release@v1
+      - name: Create Windows release draft
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          files: |
-            artifacts/macos-build/*.dmg
-            artifacts/windows-build/*.exe
-            artifacts/linux-build/*
+          files: artifacts/windows-build/*.exe
+          fail_on_unmatched_files: true
           draft: true
           prerelease: ${{ contains(github.ref, '-beta') || contains(github.ref, '-alpha') || contains(github.ref, '-rc') }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Record draft contents
+        run: |
+          echo "This draft contains the Windows installer only. For a cross-platform release, attach verified macOS DMGs built from $GITHUB_SHA before publishing." >> "$GITHUB_STEP_SUMMARY"

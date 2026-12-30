@@ -49,11 +49,31 @@ const CoworkConversationSearch: React.FC<CoworkConversationSearchProps> = ({
     || status === ConversationSearchStatus.Error;
 
   useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    let observer: MutationObserver | undefined;
     const frameId = window.requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.select();
+      const focus = () => {
+        if (!input.isConnected || inputRef.current !== input) return;
+        input.focus();
+        input.select();
+      };
+      // The native preview can release the header after our first frame.
+      // Only complete this shortcut if the user has not focused another control.
+      const header = input.closest<HTMLElement>('[data-session-header-left][inert]');
+      if (!header) return focus();
+      const previous = document.activeElement;
+      observer = new MutationObserver(() => {
+        if (header.inert) return;
+        observer?.disconnect();
+        if (document.activeElement === previous || document.activeElement === document.body) focus();
+      });
+      observer.observe(header, { attributes: true, attributeFilter: ['inert'] });
     });
-    return () => window.cancelAnimationFrame(frameId);
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      observer?.disconnect();
+    };
   }, [focusRequestKey]);
 
   useEffect(() => {

@@ -4,7 +4,6 @@ import path from 'node:path';
 import { app } from 'electron';
 
 import { DSH_PROFILE_DIR_NAME } from '../../shared/dshEngine/hostConstants';
-import { getRecentComputerUseLogEntries } from '../computerUse/computerUseLogs';
 import { getRecentMainLogEntries } from '../logger';
 import { getCoworkLogPath } from './coworkLogger';
 import type { LogArchiveEntry } from './logExport';
@@ -20,7 +19,6 @@ function isExistingRegularFile(filePath: string): boolean {
 export function buildLogExportEntries(options: {
   mainLogEntries: LogArchiveEntry[];
   coworkLogPath: string;
-  computerUseLogEntries: LogArchiveEntry[];
   userDataDir: string;
   appDataDir: string;
   platform?: NodeJS.Platform;
@@ -39,7 +37,6 @@ export function buildLogExportEntries(options: {
     ...(isExistingRegularFile(options.coworkLogPath)
       ? [{ archiveName: 'cowork.log', filePath: options.coworkLogPath }]
       : []),
-    ...options.computerUseLogEntries,
     ...optionalEntries.filter((entry) => isExistingRegularFile(entry.filePath)),
   ];
 }
@@ -48,7 +45,6 @@ export function getLogExportEntries(): LogArchiveEntry[] {
   return buildLogExportEntries({
     mainLogEntries: getRecentMainLogEntries(),
     coworkLogPath: getCoworkLogPath(),
-    computerUseLogEntries: getRecentComputerUseLogEntries(),
     userDataDir: app.getPath('userData'),
     appDataDir: app.getPath('appData'),
   });

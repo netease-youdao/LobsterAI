@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('electron', () => ({
   app: {
+    isPackaged: false,
     getPath: mocks.getPath,
     getVersion: mocks.getVersion,
   },
@@ -129,6 +130,7 @@ describe('AppUpdateCoordinator', () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     Object.defineProperty(process, 'platform', { value: originalPlatform });
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -181,6 +183,18 @@ describe('AppUpdateCoordinator', () => {
       version: '1.0.0', firstKeyfrom: 'none', latestKeyfrom: 'none' });
     expect(options).toEqual({ method: 'GET', headers: { Accept: 'application/json' } });
     expect(mocks.downloadUpdate).toHaveBeenCalledTimes(manual ? 0 : 1);
+  });
+
+  test.each([false, true])('isolates disposable Workbench profiles, manual=%s', async manual => {
+    vi.stubEnv('NODE_ENV', 'development');
+    vi.stubEnv('LOBSTERAI_WORKBENCH_E2E', '1');
+    const f = grayFixture();
+    f.store.delete('installation_uuid');
+    const result = await new AppUpdateCoordinator(f.store, f.gray).checkNow({ manual });
+    expect(result).toMatchObject({ success: true, updateFound: false });
+    expect(f.store.get('installation_uuid')).toBeUndefined();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(f.grayFetch).not.toHaveBeenCalled();
   });
 
   test('enterprise disableUpdate prevents both requests', async () => {

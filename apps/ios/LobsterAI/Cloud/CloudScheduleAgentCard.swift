@@ -59,7 +59,8 @@ struct ScheduleAgentResult: Decodable {
     }
 
     func valid(at date: Date) -> Bool {
-        action == .review && expiresAt.flatMap(ScheduleClock.parse).map { $0 > date } == true
+        guard action == .review, let expiry = expiresAt.flatMap(ScheduleClock.parse), expiry > date else { return false }
+        return operation != .create || nextFireAt.flatMap(ScheduleClock.parse).map { $0 > date } == true
     }
 
     var heading: String {
@@ -103,6 +104,22 @@ struct ScheduleCardReference: Identifiable {
             item.name == card.operation.tool && item.schedule?.result?.action == .review
     }
 
+    // A new chat turn would invalidate this card. Only a tap can authorize creation.
+    static func creationReview(for text: String, in snapshot: CloudTaskSnapshot) -> Self? {
+        let reply = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let run = snapshot.run, run.status == "succeeded",
+              run.taskId == nil || run.taskId == snapshot.task.id,
+              snapshot.task.latestRunId == nil || snapshot.task.latestRunId == run.id,
+              reply.range(of: #"^(确认(创建)?|确定|可以|好的?|就这样|按这个来|同意|yes|ok(ay)?|confirm(ed)?)[。.!！]*$"#,
+                          options: [.regularExpression, .caseInsensitive]) != nil else { return nil }
+        let cards = snapshot.tools.items.compactMap { item -> Self? in
+            guard item.runId == run.id, item.schedule?.result?.action == .review else { return nil }
+            return Self(task: snapshot.task.id, item: item)
+        }
+        guard cards.count == 1, let card = cards.first, card.card.operation == .create else { return nil }
+        return card
+    }
+
     static func grouped(in snapshot: CloudTaskSnapshot) -> [String: [Self]] {
         let cards = snapshot.tools.items.compactMap { $0.schedule == nil ? nil : Self(task: snapshot.task.id, item: $0) }
         return Dictionary(grouping: cards, by: \.run)
@@ -115,6 +132,7 @@ struct ScheduleAgentCard: View {
     let reference: ScheduleCardReference
     let visible: Bool
     let showSchedule: ((String) -> Void)?
+    @Environment(\.sizeCategory) private var sizeCategory
     @State private var submitting = false
     @State private var confirmSensitive = false
     @State private var error: String?
@@ -201,7 +219,7 @@ struct ScheduleAgentCard: View {
             if card.action == .detail, let status = card.status { Text(status.label) }
         }.foregroundStyle(.secondary).font(.footnote)
         if let prompt = card.prompt {
-            Text(prompt).lineLimit(card.action == .review ? nil : 3).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: prompt).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
         }
         if card.warnings?.contains("DST_GAP") == true { Text(L10n.text("cloud.schedule.dstGap")) }
         if card.warnings?.contains("DST_OVERLAP") == true { Text(L10n.text("cloud.schedule.dstOverlap")) }
@@ -239,22 +257,33 @@ struct ScheduleAgentCard: View {
                 if !card.valid(at: context.date) && retryDecision == nil {
                     Text(L10n.text("cloud.schedule.agent.stale")).font(.footnote)
                 } else {
-                    HStack(spacing: 14) {
-                        Button(L10n.text("common.cancel")) { decide(false) }
-                            .frame(minWidth: 66, minHeight: 48).disabled(retryDecision == true)
-                            .accessibilityIdentifier("schedule.agent.cancel")
-                        Button {
-                            if [.run, .delete].contains(card.operation) { confirmSensitive = true }
-                            else { decide(true) }
-                        } label: {
-                            Text(card.operation.label).schedulePrimary()
-                        }
-                        .disabled(retryDecision == false)
-                        .accessibilityIdentifier("schedule.agent.confirm")
+                    Group {
+                        if sizeCategory.isAccessibilityCategory { VStack(spacing: 10) { decisions } }
+                        else { HStack(spacing: 10) { decisions } }
                     }.disabled(!ready)
                 }
             }
         }
+    }
+
+    @ViewBuilder private var decisions: some View {
+        Button { decide(false) } label: {
+            Text(L10n.text("common.cancel")).lobsterFont(size: 16, weight: .medium)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 48)
+                .foregroundColor(LobsterTheme.Colors.primaryText)
+                .background(Capsule().fill(LobsterTheme.Colors.primaryText.opacity(0.08)))
+                .overlay(Capsule().strokeBorder(LobsterTheme.Colors.primaryText.opacity(0.25), lineWidth: 1))
+        }
+        .disabled(retryDecision == true)
+        .accessibilityIdentifier("schedule.agent.cancel")
+        Button {
+            if [.run, .delete].contains(card.operation) { confirmSensitive = true }
+            else { decide(true) }
+        } label: {
+            Text(card.operation.label).schedulePrimary()
+        }
+        .disabled(retryDecision == false)
+        .accessibilityIdentifier("schedule.agent.confirm")
     }
 
     private func decide(_ approve: Bool) {

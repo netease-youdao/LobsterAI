@@ -1,7 +1,11 @@
-import React from 'react';
+import { isTranscriptView, TranscriptView } from '@shared/dshEngine/transcriptView';
+import React, { useState } from 'react';
+
+import { configService } from '@/services/config';
 
 import { TaskCompletionNotificationMode } from '../../../shared/notifications/constants';
 import { i18nService, type LanguageType } from '../../services/i18n';
+import { useTranscriptView } from '../dsh/useTranscriptView';
 import ThemedSelect from '../ui/ThemedSelect';
 import DefaultPermissionModeSettingRow from './DefaultPermissionModeSettingRow';
 import { SettingsGroup, SettingsRow, SettingsToggleRow } from './SettingsLayout';
@@ -28,6 +32,60 @@ interface GeneralSettingsSectionProps {
   useSystemProxy: boolean;
   isUpdatingUseSystemProxy?: boolean;
   onToggleUseSystemProxy: () => void | Promise<void>;
+}
+
+function WorkDetailsSetting() {
+  const mode = useTranscriptView();
+  const [failed, setFailed] = useState(false);
+  const options = [
+    {
+      value: TranscriptView.Compact,
+      label: i18nService.t('workDetailsCompact'),
+      description: i18nService.t('workDetailsCompactDescription'),
+    },
+    {
+      value: TranscriptView.Standard,
+      label: i18nService.t('workDetailsStandard'),
+      description: i18nService.t('workDetailsStandardDescription'),
+    },
+    {
+      value: TranscriptView.Detailed,
+      label: i18nService.t('workDetailsDetailed'),
+      description: i18nService.t('workDetailsDetailedDescription'),
+    },
+  ];
+  const changeMode = async (value: string) => {
+    if (!isTranscriptView(value)) return;
+    setFailed(false);
+    try {
+      await configService.updateConfig({ transcriptView: value });
+    } catch {
+      setFailed(true);
+    }
+  };
+  return (
+    <SettingsRow>
+      <div className="flex items-center justify-between gap-4">
+        <div>
+          <label htmlFor="work-details" className={`${SETTINGS_ITEM_TITLE_TEXT} font-medium text-foreground`}>
+            {i18nService.t('workDetailsTitle')}
+          </label>
+          <p className={`mt-1 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
+            {options.find(option => option.value === mode)?.description}
+          </p>
+          {failed && <p className="mt-1 text-xs text-red-500" role="alert">{i18nService.t('failedToSaveSettings')}</p>}
+        </div>
+        <div className="w-[140px] shrink-0">
+          <ThemedSelect
+            id="work-details"
+            value={mode}
+            onChange={changeMode}
+            options={options}
+          />
+        </div>
+      </div>
+    </SettingsRow>
+  );
 }
 
 const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
@@ -82,6 +140,8 @@ const GeneralSettingsSection: React.FC<GeneralSettingsSectionProps> = ({
         <SettingsRow>
           <DefaultPermissionModeSettingRow />
         </SettingsRow>
+
+        <WorkDetailsSetting />
 
         <SettingsRow>
           <SettingsToggleRow

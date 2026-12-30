@@ -1,4 +1,5 @@
 import type { OwnershipApi } from '@shared/ownership/types';
+import type { PdfIpcBridge } from '@shared/pdf/types';
 import type { RemoteSettingsApi } from '@shared/remote/constants';
 import type { QuestionDecisionOutcome } from '@shared/remote/questions';
 
@@ -954,6 +955,7 @@ interface IElectronAPI {
       error?: string;
     }>;
   };
+  pdf: PdfIpcBridge;
   skin: {
     getActive: () => Promise<SkinGetActiveResponse>;
     list: () => Promise<SkinListResponse>;
@@ -1207,7 +1209,7 @@ interface IElectronAPI {
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
-      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
+      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides' | 'artifact_pdf'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides' | 'artifact_pdf'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       agentId?: string;
       modelOverride?: string;
@@ -1245,7 +1247,7 @@ interface IElectronAPI {
       kitIds?: string[];
       kitReferences?: KitReference[];
       resolvedKitCapabilities?: ResolvedKitCapabilities;
-      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
+      selectedTextSnippets?: Array<{ id: string; text: string; sourceMessageId?: string; sourceMessageType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides' | 'artifact_pdf'; sourceId?: string; sourceType?: 'assistant' | 'artifact_markdown' | 'artifact_text' | 'artifact_sheet' | 'artifact_word' | 'artifact_slides' | 'artifact_pdf'; sourceTitle?: string; sourcePath?: string; artifactId?: string; createdAt: number; startOffset?: number; endOffset?: number }>;
       browserAnnotations?: CoworkBrowserAnnotationMessageBatch[];
       localInput?: import('../../shared/cowork/inputAttachments').CoworkLocalInput;
       imageAttachments?: Array<{ name: string; mimeType: string; base64Data: string; sizeBytes?: number; localPath?: string; previewMimeType?: string; previewBase64Data?: string }>;
@@ -1346,10 +1348,11 @@ interface IElectronAPI {
     }) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
     getSession: (
       sessionId: string,
-      options?: { awaitRecovery?: boolean },
-    ) => Promise<{ success: boolean; session?: CoworkSession; error?: string }>;
+      options?: { awaitRecovery?: boolean; preferLocalHistory?: boolean },
+    ) => Promise<{ success: boolean; session?: CoworkSession; syncHistoryOnView?: boolean; error?: string }>;
     markSessionViewed: (
       sessionId: string,
+      syncHistory?: boolean,
     ) => Promise<{ success: boolean; error?: string }>;
     setActiveSession: (
       sessionId: string | null,
@@ -2743,6 +2746,10 @@ interface IElectronAPI {
   };
   terminal: import('../../shared/terminal/constants').TerminalBridge;
   dshHost: {
+    nativeChat: boolean;
+    selectDesktopSession: (key: string, localId: string) => void;
+    leaveDesktopSession: (key: string) => void;
+    cast?: import('../../shared/computerUse/constants').NativeCastApi;
     workbench: import('../../shared/dshEngine/workbench').WorkbenchApi;
     getSessionRecovery: (sessionId: string) => Promise<import('../../shared/dshEngine/hostConstants').DshSessionRecovery | null>;
     onConnectionChanged: (listener: () => void) => () => void;
@@ -2765,8 +2772,9 @@ interface IElectronAPI {
     closeEcosystemView: () => Promise<{ ok: boolean }>;
     pluginRecovery: (action: import('../../shared/dshEngine/pluginRecovery').RecoveryAction) =>
       Promise<import('../../shared/dshEngine/pluginRecovery').PluginRecoveryStatus>;
+    computerUse: (enabled?: boolean) => Promise<import('../../shared/computerUse/constants').BuiltinComputerUse | null>;
     listDesktopPlugins: () => Promise<import('../../shared/dshEngine/desktopPlugins').DesktopPluginList>;
-    listPlugins: () => Promise<{
+    listPlugins: (options?: { extensionsOnly?: boolean }) => Promise<{
       ok: boolean;
       profileDir?: string;
       cliShimPath?: string | null;
@@ -2872,7 +2880,7 @@ interface IElectronAPI {
     }) => Promise<DshHostPluginUpdateOutcome>;
     onPluginUpdateState: (listener: (progress: DshHostPluginUpdateProgress) => void) => () => void;
     onPluginsChanged: (listener: (change: { reason?: string }) => void) => () => void;
-    listSessionExtensions: () => Promise<{
+    listSessionExtensions: (options?: { discoverSidebarTabs?: boolean }) => Promise<{
       ok: boolean;
       catalog: import('../../shared/dshEngine/sessionExtensions').SessionExtensionCatalogSnapshot;
     }>;
@@ -3658,6 +3666,7 @@ interface IMMessage {
 declare global {
   interface Window {
     wordPanelGuest?: WordPanelGuest;
+    artifactSurfaceGuest?: import('../../shared/dshEngine/artifactSurface').ArtifactSurfaceGuestBridge;
   }
   interface Window {
     electron: IElectronAPI;

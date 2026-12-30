@@ -5,7 +5,21 @@ import {once} from 'node:events';
 import {fixture} from './fixtures/business-forms.mjs';
 import {CloudTaskDetail} from '../entry/src/main/ets/model/CloudTasks.ts';
 import {cloudActivityRows} from '../entry/src/main/ets/model/CloudActivity.ts';
-import {pendingQuestion,questionStatus,cloudAnswer,sendCloudCommand} from '../entry/src/main/ets/model/CloudQuestions.ts';
+import {pendingQuestion,questionStatus,answeredQuestionSummary,cloudAnswer,sendCloudCommand} from '../entry/src/main/ets/model/CloudQuestions.ts';
+import {interfaceText} from '../entry/src/main/ets/model/InterfaceText.ts';
+
+test('answered summaries show a quote or first line and preserve the full prompt',()=>{
+  const prompt='是否使用 Seedream 5.5 生成一张 2K PNG 图片？\n本次最多使用 23 积分。\n\n图片描述\nHeadphones';
+  const q={status:'answered',prompt};
+  for (const lineBreak of ['\n','\r\n']) {
+    const original=prompt.replaceAll('\n',lineBreak);
+    const row={...q,prompt:original};
+    assert.equal(answeredQuestionSummary(row,s=>s),'生成图片 · Seedream 5.5 · 最多 23 积分');
+    assert.equal(answeredQuestionSummary(row,s=>interfaceText(s,'en')),'Image generation · Seedream 5.5 · Up to 23 credits');
+    assert.equal(row.prompt,original);
+  }
+  assert.equal(answeredQuestionSummary({...q,prompt:'**Which size?**\nDetails'},s=>s),'Which size?');
+});
 
 test('pending state and accepted answers follow run, expiry and input policy',()=>{
   const q={runId:'run',questionId:'q',version:'1',status:'pending',expiresAt:new Date(1000).toISOString(),options:[{id:'b'},{id:'a'}]};

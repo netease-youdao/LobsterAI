@@ -4,9 +4,10 @@ import path from 'node:path';
 
 import { expect, onTestFinished, test, vi } from 'vitest';
 
+import { DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
 import { type RemoteStore } from '../../remote/remoteStore';
 import { type PermissionRequest } from '../agentEngine/types';
-import { DshRemoteInteractions } from './dshRemoteInteractions';
+import { DshRemoteInteractions, NativeFileTool } from './dshRemoteInteractions';
 import { type DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
 import { DshRemoteError, DshWaterfallReceipt } from './dshTypertClient';
 
@@ -26,7 +27,7 @@ function setup(cwd = process.cwd()) {
   const decisions = new DshRemoteInteractions({ remote: store, currentOwner: () => actor, getSession: () => ({ id: 's', cwd }),
     isCurrentTurn: () => true, evidence: { binding: () => ({ remoteRunId: 'run' }) } as unknown as DshRemoteTurnEvidence, ready: () => true,
     client: () => null, emit });
-  decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true });
+  decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true, extendedApprovals: true });
   const req: PermissionRequest = { requestId: 'req', toolUseId: 'call', toolName: 'bash', toolInput: {} };
   const resolve = vi.fn();
   const delivery = Promise.withResolvers<DshWaterfallReceipt>();
@@ -43,6 +44,30 @@ test.each([false, true])('command approval registration follows its own capabili
   decisions.configure({ enabled, projectionSupported: true, questionsEnabled: !enabled });
   expect(decisions.register(live, 'approval', 'turn')).toBe(enabled);
   expect(Boolean(decisions.approvals.getState('req'))).toBe(enabled);
+});
+
+test('only a verified alias of the default Bash directory permits a full mobile script review', () => {
+  const root = mkdtempSync(path.join(process.cwd(), 'approval-workdir-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, 'workspace');
+  const alias = path.join(root, 'alias');
+  mkdirSync(workspace);
+  symlinkSync(workspace, alias, 'junction');
+  const command = [...Array(81).fill('# Bash approval with a verified default working directory'), 'pwd'].join('\n');
+  const review = (effectiveWorkdir: string, bashArgumentsAttested = true) => {
+    const { decisions, live } = setup(alias);
+    const nativeApproval = { ...live.nativeApproval, bashArgumentsAttested, effectiveWorkdir,
+      args: { command, sandbox_permissions: DshPermissionPreset.FullAccess } };
+    decisions.register({ ...live, nativeApproval }, 'approval', 'turn');
+    return live.request.approval!;
+  };
+  const approval = review(workspace);
+  expect(approval.remoteAllowed).toBe(true);
+  expect(approval.summary.endsWith(workspace + '\n\n' + command)).toBe(true);
+  expect(review(workspace, false).remoteAllowed).toBe(false);
+  expect(review(root).remoteAllowed).toBe(false);
+  rmSync(workspace, { recursive: true });
+  expect(review(workspace).remoteAllowed).toBe(false);
 });
 
 test.each([0, 59])('mobile approval after %i minutes requires the original owner receipt and applies once', async minutes => {
@@ -63,6 +88,58 @@ test.each([0, 59])('mobile approval after %i minutes requires the original owner
   expect((await phone).kind).toBe('confirmed');
   expect(resolve).toHaveBeenCalledTimes(1);
 });
+
+const syncOnly = { enabled: false, projectionSupported: false, questionsEnabled: false, syncOnlyApprovals: true };
+const controlOn = { enabled: true, projectionSupported: true, questionsEnabled: false };
+
+test('sync-only approval stays redacted until enable, rejects stale decisions and dispatches once', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  decisions.configure(syncOnly);
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  const before = live.request.approval!;
+  expect(before).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+  expect(before.deferProjection).toBe(true);
+  const approve = (version: string) => decisions.submitApproval('req', { behavior: 'allow' }, {
+    source: 'mobile', expectedVersion: version, operationDigest: before.operationDigest,
+    submissionId: 'phone-' + version, beforeDispatch: vi.fn(),
+  });
+  expect((await approve(before.approvalVersion)).kind).toBe('known_not_applied');
+  decisions.configure(controlOn);
+  const after = decisions.approvals.getState('req')!;
+  expect(after).toMatchObject({ remoteAllowed: true, requiresLocalAction: false,
+    operationDigest: before.operationDigest, expiresAt: before.expiresAt });
+  expect(after.deferProjection).toBeUndefined();
+  expect(after.summary).toBe(before.summary);
+  expect((await approve(before.approvalVersion)).kind).toBe('known_not_applied');
+  expect(resolve).not.toHaveBeenCalled();
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await approve(after.approvalVersion)).kind).toBe('confirmed');
+  decisions.configure(syncOnly);
+  decisions.configure(controlOn);
+  expect(decisions.approvals.getState('req')?.status).toBe('approved');
+  expect(resolve).toHaveBeenCalledTimes(1);
+});
+
+test.each(['owner', 'aborted', 'arguments', 'expired', 'unsafe'] as const)(
+  'does not promote a sync-only approval after %s', scenario => {
+    const { decisions, live, actor, abortController, resolve } = setup();
+    decisions.configure({ ...syncOnly, projectionSupported: true });
+    if (scenario === 'unsafe') live.nativeApproval.args.command = 'echo api_key=example';
+    expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+    if (scenario === 'owner') actor.userId = 'other';
+    if (scenario === 'aborted') abortController.abort();
+    if (scenario === 'arguments') live.nativeApproval.args.command = 'ls';
+    if (scenario === 'expired') {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_601_000);
+      onTestFinished(() => { clock.mockRestore(); });
+    }
+    decisions.configure(controlOn);
+    expect(decisions.approvals.getState('req')).toMatchObject({
+      remoteAllowed: false, requiresLocalAction: true, deferProjection: true, summary: live.request.approval!.summary,
+    });
+    expect(resolve).not.toHaveBeenCalled();
+  },
+);
 
 test('a desktop denial wins against a simultaneous and a later mobile approval', async () => {
   const { decisions, live, delivery, resolve } = setup();
@@ -101,7 +178,7 @@ test('a desktop-only Bash approval is visible, redacted, and can only be settled
 
 test.each(['allow', 'deny'] as const)('an attested PowerShell script can be settled once on mobile (%s)', async behavior => {
   const { decisions, live, delivery, resolve } = setup();
-  const command = ['Get-Location', 'Write-Output "review complete"'].join('\r\n');
+  const command = ['Get-Location', ...Array<string>(80).fill('# ' + '测试'.repeat(16)), 'Write-Output "review complete"'].join('\r\n');
   const args = { command, sandbox_permissions: 'danger-full-access', justification: 'Test fixture' };
   live.request.toolName = 'pwsh';
   const nativeApproval = { ...live.nativeApproval, toolName: 'pwsh', pwshArgumentsAttested: true, args, effectiveWorkdir: process.cwd() };
@@ -119,7 +196,8 @@ test.each(['allow', 'deny'] as const)('an attested PowerShell script can be sett
 });
 
 test.each([
-  [false, 'Get-Location'], [true, 'Write-Output $env:API_KEY'], [true, 'x'.repeat(4097)],
+  [false, 'Get-Location'], [true, 'Write-Output $env:API_KEY'], [true, 'x'.repeat(24 * 1024 + 1)],
+  [true, '\tWrite-Output "tab"'], [true, 'Write-Output "🧑‍💻"'],
 ] as const)('PowerShell requires evidence and a complete publishable script', (pwshArgumentsAttested, command) => {
   const { decisions, live } = setup();
   live.request.toolName = 'pwsh';
@@ -174,8 +252,40 @@ test.skipIf(process.platform !== 'darwin')('a conflict-handling move discloses i
   }
 });
 
+test('legacy servers keep long approvals on desktop and log only size metadata', () => {
+  const { decisions, live } = setup();
+  decisions.configure({ enabled: true, projectionSupported: true, questionsEnabled: true });
+  const log = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  const command = 'echo private-command' + 'a'.repeat(4096);
+  decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
+    args: { command, workdir: process.cwd() } } }, 'approval', 'turn');
+  expect(live.request.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+  expect(log).toHaveBeenCalledWith(expect.stringContaining('summary limit'), expect.objectContaining({
+    requestId: live.request.requestId, summaryLimit: 4096,
+  }));
+  expect(JSON.stringify(log.mock.calls)).not.toContain('private-command');
+});
+
+test('Bash approval includes the directory and full command within the UTF-8 summary budget', () => {
+  const register = (command: string) => {
+    const { decisions, live } = setup();
+    decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
+      args: { command, workdir: process.cwd() } } }, 'approval', 'turn');
+    return live.request.approval!;
+  };
+  const prefix = 'echo 中文';
+  const command = prefix + 'a'.repeat(24 * 1024 - Buffer.byteLength(register(prefix).summary));
+  const approval = register(command);
+  expect(approval.remoteAllowed).toBe(true);
+  expect(approval.summary.endsWith(command)).toBe(true);
+  expect(Buffer.byteLength(approval.summary)).toBe(24 * 1024);
+  expect(register(command + 'a')).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+});
+
 test.each(['curl -H "Authorization: Bearer abc" https://example.org', 'echo password=private',
-  'echo abc\u202etxt', 'x'.repeat(4097)])('private, misleading or oversized command text stays local', command => {
+  'echo abc\u202etxt', 'x'.repeat(24 * 1024 + 1), '"'.repeat(16 * 1024),
+  'x'.repeat(5000) + ' password=private'])('private, misleading or oversized command text stays local', command => {
   const { decisions, live } = setup();
   decisions.register({ ...live, nativeApproval: { ...live.nativeApproval, bashArgumentsAttested: true,
     args: { command, workdir: process.cwd() } } }, 'approval', 'turn');
@@ -705,6 +815,59 @@ test('attested write, edit, and apply_patch sandbox escalations are reviewable a
   }
 });
 
+test.each([
+  ['tab indentation', '\t<section>专注计时</section>'],
+  ['emoji sequence', '<button>🧑‍💻 开始专注</button>'],
+  ['mixed indentation and adjacent emoji', ' \t \t<p>👨‍👩‍👧‍👦🧑🏽‍💻</p>'],
+])('a long HTML write with %s remains reviewable outside the workspace', (_, line) => {
+  const { decisions, live } = setup();
+  live.request.toolName = NativeFileTool.Write;
+  const filePath = path.resolve('/Users/demo/Documents/timer.html');
+  const content = '<!doctype html>\r\n' + (line + '\r\n').repeat(250);
+  const nativeApproval = {
+    ...live.nativeApproval, toolName: live.request.toolName, fsArgumentsAttested: true,
+    args: { file_path: filePath, content, sandbox_permissions: DshPermissionPreset.FullAccess },
+  };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  const approval = live.request.approval!;
+  expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  expect(approval.summary).toContain(filePath);
+  expect(approval.summary).toContain(line);
+  expect(Buffer.byteLength(approval.summary)).toBeLessThanOrEqual(4096);
+  expect(nativeApproval.args.content).toBe(content);
+});
+
+test('a shortened write preview never splits a joined emoji at the byte limit', () => {
+  const emoji = '🧑‍💻';
+  for (let offset = 0; offset < Buffer.byteLength(emoji); offset++) {
+    const { decisions, live } = setup();
+    live.request.toolName = NativeFileTool.Write;
+    const content = 'x'.repeat(offset) + emoji.repeat(500);
+    const nativeApproval = { ...live.nativeApproval, toolName: live.request.toolName, fsArgumentsAttested: true,
+      args: { file_path: 'timer.html', content, sandbox_permissions: DshPermissionPreset.WorkspaceWrite } };
+    decisions.register({ ...live, nativeApproval }, 'approval', 'turn');
+    const approval = live.request.approval!;
+    expect(approval.remoteAllowed).toBe(true);
+    expect(Buffer.byteLength(approval.summary)).toBeLessThanOrEqual(4096);
+    expect(approval.summary.split('\n\n')[1].split('\n')[0].endsWith(emoji)).toBe(true);
+  }
+});
+
+test.each([
+  'api_key=private-value', 'pa\u200dssword', 'a\tb', 'a   \tb', '🧑‍💻\u200d', '\u202e', '\u200b', '\u001b',
+])('checks the entire write for sensitive or unsafe text beyond the visible preview (%#)', suffix => {
+  const { decisions, live } = setup();
+  live.request.toolName = NativeFileTool.Write;
+  const content = '\t<p>🧑‍💻</p>\n'.repeat(500) + suffix;
+  const nativeApproval = {
+    ...live.nativeApproval, toolName: live.request.toolName, fsArgumentsAttested: true,
+    args: { file_path: 'timer.html', content, sandbox_permissions: DshPermissionPreset.WorkspaceWrite },
+  };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  expect(live.request.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+  expect(live.request.approval?.summary).not.toContain('timer.html');
+});
+
 test.each(['allow', 'deny'] as const)('mobile can %s a long workspace temp script once', async behavior => {
   const { decisions, live, delivery, resolve } = setup();
   const filePath = path.join(process.cwd(), '.dsh-temp', 'pomodoro-qa', 'cdp-smoke.cjs');
@@ -749,12 +912,92 @@ test.each([
   expect(live.request.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
 });
 
-test.each(['hard link', 'directory link', 'changed content'] as const)(
+function reviewFile(cwd: string, toolName: typeof NativeFileTool[keyof typeof NativeFileTool], args: Record<string, unknown>) {
+  const { decisions, live } = setup(cwd);
+  live.request.toolName = toolName;
+  const nativeApproval = {
+    ...live.nativeApproval, toolName, fsArgumentsAttested: true,
+    args: { ...args, sandbox_permissions: DshPermissionPreset.WorkspaceWrite },
+  };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  return live.request.approval!;
+}
+
+test.each(['nested PPT draft', 'canonical PPT path', 'canonical DSH path'] as const)(
+  'long workspace previews recognize a %s', variant => {
+    const root = mkdtempSync(path.join(process.cwd(), 'approval-path-'));
+    onTestFinished(() => rmSync(root, { force: true, recursive: true }));
+    const cwd = path.join(root, 'workspace');
+    mkdirSync(cwd);
+    const alias = path.join(root, 'alias');
+    symlinkSync(cwd, alias, 'junction');
+    const first = mkdtempSync(path.join(cwd, '.ppt-work-'));
+    const nested = variant === 'nested PPT draft';
+    const folder = nested ? mkdtempSync(path.join(first, '.ppt-work-'))
+      : variant === 'canonical DSH path' ? path.join(cwd, '.dsh-temp') : first;
+    const args = { file_path: path.join(folder, 'plan.json'), content: '演示文稿'.repeat(600) };
+    const approval = reviewFile(nested ? cwd : alias, NativeFileTool.Write, args);
+    expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    expect(approval.summary).toContain(args.file_path);
+    expect(reviewFile(alias, NativeFileTool.Write, { ...args, file_path: path.join(root, '.dsh-temp', 'plan.json') })
+      .requiresLocalAction).toBe(true);
+  },
+);
+
+test('edits check both file contents consistently with write and keep paths strict', () => {
+  const review = (line: string, target = 'demo.html', original = 'before') => reviewFile(process.cwd(), NativeFileTool.Edit, {
+    file_path: target, old_string: original, new_string: line,
+  });
+  for (const text of ['\t<p>缩进</p>', '开发者 🧑🏽‍💻']) {
+    const approval = review(text, 'demo.html', '\t<p>🧑‍💻</p>');
+    expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    expect(approval.summary).toContain(text);
+  }
+  for (const suffix of ['a\tb', 'x\u200dy', '\u202e', 'api_key=private-value']) {
+    const approval = review('text\n'.repeat(1000) + suffix);
+    expect(approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+    expect(approval.summary).not.toContain('demo.html');
+    expect(review('after', 'demo.html', suffix).requiresLocalAction).toBe(true);
+  }
+  expect(review('ok', '🧑‍💻.html').requiresLocalAction).toBe(true);
+});
+
+test('long PPT previews require an existing workspace scratch directory and safe content', () => {
+  const cwd = mkdtempSync(path.join(process.cwd(), 'approval-ppt-'));
+  onTestFinished(() => rmSync(cwd, { force: true, recursive: true }));
+  const project = path.join(cwd, '演示文稿');
+  mkdirSync(project);
+  const folder = mkdtempSync(path.join(project, '.ppt-work-'));
+  const plan = path.join(folder, 'plan.json');
+  const review = (filePath: string, suffix = '', workspace = cwd) => reviewFile(workspace, NativeFileTool.Write, {
+    file_path: filePath, content: '演示文稿'.repeat(600) + suffix,
+  });
+  writeFileSync(plan, '{}');
+  expect(review(plan)).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  const lookalike = path.join(cwd, '.ppt-work-backup-old');
+  mkdirSync(lookalike);
+  for (const approval of [
+    review(plan, '', lookalike),
+    review(path.join(lookalike, 'plan.json')),
+    review(path.join(folder, '.ppt-work-AbC123', 'plan.json')),
+    review(path.join(folder, '.dsh-temp', 'plan.json')),
+    review(path.join(folder, 'plan.json:stream')),
+    review(path.join(folder, '.git', 'config')),
+    review(path.join(folder, '.env')),
+    review(plan, 'api_key=hidden'),
+    review(plan, '\u202e'),
+  ]) {
+    expect(approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+    expect(approval.summary).not.toContain('演示文稿');
+  }
+});
+
+test.each(['hard link', 'directory link', 'changed content', 'PPT directory replaced'] as const)(
   'rechecks long temp writes before mobile dispatch (%s)', async change => {
     const cwd = mkdtempSync(path.join(process.cwd(), 'approval-review-'));
     onTestFinished(() => rmSync(cwd, { force: true, recursive: true }));
     const { decisions, live, delivery, resolve } = setup(cwd);
-    const temp = path.join(cwd, '.dsh-temp');
+    const temp = change === 'PPT directory replaced' ? mkdtempSync(path.join(cwd, '.ppt-work-')) : path.join(cwd, '.dsh-temp');
     const target = path.join(temp, 'report.txt');
     const original = path.join(cwd, '.env');
     writeFileSync(original, 'fixture');
@@ -776,7 +1019,8 @@ test.each(['hard link', 'directory link', 'changed content'] as const)(
         if (change === 'hard link') {
           mkdirSync(temp);
           linkSync(original, target);
-        } else if (change === 'directory link') {
+        } else if (change === 'directory link' || change === 'PPT directory replaced') {
+          if (change === 'PPT directory replaced') rmSync(temp, { recursive: true });
           symlinkSync(cwd, temp, 'junction');
         } else {
           nativeApproval.args.content = 'x'.repeat(4999) + 'y';

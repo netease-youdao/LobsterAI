@@ -1336,7 +1336,9 @@ export class SessionCommandService {
   }
   private permissionState(sessionId: string, state: ApprovalState): void {
     if (state.sessionId !== sessionId || !state.runId) return;
-    if (!state.expiresAt || !Number.isFinite(Date.parse(state.expiresAt))) {
+    // The server binds title and summary across versions. Never publish a
+    // placeholder approval and then try to replace its immutable operation.
+    if (state.deferProjection || !state.expiresAt || !Number.isFinite(Date.parse(state.expiresAt))) {
       this.store.remote.updateLocalApprovalBlocker(sessionId, state.requestId, state.runId, state.status === 'pending');
       return; // The v1 DTO requires a real deadline; never invent one for an unverified request.
     }

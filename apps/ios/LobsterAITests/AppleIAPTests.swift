@@ -28,7 +28,77 @@ import Combine
         XCTAssertEqual(model.refundReview?.allowed, false)
     }
 
-    func testCheckoutCannotChangeRefundPreference() async throws {
+    func testCheckoutCanDeclineDefaultAndStillBuyAfterRefresh() async throws {
+        let api = IAPAPIStub()
+        let store = IAPStoreStub()
+        store.outcome = .cancelled
+        let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        let session = model.refundSession
+        let initial = try XCTUnwrap(model.pendingRefundConsentRevision)
+        XCTAssertTrue(model.checkoutRefundSelected)
+        await model.setCheckoutRefundConsent(false, revision: initial, session: session)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+        await model.updateRefund(session: session)
+        XCTAssertFalse(model.checkoutRefundSelected)
+        XCTAssertNil(model.pendingRefundConsentRevision)
+        XCTAssertTrue(model.canPurchase("monthly"))
+        model.buy("monthly", refundConsentRevision: initial) // A stale button must not change the choice.
+        try await idle(model)
+        XCTAssertEqual(store.purchases, 1)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+
+        await model.beginRefundCheckout(session: session)
+        XCTAssertTrue(model.checkoutRefundSelected)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+    }
+
+    func testCheckoutWithdrawsGrantAndReselectingNeedsPurchaseConfirmation() async throws {
+        let api = IAPAPIStub()
+        api.refundChoices[user.userID] = (7, true)
+        let store = IAPStoreStub()
+        store.outcome = .cancelled
+        let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        let session = model.refundSession
+        await model.setCheckoutRefundConsent(false, revision: "7", session: session)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+        XCTAssertFalse(model.checkoutRefundSelected)
+        await model.setCheckoutRefundConsent(true, revision: "7", session: session)
+        XCTAssertFalse(model.checkoutRefundSelected)
+        await model.setCheckoutRefundConsent(true, revision: "8", session: session)
+        XCTAssertTrue(model.checkoutRefundSelected)
+        XCTAssertEqual(model.pendingRefundConsentRevision, "8")
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, false)
+        model.buy("monthly", refundConsentRevision: model.pendingRefundConsentRevision)
+        try await idle(model)
+        XCTAssertEqual(api.refundChoices[user.userID]?.allowed, true)
+    }
+
+    func testFailedCheckoutWithdrawalShowsActualGrantOnRetry() async throws {
+        let api = IAPAPIStub()
+        api.refundChoices[user.userID] = (7, true)
+        let model = AppleIAPCoordinator(api: api, store: IAPStoreStub(), recovery: try makeStore(), readInterval: 0)
+        model.configure(user: user)
+        defer { model.configure(user: nil) }
+        try await idle(model)
+        let session = model.refundSession
+        api.refundUnavailable = true
+        await model.setCheckoutRefundConsent(false, revision: "7", session: session)
+        XCTAssertNotNil(model.refundError)
+        XCTAssertNil(model.pendingRefundConsentRevision)
+        XCTAssertTrue(model.canPurchase("monthly"))
+        api.refundUnavailable = false
+        await model.updateRefund(session: session)
+        XCTAssertTrue(model.checkoutRefundSelected)
+        XCTAssertEqual(model.refundReview?.allowed, true)
+    }
+
+    func testCheckoutCannotOverrideSettingsWithoutAnExplicitSelection() async throws {
         let api = IAPAPIStub()
         let model = AppleIAPCoordinator(api: api, store: IAPStoreStub(), recovery: try makeStore(), readInterval: 0)
         model.configure(user: user)
@@ -2391,6 +2461,7 @@ import Combine
             ("-95700.000000000000", -11542, 12458), ("9", 1, 24001), ("-200000", -24000, 0)
         ] {
             let quote = try XCTUnwrap(preview(delta))
+            XCTAssertEqual(quote.planCredits, 24000)
             XCTAssertEqual(quote.adjustment, Decimal(adjustment))
             XCTAssertEqual(quote.available, Decimal(available))
             // The standalone test runner has no app localization bundle. Check the
@@ -2685,9 +2756,11 @@ import Combine
         let model = AppleIAPCoordinator(api: api, store: store, recovery: recovery, readInterval: 0, confirmationUIWindow: 0.08)
         model.configure(user: user); try await idle(model)
         model.buy("monthly"); try await idle(model)
-        XCTAssertEqual(model.checkoutTitleKey(for: "monthly"), "iap.purchase.requesting")
+        XCTAssertEqual(model.checkoutTitleKey(for: "monthly"), "iap.purchase.syncing")
         try await Task.sleep(nanoseconds: 150_000_000)
         XCTAssertEqual(model.checkoutStage, .deferred)
+        XCTAssertEqual(model.checkoutTitleKey(for: "monthly"), "iap.purchase.syncing")
+        XCTAssertEqual(model.checkoutNoticeKey, "iap.purchase.sync_notice")
         XCTAssertFalse(model.checkoutStage.showsProgress)
         XCTAssertFalse(model.busy, "restore must remain accessible while awaiting confirmation")
         XCTAssertFalse(model.canPurchase("monthly"))
@@ -2697,6 +2770,8 @@ import Combine
         model.buy("monthly")
         XCTAssertEqual(store.purchases, 1)
         model.configure(user: nil)
+        XCTAssertFalse(model.syncingPurchasedSubscription)
+        XCTAssertNil(model.checkoutNoticeKey)
     }
 
     func testCancellingRestoreIsSilentAndReleasesControls() async throws {
@@ -2744,6 +2819,48 @@ import Combine
         try await idle(model)
         XCTAssertEqual(api.catalogReads, 2)
         model.configure(user: nil)
+    }
+
+    func testExpiredTrialRequiresFreshActiveRenewalOnSameChain() async throws {
+        for scenario in ["renewed", "otherChain", "stalePeriod", "revoked"] {
+            let api = IAPAPIStub()
+            let store = IAPStoreStub()
+            api.catalogProduct.introTrialEligible = true
+            api.catalogProduct.introTrialDays = 7
+            api.catalogProduct.introTrialCredits = "1000"
+            api.catalogProduct.introTrialEntry = true
+            api.membershipActive = false
+            api.preflightResult = .init(eligibility: IAPFixture.preflight.eligibility,
+                purchaseContext: .init(contextId: "context", appAccountToken: IAPFixture.token, productId: "monthly",
+                                       environment: "sandbox", expiresAt: "2099-01-01T00:00:00Z", introTrialEligible: true))
+            api.syncResult = .init(syncId: "sync", environment: "sandbox", transactionId: "1", status: "completed",
+                                   finishAllowed: true, fulfillment: scenario == "revoked" ? "revoked" : "expired",
+                                   retryAfterSeconds: nil, supportReference: nil)
+            store.storeProducts[0].freeWeek = true
+            let boundary = Date().addingTimeInterval(-60)
+            store.transactionDate = boundary.addingTimeInterval(-180)
+            var transaction = store.transaction()
+            transaction.originalID = "chain"
+            transaction.expirationDate = boundary
+            transaction.isFreeTrial = true
+            store.outcome = .success(transaction)
+            store.onFinish = {
+                api.membershipActive = true
+                api.membershipSources = [.init(sourceId: "apple", provider: "apple", planName: "Standard",
+                    state: "active", active: true, entitlementExpiresAt: IAPFixture.dateString(boundary.addingTimeInterval(300)),
+                    autoRenew: false, planId: "1", currentProductId: "monthly",
+                    originalTransactionId: scenario == "otherChain" ? "other" : "chain",
+                    currentPeriodStart: IAPFixture.dateString(scenario == "stalePeriod" ? boundary.addingTimeInterval(-180) : boundary))]
+            }
+            let model = AppleIAPCoordinator(api: api, store: store, recovery: try makeStore(), readInterval: 0)
+            model.configure(user: user); try await idle(model)
+            model.buy("monthly", trial: true); try await idle(model)
+            XCTAssertEqual(store.finishes, 1, scenario)
+            XCTAssertEqual(model.feedback?.kind == .success, scenario == "renewed", scenario)
+            XCTAssertNil(model.feedback?.trialProductID, scenario)
+            XCTAssertFalse(model.hasUnresolvedPurchase, scenario)
+            model.configure(user: nil)
+        }
     }
 
     func testTrialSuccessUsesVerifiedPeriodAfterOfferDisappears() async throws {
@@ -6426,10 +6543,10 @@ private enum IAPFixture {
         refundUsers.append(user.userID)
         if refundUnavailable { throw IAPError.invalidResponse }
         var choice = refundChoices[user.userID] ?? (revision: 0, allowed: false)
-        if case let .consent(value, revision, _)? = change {
+        if case let .consent(value, revision, entryPoint)? = change {
             guard revision == String(choice.revision) else { throw IAPError.invalidResponse }
             if choice.revision == 0 || choice.allowed != value || legacyCheckoutDecline {
-                legacyCheckoutDecline = false
+                legacyCheckoutDecline = !value && entryPoint == .purchase
                 choice = (choice.revision + 1, value)
                 refundChoices[user.userID] = choice
             }

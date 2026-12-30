@@ -2,8 +2,8 @@ import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { ImReplyFeedbackPhase, type ImReplyFeedbackRequest, type ImReplyFeedbackState } from '../../shared/im/replyFeedback';
 import type { CoworkMessage } from '../coworkStore';
 import { t } from '../i18n';
-import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { ImReplyMessageType, stripThinkingBlocks } from './imReplyGuard';
+import type { ImTurnEvents } from './imTurnEvents';
 import { canDeliverImFiles } from './outboundFile';
 
 type Feedback = (request: ImReplyFeedbackRequest) => Promise<ImReplyFeedbackState>;
@@ -17,7 +17,7 @@ export function withImReplyFooter(text: string, footer?: string): string {
 
 /** Serialize updates to one platform reply. Model execution never waits for intermediate edits. */
 export function beginImReply(
-  runtime: Pick<CoworkRuntime, 'on' | 'off'>,
+  runtime: ImTurnEvents,
   sessionId: string,
   route: Pick<ImReplyFeedbackRequest, 'platform' | 'chatId' | 'instanceId' | 'replyContext'>,
   feedback: Feedback,

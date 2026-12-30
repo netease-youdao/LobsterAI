@@ -227,7 +227,7 @@ export function registerAttachmentHandlers(
     //   (`workspace-write` / `read-only`) can always read them.
     // - Workspace-local files stay lightweight `PathReference`s (zero copy, editable in place).
     if (!fileIsImage) {
-      const shouldStageVerbatim = shouldStageReadableFileAttachment({
+      const shouldStageVerbatim = request.commandAttachment === true || shouldStageReadableFileAttachment({
         resolvedPath: probe.resolvedPath,
         source,
         workspaceDir: request?.workspaceDir,

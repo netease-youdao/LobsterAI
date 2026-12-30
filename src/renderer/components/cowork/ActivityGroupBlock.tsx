@@ -1,3 +1,4 @@
+import { TranscriptView } from '@shared/dshEngine/transcriptView';
 import React, { useMemo, useState } from 'react';
 
 import { i18nService } from '../../services/i18n';
@@ -9,6 +10,7 @@ import {
   getActivityGroupHeaderLabel,
   getActivityGroupStepKind,
   getActivityGroupSummary,
+  getActivityLiveStatusText,
   getActivityStepKind,
   getConsolidatedItemKey,
   getLiveActivityWindow,
@@ -18,31 +20,30 @@ import {
 
 /**
  * One run of consecutive agent work items (tool calls, thinking) between
- * pieces of reply text, aligned with DSH's ChatGroupSeat presentation. While
- * the turn runs, its tail run adds each step on its own line as it happens,
- * keeping only the latest few on screen behind a single "显示更早的 N 步" line.
- * A finished run with multiple tool steps folds into a single summary line
- * ("运行了 3 个命令、读取了 2 个文件") that expands flush-left without tree
- * indentation, so thoughts and tool rows keep the same visual hierarchy; a run
- * with only thinking or a single tool step renders directly without a wrapper.
+ * pieces of reply text. Match DSH's stepGrouping while a desktop task is
+ * loading. Other surfaces keep the original window of recent live steps.
  */
 const ActivityGroupBlock: React.FC<{
   entries: ActivityChunkEntry[];
+  transcriptView?: TranscriptView;
+  isStreamingTurn?: boolean;
   /** The running turn's tail run: its latest steps stay on their own lines. */
   isLiveRun?: boolean;
   /** The tail's streaming text stopped growing, so its step no longer reads as live. */
   isTailStalled?: boolean;
   renderEntry: (entry: ActivityChunkEntry, isLive: boolean, expandFileDetails?: boolean) => React.ReactNode;
-}> = ({ entries, isLiveRun = false, isTailStalled = false, renderEntry }) => {
+}> = ({ entries, transcriptView, isStreamingTurn, isLiveRun = false, isTailStalled = false, renderEntry }) => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [isEarlierExpanded, setIsEarlierExpanded] = useState(false);
 
   const liveWindow = useMemo(
-    () => (isLiveRun ? getLiveActivityWindow(entries) : null),
-    [entries, isLiveRun],
+    () => (!transcriptView && isLiveRun ? getLiveActivityWindow(entries) : null),
+    [entries, isLiveRun, transcriptView],
   );
   const entryItems = useMemo(() => entries.map((entry) => entry.item), [entries]);
-  const isFolded = !isLiveRun && shouldFoldActivityGroup(entryItems);
+  const isFolded = transcriptView
+    ? transcriptView === TranscriptView.Compact || (transcriptView === TranscriptView.Standard && !isStreamingTurn)
+    : !isLiveRun && shouldFoldActivityGroup(entryItems);
   const folded = useMemo(() => (isFolded ? entries : []), [entries, isFolded]);
   const visible = isFolded ? [] : entries;
   const foldedItems = useMemo(() => (isFolded ? entryItems : []), [entryItems, isFolded]);
@@ -124,13 +125,24 @@ const ActivityGroupBlock: React.FC<{
     );
   }
 
+  const live = Boolean(transcriptView && isFolded && lastEntry && isEntryLive(lastEntry));
+  const headerKind = live ? getActivityStepKind(lastEntry.item) : getActivityGroupStepKind(foldedItems);
+  const headerLabel = () => {
+    if (transcriptView && headerKind === ActivityStepKind.Thinking) {
+      return i18nService.t(live ? 'coworkAnalyzingRequest' : 'coworkAnalyzedRequest');
+    }
+    if (!live) return getActivityGroupHeaderLabel(foldedItems, transcriptView === TranscriptView.Compact);
+    return getActivityLiveStatusText(lastEntry.item);
+  };
+
   return (
-    <div className="space-y-1" data-activity-run="settled">
+    <div className="space-y-1" data-activity-run={isLiveRun ? 'live' : 'settled'}>
       {folded.length > 0 && (
         <div data-activity-run-summary>
           <ActivityStepLine
-            kind={getActivityGroupStepKind(foldedItems)}
-            label={getActivityGroupHeaderLabel(foldedItems)}
+            kind={headerKind}
+            label={headerLabel()}
+            isLive={live}
             hasError={hasFileError}
             isExpanded={isExpanded}
             onToggle={handleToggle}

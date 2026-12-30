@@ -568,12 +568,15 @@ class CoworkService {
         this.flushPendingStreamMessageUpdates(sessionId, { markRunning: false });
       }
       const coworkState = store.getState().cowork;
-      const previousStatus = coworkState.sessions.find(session => session.id === sessionId)?.status
-        ?? (coworkState.currentSession?.id === sessionId ? coworkState.currentSession.status : undefined);
+      const summary = coworkState.sessions.find(session => session.id === sessionId);
+      const active = coworkState.currentSession?.id === sessionId ? coworkState.currentSession : undefined;
+      const previousStatus = summary?.status ?? active?.status;
       if (previousStatus !== status) {
+        const platform = summary?.imPlatform ?? active?.imPlatform;
         this.logDiagnostic(
           'debug',
-          `received session status transition: session=${sessionId}; ${previousStatus ?? 'unknown'} -> ${status}.`,
+          `received session status transition: session=${sessionId}; ${previousStatus ?? 'unknown'} -> ${status}.`
+            + (platform ? ` IM platform=${platform} active=${Boolean(active)}` : ''),
         );
       }
       store.dispatch(updateSessionStatus({ sessionId, status }));
@@ -672,7 +675,11 @@ class CoworkService {
 
     // Permission request listener
     const permissionCleanup = cowork.onStreamPermission(({ sessionId, request }) => {
-      this.logDiagnostic('debug', `permission received requestId=${request.requestId} sessionId=${sessionId}`);
+      const approval = request.approval;
+      const flags = approval
+        ? ` version=${approval.approvalVersion} remoteAllowed=${approval.remoteAllowed} requiresLocalAction=${approval.requiresLocalAction}`
+        : '';
+      this.logDiagnostic('debug', `permission received requestId=${request.requestId} sessionId=${sessionId}${flags}`);
       store.dispatch(enqueuePendingPermission({
         sessionId,
         toolName: request.toolName,
@@ -685,6 +692,9 @@ class CoworkService {
     this.streamListenerCleanups.push(permissionCleanup);
 
     const permissionStateCleanup = cowork.onStreamPermissionState?.(({ state: approval }) => {
+      this.logDiagnostic('debug', `approval updated requestId=${approval.requestId} version=${approval.approvalVersion}`
+        + ` status=${approval.status} phase=${approval.resolution.phase} source=${approval.resolution.source}`
+        + ` remoteAllowed=${approval.remoteAllowed} requiresLocalAction=${approval.requiresLocalAction}`);
       store.dispatch(updatePendingPermissionState(approval));
     });
     if (permissionStateCleanup) this.streamListenerCleanups.push(permissionStateCleanup);
@@ -818,7 +828,11 @@ class CoworkService {
           `processed sessions change; active=${currentId ?? 'none'}; changed=${changeScope}; reloadActive=${shouldReloadCurrent}.`,
         );
         if (currentId && shouldReloadCurrent && !this.messageEditSessions.has(currentId)) {
-          void this.loadSession(currentId, { preserveLoadedRange: true }).catch((error: unknown) => {
+          void this.loadSession(currentId, { preserveLoadedRange: true }).then(session => {
+            if (session?.imPlatform && session.id === currentId) {
+              this.logDiagnostic('debug', `Refreshed IM session=${currentId} platform=${session.imPlatform} status=${session.status} messages=${session.messages.length}`);
+            }
+          }).catch((error: unknown) => {
             this.logDiagnostic(
               'error',
               `failed to refresh changed active session ${currentId}.`,
@@ -2044,26 +2058,29 @@ class CoworkService {
     const target = displayedStopTarget(session?.id === sessionId ? session : undefined);
     const id = requestId ?? this.queuedFollowUpCoordinator.handleStopRequested(sessionId, target.runId);
     if (id === undefined) return false;
-    this.logDiagnostic('info', `stop requested for session ${sessionId}.`);
+    const stopContext = `sessionId=${sessionId} runId=${target.runId ?? 'unknown'} request=${id}`;
+    this.logDiagnostic('info', `[DesktopStop] Requested ${stopContext}`);
     const timer = setTimeout(() => this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id), DesktopStopTiming.Details);
-    const result = await accountBoundRequest(() => cowork.stopSession(sessionId, target)).catch((error: unknown) => ({
-      success: false, pending: false, stale: false, error: String(error),
+    const result = await accountBoundRequest(() => cowork.stopSession(sessionId, target)).catch(() => ({
+      success: false, pending: false, stale: false, ipcFailed: true,
     })).finally(() => clearTimeout(timer));
     if (result.stale) {
+      this.logDiagnostic('info', `[DesktopStop] Stale target ${stopContext}`);
       store.dispatch(endStopRequest({ sessionId, id }));
       return false;
     }
     if (!result.success || result.pending) {
+      if (result.success) this.logDiagnostic('info', `[DesktopStop] Pending confirmation ${stopContext}`);
       // A direction change also waits for the terminal event, which can precede this reply.
       if (requestId !== undefined && result.success) return true;
       if (!result.success) store.dispatch(endStopRequest({ sessionId, id, failed: true }));
       this.queuedFollowUpCoordinator.handleStopUnconfirmed(sessionId, id);
-      if (!result.success) this.logDiagnostic('warn', `stop failed for session ${sessionId}: ${result.error ?? 'Unknown error'}.`);
+      if (!result.success) this.logDiagnostic('warn', `[DesktopStop] Request failed ${stopContext} ipcFailed=${'ipcFailed' in result}`);
       return false;
     }
     // Main publishes the observed outcome. A late reply must not discard a successor's stream.
     if (store.getState().cowork.stopRequests[sessionId]?.id === id) this.clearPendingStreamMessageUpdates(sessionId);
-    this.logDiagnostic('info', `stop completed for session ${sessionId}.`);
+    this.logDiagnostic('info', `[DesktopStop] Completed ${stopContext}`);
     return true;
   }
 
@@ -2595,6 +2612,7 @@ class CoworkService {
     sessionId: string,
     options: {
       preserveLoadedRange?: boolean;
+      preferLocalHistory?: boolean;
       isCurrent?: () => boolean;
       /** The stored history itself changed, so the in-memory window is never the newer one. */
       historyReplaced?: boolean;
@@ -2608,7 +2626,9 @@ class CoworkService {
       const requestId = ++this.latestLoadSessionRequestId;
       const previouslyLoadedSession = store.getState().cowork.currentSession;
 
-      const result = await accountBoundRequest(async () => cowork.getSession(sessionId));
+      const result = await accountBoundRequest(async () => options.preferLocalHistory
+        ? cowork.getSession(sessionId, { preferLocalHistory: true })
+        : cowork.getSession(sessionId));
       if (options.isCurrent?.() === false) return null;
       if (result.success && result.session) {
         this.logDiagnostic(
@@ -2777,7 +2797,7 @@ class CoworkService {
         this.refreshContextUsageForSessionEntry(sessionId);
         void this.hydrateSessionModes(sessionId);
         void this.loadSessionMessageRailIndex(sessionId);
-        void cowork.markSessionViewed?.(sessionId).catch((error: unknown) => {
+        void cowork.markSessionViewed?.(sessionId, result.syncHistoryOnView).catch((error: unknown) => {
           console.warn('[CoworkService] failed to mark session viewed:', error);
         });
 

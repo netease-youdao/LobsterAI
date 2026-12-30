@@ -177,6 +177,12 @@ export class AppUpdateCoordinator {
   }
 
   async checkNow(options?: { manual?: boolean; userId?: string | null }): Promise<AppUpdateCheckResult> {
+    // Disposable Workbench profiles must never mint an installation UUID or
+    // contact either the standard or gray update service.
+    if (!app.isPackaged && process.env.NODE_ENV === 'development'
+      && process.env.LOBSTERAI_WORKBENCH_E2E === '1') {
+      return { success: true, state: this.getState(), updateFound: false };
+    }
     this.getState(); // Discard a previous account's gray flow before considering an active download.
     const targetSource = options?.manual === true ? AppUpdateSource.Manual : AppUpdateSource.Auto;
     console.log(

@@ -1,3 +1,5 @@
+export const SKILL_STATE_KEY = 'skills_state';
+
 export const SkillIpcChannel = {
   Team: 'skills:team',
   SetEnabled: 'skills:setEnabled',

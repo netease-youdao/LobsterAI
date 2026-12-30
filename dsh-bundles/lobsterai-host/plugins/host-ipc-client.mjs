@@ -139,11 +139,11 @@ export function createHostIpcFetch(socketPath) {
 
         const status = res.statusCode ?? 200;
         const isNullBody = status === 101 || status === 204 || status === 205 || status === 304;
+        let closed = false;
         const body = isNullBody
           ? null
           : new ReadableStream({
               start(controller) {
-                let closed = false;
                 const finish = () => {
                   if (closed) return;
                   closed = true;
@@ -171,9 +171,12 @@ export function createHostIpcFetch(socketPath) {
                 });
               },
               pull() {
-                res.resume();
+                if (!closed) res.resume();
               },
               cancel() {
+                // The SDK can cancel at [DONE] while Node still has data or end queued.
+                if (closed) return;
+                closed = true;
                 res.destroy();
               },
             });

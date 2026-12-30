@@ -25,6 +25,7 @@ vi.mock('electron', () => ({
 
 import { DshBootstrap } from '../src/main/libs/dsh/dshBootstrap';
 import { DshHostManager, resolveBundledDshPaths } from '../src/main/libs/dsh/dshHostManager';
+import { DshSocketErrorCode } from '../src/main/libs/dsh/dshTypertClient';
 import { runLegacyOpenClawMigration } from '../src/main/migration/legacyOpenClawMigrator';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../src/shared/dshEngine/hostConstants';
 import { MigrationV2Status } from '../src/shared/migration/constants';
@@ -305,7 +306,18 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
 
       // Create a live session, select the synced provider/model, and execute a real turn.
       const client = bootstrap.hostManager.getClient();
-      const created = await client.createSession({ cwd: projectDir });
+      // Lose a real Host response after the blank session has already been
+      // created. The retry must claim that session before the first prompt.
+      const call = client.call.bind(client);
+      let reserved: string | undefined;
+      const intercepted = vi.spyOn(client, 'call').mockImplementationOnce(async (...args) => {
+        const result = await call<{ sessionId: string }>(...args);
+        reserved = result.sessionId;
+        throw Object.assign(new Error('read reset'), { code: DshSocketErrorCode.ConnectionReset });
+      });
+      const created = await client.createSession({ cwd: projectDir }).finally(() => intercepted.mockRestore());
+      expect(reserved).toMatch(/^session-[0-9a-f-]{36}$/);
+      expect(created.sessionId).toBe(reserved);
       const selection = { provider: 'mock-openai', model: 'mock-gpt' };
       const operation = { sessionId: created.sessionId, operationId: randomUUID(), targetHash: 'a'.repeat(64) };
       await expect(client.callOps(DshOpsAction.ApplyModelOperation, { ...operation, selection })).resolves.toMatchObject({ matched: true });
@@ -324,8 +336,7 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
       const bodyStr = JSON.stringify(mockServer.capturedRequests[0]);
       expect(bodyStr).toContain('Hello fresh DSH host!');
 
-      // Mixed failures share a step budget. In particular a 500 must not get a
-      // fresh counter when gateway backoff is in effect, or vice versa.
+      // DSH uses one five-retry budget across 500 and gateway failures in a step.
       const runWithFailures = async (...statuses: number[]) => {
         failures.push(...statuses);
         const { sessionId } = await client.createSession({ cwd: projectDir });
@@ -340,11 +351,11 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
       expect(recovered.assistantText).toContain('Fresh E2E reply OK');
       expect(new Set(recovered.retries.map(event => event.retryId)).size).toBe(1);
       expect(recovered.retries.map(event => [event.retry, event.maxRetries, event.delayMs])).toEqual([
-        [1, 5, 20], [2, 3, 20], [3, 5, 20], [4, 5, 20], [5, 5, 20],
+        [1, 5, 20], [2, 5, 20], [3, 5, 20], [4, 5, 20], [5, 5, 20],
       ]);
-      const stopped = await runWithFailures(502, 503, 504, 500);
-      expect(stopped.retries).toHaveLength(3);
-      expect(stopped.assistantText).toBe('');
+      const recoveredAfter500 = await runWithFailures(502, 503, 504, 500);
+      expect(recoveredAfter500.retries).toHaveLength(4);
+      expect(recoveredAfter500.assistantText).toContain('Fresh E2E reply OK');
       const exhausted = await runWithFailures(502, 502, 502, 502, 502, 502);
       expect(exhausted.retries).toHaveLength(5);
       expect(exhausted.assistantText).toBe('');

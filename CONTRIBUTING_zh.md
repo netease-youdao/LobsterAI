@@ -160,8 +160,9 @@ npm run dist:win            # Windows x64
 ```
 
 各命令会构建目标平台的 DSH 运行时，并随包放入 LobsterAI 宿主包和 IM 渠道包。
-macOS 的运行时位于 `Contents/Resources/dsh-runtime/`，同级包含 `dsh-bundles/`、
-`SKILLs/` 与可选的 `computer-use/`；`afterPack` 会移除打包后 DSH 目录内的
+macOS 的 `app.asar` 包含 `dsh-runtime/` 和 `dsh-bundles/`。
+`SKILLs/` 与可选的投屏组件 `dsh-cua/native/` 位于 `Contents/Resources/` 下。
+`afterPack` 会移除打包后 DSH 目录内的
 `node_modules/.bin` 软链接以兼容代码签名，`dist:mac:arm64` 打包前还会执行
 `dsh:upgrade-check`。Windows 上，`dist:win` 会依次执行 `predist:win`（`dsh:runtime:win-x64`）、
 `verify:installer-patches`、`build:selection-hook` 和 `setup:python-runtime`，

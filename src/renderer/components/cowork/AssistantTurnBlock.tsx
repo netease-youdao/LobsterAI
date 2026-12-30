@@ -1,9 +1,10 @@
 import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon } from '@heroicons/react/24/outline';
+import { TranscriptView } from '@shared/dshEngine/transcriptView';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
-import { ContextCompactionStatus, CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
+import { ContextCompactionStatus, CoworkSystemMessageKind, ModelReconnectStatus } from '../../../common/coworkSystemMessages';
 import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
 import {
   type CoworkErrorDetail,
@@ -113,6 +114,7 @@ import ToolCallGroup from './ToolCallGroup';
 import TurnUsageChip from './TurnUsageChip';
 import { getDisplayableConversationTurnUsage } from './turnUsageDisplay';
 import { useStreamStall } from './useStreamStall';
+import { workStepDuration, WorkStepStatus } from './WorkStepStatus';
 
 // ── ContextCompressionIcon ───────────────────────────────────────────────────
 
@@ -537,6 +539,9 @@ const AssistantTurnBlock: React.FC<{
   onAdjustPlan?: (messageId: string) => void;
   /** Replaces a tool_group's rendering entirely (e.g. subagent spawn cards). */
   renderToolGroupOverride?: (group: ToolGroupItem) => React.ReactNode;
+  transcriptView?: TranscriptView;
+  turnCompleted?: boolean;
+  sessionCreatedAt?: number;
   showActivityIndicator?: boolean;
   activityStartedAt?: number;
   activityStatusOverride?: string | null;
@@ -549,6 +554,8 @@ const AssistantTurnBlock: React.FC<{
   completedGoal?: CoworkGoal | null;
   hiddenSystemMessageId?: string | null;
   searchTargetMessageId?: string | null;
+  /** Export needs real heights before scrolling through a long reply. */
+  forceMarkdownExpanded?: boolean;
   /** True when this turn is the one currently streaming; keeps the latest activity step visible. */
   isStreamingTurn?: boolean;
   isStoppingTurn?: boolean;
@@ -576,6 +583,9 @@ const AssistantTurnBlock: React.FC<{
   onConfirmPlan,
   onAdjustPlan,
   renderToolGroupOverride,
+  transcriptView,
+  turnCompleted = false,
+  sessionCreatedAt,
   showActivityIndicator = false,
   activityStartedAt,
   activityStatusOverride = null,
@@ -586,6 +596,7 @@ const AssistantTurnBlock: React.FC<{
   completedGoal,
   hiddenSystemMessageId,
   searchTargetMessageId,
+  forceMarkdownExpanded = false,
   isStreamingTurn = false,
   isStoppingTurn = false,
   hasRunningSubagents = false,
@@ -609,6 +620,9 @@ const AssistantTurnBlock: React.FC<{
     }),
     [turn.assistantItems, hideCreditQuotaBanner, hideRecoveryErrorMessages, isStreamingTurn],
   );
+  const retryActive = visibleAssistantItems.some(item => item.type === 'system'
+    && isModelReconnectMessage(item.message) && item.message.metadata?.retryId
+    && item.message.metadata.status === ModelReconnectStatus.Retrying);
   const taskPresentations = useMemo(
     () => mediaTaskPresentations ?? buildMediaTaskPresentations([turn]),
     [mediaTaskPresentations, turn],
@@ -724,6 +738,11 @@ const AssistantTurnBlock: React.FC<{
   }, [presentationId]);
 
   const turnStartTimestamp = getTurnStartTimestamp(turn);
+  // Cowork records the send time, which may precede session creation by
+  // several seconds on cold boot. Keep the wait out of DSH's work timer.
+  const workStartTimestamp = transcriptView && !awaitingRunStart && sessionCreatedAt && turnStartTimestamp
+    ? Math.max(turnStartTimestamp, sessionCreatedAt)
+    : turnStartTimestamp;
   const turnEndTimestamp = getTurnEndTimestamp(turn);
   const processDurationMs = turnStartTimestamp != null && turnEndTimestamp != null
     ? turnEndTimestamp - turnStartTimestamp
@@ -800,6 +819,7 @@ const AssistantTurnBlock: React.FC<{
           label={getModelReconnectMessageLabel(message)}
           gateway={!!getGatewayHttpCode(message.metadata?.errorCode, message.metadata?.httpCode)}
           status={message.metadata?.status}
+          metadata={message.metadata}
         />
       );
     }
@@ -858,6 +878,14 @@ const AssistantTurnBlock: React.FC<{
             : <InformationCircleIcon className="h-4 w-4 text-secondary flex-shrink-0" />
           }
           <div className="min-w-0 text-xs text-secondary">
+            {isError && message.metadata?.dshTurnFailure === true && (
+              <div className="mb-1 font-medium">
+                {i18nService.t('coworkDshTurnFailed')}
+                {typeof message.metadata.failureCode === 'string' && (
+                  <code className="ml-2 text-muted">{message.metadata.failureCode}</code>
+                )}
+              </div>
+            )}
             <MarkdownContent
               content={content}
               className="!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!text-secondary [&_p]:!leading-5"
@@ -948,15 +976,12 @@ const AssistantTurnBlock: React.FC<{
     );
   };
 
-  // Consecutive work items between pieces of text form one activity run
-  // (WorkBuddy style): a finished run folds into a single summary line,
-  // while the running turn's tail run lists every step on its own line.
-  // Tool groups with an override (e.g. subagent cards) stay visible on
-  // their own.
+  // Group ordinary steps between replies. Interactive cards must stay visible.
   const renderChunks = chunkConsolidatedItemsForDisplay(
     consolidatedItems,
     (item) => isActivityConsolidatedItem(item)
-      && !(item.type === 'tool_group' && toolGroupOverrides.has(item.group.toolUse.id)),
+      && !(item.type === 'tool_group' && (toolGroupOverrides.has(item.group.toolUse.id)
+        || (transcriptView && isMediaGenerationToolName(String(item.group.toolUse.metadata?.toolName ?? ''))))),
   );
 
   // Indices that render as standalone timeline rows; the timeline connector
@@ -1005,6 +1030,7 @@ const AssistantTurnBlock: React.FC<{
             message={item.message}
             mapDisplayText={mapDisplayText}
             variant={isGroupEntry ? displayVariant : 'default'}
+            showPreview={transcriptView !== TranscriptView.Compact}
             isLive={isLive}
           />
         );
@@ -1046,7 +1072,7 @@ const AssistantTurnBlock: React.FC<{
           planConfirmationMessageId={planConfirmationMessageId}
           onConfirmPlan={onConfirmPlan}
           onAdjustPlan={onAdjustPlan}
-          forceSearchExpanded={searchTargetMessageId === item.message.id}
+          forceMarkdownExpanded={forceMarkdownExpanded || searchTargetMessageId === item.message.id}
           isStreaming={isStreamingTurn && Boolean(item.message.metadata?.isStreaming)}
         />
       );
@@ -1116,6 +1142,8 @@ const AssistantTurnBlock: React.FC<{
       <ActivityGroupBlock
         key={`activity-${getConsolidatedItemKey(chunk.entries[0].item)}`}
         entries={chunk.entries}
+        transcriptView={transcriptView}
+        isStreamingTurn={isStreamingTurn}
         isLiveRun={isStreamingTurn && chunkIndex === renderChunks.length - 1}
         isTailStalled={isStoppingTurn || isTailTextStalled}
         renderEntry={(entry, isLive, expandFileDetails) => renderConsolidatedItem(
@@ -1139,7 +1167,8 @@ const AssistantTurnBlock: React.FC<{
   const answerStartIndex = getTurnAnswerStartIndex(renderChunks);
   const processChunks = renderChunks.slice(0, answerStartIndex);
   const answerChunks = renderChunks.slice(answerStartIndex);
-  const shouldFoldProcess = !isStreamingTurn
+  const shouldFoldProcess = transcriptView !== TranscriptView.Detailed
+    && !isStreamingTurn
     && !hasRunningSubagents
     && canFoldTurnProcess(renderChunks, answerStartIndex);
   const processContainsSearchTarget = Boolean(searchTargetMessageId) && processChunks.some(
@@ -1158,7 +1187,10 @@ const AssistantTurnBlock: React.FC<{
   // on its own, and the expanded rows still mark each one.
   const processStepCount = countTurnCompletedSteps(turn);
   const failedStepCount = countTurnFailedSteps(turn);
-  const processLabel = processBaseLabel;
+  const showCompletion = transcriptView && turnCompleted && !showActivityIndicator;
+  const processLabel = showCompletion && workStartTimestamp != null && turnEndTimestamp != null && turnEndTimestamp >= workStartTimestamp
+    ? i18nService.t('coworkRunCompleted').replace('{duration}', workStepDuration(turnEndTimestamp - workStartTimestamp))
+    : processBaseLabel;
   // What the running step is doing right now, for the status line: the last
   // work item while it is still live; null in the silent gaps between steps.
   const liveStepStatusText = liveTailItem && isActivityItemLive(liveTailItem) && !isTailTextStalled
@@ -1204,7 +1236,10 @@ const AssistantTurnBlock: React.FC<{
     <div className={`py-2 ${COWORK_DETAIL_GUTTER_CLASS}`}>
       <div className={COWORK_DETAIL_CONTENT_CLASS}>
         <div className="flex items-start gap-3">
-          <div className="flex-1 min-w-0 py-3 space-y-3">
+          <div className={`flex-1 min-w-0 space-y-3 ${transcriptView ? 'pb-3' : 'py-3'}`}>
+            {showCompletion && !shouldFoldProcess && (
+              <div className="border-b border-border/60 py-2 text-sm text-muted">{processLabel}</div>
+            )}
             {shouldFoldProcess ? (
               <>
                 {/* Unlike step lines, the duration line keeps its arrow: it is
@@ -1232,17 +1267,25 @@ const AssistantTurnBlock: React.FC<{
             ) : (
               renderChunks.map((chunk, chunkIndex) => renderChunk(chunk, chunkIndex))
             )}
-            {showActivityIndicator && (activityStatusOverride || !isLiveMediaPlaceholder) && (
+            {showActivityIndicator && !retryActive && (activityStatusOverride || !isLiveMediaPlaceholder) && (transcriptView ? (
+              <WorkStepStatus
+                view={transcriptView}
+                startTimestamp={activityStartedAt ?? workStartTimestamp}
+                awaitingRunStart={awaitingRunStart}
+                hasContent={visibleAssistantItems.length > 0}
+                override={activityStatusOverride}
+              />
+            ) : (
               <ActivityIndicator
                 fingerprint={getTurnActivityFingerprint(turn)}
-                startTimestamp={activityStartedAt ?? getTurnStartTimestamp(turn)}
+                startTimestamp={activityStartedAt ?? turnStartTimestamp}
                 stepTimestamp={liveStepStatusText && liveTailItem?.type === 'tool_group' ? liveTailItem.group.toolUse.timestamp : null}
                 statusTextOverride={activityStatusOverride}
                 liveStatusText={liveStatusText}
                 hasContent={visibleAssistantItems.length > 0}
                 awaitingRunStart={awaitingRunStart}
               />
-            )}
+            ))}
             {hasTurnArtifacts && (
               <div className="space-y-2 pt-1">
                 <InlineVideoGallery

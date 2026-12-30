@@ -1,4 +1,3 @@
-import crypto from 'crypto';
 import { app, BrowserWindow, ipcMain, net } from 'electron';
 import extractZip from 'extract-zip';
 import fs from 'fs';
@@ -6,40 +5,22 @@ import http from 'http';
 import https from 'https';
 import path from 'path';
 
-import {
-  ComputerUseKitId,
-} from '../../../shared/computerUse/constants';
+import { LEGACY_COMPUTER_USE_ID } from '../../../shared/computerUse/constants';
 import type {
   InstalledKitRecord,
   KitSkillMetadata,
-  KitStoreKey,
   KitStoreResponse,
   LocalizedText,
 } from '../../../shared/kit/constants';
-import { KitIpcChannel, KitStoreKey as KitStoreKeyValue } from '../../../shared/kit/constants';
-import {
-  buildComputerUseMarketplaceKit,
-  buildInstalledComputerUseKitRecord,
-  type ComputerUseKitBundleDescriptor,
-  getCurrentComputerUseKitBundleDescriptor,
-  getInstalledKitsMap,
-  isComputerUseKitSupportedPlatform,
-  promptComputerUseAccessibilityPermission,
-  removeComputerUseSkillArtifacts,
-  resolveBundledComputerUseKitArchivePath,
-} from '../../computerUse/computerUseKit';
-import {
-  getComputerUseSupportedPlatformLabel,
-  installComputerUseRuntime,
-  uninstallComputerUseRuntime,
-} from '../../computerUse/computerUseRuntime';
+import { KitIpcChannel, KitStoreKey } from '../../../shared/kit/constants';
+import { SKILL_STATE_KEY } from '../../../shared/skills/constants';
 import { cpRecursiveSync } from '../../fsCompat';
 import { resolveSkillInstallTarget } from '../../skills/skillInstallTarget';
 import type { SkillManager } from '../../skills/skillManager';
 import { createSkinPackKitLifecycle } from '../../skins/skinPackKitLifecycle';
 import type { SqliteStore } from '../../sqliteStore';
 
-const KITS_INSTALLED_KEY: KitStoreKey = KitStoreKeyValue.Installed;
+const KITS_INSTALLED_KEY = KitStoreKey.Installed;
 const SKILLS_DIR_NAME = 'SKILLs';
 const SKILL_FILE_NAME = 'SKILL.md';
 const KIT_STORE_REQUEST_TIMEOUT_MS = 10_000;
@@ -69,19 +50,6 @@ function downloadBuffer(url: string): Promise<Buffer> {
   });
 }
 
-async function loadComputerUseKitBundle(
-  descriptor: ComputerUseKitBundleDescriptor,
-): Promise<Buffer> {
-  const bundledArchivePath = resolveBundledComputerUseKitArchivePath(descriptor);
-  if (bundledArchivePath) {
-    return fs.promises.readFile(bundledArchivePath);
-  }
-  if (descriptor.archiveName) {
-    throw new Error(`Computer Use kit bundle archive is not bundled: ${descriptor.archiveName}`);
-  }
-  return downloadBuffer(descriptor.bundle);
-}
-
 export interface KitHandlerDeps {
   getStore: () => SqliteStore;
   getKitStoreUrl: () => string;
@@ -91,10 +59,6 @@ export interface KitHandlerDeps {
     restartGatewayIfRunning?: boolean;
     expectedImpact?: string;
   }) => Promise<{ success: boolean; changed: boolean; error?: string }>;
-}
-
-function sha256Buffer(buffer: Buffer): string {
-  return crypto.createHash('sha256').update(buffer).digest('hex');
 }
 
 type InstalledKitsMap = Record<string, InstalledKitRecord>;
@@ -228,10 +192,6 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
     notifySkillsChanged,
     syncOpenClawConfig,
   });
-  const getAdditionalBuiltInKits = (): Record<string, unknown>[] => (
-    isComputerUseKitSupportedPlatform() ? [buildComputerUseMarketplaceKit()] : []
-  );
-
   // Fetch kit store catalog from overmind
   ipcMain.handle(KitIpcChannel.FetchStore, async (): Promise<KitStoreResponse> => {
     const url = getKitStoreUrl();
@@ -246,30 +206,32 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
       const data = await response.text();
       return {
         success: true,
-        data: skinPackKitLifecycle.appendToStoreResponse(data, getAdditionalBuiltInKits()),
+        data: skinPackKitLifecycle.appendToStoreResponse(data),
       };
     } catch (error) {
       console.error('[KitStore] fetch failed:', error);
       return {
         success: false,
-        data: skinPackKitLifecycle.buildOfflineStoreResponse(getAdditionalBuiltInKits()),
+        data: skinPackKitLifecycle.buildOfflineStoreResponse(),
         error: error instanceof Error ? error.message : 'Failed to fetch kit store',
       };
     }
   });
 
   // List installed kits
-  ipcMain.handle('kits:listInstalled', () => {
+  ipcMain.handle(KitIpcChannel.ListInstalled, () => {
     try {
       const map = getStore().get<InstalledKitsMap>(KITS_INSTALLED_KEY) ?? {};
-      return { success: true, installed: map };
+      const installed = { ...map };
+      delete installed[LEGACY_COMPUTER_USE_ID];
+      return { success: true, installed };
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : 'Failed to list installed kits' };
     }
   });
 
   // Install a kit
-  ipcMain.handle('kits:install', async (_event, params: {
+  ipcMain.handle(KitIpcChannel.Install, async (_event, params: {
     kitId: string;
     bundleUrl: string;
     version: string;
@@ -279,22 +241,13 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
     connectors?: unknown[] | null;
   }) => {
     const { kitId, bundleUrl, version, skillListIds: _skillListIds } = params;
-    const isComputerUseKit = kitId === ComputerUseKitId.BuiltIn;
+    if (kitId === LEGACY_COMPUTER_USE_ID) return { success: false };
     console.log(`[KitStore] Installing kit "${kitId}" v${version} from ${bundleUrl}`);
 
     let tempRoot: string | null = null;
     let skillWatchingStopped = false;
     let skillWatchingRestarted = false;
     try {
-      const computerUseBundleDescriptor = isComputerUseKit
-        ? getCurrentComputerUseKitBundleDescriptor()
-        : null;
-      if (isComputerUseKit && !computerUseBundleDescriptor) {
-        throw new Error(`Computer Use kit is only available on ${getComputerUseSupportedPlatformLabel()}.`);
-      }
-      if (computerUseBundleDescriptor && bundleUrl !== computerUseBundleDescriptor.bundle) {
-        throw new Error('Computer Use kit bundle URL does not match the built-in catalog entry');
-      }
       const skinPackInstallResult = await skinPackKitLifecycle.installIfHandled({ kitId, bundleUrl });
       if (skinPackInstallResult !== undefined) {
         return skinPackInstallResult;
@@ -302,17 +255,7 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
 
       // 1. Download zip
       tempRoot = fs.mkdtempSync(path.join(app.getPath('temp'), 'lobsterai-kit-'));
-      const buffer = computerUseBundleDescriptor
-        ? await loadComputerUseKitBundle(computerUseBundleDescriptor)
-        : await downloadBuffer(bundleUrl);
-      if (computerUseBundleDescriptor) {
-        if (buffer.length !== computerUseBundleDescriptor.sizeBytes) {
-          throw new Error('Computer Use kit bundle size verification failed');
-        }
-        if (sha256Buffer(buffer) !== computerUseBundleDescriptor.sha256) {
-          throw new Error('Computer Use kit bundle checksum verification failed');
-        }
-      }
+      const buffer = await downloadBuffer(bundleUrl);
       const zipPath = path.join(tempRoot, 'kit-bundle.zip');
       const extractRoot = path.join(tempRoot, 'extracted');
       fs.writeFileSync(zipPath, buffer);
@@ -336,20 +279,9 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
         throw new Error('No skills found in kit bundle (no SKILL.md detected)');
       }
 
-      if (isComputerUseKit) {
-        const runtimeResult = await installComputerUseRuntime();
-        if (!runtimeResult.success) {
-          throw new Error(runtimeResult.error || 'Computer Use runtime installation failed');
-        }
-      }
-
       const skillManager = getSkillManager();
       skillManager.stopWatching();
       skillWatchingStopped = true;
-      if (isComputerUseKit) {
-        removeComputerUseSkillArtifacts(getStore());
-      }
-
       // 4. Copy skills to user SKILLs directory
       const root = ensureSkillsRoot();
       const installedSkillIds: string[] = [];
@@ -380,46 +312,34 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
       }
 
       // 5. Enable installed skills
-      const stateMap = getStore().get<Record<string, { enabled: boolean }>>('skills_state') ?? {};
+      const stateMap = getStore().get<Record<string, { enabled: boolean }>>(SKILL_STATE_KEY) ?? {};
       for (const skillId of installedSkillIds) {
         stateMap[skillId] = { enabled: true };
       }
-      getStore().set('skills_state', stateMap);
+      getStore().set(SKILL_STATE_KEY, stateMap);
 
       // 6. Persist kit installation record
-      const installedMap = getInstalledKitsMap(getStore());
-      installedMap[kitId] = isComputerUseKit
-        ? buildInstalledComputerUseKitRecord(installedSkillIds, installedSkillMetadata)
-        : {
-          id: kitId,
-          version,
-          installedAt: Date.now(),
-          skills: installedSkillIds.length > 0
-            ? {
-              skillIds: installedSkillIds,
-              ...(Object.keys(installedSkillMetadata).length > 0 ? { metadata: installedSkillMetadata } : {}),
-            }
-            : null,
-          mcpServers: normalizeCapabilityList(params.mcpServers),
-          connectors: normalizeCapabilityList(params.connectors),
+      const installedMap = getStore().get<InstalledKitsMap>(KITS_INSTALLED_KEY) ?? {};
+      installedMap[kitId] = {
+        id: kitId,
+        version,
+        installedAt: Date.now(),
+        skills: installedSkillIds.length > 0
+          ? {
+            skillIds: installedSkillIds,
+            ...(Object.keys(installedSkillMetadata).length > 0 ? { metadata: installedSkillMetadata } : {}),
+          }
+          : null,
+        mcpServers: normalizeCapabilityList(params.mcpServers),
+        connectors: normalizeCapabilityList(params.connectors),
       };
       getStore().set(KITS_INSTALLED_KEY, installedMap);
 
-      if (isComputerUseKit) {
-        // The kit only adds an MCP server and a skill: OpenClaw hot-applies
-        // `mcp` by disposing MCP runtimes, and `skills` needs no reload. A
-        // restart would make the user wait for gateway startup before using it.
-        const syncResult = await syncOpenClawConfig({
-          reason: 'computer-use-kit-installed',
-          expectedImpact: 'sync',
-        });
-        if (!syncResult.success) {
-          throw new Error(syncResult.error || 'OpenClaw config sync failed after Computer Use install');
-        }
-        promptComputerUseAccessibilityPermission();
-      }
+      // Watching is paused across the copy. Refresh the Host before immediate selection.
+      const sync = await syncOpenClawConfig({ reason: 'kit-installed', expectedImpact: 'sync' });
+      if (!sync.success) console.warn('[KitStore] Skill refresh after install deferred:', sync.error);
 
-      // 7. Notify after all installation work and Computer Use config sync are complete.
+      // 7. Publish the persisted result after the Host refresh.
       skillManager.startWatching();
       skillWatchingRestarted = true;
       notifySkillsChanged();
@@ -447,7 +367,8 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
   });
 
   // Uninstall a kit
-  ipcMain.handle('kits:uninstall', async (_event, kitId: string) => {
+  ipcMain.handle(KitIpcChannel.Uninstall, async (_event, kitId: string) => {
+    if (kitId === LEGACY_COMPUTER_USE_ID) return { success: false };
     console.log(`[KitStore] Uninstalling kit "${kitId}"`);
     let skillWatchingStopped = false;
     let skillWatchingRestarted = false;
@@ -457,7 +378,7 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
         return skinPackUninstallResult;
       }
 
-      const installedMap = getInstalledKitsMap(getStore());
+      const installedMap = getStore().get<InstalledKitsMap>(KITS_INSTALLED_KEY) ?? {};
       const kitRecord = installedMap[kitId];
       if (!kitRecord) {
         return { success: false, error: `Kit "${kitId}" is not installed` };
@@ -469,7 +390,7 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
 
       // Delete skill directories
       const root = getSkillsRoot();
-      const stateMap = getStore().get<Record<string, { enabled: boolean }>>('skills_state') ?? {};
+      const stateMap = getStore().get<Record<string, { enabled: boolean }>>(SKILL_STATE_KEY) ?? {};
 
       for (const skillId of kitRecord.skills?.skillIds ?? []) {
         const skillDir = path.resolve(root, skillId);
@@ -484,26 +405,14 @@ export function registerKitHandlers(deps: KitHandlerDeps): void {
       }
 
       // Update skills state
-      getStore().set('skills_state', stateMap);
+      getStore().set(SKILL_STATE_KEY, stateMap);
 
       // Remove kit record
       delete installedMap[kitId];
       getStore().set(KITS_INSTALLED_KEY, installedMap);
 
-      if (kitId === ComputerUseKitId.BuiltIn) {
-        removeComputerUseSkillArtifacts(getStore());
-        // Without the kit record the MCP server is no longer resolved. Applying
-        // that first lets OpenClaw dispose the running helper before its
-        // runtime files are removed, without restarting the gateway.
-        const syncResult = await syncOpenClawConfig({
-          reason: 'computer-use-kit-uninstalled',
-          expectedImpact: 'sync',
-        });
-        await uninstallComputerUseRuntime();
-        if (!syncResult.success) {
-          throw new Error(syncResult.error || 'OpenClaw config sync failed after Computer Use uninstall');
-        }
-      }
+      const sync = await syncOpenClawConfig({ reason: 'kit-uninstalled', expectedImpact: 'sync' });
+      if (!sync.success) console.warn('[KitStore] Skill refresh after uninstall deferred:', sync.error);
       // Notify
       skillManager.startWatching();
       skillWatchingRestarted = true;

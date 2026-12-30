@@ -21,7 +21,8 @@ import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPayload,
 } from '../../../shared/cowork/imageAttachments';
-import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { getCoworkLlmTrace, getCoworkLlmTraceIds } from '../../../shared/cowork/llmTurnUsage';
+import { DSH_SESSION_ID_PREFIX, DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
 import { dshSessionTitle } from '../dsh/dshSessionTitle';
@@ -36,15 +37,18 @@ import {
   buildExternalDshMessageId,
   deriveExternalSessionTitle,
   DshExternalMessagePartKind,
+  DshExternalRetry,
   type DshExternalSessionSummaryLike,
+  DshSessionOrigin,
   type DshWireImageRef,
+  externalAgentCandidates,
   type ExternalCwdAgentCandidate,
   extractExternalStreamChunkDelta,
   extractSessionTitleFromSummary,
   findInheritedForkSeedEndSeq,
   isEligibleExternalDshSummary,
   isExternalFailedAssistantOutcome,
-  resolveAgentIdForExternalCwd,
+  isStandalonePluginSession,
   type TranslatedDshDurableEvent,
   type TranslatedExternalMessage,
   translateDshDurableEvent,
@@ -72,6 +76,8 @@ function matchesStoredTitle(session: { title: string; source?: CoworkSessionSour
 }
 
 export interface DshExternalSyncCoworkStorePort {
+  assertSessionAccess(sessionId: string): void;
+  getLatestUserMessage?(sessionId: string): CoworkMessage | null;
   getSession(
     sessionId: string,
     messageLimit?: number,
@@ -95,7 +101,7 @@ export interface DshExternalSyncCoworkStorePort {
     activeSkillIds?: string[],
     agentId?: string,
     modelOverride?: string,
-    options?: { source?: CoworkSessionSource; updatedAt?: number },
+    options?: { source?: CoworkSessionSource; updatedAt?: number; permissionPreset?: DshPermissionPreset },
   ): { id: string; title: string; cwd: string; agentId: string };
   addMessage(
     sessionId: string,
@@ -199,12 +205,17 @@ function stripDshSessionPrefix(raw: string): string {
     : raw;
 }
 
-function parseSessionSummary(raw: unknown): DshExternalSessionSummaryLike | null {
+function parseSessionSummary(
+  raw: unknown, cache: ReadonlyMap<string, DshExternalSessionSummaryLike>,
+): DshExternalSessionSummaryLike | null {
   const rec = record(raw);
   const sessionId = typeof rec.sessionId === 'string' ? rec.sessionId.trim() : '';
   if (!sessionId) return null;
   const projRec = record(rec.projections);
   const valuesRec = record(projRec.values);
+  // session/added and session/list can arrive after the follow header.
+  // They omit the immutable seed flag, even for a seeded session.
+  const isSeeded = typeof rec.isSeeded === 'boolean' ? rec.isSeeded : cache.get(sessionId)?.isSeeded;
   return {
     sessionId,
     ...(typeof rec.updatedAt === 'number' ? { updatedAt: rec.updatedAt } : {}),
@@ -214,6 +225,7 @@ function parseSessionSummary(raw: unknown): DshExternalSessionSummaryLike | null
       ? { parentSessionId: rec.parentSessionId.trim() }
       : {}),
     ...(typeof rec.origin === 'string' && rec.origin.trim() ? { origin: rec.origin.trim() } : {}),
+    ...(isSeeded !== undefined ? { isSeeded } : {}),
     ...(typeof rec.cwd === 'string' && rec.cwd.trim() ? { cwd: rec.cwd.trim() } : {}),
     ...(Object.keys(valuesRec).length > 0 || typeof projRec.asOfSeq === 'number'
       ? {
@@ -274,7 +286,7 @@ export class DshExternalSessionSync {
     this.client = client;
 
     const onAdded = (rawSummary: unknown) => {
-      const summary = parseSessionSummary(rawSummary);
+      const summary = parseSessionSummary(rawSummary, this.summaryCache);
       if (!summary) return;
       this.summaryCache.set(summary.sessionId, summary);
       if (!isEligibleExternalDshSummary(summary)) return;
@@ -617,11 +629,29 @@ export class DshExternalSessionSync {
     this.runtimeBridge.notifySessionsChanged([coworkSessionId]);
   }
 
+  // A local snapshot may be used while the Host is busy starting. A known
+  // newer, active or reassigned session still requires the regular open path.
+  hasLocalHistory(id: string, nativeId: string | null): boolean {
+    if (this.disposed || !this.client || this.pendingRollbackBindings.size || this.runtimeBridge.isLocallyActiveTurn(id)) return false;
+    const binding = this.bindingStore.getByCoworkSessionId(id);
+    if (!binding || binding.syncedSeq < 0 || binding.origin !== CoworkSessionSource.Desktop) return false;
+    const sid = binding.dshSessionId;
+    if (nativeId !== DSH_SESSION_ID_PREFIX + sid || this.bindingStore.getByDshSessionId(sid)?.coworkSessionId !== id
+      || this.bindingStore.pendingAgentIds(id)
+      || this.bindingStore.isExcludedSession(sid) || this.inFlightReconciles.has(sid)
+      || this.runtimeBridge.isInternalDshSession(sid) || this.passiveFollowers.has(sid)) return false;
+    const summary = this.summaryCache.get(sid);
+    return !summary?.running && (summary?.projections?.asOfSeq ?? -1) <= binding.syncedSeq;
+  }
+
   /**
    * Called when the user opens a Cowork session in the UI to catch up any
    * offline/missed external DSH events before returning messages.
    */
-  async reconcileByCoworkSessionId(coworkSessionId: string): Promise<void> {
+  async reconcileByCoworkSessionId(
+    coworkSessionId: string,
+    openingSequence?: (id: string) => Promise<number | undefined> | undefined,
+  ): Promise<void> {
     if (this.disposed || !this.client) return;
     if (this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) return;
 
@@ -637,10 +667,22 @@ export class DshExternalSessionSync {
     if (this.passiveFollowers.has(dshSessionId)) return;
 
     const client = this.client;
+    // A workbench selection already requested this session's live projection.
+    // Never trust a cached header or an earlier navigation to skip catch-up.
+    const pending = binding && binding.syncedSeq >= 0 && binding.origin === CoworkSessionSource.Desktop
+      ? openingSequence?.(dshSessionId) : undefined;
+    if (pending && binding) {
+      const seq = await pending.catch((): undefined => undefined);
+      if (this.disposed || this.client !== client || this.runtimeBridge.isLocallyActiveTurn(coworkSessionId)) return;
+      const fresh = this.bindingStore.getByCoworkSessionId(coworkSessionId);
+      if (fresh?.dshSessionId !== dshSessionId) return;
+      if (seq === binding.syncedSeq && seq === fresh.syncedSeq
+        && this.hasLocalHistory(coworkSessionId, formatStoredDshSessionId(dshSessionId))) return;
+    }
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       await Promise.race([
-        this.reconcileDshSession(client, dshSessionId, this.summaryCache.get(dshSessionId)),
+        this.reconcileDshSession(client, dshSessionId, this.summaryCache.get(dshSessionId), true),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, ON_OPEN_RECONCILE_TIMEOUT_MS);
         }),
@@ -688,6 +730,48 @@ export class DshExternalSessionSync {
     return run;
   }
 
+  // Older imports already display under main, but still block continuation.
+  // session/list omits isSeeded. Verify just the header without waking the
+  // Agent or replaying history, including when the watermark is current.
+  private async repairPendingPluginOwner(
+    client: DshExternalSyncClient, id: string, summary: DshExternalSessionSummaryLike,
+  ): Promise<void> {
+    if (summary.origin !== DshSessionOrigin.Side || !this.bindingStore.pendingAgentIds(id)?.includes(AgentId.Main)) return;
+    const { sessionId } = summary;
+    let verified = summary;
+    if (summary.isSeeded === undefined) {
+      try {
+        this.coworkStore.assertSessionAccess(id);
+        const stream = client.followSession({
+          address: { kind: 'session', sessionId }, maxMessages: 1, activate: false,
+        }, AbortSignal.timeout(ON_OPEN_RECONCILE_TIMEOUT_MS));
+        for await (const frame of stream) {
+          const header = record(frame.header);
+          if (header.id !== sessionId || header.origin !== summary.origin || header.parentSession || header.isSeeded !== false) return;
+          verified = { ...summary, isSeeded: false };
+          break;
+        }
+      } catch {
+        return;
+      }
+    }
+    if (this.disposed || this.client !== client || !isStandalonePluginSession(verified)
+      || this.summaryCache.get(sessionId) !== summary || this.runtimeBridge.isLocallyActiveTurn(id)
+      || this.runtimeBridge.isInternalDshSession(sessionId) || this.bindingStore.isExcludedSession(sessionId)) return;
+    try {
+      this.coworkStore.assertSessionAccess(id);
+    } catch {
+      return;
+    }
+    const task = this.coworkStore.getSession(id, 0);
+    if (task?.source !== CoworkSessionSource.DshExternal || task.agentId !== AgentId.Main
+      || !externalAgentCandidates(task.cwd, this.coworkStore.listAgents?.() ?? [], process.platform,
+        this.getDefaultCwd(AgentId.Main)).includes(AgentId.Main)) return;
+    if (this.bindingStore.confirmAgent(id, sessionId, AgentId.Main)) {
+      this.runtimeBridge.notifySessionsChanged([id]);
+    }
+  }
+
   /**
    * Discover externally created DSH sessions and catch up any known bound
    * sessions that advanced while LobsterAI was disconnected.
@@ -708,7 +792,7 @@ export class DshExternalSessionSync {
 
     for (const rawItem of items) {
       if (this.disposed || this.client !== client) break;
-      const summary = parseSessionSummary(rawItem);
+      const summary = parseSessionSummary(rawItem, this.summaryCache);
       if (!summary) continue;
       this.summaryCache.set(summary.sessionId, summary);
       if (!isEligibleExternalDshSummary(summary)) continue;
@@ -730,6 +814,10 @@ export class DshExternalSessionSync {
         continue;
       }
 
+      if (existingCoworkId && summary.origin === DshSessionOrigin.Side) {
+        await this.repairPendingPluginOwner(client, existingCoworkId, summary);
+        if (this.disposed || this.client !== client) break;
+      }
       const binding = this.bindingStore.getByDshSessionId(summary.sessionId);
       const asOfSeq = summary.projections?.asOfSeq;
       if (
@@ -788,13 +876,14 @@ export class DshExternalSessionSync {
     client: DshExternalSyncClient,
     dshSessionId: string,
     summary?: DshExternalSessionSummaryLike,
+    opening = false,
   ): Promise<void> {
     const sid = stripDshSessionPrefix(dshSessionId).trim();
     if (!sid) return Promise.resolve();
     const existingInFlight = this.inFlightReconciles.get(sid);
     if (existingInFlight) return existingInFlight;
 
-    const task = this.doReconcileDshSession(client, sid, summary).finally(() => {
+    const task = this.doReconcileDshSession(client, sid, summary, opening).finally(() => {
       if (this.inFlightReconciles.get(sid) === task) {
         this.inFlightReconciles.delete(sid);
       }
@@ -807,6 +896,7 @@ export class DshExternalSessionSync {
     client: DshExternalSyncClient,
     dshSessionId: string,
     summary?: DshExternalSessionSummaryLike,
+    opening = false,
   ): Promise<void> {
     if (this.disposed) return;
     if (this.runtimeBridge.isInternalDshSession(dshSessionId)) return;
@@ -818,7 +908,8 @@ export class DshExternalSessionSync {
     const binding = coworkSessionId ? this.bindingStore.getByCoworkSessionId(coworkSessionId) : null;
     const syncedSeq = binding?.syncedSeq ?? -1;
 
-    const rawEvents = await this.fetchEventsAfterSeq(client, dshSessionId, syncedSeq);
+    const checkTail = opening && syncedSeq >= 0 && (summary?.projections?.asOfSeq ?? -1) <= syncedSeq;
+    const rawEvents = await this.fetchEventsAfterSeq(client, dshSessionId, syncedSeq, checkTail);
     if (rawEvents.length === 0) return;
 
     // Re-check after async RPC in case LobsterAI took over or created the session concurrently.
@@ -847,6 +938,11 @@ export class DshExternalSessionSync {
       if (!hasDisplayableMessage) {
         return;
       }
+      // Cold session lists have no seed flag. A complete replay includes the
+      // inherited prefix marker for a fork, even when it has no parent ID.
+      if (summary?.origin === DshSessionOrigin.Side && summary.isSeeded === undefined && Number(rawEvents[0].seq) <= 1) {
+        summary = { ...summary, isSeeded: findInheritedForkSeedEndSeq(rawEvents) !== null };
+      }
       coworkSessionId = this.createExternalCoworkSession(dshSessionId, summary, translatedEvents);
       if (!coworkSessionId) return;
     }
@@ -863,6 +959,10 @@ export class DshExternalSessionSync {
 
     for (const item of translatedEvents) {
       if (item.seq <= syncedSeq) continue;
+      if (item.kind === DshExternalRetry) {
+        this.recordExternalRetry(dshSessionId, coworkSessionId, item);
+        continue;
+      }
 
       if (item.kind === 'title') {
         latestTitle = item;
@@ -996,18 +1096,23 @@ export class DshExternalSessionSync {
     client: DshExternalSyncClient,
     dshSessionId: string,
     afterSeq: number,
+    checkTail: boolean,
   ): Promise<Array<Record<string, unknown>>> {
     const pages: Array<Array<Record<string, unknown>>> = [];
     let throughSeq: number | undefined;
     let beforeSeq: number | undefined;
 
-    for (let pageIndex = 0; pageIndex < MAX_EXTERNAL_HISTORY_PAGES; pageIndex += 1) {
+    // A reopened, synchronized task normally has no unseen events. Use the
+    // smallest native page, without relying on the cached list as proof.
+    const pagesAllowed = MAX_EXTERNAL_HISTORY_PAGES + (checkTail ? 1 : 0);
+    for (let pageIndex = 0; pageIndex < pagesAllowed; pageIndex += 1) {
+      const tail = checkTail && pageIndex === 0;
       let page: Record<string, unknown>;
       try {
         page = await client.getSessionEvents(
           { kind: 'session', sessionId: dshSessionId },
           {
-            maxMessages: EXTERNAL_EVENT_PAGE_LIMIT,
+            maxMessages: tail ? 1 : EXTERNAL_EVENT_PAGE_LIMIT,
             ...(throughSeq !== undefined ? { throughSeq } : {}),
             ...(beforeSeq !== undefined ? { beforeSeq } : {}),
           },
@@ -1022,10 +1127,16 @@ export class DshExternalSessionSync {
         .filter((ev) => typeof ev.seq === 'number');
       if (events.length === 0) break;
 
+      const firstSeq = events[0].seq as number;
+      if (tail && page.hasMore && firstSeq > afterSeq + 1) {
+        // Do not ingest a partial tail. Retry the original page size at this
+        // log cut so a failed read cannot advance the watermark over a gap.
+        if (typeof page.cursor === 'number') throughSeq = page.cursor;
+        continue;
+      }
       const filtered = events.filter((ev) => (ev.seq as number) > afterSeq);
       pages.push(filtered);
 
-      const firstSeq = events[0].seq as number;
       if (!page.hasMore || firstSeq <= afterSeq + 1) break;
       if (beforeSeq !== undefined && firstSeq >= beforeSeq) break;
       beforeSeq = firstSeq;
@@ -1062,12 +1173,15 @@ export class DshExternalSessionSync {
       || this.bindingStore.isExcludedSession(dshSessionId)
       || this.suppressLegacyReimport(dshSessionId, translatedEvents, null)) return null;
     const agents = this.coworkStore.listAgents?.() ?? [];
-    const agentId = resolveAgentIdForExternalCwd(
+    const candidates = externalAgentCandidates(
       summary?.cwd,
       agents,
       process.platform,
       this.getDefaultCwd(AgentId.Main),
     );
+    const standalone = isStandalonePluginSession(summary);
+    const directoryAgent = candidates.length === 1 ? candidates[0] : undefined;
+    const agentId = standalone ? AgentId.Main : directoryAgent ?? AgentId.Main;
     const cwd = summary?.cwd?.trim() || this.getDefaultCwd(agentId);
     const title = deriveExternalSessionTitle({
       summary,
@@ -1085,7 +1199,12 @@ export class DshExternalSessionSync {
       [],
       agentId,
       '',
-      { source: CoworkSessionSource.DshExternal, updatedAt },
+      {
+        source: CoworkSessionSource.DshExternal, updatedAt,
+        // Choosing main automatically must not grant a shared or specialist
+        // directory the desktop's default write permissions.
+        ...(standalone && directoryAgent !== AgentId.Main && { permissionPreset: DshPermissionPreset.ReadOnly }),
+      },
     );
     this.coworkStore.updateSession(
       created.id,
@@ -1100,10 +1219,34 @@ export class DshExternalSessionSync {
       dshSessionId,
       syncedSeq: -1,
       origin: CoworkSessionSource.DshExternal,
+      ...(!standalone && candidates.length > 1 && { pendingAgentIds: candidates }),
     });
     this.runtimeBridge.registerDshSessionMapping(dshSessionId, created.id);
     this.runtimeBridge.notifySessionsChanged([created.id]);
     return created.id;
+  }
+
+  // A manual retry starts a new chargeable attempt on the same user message.
+  // Preserve the primary trace for settlement and group only verified retries.
+  private recordExternalRetry(
+    dshSessionId: string, sessionId: string, retry: Extract<TranslatedDshDurableEvent, { kind: typeof DshExternalRetry }>,
+  ) {
+    if (this.knownLocalRpcIds.get(dshSessionId)?.has(retry.rpcId)
+      || this.bindingStore.getByDshSessionId(dshSessionId)?.coworkSessionId !== sessionId) return;
+    const user = this.coworkStore.getLatestUserMessage?.(sessionId);
+    if (!user || user.timestamp > retry.timestamp) return;
+    const metadata = record(user.metadata);
+    if (metadata.dshSessionId && metadata.dshSessionId !== dshSessionId) return;
+    if (typeof metadata.seq === 'number' && metadata.seq >= retry.seq) return;
+    const trace = getCoworkLlmTrace(metadata);
+    if (!trace || getCoworkLlmTraceIds(trace).includes(retry.traceId)) return;
+    const relatedTraceIds = [...(trace.relatedTraceIds ?? []), retry.traceId];
+    this.coworkStore.updateMessageContent(sessionId, user.id, user.content, {
+      ...metadata, llmTrace: { ...record(metadata.llmTrace), relatedTraceIds },
+    });
+    this.runtimeBridge.registerExternalTurnUsageContext?.({
+      traceId: retry.traceId, coworkSessionId: sessionId, userMessage: user.content,
+    });
   }
 
   private shouldSkipTranslatedMessage(
@@ -1395,7 +1538,7 @@ export class DshExternalSessionSync {
     frame: Record<string, unknown>,
   ): Promise<void> {
     const header = record(frame.header);
-    if (header.origin === 'subagent' || (typeof header.parentSession === 'string' && header.parentSession.trim())) {
+    if (header.origin === DshSessionOrigin.Subagent || (typeof header.parentSession === 'string' && header.parentSession.trim())) {
       state.abortController.abort();
       return;
     }
@@ -1406,6 +1549,8 @@ export class DshExternalSessionSync {
     const mergedSummary: DshExternalSessionSummaryLike = {
       ...(this.summaryCache.get(state.dshSessionId) ?? { sessionId: state.dshSessionId }),
       ...(headerCwd ? { cwd: headerCwd } : {}),
+      ...(typeof header.origin === 'string' ? { origin: header.origin } : {}),
+      ...(typeof header.isSeeded === 'boolean' ? { isSeeded: header.isSeeded } : {}),
       running: true,
       ...(Object.keys(projValues).length > 0 ? { projections: {
         values: projValues,
@@ -1444,6 +1589,10 @@ export class DshExternalSessionSync {
     for (const item of translated) {
       if (item.seq > maxSeq) maxSeq = item.seq;
       if (item.seq <= syncedSeq) continue;
+      if (item.kind === DshExternalRetry) {
+        this.recordExternalRetry(state.dshSessionId, state.coworkSessionId, item);
+        continue;
+      }
       if (item.kind === 'title') {
         latestTitle = item;
         continue;
@@ -1565,6 +1714,14 @@ export class DshExternalSessionSync {
     const binding = this.bindingStore.getByCoworkSessionId(state.coworkSessionId);
     const syncedSeq = binding?.syncedSeq ?? -1;
 
+    if (translated.kind === DshExternalRetry) {
+      if (translated.seq > syncedSeq) {
+        this.recordExternalRetry(state.dshSessionId, state.coworkSessionId, translated);
+        this.bindingStore.advanceSyncedSeq(state.dshSessionId, translated.seq);
+      }
+      return false;
+    }
+
     if (translated.kind === 'turnStart') {
       state.lastFinalizedThinkingMessageId = null;
       state.lastFinalizedThinkingText = '';
@@ -1591,6 +1748,12 @@ export class DshExternalSessionSync {
         this.persistExternalTurnError(state.dshSessionId, state.coworkSessionId, translated);
       }
       this.applyExternalTurnEnd(state.coworkSessionId, translated);
+      // A previously imported room may have been running during startup.
+      // Its follow snapshot already supplies the header, so no extra RPC.
+      const summary = this.summaryCache.get(state.dshSessionId);
+      if (summary && isStandalonePluginSession(summary)) {
+        await this.repairPendingPluginOwner(client, state.coworkSessionId, summary);
+      }
       if (translated.error) {
         this.runtimeBridge.emitError(state.coworkSessionId, translated.error);
       } else if (!translated.aborted) {

@@ -270,6 +270,7 @@ export interface DshCoworkStorePort {
   messageVersions?: CoworkMessageVersionStore;
   getSession(sessionId: string, messageLimit?: number): DshAdapterSessionRecord | null | undefined;
   getTranscriptPageRows?(sessionId: string, requestId: string, seqs: number[], linkedSteerCount: number, resultCallIds: string[]): CoworkMessage[];
+  getClaudeSessionId?(sessionId: string): string | null;
   getSessionIdByClaudeSessionId?(claudeSessionId: string): string | null;
   getLatestUserMessage?(sessionId: string): CoworkMessage | null;
   getMessage?(sessionId: string, messageId: string): CoworkMessage | null;
@@ -616,7 +617,6 @@ function assistantEventPosition(dshSessionId: string, seq?: number): { dshSessio
 }
 
 const SKILL_TO_PROGRESSIVE_CAPABILITY: Readonly<Record<string, DshProgressiveCapability>> = {
-  'computer-use': DshProgressiveCapability.ComputerUse,
   docx: DshProgressiveCapability.Word,
   xlsx: DshProgressiveCapability.Excel,
   pptx: DshProgressiveCapability.Ppt,
@@ -1266,8 +1266,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     if (desired && desired.nativeId !== context.sessionId) throw new Error(t('dshPermissionPending'));
     if (desired) Object.assign(context, { permissionPreset: desired.preset, permissionPresetExplicit: true });
     const session = this.store.getSession(coworkId, 0);
-    if (session?.title && !session.imPlatform && !session.scheduledTaskId
-      && (session.source ?? CoworkSessionSource.Desktop) === CoworkSessionSource.Desktop) {
+    context.desktopComputerUse = !!session && !session.imPlatform && !session.scheduledTaskId
+      && (session.source ?? CoworkSessionSource.Desktop) === CoworkSessionSource.Desktop;
+    if (session?.title && context.desktopComputerUse) {
       context.sessionTitle ??= { desktopTitle: dshSessionTitle(session.title) || t('coworkDefaultSessionTitle') };
     }
     if (context.activeRunId === undefined && this.store.remote) {
@@ -1377,6 +1378,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       checkAccount: options.checkAccount,
       requestId: options.requestId,
       onAccepted: options.onAccepted,
+      workbenchTurn: options.workbenchTurn,
       skipInitialUserMessage: options.skipInitialUserMessage,
       userMessageContent: options.userMessageContent,
       skillIds: options.skillIds,
@@ -4008,9 +4010,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   resolveExistingDshSessionId(coworkSessionId: string): string | null {
     const active = this.activeTurns.get(coworkSessionId);
     if (active) return active.dshSessionId;
-    const session = this.store.getSession(coworkSessionId, 0);
-    if (session && isDshBackedSessionId(session.claudeSessionId)) {
-      const dshSessionId = stripDshSessionPrefix(session.claudeSessionId!);
+    const storedId = this.store.getClaudeSessionId
+      ? this.store.getClaudeSessionId(coworkSessionId)
+      : this.store.getSession(coworkSessionId, 0)?.claudeSessionId;
+    if (storedId && isDshBackedSessionId(storedId)) {
+      const dshSessionId = stripDshSessionPrefix(storedId);
       this.dshToCoworkSession.set(dshSessionId, coworkSessionId);
       return dshSessionId;
     }
@@ -4030,6 +4034,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       retryContext?: Record<string, unknown>;
       requestId?: string;
       onAccepted?: () => void;
+      workbenchTurn?: CoworkContinueOptions['workbenchTurn'];
       checkAccount?: () => void;
       skipInitialUserMessage?: boolean;
       userMessageContent?: string;
@@ -4147,6 +4152,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           ...params.retryContext,
           llmTrace,
           requestId,
+          ...(params.workbenchTurn ? { workbenchRequestKey: params.workbenchTurn.requestKey } : {}),
           ...editMetadata,
           ...(localMediaAttachments ? { localMediaAttachments } : {}),
           ...(imageAttachmentPreviews ? { imageAttachmentPreviews } : {}),
@@ -4257,7 +4263,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           ...(requestedAgentPreset && requestedAgentPreset !== DEFAULT_DSH_AGENT_PRESET_ID
             ? { agentPreset: requestedAgentPreset }
             : {}),
-        }))).sessionId;
+        }, abortController.signal))).sessionId;
         if (abortController.signal.aborted) return;
         params.checkAccount?.();
         if (this.store.getSession(sessionId, 0)?.claudeSessionId !== previousClaudeSessionId) throw new Error('Original session history changed');
@@ -4682,7 +4688,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
           dshSessionId,
           modelSupportsImage,
           uploader: client,
-          baseParts: baseContentParts,
+          baseParts: params.workbenchTurn?.prepare(dshSessionId, requestId, baseContentParts) ?? baseContentParts,
           signal: abortController.signal,
           submit: (parts) => {
             turn.admission = admitDshPrompt(client, {
@@ -5309,14 +5315,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     seq?: number,
   ): void {
     const retryEvent = parseDshLlmRetryEvent(data);
-    if (!retryEvent) {
-      if (turn.modelReconnect?.httpCode) this.settleModelReconnect(turn, ModelReconnectStatus.Stopped);
-      return;
+    if (!retryEvent) return;
+    const current = turn.modelReconnect;
+    if (current?.retryId && current.retryId !== retryEvent.retryId) {
+      this.settleModelReconnect(turn, current.retryStarted ? ModelReconnectStatus.Recovered : ModelReconnectStatus.Stopped);
     }
+    if (current?.retryId && current.retryId === retryEvent.retryId && retryEvent.attempt <= current.attempt) return;
     const now = Date.now();
     const nextState = applyModelRetryEvent(turn.modelReconnect, retryEvent, now);
     logGatewayRetry(turn, nextState, now, retryEvent.delayMs);
     turn.modelRequestStartedAt = undefined;
+    this.persistModelRetry(turn, nextState, now, seq);
+  }
+
+  private persistModelRetry(turn: ActiveTurnState, nextState: ModelReconnectState, now: number, seq?: number): void {
     const metadata = {
       ...buildModelReconnectMetadata(nextState, turn.dshSessionId, now),
       ...(seq !== undefined ? { seq } : {}),
@@ -5347,7 +5359,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const now = Date.now();
     const settled: ModelReconnectState = {
       ...state, status,
-      ...(finalHttpCode ? { httpCode: finalHttpCode, errorCode: MODEL_SERVER_ERROR } : {}),
+      ...(!state.retryId && finalHttpCode ? { httpCode: finalHttpCode, errorCode: MODEL_SERVER_ERROR } : {}),
     };
     logGatewayRetry(turn, settled, now);
     turn.modelReconnect = settled;
@@ -5385,10 +5397,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       `[DSH] Turn failed for session ${turn.coworkSessionId}: code=${getDshFailureLogCode(errorCode)} trace=${turn.traceId}`,
     );
     if (formatted.errorText) {
+      const failureCode = getDshFailureLogCode(errorCode);
       const errorMessage = this.store.addMessage(turn.coworkSessionId, {
         type: 'system',
         content: '',
-        metadata: buildPersistedDshErrorMetadata(formatted),
+        metadata: {
+          ...buildPersistedDshErrorMetadata(formatted),
+          dshTurnFailure: true,
+          ...(failureCode !== 'other' && failureCode !== 'none' ? { failureCode } : {}),
+        },
       });
       this.emit('message', turn.coworkSessionId, errorMessage);
     }
@@ -5922,6 +5939,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         turn.lastCommittedAssistantSeq = null;
         if (!this.controlStreamRunning) {
           turn.pendingContextUsageRefresh = this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess);
+        }
+        return false;
+      }
+
+      if (evType === 'llm/retry-started') {
+        const state = turn.modelReconnect;
+        if (state?.status === ModelReconnectStatus.Retrying && state.retryId && !state.retryStarted
+          && state.retryId === data.retryId && state.attempt === data.retry) {
+          this.persistModelRetry(turn, { ...state, retryStarted: true }, Date.now());
         }
         return false;
       }

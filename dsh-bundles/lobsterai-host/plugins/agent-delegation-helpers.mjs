@@ -13,6 +13,40 @@ export const LIST_COLLABORATORS_TOOL_NAME = 'list_collaborator_agents';
 export const DELEGATE_MAX_DEPTH = 4;
 export const MAX_INLINE_COLLABORATORS = 20;
 
+// DSH's setting controls same-agent spawning. Named experts have their own
+// collaboration policy. Both use the absolute depth of the same desktop tree.
+export function selfSubagentDepthLimit(subagents) {
+  return Math.min(DELEGATE_MAX_DEPTH, subagents.resolveMaxDepth() ?? DELEGATE_MAX_DEPTH);
+}
+
+// An invalid allowlist must not break prompt assembly for unrelated requests.
+// Explicit choices are still checked against the live policy at execution.
+export function subagentModelChoices(settings) {
+  try {
+    const routes = settings?.allowedRoutes();
+    return routes?.length
+      ? `Authorized generic subagent model choices (provider, model): ${JSON.stringify(routes)}`
+      : '';
+  } catch (error) {
+    if (error?.code !== 'INVALID_MODEL_SELECTION_SETTINGS') throw error;
+    return '';
+  }
+}
+
+// Use the same live policy as DSH's spawn tool. The user-selected default
+// replaces inheritance independently of permission for model-selected routes.
+export function selfSubagentModelOptions(settings, args) {
+  const { provider, model, reasoning_effort: reasoningEffort } = args;
+  if (!provider && !model && !reasoningEffort) {
+    const route = settings?.defaultRoute();
+    return route && { provider: route.provider, model: route.model, reasoningEffort: undefined };
+  }
+  if (!provider || !model || !settings?.allowedRoutes()?.some(route => route.provider === provider && route.model === model)) {
+    throw new Error('Select an authorized subagent provider and model together, or omit the model options.');
+  }
+  return { provider, model, reasoningEffort: reasoningEffort || undefined };
+}
+
 const DSH_AGENT_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const UUID_PREFIX_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ROOT_RESERVED_NAME = 'lead';
@@ -389,15 +423,17 @@ function formatAgentRow(agent) {
  * Build the top-level `tool:subagent` system prompt section matching DSH's
  * parallel delegation discipline while establishing specialist-first routing.
  */
-export function buildUnifiedSubagentSectionPrompt({ hasCollaborators = false, remoteOnlySpecialists = false } = {}) {
+export function buildUnifiedSubagentSectionPrompt({ hasCollaborators = false, specialistsOnly = false } = {}) {
   const paragraphs = [
     'Start independent delegations with `subagent` together in one assistant message and continue useful work while they run. When only waiting for their results remains, end your turn instead of sleeping or polling; the next result starts a new turn. Collect the subagent results required to complete the task before giving the user a final answer.',
   ];
 
   if (hasCollaborators) {
     paragraphs.push(
-      'Specialist-first collaboration: when a task (or any part of a task) matches the role, skills, or domain of a configured specialist agent listed under "Available Specialist Agents" in runtime context — or when the user asks to coordinate/involve another AI — proactively delegate it by calling `subagent` WITH `agent_id` set to that specialist\'s `agent_id` (so it runs with its own persona, long-term memory, skills, working directory, and model). Never omit `agent_id` when delegating to a configured specialist agent; omitting `agent_id` (or passing `agent_id: "self"`) is only for generic parallel subtasks under your own identity.'
-      + (remoteOnlySpecialists ? ' In this remote session, `agent_id` is required and only authorized specialist agents may be invoked.' : ''),
+      'Specialist-first collaboration: when a task (or any part of a task) matches the role, skills, or domain of a configured specialist agent listed under "Available Specialist Agents" in runtime context — or when the user asks to coordinate/involve another AI — proactively delegate it by calling `subagent` WITH `agent_id` set to that specialist\'s `agent_id` (so it runs with its own persona, long-term memory, skills, working directory, and model). Omit model options for specialists.'
+      + (specialistsOnly
+        ? ' Only authorized specialist agents may be invoked. An explicit specialist `agent_id` is required.'
+        : ' Omit `agent_id` (or pass `agent_id: "self"`) only for generic parallel subtasks under your own identity.'),
     );
   }
 

@@ -15,6 +15,7 @@ import {
 } from '../shared/appUpdate/constants';
 import { AuthAccessPolicy } from '../shared/auth/constants';
 import { BrowserPasskeyUiEvent } from '../shared/browserWebAccess/passkeys';
+import { OPEN_CUA_SETTINGS } from '../shared/computerUse/constants';
 import { getPersistedCoworkSessionId } from '../shared/cowork/constants';
 import { OpenClawQuestion } from '../shared/cowork/openclawQuestion';
 import { DesktopCompanionMainPage } from '../shared/desktopCompanion/constants';
@@ -60,7 +61,9 @@ import CoworkQuestionWizard from './components/cowork/CoworkQuestionWizard';
 import { DailyCheckInCelebrationHost } from './components/DailyCheckInCelebration';
 import { DshEmbeddedPluginView } from './components/dsh/DshEmbeddedPluginView';
 import EngineSoftNoticeBar from './components/dsh/EngineSoftNoticeBar';
-import { getDshPluginPanelKey } from './components/dsh/pluginViewModel';
+import { getDshPluginPanelKey, pluginOwnsPanel } from './components/dsh/pluginViewModel';
+import { appendPluginDraft } from './components/dsh/workbenchInteractions';
+import { useWorkbenchAccess } from './components/dsh/workbenchPreference';
 import ExpertPlazaView from './components/experts/ExpertPlazaView';
 import FeedbackDialog from './components/feedback/FeedbackDialog';
 import LaunchAdModal from './components/LaunchAdModal';
@@ -71,7 +74,7 @@ import LegacyHistorySyncModal from './components/ownership/LegacyHistorySyncModa
 import OwnershipHost from './components/ownership/OwnershipHost';
 import { ScheduledTasksView } from './components/scheduledTasks';
 import { OpenRunConversation } from './components/scheduledTasks/RunFollowUp';
-import Settings, { type SettingsOpenOptions } from './components/Settings';
+import type { SettingsOpenOptions } from './components/Settings';
 import { SettingsTabId } from './components/settings/settingsTabs';
 import Sidebar from './components/Sidebar';
 import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/skillsAndConnectors';
@@ -177,6 +180,26 @@ import { setActiveSkillIds } from './store/slices/skillSlice';
 import type { Agent } from './types/agent';
 import { CoworkCollaborationMode, type CoworkPermissionResult } from './types/cowork';
 import { MainView } from './types/navigation';
+
+// The settings tree includes the plugin catalog, provider setup and permission
+// management. Neither a restored transcript nor the composer needs it at boot.
+const SettingsDialog = React.lazy(() => import('./components/Settings'));
+
+function Settings(props: React.ComponentProps<typeof SettingsDialog>) {
+  return (
+    <React.Suspense fallback={(
+      <div className="fixed inset-0 z-50 grid cursor-progress place-items-center" role="status" aria-label={i18nService.t('loading')}>
+        <span className="size-6 animate-spin rounded-full border-2 border-muted border-t-action" />
+      </div>
+    )}>
+      <SettingsDialog {...props} />
+    </React.Suspense>
+  );
+}
+
+// Only the explicit WebUI fallback needs the transcript takeover and dock observers.
+const WorkbenchPreview = React.lazy(() => import('./components/dsh/WorkbenchPreview')
+  .then(module => ({ default: module.WorkbenchPreview })));
 
 const AGENT_TASK_SLOT_SHORTCUT_ACTIONS = [
   ShortcutAction.OpenAgentTask1,
@@ -333,6 +356,10 @@ const App: React.FC = () => {
   const dispatch = useDispatch();
   const defaultSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
   const currentSessionId = useSelector(selectCurrentSessionId);
+  const workbench = useWorkbenchAccess();
+  const canReceiveDraft = useSelector(({ cowork }: RootState) => !cowork.remoteManaged
+    && !cowork.currentSession?.readOnlyHistory && !cowork.currentSession?.historyRecoveryToken
+    && !cowork.currentSession?.legacyContinuationToken);
   const pendingPermission = useSelector(selectFirstCurrentSessionPendingPermission);
   const pendingPermissions = useSelector(selectPendingPermissions);
   const authUser = useSelector((state: RootState) => state.auth.user);
@@ -794,6 +821,7 @@ const App: React.FC = () => {
     setPendingRemoteControl(null);
     setSettingsOptions((current) => ({
       initialTab: options?.initialTab,
+      openComputerUse: options?.openComputerUse,
       initialMemoryAgentId: options?.initialMemoryAgentId,
       notice: options?.notice,
       noticeI18nKey: options?.noticeI18nKey,
@@ -834,6 +862,15 @@ const App: React.FC = () => {
     setMainView(MainView.Library);
   }, []);
 
+  const handlePluginDraft = useCallback((text: string) => {
+    const { auth, cowork } = store.getState();
+    if (auth.accountGeneration !== accountGeneration || cowork.currentSession?.id !== (currentSessionId ?? undefined)) return;
+    const sessionId = currentSessionId || '__home__';
+    const draft = appendPluginDraft(cowork.draftPrompts[sessionId] ?? '', text);
+    dispatch(setDraftPrompt({ sessionId, draft }));
+    setMainView(MainView.Cowork);
+  }, [accountGeneration, currentSessionId, dispatch]);
+
   const handleSelectPluginPanel = useCallback((target: DshEmbeddedPluginTarget) => {
     setActivePluginPanel(target);
     setMainView(MainView.PluginPanel);
@@ -852,15 +889,7 @@ const App: React.FC = () => {
       if (!detail?.plugins) return;
       setActivePluginPanel((current) => {
         if (!current) return current;
-        const stillEnabled = detail.plugins!.some(
-          (entry) =>
-            !entry.managed
-            && entry.enabled
-            && !entry.isThemePlugin
-            && Boolean(entry.panelId)
-            && getDshPluginPanelKey({ panelId: entry.panelId!, panelKind: entry.panelKind })
-              === getDshPluginPanelKey(current),
-        );
+        const stillEnabled = detail.plugins!.some(entry => pluginOwnsPanel(entry, current));
         if (!stillEnabled) {
           setMainView((view) => (view === MainView.PluginPanel ? MainView.Cowork : view));
           return null;
@@ -1905,6 +1934,8 @@ const App: React.FC = () => {
   }, [dispatch, isAuthGateRestricted]);
 
   useEffect(() => {
+    const openComputerUse = () => handleShowSettings({ initialTab: SettingsTabId.Plugins, openComputerUse: true });
+    window.addEventListener(OPEN_CUA_SETTINGS, openComputerUse);
     const openBrowserSettings = () => handleShowSettings({ initialTab: 'browserWebAccess' });
     const openImSettings = () => handleShowSettings({ initialTab: SettingsTabId.Im });
     const openMemorySettings = (event: Event) => {
@@ -1924,6 +1955,7 @@ const App: React.FC = () => {
     window.addEventListener(AgentUiEvent.OpenGlobalSkills, openGlobalSkills);
     window.addEventListener(AgentUiEvent.OpenSkillsMarketplace, openGlobalSkills);
     return () => {
+      window.removeEventListener(OPEN_CUA_SETTINGS, openComputerUse);
       window.removeEventListener(BrowserPasskeyUiEvent.OpenBrowserSettings, openBrowserSettings);
       window.removeEventListener(AgentUiEvent.OpenImSettings, openImSettings);
       window.removeEventListener(AgentUiEvent.OpenMemorySettings, openMemorySettings);
@@ -2316,7 +2348,7 @@ const App: React.FC = () => {
               <Settings
                 onShowLogin={handleShowLogin}
                 onClose={handleCloseSettings}
-                initialTab={settingsOptions.initialTab}
+                initialTab={settingsOptions.initialTab} openComputerUse={settingsOptions.openComputerUse}
                 initialMemoryAgentId={settingsOptions.initialMemoryAgentId}
                 initialTabRequestId={settingsOptions.requestId}
                 notice={settingsOptions.notice}
@@ -2436,6 +2468,7 @@ const App: React.FC = () => {
           onWidthChange={setSidebarWidth}
           updateNotice={!isSidebarCollapsed && !isUpdateInteractionBlocked ? updateCard : null}
           hideAdBanner={isUpdateCardExpanded}
+          adExposureBlocked={privacyAgreed !== true || isOverlayActive || isLaunchAdBlocking}
           hideLogin={enterpriseConfig?.ui?.login === 'hide'}
         />
         <div className="flex-1 min-w-0">
@@ -2497,7 +2530,9 @@ const App: React.FC = () => {
               />
             ) : mainView === MainView.PluginPanel && activePluginPanel ? (
               <DshEmbeddedPluginView
+                key={accountGeneration}
                 plugin={activePluginPanel}
+                onDraft={workbench.enabled && canReceiveDraft ? handlePluginDraft : undefined}
                 isSidebarCollapsed={isSidebarCollapsed}
                 onToggleSidebar={handleToggleSidebar}
                 onNewChat={handleNewChat}
@@ -2514,6 +2549,15 @@ const App: React.FC = () => {
                 updateBadge={collapsedHeaderUpdateBadge}
                 minimizedPermission={isPendingPermissionMinimized ? pendingPermission : null}
                 onRestorePermission={handleRestorePermission}
+                renderWorkbench={!dshHostService.nativeChat && workbench.enabled && !isOverlayActive && !isLaunchAdBlocking
+                  && !sidebarBatchMode && remoteControlGeneration !== accountGeneration
+                  ? onCategory => (
+                    <React.Suspense fallback={null}>
+                      <WorkbenchPreview key={accountGeneration} currentSessionId={currentSessionId ?? undefined}
+                        onCategory={onCategory} onSettings={() => handleShowSettings()}
+                        onToggleSidebar={handleToggleSidebar} onNewTask={handleNewChat} onSearch={handleOpenTaskSearch} />
+                    </React.Suspense>
+                  ) : undefined}
                 onRespondToPermission={handlePermissionResponse}
               />
             )}
@@ -2541,7 +2585,7 @@ const App: React.FC = () => {
           onShowLogin={handleShowLogin}
           onClose={handleCloseSettings}
           onStartAiSkin={handleStartAiSkinFromSettings}
-          initialTab={settingsOptions.initialTab}
+          initialTab={settingsOptions.initialTab} openComputerUse={settingsOptions.openComputerUse}
           initialMemoryAgentId={settingsOptions.initialMemoryAgentId}
           initialTabRequestId={settingsOptions.requestId}
           notice={settingsOptions.notice}

@@ -27,6 +27,7 @@ import type {
   LocalArtifactItem,
 } from '../../shared/library/types';
 import type { RemoteOwner } from '../../shared/remote/constants';
+import { CUA_BACKUP_DIR } from '../computerUse/retireComputerUseKit';
 import {
   buildArtifactFileClientSourceKey,
   buildHtmlShareClientSourceKey,
@@ -165,6 +166,7 @@ export class LibraryIndexService {
       path.join(this.userDataPath, 'logs'),
       path.join(this.userDataPath, 'dsh-profile', 'logs'),
       path.join(this.userDataPath, 'computer-use', 'logs'),
+      path.join(this.userDataPath, CUA_BACKUP_DIR),
       path.join(this.userDataPath, 'openclaw', 'logs'),
       ...(options.excludedDirs ?? []),
     ]);

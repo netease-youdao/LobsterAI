@@ -74,6 +74,8 @@ import {
   type DshPermissionPreset,
   parseDshPermissionPreset,
 } from '../shared/dshEngine/hostConstants';
+import { workbenchOfficeFormat } from '../shared/dshEngine/workbench';
+import { workbenchDocumentLinks } from '../shared/dshEngine/workbenchDocuments';
 import type {
   KitReference,
   ResolvedKitCapabilities,
@@ -973,6 +975,8 @@ export interface CreateCoworkSessionOptions {
 export class CoworkStore {
   private db: Database.Database;
   private sessionExistsStmt?: Database.Statement;
+  private claudeSessionIdStmt?: Database.Statement;
+  private visibleSidebarSessionStmt?: Database.Statement;
   private readonly dshDeletions: LocalDshSessionDeletions;
   readonly remote: RemoteStore;
   readonly agentOwnership: AgentOwnerStore;
@@ -1744,11 +1748,47 @@ export class CoworkStore {
     return this.getMessageForkBoundary(sessionId, messageId)?.createdAt ?? null;
   }
 
+  hasDocumentMention(sessionId: string, file: string): boolean {
+    // Legacy Office path buttons can originate from plain text. Other
+    // preview types must be actual link destinations, never substrings.
+    if (workbenchOfficeFormat(file)) {
+      const direct = this.getOne<{ id: string }>(`
+        SELECT id FROM cowork_messages
+        WHERE session_id = ? AND type IN ('assistant', 'user') AND (instr(content, ?) OR instr(content, ?))
+        LIMIT 1
+      `, [sessionId, file, encodeURI(file)]);
+      if (direct) return true;
+    }
+
+    // A stored link can escape just the spaces while Chromium also escapes
+    // the non-ASCII filename. Compare decoded destinations, not basenames.
+    const rows = this.db.prepare<[string], { content: string }>(`
+      SELECT content FROM cowork_messages
+      WHERE session_id = ? AND type IN ('assistant', 'user') AND instr(content, '](')
+      ORDER BY COALESCE(sequence, created_at) DESC, created_at DESC
+    `).iterate(sessionId);
+    for (const { content } of rows) {
+      if (workbenchDocumentLinks(content).some(link => link.path === file)) return true;
+    }
+    return false;
+  }
+
   getMessage(sessionId: string, messageId: string): CoworkMessage | null {
     const row = this.getOne<CoworkMessageRow>(
       'SELECT id, type, content, metadata, created_at, sequence FROM cowork_messages WHERE session_id = ? AND id = ?',
       [sessionId, messageId],
     );
+    return row ? this.parseStoredMessage(sessionId, row) : null;
+  }
+
+  getUserMessageByRequestId(sessionId: string, requestId: string): CoworkMessage | null {
+    const row = this.getOne<CoworkMessageRow>(`
+      SELECT id, type, content, metadata, created_at, sequence
+      FROM cowork_messages
+      WHERE session_id = ? AND type = 'user'
+        AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.requestId') END = ?
+      LIMIT 1
+    `, [sessionId, requestId]);
     return row ? this.parseStoredMessage(sessionId, row) : null;
   }
 
@@ -2290,6 +2330,20 @@ export class CoworkStore {
     const filter = scopedSessionVisibilitySql(this.db, actor);
     return Boolean(this.db.prepare(`SELECT 1 FROM cowork_sessions s WHERE s.id=? AND (${filter.sql})`)
       .get(sessionId, ...filter.parameters));
+  }
+
+  getVisibleSidebarSession(id: string, actor: RemoteOwner | null): CoworkSessionSummary | null {
+    const filter = this.sessionListFilter(undefined, actor, undefined, true);
+    const sql = `
+      SELECT ${this.getSessionSummaryColumns()} FROM cowork_sessions s
+      WHERE s.id = ? AND ${filter.sql}
+    `;
+    // The visibility predicate can change on sign-in. Reuse only the statement, never its bindings or row.
+    if (this.visibleSidebarSessionStmt?.source !== sql) {
+      this.visibleSidebarSessionStmt = this.db.prepare(sql);
+    }
+    const row = this.visibleSidebarSessionStmt.get(id, ...filter.parameters) as CoworkSessionSummaryRow | undefined;
+    return row ? this.mapSessionSummaryRow(row) : null;
   }
 
   listVisibleSessionPage(options: CoworkSessionSearchOptions, actor: RemoteOwner | null, pinnedFirst = true) {
@@ -4633,6 +4687,12 @@ export class CoworkStore {
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
+  }
+
+  getClaudeSessionId(id: string): string | null {
+    this.claudeSessionIdStmt ??= this.db.prepare('SELECT claude_session_id FROM cowork_sessions WHERE id = ?');
+    const row = this.claudeSessionIdStmt.get(id) as { claude_session_id: string | null } | undefined;
+    return row?.claude_session_id ?? null;
   }
 
   getSessionIdByClaudeSessionId(claudeSessionId: string): string | null {

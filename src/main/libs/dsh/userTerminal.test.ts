@@ -1,19 +1,20 @@
 import { describe, expect, test, vi } from 'vitest';
 
 import { TerminalError, TerminalFrameType as Frame, TerminalInputType as Input, TerminalState } from '../../../shared/terminal/constants';
-import type { DshTypertClient } from './dshTypertClient';
-import { startTerminal, type TerminalOwner, TerminalRpc, TerminalView, UserTerminal } from './userTerminal';
+import { DshRemoteError, type DshTypertClient } from './dshTypertClient';
+import { startTerminal, TerminalGatewayError, type TerminalOwner, TerminalRpc, TerminalView, UserTerminal } from './userTerminal';
+
+vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn().mockResolvedValue(undefined) }));
 
 const info = { id: 'tab', title: 'sh', origin: 'user', state: TerminalState.Running, exitCode: null, cols: 80, rows: 24 };
 
 function harness() {
   const send = vi.fn();
-  const call = vi.fn(async (endpoint: string, args: { request?: { id: string } }) => {
+  const call = vi.fn(async (endpoint: string, args: { request?: { id: string } }, _signal?: AbortSignal) => {
     if (endpoint === TerminalRpc.Shells) return [{ name: 'sh', path: '/bin/sh' }];
     if (endpoint === TerminalRpc.Create) return { ...info, id: args.request?.id };
     return undefined;
   });
-  const callOps = vi.fn().mockResolvedValue({ idle: true });
   let emit: (frame: unknown) => void = () => undefined;
   const openStream = vi.fn(async function* (
     endpoint: string, _args: unknown, signal: AbortSignal, ready?: (write: typeof send) => void,
@@ -35,10 +36,10 @@ function harness() {
   });
   const current = vi.fn(() => true);
   const owner: TerminalOwner = {
-    client: { call, callOps, openStream, waitUntilConnected: async () => {}, isConnected: () => true } as unknown as DshTypertClient,
+    client: { call, openStream, waitUntilConnected: async () => {}, isConnected: () => true } as unknown as DshTypertClient,
     agentId: 'native', sessionId: 'desktop', current,
   };
-  return { owner, current, send, call, callOps, openStream, emit: (frame: unknown) => emit(frame) };
+  return { owner, current, send, call, openStream, emit: (frame: unknown) => emit(frame) };
 }
 
 describe('user terminals', () => {
@@ -64,16 +65,64 @@ describe('user terminals', () => {
     expect(h.call.mock.calls.at(-1)?.[0]).toBe(TerminalRpc.Close);
   });
 
-  test('requires confirmation for unknown foreground state and preserves the tab for a close retry', async () => {
+  test('closes a running user terminal directly through DSH and releases the tab hold', async () => {
     const h = harness();
     const terminal = await startTerminal(h.owner);
-    expect(await terminal.needsConfirmation()).toBe(false);
-    h.callOps.mockRejectedValueOnce(new Error());
-    expect(await terminal.needsConfirmation()).toBe(true);
+    const hold = h.openStream.mock.calls[0][2];
+    expect(hold.aborted).toBe(false);
+    await terminal.close();
+    expect(h.call.mock.calls.map(([endpoint]) => endpoint)).toEqual([TerminalRpc.Create, TerminalRpc.Close]);
+    expect(h.call).toHaveBeenLastCalledWith(TerminalRpc.Close,
+      { agentId: h.owner.agentId, id: terminal.info.id }, expect.any(AbortSignal));
+    expect(hold.aborted).toBe(true);
+  });
+
+  test('keeps the tab for a close retry and accepts an already removed terminal', async () => {
+    const h = harness();
+    const terminal = await startTerminal(h.owner);
+    const hold = h.openStream.mock.calls[0][2];
     h.call.mockRejectedValueOnce(new Error('temporarily offline'));
     await expect(terminal.close()).rejects.toThrow();
+    expect(hold.aborted).toBe(false);
     h.call.mockRejectedValueOnce({ code: TerminalError.Unavailable });
     await expect(terminal.close()).resolves.toBeUndefined();
+    expect(hold.aborted).toBe(true);
+  });
+
+  test('retries incomplete process cleanup using the same DSH terminal and deadline', async () => {
+    const h = harness();
+    const terminal = await startTerminal(h.owner);
+    h.call.mockClear().mockRejectedValueOnce(new DshRemoteError(TerminalGatewayError.Internal, 'terminal cleanup failed'));
+    await terminal.close();
+    expect(h.call).toHaveBeenCalledTimes(2);
+    expect(h.call.mock.calls[0][0]).toBe(TerminalRpc.Close);
+    expect(h.call.mock.calls[1]).toEqual(h.call.mock.calls[0]);
+    expect(h.openStream.mock.calls[0][2].aborted).toBe(true);
+  });
+
+  test('handles a startup child that outlives the first retry without extending the close deadline', async () => {
+    const h = harness();
+    const terminal = await startTerminal(h.owner);
+    const error = new DshRemoteError(TerminalGatewayError.Internal, 'terminal cleanup failed');
+    h.call.mockClear().mockRejectedValueOnce(error).mockRejectedValueOnce(error);
+    await terminal.close();
+    expect(h.call).toHaveBeenCalledTimes(3);
+    expect(h.call.mock.calls[2][1]).toBe(h.call.mock.calls[0][1]);
+    expect(h.call.mock.calls[2][2]).toBe(h.call.mock.calls[0][2]);
+    expect(h.openStream.mock.calls[0][2].aborted).toBe(true);
+  });
+
+  test('limits cleanup retries and never retries under a new account', async () => {
+    const h = harness();
+    const terminal = await startTerminal(h.owner);
+    const error = new DshRemoteError(TerminalGatewayError.Internal, 'terminal cleanup failed');
+    h.call.mockClear().mockRejectedValue(error);
+    await expect(terminal.close()).rejects.toBe(error);
+    expect(h.call).toHaveBeenCalledTimes(3);
+    h.current.mockReturnValue(false);
+    await expect(terminal.close()).rejects.toBe(error);
+    expect(h.call).toHaveBeenCalledTimes(4);
+    terminal.dispose();
   });
 
   test('only the active view can send ordered input and resize. A stale connection never replays keys', async () => {

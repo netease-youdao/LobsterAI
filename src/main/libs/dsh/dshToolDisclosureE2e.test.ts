@@ -8,14 +8,19 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
+import { workDirectory } from '../../../../scripts/pptx/delivery';
+import { RemoteApprovalBytes } from '../../../shared/cowork/approval';
 import { DshOpsAction, DshPermissionPreset, DshProgressiveCapability, DshSearchPolicy } from '../../../shared/dshEngine/hostConstants';
 import { WorkbenchModelSource } from '../../../shared/dshEngine/workbench';
+import { Kind } from '../../../shared/pptCreation/style';
 import { userContextWindowSelection } from '../../../shared/providers/modelContextWindow';
 import { RemoteStore } from '../../remote/remoteStore';
 import { DshHostManager } from './dshHostManager';
+import { profileRecoveryDirectory } from './dshProfileRecovery';
 import { DshRemoteInteractions } from './dshRemoteInteractions';
 import type { DshRemoteTurnEvidence } from './dshRemoteTurnEvidence';
 import { type DshWaterfallEvent, type DshWaterfallOutcome, DshWaterfallReceipt } from './dshTypertClient';
+import { PreviewRpc } from './previewPolicy';
 
 const ROOT_DIR = process.cwd();
 const RUNTIME_DIR = path.join(ROOT_DIR, 'vendor', 'dsh-runtime', 'current');
@@ -118,7 +123,7 @@ interface CapturedLlmRequest {
 
 const DisclosureTool = {
   Enable: 'lobster_enable_tools',
-  ListWindows: 'mcp__computer-use__list_windows',
+  ListTabs: 'mcp__lobster-browser__list_tabs',
   RunCode: 'run_code',
 } as const;
 
@@ -147,8 +152,8 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
 
       const capturedRequests: CapturedLlmRequest[] = [];
       const programs: CapturedLlmRequest[] = [];
-      const listProgram = `inspect(await tools["${DisclosureTool.ListWindows}"]({}))`;
-      const enableArgs = { capabilities: [DshProgressiveCapability.ComputerUse] };
+      const listProgram = `inspect(await tools["${DisclosureTool.ListTabs}"]({}))`;
+      const enableArgs = { capabilities: [DshProgressiveCapability.Browser] };
       const programSteps = [
         listProgram,
         `inspect(await tools.${DisclosureTool.Enable}(${JSON.stringify(enableArgs)}))`,
@@ -180,10 +185,10 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
             return;
           }
           if (currentStep === 1 || currentStep === 3) {
-            sendSseChunks(res, makeToolCallSse(`call-list-${currentStep}`, DisclosureTool.ListWindows, {}));
+            sendSseChunks(res, makeToolCallSse(`call-list-${currentStep}`, DisclosureTool.ListTabs, {}));
             return;
           }
-          sendSseChunks(res, makeFinalTextSse('Computer-use tools unlocked cleanly.'));
+          sendSseChunks(res, makeFinalTextSse('Browser tools unlocked cleanly.'));
         });
       });
 
@@ -198,8 +203,8 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         bootTimeoutMs: 30_000,
       });
       manager.setApprovalEvaluator(() => ({ kind: 'allow' }));
-      const listWindows = vi.fn(() => ({ content: [{ type: 'text', text: 'mock-window-list' }] }));
-      manager.registerBridgeToolHandler(DisclosureTool.ListWindows, listWindows);
+      const listTabs = vi.fn(() => ({ content: [{ type: 'text', text: 'mock-tab-list' }] }));
+      manager.registerBridgeToolHandler(DisclosureTool.ListTabs, listTabs);
 
       try {
         await manager.start();
@@ -219,8 +224,8 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         });
         await manager.syncHostTools([
           {
-            name: DisclosureTool.ListWindows,
-            description: 'Mock Computer Use list windows tool',
+            name: DisclosureTool.ListTabs,
+            description: 'Mock browser list tabs tool',
             inputSchema: { type: 'object', properties: {} },
           },
           {
@@ -258,7 +263,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
           await client.promptSession({
             sessionId: created.sessionId,
             requestId: 'req-disclosure-1',
-            content: [{ type: 'text', text: 'Enable computer-use tools' }],
+            content: [{ type: 'text', text: 'Enable browser tools' }],
             mode: 'queue',
           });
           for await (const frame of stream) {
@@ -282,7 +287,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         expect(firstStepTools).toContain(DisclosureTool.Enable);
         expect(firstStepTools).not.toContain('ask_user_question');
         expect(firstStepTools).not.toContain('todo_write');
-        expect(firstStepTools).not.toContain(DisclosureTool.ListWindows);
+        expect(firstStepTools).not.toContain(DisclosureTool.ListTabs);
         expect(firstStepTools).not.toContain('lobsterai_render_html_to_image');
         expect(firstStepTools).not.toContain('lobsterai_skin_manage');
         expect(firstStepTools).toContain('subagent');
@@ -297,18 +302,18 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
 
         expect(toolResults).toHaveLength(2);
         expect(toolResults.some(result => result.isError)).toBe(false);
-        expect(listWindows).toHaveBeenCalledOnce();
-        expect(JSON.stringify(capturedRequests[2].messages.at(-1))).toContain('mock-window-list');
+        expect(listTabs).toHaveBeenCalledOnce();
+        expect(JSON.stringify(capturedRequests[2].messages.at(-1))).toContain('mock-tab-list');
         const secondStepToolResultText = capturedRequests[1].messages
           .filter((m) => m.role === 'tool')
           .map((m) => (typeof m.content === 'string' ? m.content : JSON.stringify(m.content)))
           .join('\n');
-        expect(secondStepToolResultText).toContain('computer-use 已启用');
-        expect(secondStepToolResultText).toContain(DisclosureTool.ListWindows);
+        expect(secondStepToolResultText).toContain('browser 已启用');
+        expect(secondStepToolResultText).toContain(DisclosureTool.ListTabs);
         expect(secondStepToolResultText).not.toContain('content.some is not a function');
 
         const secondStepTools = (capturedRequests[1].tools ?? []).map((t) => t.function?.name).filter(Boolean);
-        expect(secondStepTools.sort()).toEqual([...firstStepTools, DisclosureTool.ListWindows].sort());
+        expect(secondStepTools.sort()).toEqual([...firstStepTools, DisclosureTool.ListTabs].sort());
 
         // A direct call by a second session must not reuse the first one's unlock.
         const other = await client.createSession({ cwd: workspaceDir, agentPreset: 'lobsterai' });
@@ -322,7 +327,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
           content: [{ type: 'text', text: 'Try calling a locked tool directly' }],
         });
         await client.call('session/wait', { request: { sessionId: other.sessionId, timeoutMs: 10_000 } });
-        expect(capturedRequests[3].tools?.map(t => t.function?.name)).not.toContain(DisclosureTool.ListWindows);
+        expect(capturedRequests[3].tools?.map(t => t.function?.name)).not.toContain(DisclosureTool.ListTabs);
         const events = await client.getSessionEvents(other.sessionId);
         expect(events.records).toContainEqual(expect.objectContaining({
           event: expect.objectContaining({
@@ -330,7 +335,7 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
             data: expect.objectContaining({ message: expect.objectContaining({ toolCallId: 'call-list-3', isError: true }) }),
           }),
         }));
-        expect(listWindows).toHaveBeenCalledOnce();
+        expect(listTabs).toHaveBeenCalledOnce();
 
         // PTC can only declare run_code. Its nested bindings must be filtered
         // before the unlock and rebuilt for the very next step.
@@ -350,12 +355,12 @@ describe.skipIf(!HAS_DSH_RUNTIME)('Real DSH Runtime E2E: lobster_enable_tools', 
         expect(programs[0].tools?.map(t => t.function?.name)).toEqual([DisclosureTool.RunCode]);
         const initialProgram = JSON.stringify(programs[0].messages);
         expect(initialProgram).toContain(DisclosureTool.Enable);
-        expect(initialProgram).not.toContain(DisclosureTool.ListWindows);
+        expect(initialProgram).not.toContain(DisclosureTool.ListTabs);
         expect(initialProgram).not.toContain('todo_write');
         expect(initialProgram).not.toContain('ask_user_question');
-        expect(JSON.stringify(programs[1].messages)).not.toContain('mock-window-list');
-        expect(JSON.stringify(programs[3].messages.at(-1))).toContain('mock-window-list');
-        expect(listWindows).toHaveBeenCalledTimes(2);
+        expect(JSON.stringify(programs[1].messages)).not.toContain('mock-tab-list');
+        expect(JSON.stringify(programs[3].messages.at(-1))).toContain('mock-tab-list');
+        expect(listTabs).toHaveBeenCalledTimes(2);
       } finally {
         await manager.stop();
       }
@@ -701,9 +706,13 @@ test.skipIf(!HAS_DSH_RUNTIME)('a moved session can continue and new sessions run
       old: { ...record, path: old, title: 'Old', sessionIds: [moved, archived, stale] },
       current: { ...record, path: cwd, title: 'Current', sessionIds: [moved, moved] },
     } } }));
+    const legacy = fs.readFileSync(file);
     await manager.start();
+    const backup = path.join(profileRecoveryDirectory(manager.getStatus().profileDir), 'pre-v3-workspace.json.bak');
+    expect(fs.readFileSync(backup)).toEqual(legacy);
     await manager.syncAgents([{ id: 'main', name: 'main', enabled: true }], [cwd], [{ sessionId: stale, cwd }]);
     const repaired = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(repaired.unit.version).toBe(3);
     expect(repaired.global).toMatchObject(global);
     expect(repaired.tables.workspaces.old.sessionIds).toEqual([archived]);
     expect(repaired.tables.workspaces.current.sessionIds).toEqual([stale, moved]);
@@ -711,8 +720,26 @@ test.skipIf(!HAS_DSH_RUNTIME)('a moved session can continue and new sessions run
     await send(await create(), 'fresh');
     const beforeRestart = fs.readFileSync(file, 'utf8');
     await manager.restart();
+    const cold = (lobsterSessionId: string) => manager.getClient().call<{ items: { sessionId: string }[] }>(
+      PreviewRpc.List, { _request: { lobsterSessionId } },
+    );
+    expect((await cold(moved)).items.map(row => row.sessionId)).toEqual([moved]);
+    expect((await cold('session-missing')).items).toEqual([]);
     expect((await manager.getClient().listSessions()).items.some(row => row.sessionId === moved)).toBe(true);
     expect(fs.readFileSync(file, 'utf8')).toBe(beforeRestart);
+    expect(fs.readFileSync(backup)).toEqual(legacy);
+    const client = manager.getClient();
+    const baseline = await manager.getRuntimeMemoryStats();
+    expect(baseline?.liveAgents).toBeDefined();
+    const fork = await client.forkSession({ sessionId: moved });
+    expect((await manager.getRuntimeMemoryStats())?.liveAgents).toBe(baseline!.liveAgents! + 1);
+    const sweep = await client.callOps<{ reaped: string[] }>(DshOpsAction.ReapIdleSessions,
+      { idleTtlMs: 0, warmSessions: 0 });
+    expect(sweep.reaped).toContain(fork.sessionId);
+    expect((await manager.getRuntimeMemoryStats())?.liveAgents).toBe(baseline!.liveAgents);
+    await send(fork.sessionId, 'resumed-fork');
+    await manager.deleteSessionFiles(fork.sessionId);
+    expect((await manager.getRuntimeMemoryStats())?.liveAgents).toBe(baseline!.liveAgents);
   } finally { await manager.stop(); }
 }, 120_000);
 
@@ -986,12 +1013,24 @@ test.skipIf(!HAS_DSH_RUNTIME)('the pinned Bash executor rejects a changed direct
   await expect(tool.execute(args, exec)).rejects.toThrow('Bash working directory changed after approval');
 });
 
-test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermissionPreset.ReadOnly])(
-  'real owner host exposes attested write sandbox escalation for mobile approval under %s', async preset => {
-  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-approval-'));
-  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-outside-'));
-  const targetFile = path.join(outsideDir, 'lobster_write_probe.md');
-  const content = '# Sandbox write probe\n\nApproved from mobile.\n';
+test.skipIf(!HAS_DSH_RUNTIME).each([
+  { preset: DshPermissionPreset.WorkspaceWrite, ppt: false },
+  { preset: DshPermissionPreset.ReadOnly, ppt: false },
+  { preset: DshPermissionPreset.ReadOnly, ppt: true },
+])('real owner host exposes attested write for mobile approval under $preset (PPT plan: $ppt)', async ({ preset, ppt }) => {
+  const temp = fs.realpathSync(createTempDir('lobsterai-dsh-write-approval-'));
+  const targetFile = ppt
+    ? (await workDirectory(temp)).plan
+    : path.join(createTempDir('lobsterai-dsh-write-outside-'), 'lobster_write_probe.md');
+  const probe = preset === DshPermissionPreset.ReadOnly
+    ? '# Sandbox write probe\n\t<section>🧑‍💻 专注计时</section>\n'
+    : '# Sandbox write probe\n\nApproved from mobile.\n';
+  const content = ppt
+    ? JSON.stringify({ title: '演示文稿', pages: Array.from({ length: 10 }, (_, i) => ({
+      kind: Kind.Section, title: '第' + (i + 1) + '页', notes: '介绍本页要点。'.repeat(40),
+    })) })
+    : probe;
+  const sandboxPermissions = ppt ? DshPermissionPreset.WorkspaceWrite : DshPermissionPreset.FullAccess;
   const origin = (await startServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(chunk));
@@ -1003,8 +1042,8 @@ test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermi
       sendSseChunks(res, makeToolCallSse('write-call', 'write', {
         file_path: targetFile,
         content,
-        sandbox_permissions: 'danger-full-access',
-        justification: 'Write probe file outside workspace',
+        sandbox_permissions: sandboxPermissions,
+        justification: ppt ? 'Write presentation plan' : 'Write probe file outside workspace',
       }));
     });
   })).origin;
@@ -1066,7 +1105,7 @@ test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermi
       coworkSessionId: 'cw',
       toolName: 'write',
       fsArgumentsAttested: true,
-      args: { file_path: targetFile, content, sandbox_permissions: 'danger-full-access' },
+      args: { file_path: targetFile, content, sandbox_permissions: sandboxPermissions },
     });
     const owner = { userId: 'test-owner', scopeKey: 'personal' };
     const records = new Map<string, unknown>();
@@ -1099,7 +1138,11 @@ test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermi
     const approval = decisions.approvals.getState(requestId)!;
     expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
     expect(approval.summary).toContain(targetFile);
-    expect(approval.summary).toContain('# Sandbox write probe');
+    expect(approval.summary).toContain(ppt ? '演示文稿' : '# Sandbox write probe');
+    if (ppt) {
+      expect(Buffer.byteLength(approval.summary)).toBeLessThanOrEqual(RemoteApprovalBytes.LegacySummary);
+      expect(approval.summary).not.toContain('第10页');
+    }
     const result = await decisions.submitApproval(
       requestId,
       { behavior: 'allow' },
@@ -1119,7 +1162,5 @@ test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermi
     expect(fs.readFileSync(targetFile, 'utf8')).toBe(content);
   } finally {
     await manager.stop();
-    fs.rmSync(outsideDir, { recursive: true, force: true });
-    fs.rmSync(temp, { recursive: true, force: true });
   }
 }, 40_000);

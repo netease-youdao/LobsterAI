@@ -3,7 +3,7 @@ import { runInNewContext } from 'node:vm';
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { SessionExtensionIpc } from '../src/shared/dshEngine/sessionExtensions';
+import { BETTER_SIDEBAR_FILES, SessionExtensionIpc } from '../src/shared/dshEngine/sessionExtensions';
 import { WorkbenchIpc } from '../src/shared/dshEngine/workbench';
 
 const client = readFileSync('dsh-bundles/lobsterai-host/plugins/workbench/client.js', 'utf8');
@@ -11,12 +11,19 @@ const origin = 'http://127.0.0.1:8011';
 const shelf = { id: '@some/plugin/shelf', kind: 'wall', title: 'Gallery' };
 const request = { id: 'request-a', sessionId: 'a' };
 
-function fixture() {
+function fixture(preview = false) {
   let receive: (event: unknown) => void;
   let dispose: () => void;
   const catalog = { phase: 'ready', byId: { a: { id: 'a' }, b: { id: 'b' } } };
   const workspaces = { phase: 'ready', archivedSessionIds: [] as string[] };
   const state = { session: '', active: '', commit: true };
+  let checkPanel: (() => void) | undefined;
+  const disconnect = vi.fn();
+  class PanelObserver {
+    constructor(check: () => void) { checkPanel = check; }
+    observe() {}
+    disconnect = disconnect;
+  }
   const openSession = vi.fn((id: string) => { if (state.commit) state.session = id; });
   const openTab = vi.fn((kind: string) => { state.active = kind; });
   const pages = [
@@ -32,33 +39,105 @@ function fixture() {
     uiWorkspace: { openSession },
     sidebarRight: {
       mounted: { getSnapshot: () => state.session }, openTab,
-      isExpanded: () => !!state.active, active: () => ({ kind: state.active }),
+      isExpanded: () => !!state.active, active: () => ({ kind: state.active, id: state.active }),
+      isShowingIn: (sessionId: string, id: string) => state.session === sessionId && state.active === id,
     },
-    slots: { entriesOfSlot: () => pages.filter(p => p.id !== 'shadowed').map(p => ({ options: { key: p.id } })) },
+    slots: {
+      entriesOfSlot: (name: string) => name === 'sidebar.right.pane.tab'
+        ? pages.filter(p => p.id !== 'shadowed').map(p => ({ options: { key: p.id } })) : [],
+    },
     sidebarRightTabs: { entries: () => pages, guide: () => guides },
     sessions: { list: { getSnapshot: () => catalog } },
     workspaces: { list: { getSnapshot: () => workspaces } },
     effect: (start: () => () => void) => { dispose = start(); },
   };
   const post = vi.fn();
+  const canOpen = vi.fn(async () => true);
   const window = {
+    lobsterWorkbenchPreview: preview ? { canOpen } : undefined,
     __ModuleLoader__: { load: (spec: { factory(): { apply(ctx: unknown): void } }) => spec.factory().apply(services) },
     addEventListener: (_: string, fn: typeof receive) => { receive = fn; },
     removeEventListener: vi.fn(),
     setTimeout, location: { origin }, postMessage: post,
   };
-  runInNewContext(client, { window });
+  runInNewContext(client, { window, MutationObserver: PanelObserver, document: { body: {} } });
   expect(post).toHaveBeenCalledWith({ type: WorkbenchIpc.Ready }, origin);
   post.mockClear();
   const send = (target: unknown, overrides = {}) => receive({
     origin, source: window, data: { type: WorkbenchIpc.Navigate, request: target }, ...overrides,
   });
-  return { state, openTab, openSession, services, catalog, workspaces, guides, post, send, stop: () => dispose() };
+  const openPreviewTab = (tabId = shelf.id) => send(null, {
+    data: { type: WorkbenchIpc.OpenPreviewTab, request: { ...request, tabId } },
+  });
+  return { state, openTab, openSession, pages, disconnect, checkPanel: () => checkPanel?.(), services, catalog, workspaces, guides, post, send, canOpen, openPreviewTab, stop: () => dispose() };
 }
 
 describe('DSH workbench client', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
+
+  test('revokes Better Sidebar when its retained file tab is no longer displayed', async () => {
+    const f = fixture(true);
+    f.state.session = request.sessionId;
+    const tab = { id: BETTER_SIDEBAR_FILES, kind: 'files' };
+    f.pages.push(tab);
+    f.guides.push({ providerId: tab.id, kind: tab.kind, title: () => 'Files' });
+    f.openPreviewTab(tab.id);
+    await vi.runAllTimersAsync();
+    expect(f.openTab).toHaveBeenCalledWith(tab.kind);
+    f.post.mockClear();
+    f.checkPanel();
+    expect(f.post).not.toHaveBeenCalled();
+    f.state.active = '';
+    f.checkPanel();
+    f.checkPanel();
+    expect(f.disconnect).toHaveBeenCalledOnce();
+    expect(f.post).toHaveBeenCalledExactlyOnceWith({
+      type: WorkbenchIpc.PreviewInteraction, sessionId: 'a', pluginPanelOpen: false,
+    }, origin);
+    f.stop();
+  });
+
+  test('a preview can open an active plugin page only on its authorized, already mounted session', async () => {
+    const f = fixture(true);
+    f.state.session = 'b';
+    f.openPreviewTab();
+    f.send({ ...request, tabId: shelf.id });
+    await vi.runAllTimersAsync();
+    expect(f.canOpen).not.toHaveBeenCalled();
+    expect(f.openSession).not.toHaveBeenCalled();
+    f.state.session = request.sessionId;
+    f.canOpen.mockResolvedValueOnce(false);
+    f.openPreviewTab();
+    await vi.runAllTimersAsync();
+    for (const id of ['file', 'extra', 'shadowed', 'not-listed', 'broken', '@deepseek-ai/default']) {
+      f.openPreviewTab(id);
+      await vi.runAllTimersAsync();
+    }
+    expect(f.openTab).not.toHaveBeenCalled();
+    f.openPreviewTab();
+    await vi.runAllTimersAsync();
+    expect(f.openTab).toHaveBeenCalledExactlyOnceWith(shelf.kind);
+    expect(f.post).toHaveBeenLastCalledWith(expect.objectContaining({ matched: true, tabMatched: true }), origin);
+    expect(f.openSession).not.toHaveBeenCalled();
+  });
+
+  test('rechecks preview ownership and live plugin registration after an asynchronous grant', async () => {
+    const f = fixture(true);
+    f.state.session = request.sessionId;
+    f.openPreviewTab();
+    f.state.session = 'b';
+    await vi.runAllTimersAsync();
+    f.state.session = request.sessionId;
+    f.openPreviewTab();
+    f.send({ ...request, sessionId: 'b', preview: {} });
+    await vi.runAllTimersAsync();
+    f.openPreviewTab();
+    f.guides.splice(0);
+    await vi.runAllTimersAsync();
+    expect(f.openTab).not.toHaveBeenCalled();
+    expect(f.openSession).not.toHaveBeenCalled();
+  });
 
   test('waits for workspace restoration and only advertises active guided single-page tabs', async () => {
     const f = fixture();
@@ -142,20 +221,28 @@ describe('DSH workbench client', () => {
     f.state.session = 'b';
     await vi.runAllTimersAsync();
     expect(f.post).toHaveBeenLastCalledWith(expect.objectContaining({ matched: false, tabMatched: false }), origin);
+    f.post.mockClear();
     f.send({ ...request, tabId: shelf.id });
     f.guides.splice(0);
     await vi.runAllTimersAsync();
-    expect(f.post).toHaveBeenLastCalledWith(expect.objectContaining({ matched: true, tabMatched: false }), origin);
+    expect(f.post).toHaveBeenCalledWith(expect.objectContaining({
+      type: WorkbenchIpc.Reply, matched: true, tabMatched: false,
+    }), origin);
+    expect(f.post).toHaveBeenCalledWith(expect.objectContaining({
+      type: SessionExtensionIpc.RuntimeCatalog, tabs: [],
+    }), origin);
     expect(f.openTab).not.toHaveBeenCalled();
   });
 
-  test('publishes deduplicated runtime slot catalogs when slots.entries is available', () => {
+  test('publishes winning runtime registrations, including dynamic panels and their removal', () => {
     const post = vi.fn();
     let dispose: (() => void) | undefined;
     const slotListeners = new Map<string, () => void>();
+    const panel = { module: 'provider', options: { key: ['dynamic', 'page'].join(':') } };
+    const main = [panel];
     const views = [
       { options: { id: 'chat', label: 'Chat', order: 0 } },
-      { options: { id: 'context', label: () => '上下文', order: 50 } },
+      { module: 'insights', options: { id: 'context', label: () => '上下文', order: 50 } },
     ];
     const headerActions = [
       { options: { id: 'agent-preset' } },
@@ -165,8 +252,11 @@ describe('DSH workbench client', () => {
       uiWorkspace: { openSession: vi.fn() },
       sidebarRight: { mounted: { getSnapshot: () => '' }, openTab: vi.fn(), isExpanded: () => false, active: () => null },
       slots: {
-        entries: (name: string) => (name === 'conversation.view' ? views : []),
+        entries: () => [{ module: 'shadowed', options: { key: panel.options.key } }],
         entriesOfSlot: (name: string) => {
+          if (name === 'main') return main;
+          if (name === 'sidebar.panellist') return [{ options: { id: panel.options.key, label: () => 'Page', order: 7 } }];
+          if (name === 'conversation.view') return views;
           if (name === 'sidebar.right.pane.tab') return [{ options: { key: shelf.id } }];
           if (name === 'conversation.session.header.actions') return headerActions;
           return [];
@@ -201,7 +291,22 @@ describe('DSH workbench client', () => {
       tabs: [{ id: shelf.id, kind: shelf.kind, title: shelf.title }],
       headerActionCount: 1,
       hasTabsInfo: true,
+      pluginSlots: [
+        { module: 'provider', kind: 'main', id: panel.options.key, label: 'Page', sidebar: true, order: 7 },
+        { module: 'insights', kind: 'conversation-view', id: 'context', label: '上下文', order: 50 },
+      ],
     }, origin);
+    post.mockClear();
+    slotListeners.get('main')!();
+    vi.advanceTimersByTime(60);
+    expect(post).not.toHaveBeenCalled();
+    main.pop();
+    slotListeners.get('main')!();
+    slotListeners.get('sidebar.panellist')!();
+    vi.advanceTimersByTime(60);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(post.mock.calls[0][0].pluginSlots.map((slot: { module: string }) => slot.module)).toEqual(['insights']);
     dispose?.();
+    expect(slotListeners.size).toBe(0);
   });
 });
