@@ -2447,6 +2447,7 @@ const App: React.FC = () => {
           onWidthChange={setSidebarWidth}
           updateNotice={!isSidebarCollapsed && !isUpdateInteractionBlocked ? updateCard : null}
           hideAdBanner={isUpdateCardExpanded}
+          adExposureBlocked={privacyAgreed !== true || isOverlayActive || isLaunchAdBlocking}
           hideLogin={enterpriseConfig?.ui?.login === 'hide'}
         />
         <div className="flex-1 min-w-0">

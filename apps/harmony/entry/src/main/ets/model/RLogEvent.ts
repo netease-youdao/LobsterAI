@@ -22,6 +22,7 @@ const specific:Record<string,string[]> = {
   model_selected:['model_source','selection_mode'], agent_selected:['agent_kind'],
   voice_input:['recording_duration_ms','has_transcript'],
   purchase_action:['product_id','plan_id','store_environment','fulfillment_status'],
+  ad_action:['placement','ad_id','ad_revision','creative_type'],
   feedback_action:['category','image_count','include_logs'],
   setting_changed:['setting_key','old_value','new_value'],
   navigation:['section'], recommendation:['recommendation_id','example_id'],
