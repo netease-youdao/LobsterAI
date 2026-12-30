@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { finished } from 'node:stream/promises';
 
 import { expect, test } from 'vitest';
 
@@ -58,7 +59,9 @@ test.each([CuaTarget.AppleSilicon, CuaTarget.Windows])('checks Computer Use in t
     write('app/' + bundle + 'cordis.patch.yml', patch);
     write('app/' + bundle + 'plugins/cua-transport.mjs', 'export {}');
     const archive = path.join(resources, 'app.asar');
-    await createPackage(path.join(resources, 'app'), archive);
+    // asar 3 resolves with the output stream before the last writes have flushed.
+    const output = await createPackage(path.join(resources, 'app'), archive);
+    await finished(output);
     expect(preparePackagedCua(resources, target)).toEqual(payload.filter
       .filter(file => file.endsWith('.node')).map(file => path.join(resources, payload.to, file)));
     expect(extractFile(archive, path.join(bundle, 'cordis.patch.yml')).toString('utf8')).toBe(patch);

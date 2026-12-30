@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'vitest';
 
+import { dsh } from '../../../../package.json';
 import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import { WorkbenchOffice, type WorkbenchPreferences } from '../../../shared/dshEngine/workbench';
 import {
-  WORKBENCH_RUNTIME,
   workbenchCohort,
   type WorkbenchEnvironment,
   type WorkbenchRelease,
@@ -13,7 +13,7 @@ import {
 function fixture() {
   const env: WorkbenchEnvironment = {
     disabled: false, packaged: false, account: 'alice', device: 'mac-1',
-    version: '2026.12.22', platform: 'darwin', runtime: WORKBENCH_RUNTIME,
+    version: '2026.12.22', platform: 'darwin', runtime: dsh.version,
   };
   const storage = new Map<string, WorkbenchPreferences & { enabled?: boolean }>();
   const rollout = new WorkbenchRollout({
