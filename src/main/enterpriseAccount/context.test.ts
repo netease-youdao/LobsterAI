@@ -164,11 +164,14 @@ describe('enterprise account context normalization', () => {
 describe('enterprise account context refresh', () => {
   test('persists a valid context and builds bounded request headers', async () => {
     const store = createStore();
-    const context = createContext();
+    const context = {
+      ...createContext(),
+      mcpPolicy: { teamConnectors: [], disabledOfficialIds: ['tdx'], allowCustom: false },
+    };
     const result = await fetchEnterpriseAccountContext({
       getServerBaseUrl: () => 'https://example.test',
       fetchWithAuth: async (url, options) => {
-        expect(url).toBe('https://example.test/api/enterprise/context?includeSkills=true');
+        expect(url).toBe('https://example.test/api/enterprise/context?includeSkills=true&includeMcp=true');
         expect(options?.headers).toEqual({ Accept: 'application/json' });
         expect(options?.signal).toBeInstanceOf(AbortSignal);
         return jsonResponse({ code: 0, data: context });

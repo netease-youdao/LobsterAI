@@ -7,6 +7,7 @@ import {
   EnterpriseQuotaReason,
   EnterpriseQuotaRequestType,
 } from '../../shared/enterpriseAccount/constants';
+import { normalizeMcpPolicy } from '../../shared/enterpriseAccount/mcpPolicy';
 import { normalizeSkillPolicy } from '../../shared/enterpriseAccount/skillPolicy';
 import type {
   EnterpriseAccountContext,
@@ -221,6 +222,7 @@ export function normalizeEnterpriseAccountContext(
     enterpriseName,
     role,
     permissions: readPermissions(candidate.permissions, role),
+    ...(candidate.mcpPolicy ? { mcpPolicy: normalizeMcpPolicy(candidate.mcpPolicy) } : {}),
     ...(candidate.skillPolicy ? { skillPolicy: normalizeSkillPolicy(candidate.skillPolicy) } : {}),
     memberQuota: readMemberQuota(candidate.memberQuota),
     enterprisePool: readEnterprisePool(candidate.enterprisePool),
@@ -279,7 +281,7 @@ export function buildEnterpriseAccountRequestHeaders(
 export async function fetchEnterpriseAccountContext(
   deps: EnterpriseAccountContextApiDeps,
 ): Promise<EnterpriseAccountContextResult> {
-  const url = `${deps.getServerBaseUrl()}/api/enterprise/context?includeSkills=true`;
+  const url = `${deps.getServerBaseUrl()}/api/enterprise/context?includeSkills=true&includeMcp=true`;
   const requestTimeoutMs = resolveRequestTimeoutMs(deps.requestTimeoutMs);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);

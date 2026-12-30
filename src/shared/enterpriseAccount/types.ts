@@ -3,6 +3,7 @@ import type {
   EnterpriseQuotaReason,
   EnterpriseQuotaRequestType,
 } from './constants';
+import type { McpPolicy } from './mcpPolicy';
 import type { SkillPolicy, TeamInstall } from './skillPolicy';
 
 export interface EnterpriseAccountPermissions {
@@ -28,6 +29,7 @@ export interface EnterpriseCreditPool {
 }
 
 export interface EnterpriseAccountContext {
+  mcpPolicy?: McpPolicy;
   skillPolicy?: SkillPolicy;
   teamInstalls?: TeamInstall[];
   accountMode: 'enterprise';

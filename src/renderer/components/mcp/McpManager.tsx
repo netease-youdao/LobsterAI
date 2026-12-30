@@ -9,6 +9,8 @@ import { cliConnectorIds, type CliConnectProgress, CliConnectStage, isCliConnect
 import { getQichachaServiceUrl, McpManagedConnection, McpManagedProvider, McpToolStatus, QICHACHA_SERVICES } from '../../../shared/mcp/constants';
 import { NeteaseMail } from '../../../shared/neteaseMail/constants';
 import { mcpCategories, neteaseMailEntry, selectMarketplaceRegistry, supportedMarketplaceEntries } from '../../data/mcpRegistry';
+import { setTeamMcpInstall } from '../../features/enterpriseAccount/enterpriseAccountSlice';
+import { teamMcpCards } from '../../features/enterpriseAccount/teamMcp';
 import { isTestModeEnabled } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
 import { mcpService } from '../../services/mcp';
@@ -54,8 +56,9 @@ import ConnectorDialog from './ConnectorDialog';
 import McpCard from './McpCard';
 import McpDetailModal, { type McpDetailInfoRow, type McpDetailStat } from './McpDetailModal';
 import McpServerFormModal from './McpServerFormModal';
-import { MCP_TAB_LABEL_KEYS, MCP_TAB_ORDER, McpTab } from './mcpTabs';
+import { MCP_TAB_LABEL_KEYS, MCP_TAB_ORDER, McpTab, mcpTabsForTeam } from './mcpTabs';
 import { describeMcpToolFilter } from './mcpToolFilterLabels';
+import TeamMcpCards from './TeamMcpCards';
 
 const WECOM_CHECK_TIMEOUT_MS = 5_000;
 
@@ -172,6 +175,15 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
   const [serversLoaded, setServersLoaded] = useState(false);
 
   const [activeTab, setActiveTab] = useState<McpTab>(MCP_TAB_ORDER[0]);
+  const context = useSelector((state: RootState) => state.enterpriseAccount.context);
+  const teamInstalls = useSelector((state: RootState) => state.enterpriseAccount.mcpInstalls);
+  const policy = context?.mcpPolicy;
+  const allowCustom = policy?.allowCustom !== false;
+  const disabledOfficial = useMemo(() => new Set(policy?.disabledOfficialIds), [policy]);
+  const teamCount = policy?.teamConnectors.length ?? 0;
+  useEffect(() => {
+    if (!teamCount && activeTab === McpTab.Team) setActiveTab(McpTab.Marketplace);
+  }, [activeTab, teamCount]);
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [actionError, setActionError] = useState('');
@@ -232,20 +244,23 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
   useEffect(() => cancelConnectionAttempt, [cancelConnectionAttempt]);
   const [detailTarget, setDetailTarget] = useState<DetailTarget | null>(null);
   const [initialCache] = useState(() => mcpService.getCachedMarketplace());
-  const [dynamicRegistry, setDynamicRegistry] = useState<McpRegistryEntry[]>(() =>
+  const [fullRegistry, setDynamicRegistry] = useState<McpRegistryEntry[]>(() =>
     initialCache?.registry ?? selectMarketplaceRegistry(undefined, isTestModeEnabled()),
   );
+  const dynamicRegistry = useMemo(() => disabledOfficial.size
+    ? fullRegistry.filter(item => !disabledOfficial.has(item.id)) : fullRegistry, [disabledOfficial, fullRegistry]);
   const installedRegistry = useMemo(() => {
-    const listedIds = new Set(dynamicRegistry.map(entry => entry.id));
-    return [...dynamicRegistry, ...supportedMarketplaceEntries.filter(entry => !listedIds.has(entry.id))];
-  }, [dynamicRegistry]);
+    const listedIds = new Set(fullRegistry.map(entry => entry.id));
+    return [...fullRegistry, ...supportedMarketplaceEntries.filter(entry => !listedIds.has(entry.id))];
+  }, [fullRegistry]);
   const [dynamicCategories, setDynamicCategories] = useState<ReadonlyArray<{ id: string; key: string; name_zh?: string; name_en?: string }>>(() =>
     initialCache ? buildCategoryOptions(initialCache.categories) : mcpCategories,
   );
   const activeCategory = activeTab === McpTab.Marketplace && dynamicCategories.some(category => category.id === selectedCategory)
     ? selectedCategory : 'all';
   const enabledCliIds = useSelector((state: RootState) =>
-    cliConnectorIds.filter(id => state.skill.skills.some(skill => skill.id === id && skill.enabled)), shallowEqual);
+    cliConnectorIds.filter(id => !disabledOfficial.has(id)
+      && state.skill.skills.some(skill => skill.id === id && skill.enabled)), shallowEqual);
   const enabledSkills = useMemo(() => new Set<string>(enabledCliIds), [enabledCliIds]);
   const installedCliIds: readonly string[] = useSelector((state: RootState) =>
     cliConnectorIds.filter(id => state.skill.skills.some(skill => skill.id === id && (skill.enabled || skill.connectorInstalled))), shallowEqual);
@@ -566,14 +581,24 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
   }, [searchQuery, activeCategory, registryForTab, getRegistryEntryDescription, getRegistryEntryName]);
 
   const filteredCli = filteredRegistry.filter(entry => entry.transportType === 'skill' && installedCliIds.includes(entry.id));
-  const installedResultCount = filteredInstalled.length + filteredCli.length;
+  const teamCards = useMemo(() => activeTab === McpTab.Marketplace ? []
+    : teamMcpCards(policy?.teamConnectors ?? [], teamInstalls, activeTab === McpTab.Installed, searchQuery),
+  [activeTab, policy?.teamConnectors, teamInstalls, searchQuery]);
+  const installedResultCount = filteredInstalled.length + filteredCli.length + (activeTab === McpTab.Installed ? teamCards.length : 0);
+  const teamGrid = (
+    <TeamMcpCards
+      key={`${context?.enterpriseId}:${context?.memberId}:${activeTab}`}
+      cards={teamCards}
+      update={(connector, enabled) => dispatch(setTeamMcpInstall({ connector, enabled }))}
+    />
+  );
 
   useEffect(() => {
     const query = searchQuery.trim();
     if (!query) return undefined;
     const resultCount = activeTab === McpTab.Marketplace
       ? filteredRegistry.length
-      : installedResultCount;
+      : activeTab === McpTab.Team ? teamCards.length : installedResultCount;
     const timer = window.setTimeout(() => {
       reportMcpAction('search', {
         source: 'mcp_manager',
@@ -588,6 +613,7 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
     activeTab,
     activeCategory,
     installedResultCount,
+    teamCards.length,
     filteredRegistry.length,
     searchQuery,
   ]);
@@ -1107,7 +1133,20 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
     setInstallingRegistry(null);
   };
 
+  const formAllowed = installingRegistry
+    ? !disabledOfficial.has(installingRegistry.id)
+    : editingServer ? !disabledOfficial.has(editingServer.registryId ?? '') : allowCustom;
+  useEffect(() => {
+    if (isFormOpen && !formAllowed) {
+      setIsFormOpen(false);
+      setInstallingRegistry(null);
+      setEditingServer(null);
+    }
+    if (disabledOfficial.has(NeteaseMail.RegistryId)) setIsMailConnectionOpen(false);
+  }, [disabledOfficial, formAllowed, isFormOpen]);
+
   const handleSaveForm = async (data: McpServerFormData) => {
+    if (!formAllowed) return;
     setActionError('');
     if (editingServer && editingServer.id) {
       reportMcpAction('edit_submit', {
@@ -1216,6 +1255,7 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
   };
 
   const handleOpenCreateForm = () => {
+    if (!allowCustom) return;
     reportMcpAction('custom_create_open', {
       source: 'mcp_manager',
       activeTab,
@@ -1853,9 +1893,17 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
     );
   };
 
+  const detailRegistryId = detailTarget?.kind === 'server'
+    ? servers.find(s => s.id === detailTarget.id)?.registryId
+    : detailTarget?.kind === 'registryGroup' ? detailTarget.registryId : detailTarget?.entryId;
+  const detailRestricted = !!detailRegistryId && disabledOfficial.has(detailRegistryId);
+  useEffect(() => {
+    if (detailRestricted) setDetailTarget(null);
+  }, [detailRestricted]);
+
   /** The dialog reads live state by id, so toggling inside it stays in sync. */
   const renderDetailModal = () => {
-    if (!detailTarget) return null;
+    if (!detailTarget || detailRestricted) return null;
     if (detailTarget.kind === 'server') {
       const server = servers.find(item => item.id === detailTarget.id);
       return server ? renderServerDetail(server) : null;
@@ -1909,7 +1957,7 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
                     searchKeywordLength: searchQuery.trim().length,
                     resultCount: activeTab === McpTab.Marketplace
                       ? filteredRegistry.length
-                      : installedResultCount,
+                      : activeTab === McpTab.Team ? teamCards.length : installedResultCount,
                   });
                   setSearchQuery('');
                 }}
@@ -1919,21 +1967,24 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
               </button>
             )}
           </div>
-          <button
-            type="button"
-            onClick={handleOpenCreateForm}
-            className="h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-xl transition-colors bg-action text-action-foreground hover:bg-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface flex shrink-0 items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <PlusIcon className="h-5 w-5" aria-hidden="true" />
-            <span>{i18nService.t('mcpAddServer')}</span>
-          </button>
+          {allowCustom && (
+            <button
+              type="button"
+              onClick={handleOpenCreateForm}
+              className="h-9 px-3.5 text-sm font-medium whitespace-nowrap rounded-xl transition-colors bg-action text-action-foreground hover:bg-action-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 focus-visible:ring-offset-2 focus-visible:ring-offset-surface flex shrink-0 items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <PlusIcon className="h-5 w-5" aria-hidden="true" />
+              <span>{i18nService.t('mcpAddServer')}</span>
+            </button>
+          )}
         </ManagementSearchHeader>
         <ContextCleanupBanner className="mb-3" />
 
         <div className="flex items-center border-b border-border">
-          {MCP_TAB_ORDER.map(tab => {
+          {mcpTabsForTeam(teamCount).map(tab => {
             const selected = activeTab === tab;
-            const count = tab === McpTab.Marketplace ? dynamicRegistry.length : installedItems.length + installedCli.length;
+            const count = tab === McpTab.Marketplace ? dynamicRegistry.length
+              : tab === McpTab.Team ? teamCount : installedItems.length + installedCli.length + teamInstalls.length;
             return (
               <button
                 key={tab}
@@ -1990,6 +2041,16 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
       </div>
 
       <div className="[container-type:inline-size]">
+      {activeTab === McpTab.Team && (
+        <div className={CONNECTOR_GRID_CLASS}>
+          {teamCards.length ? teamGrid : (
+            <div className="col-span-full py-12 text-center text-sm text-secondary">
+              {i18nService.t('noMcpServersAvailable')}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* ── Tab: Installed ──────────────────────────────── */}
       {activeTab === McpTab.Installed && (
         installedResultCount === 0 ? (
@@ -2017,20 +2078,27 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
                 >
                   {i18nService.t('mcpInstalledEmptyMarket')}
                 </button>
-                <button
-                  type="button"
-                  onClick={handleOpenCreateForm}
-                  className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-foreground transition-colors hover:bg-surface-raised"
-                >
-                  <PlusCircleIcon className="h-3.5 w-3.5 text-secondary" />
-                  {i18nService.t('mcpAddServer')}
-                </button>
+                {allowCustom && (
+                  <button
+                    type="button"
+                    onClick={handleOpenCreateForm}
+                    className="flex items-center gap-1.5 rounded-lg border border-border bg-surface px-3 py-1.5 text-xs text-foreground transition-colors hover:bg-surface-raised"
+                  >
+                    <PlusCircleIcon className="h-3.5 w-3.5 text-secondary" />
+                    {i18nService.t('mcpAddServer')}
+                  </button>
+                )}
               </div>
             </div>
           )
         ) : (
           <div className={CONNECTOR_GRID_CLASS}>
+            {teamGrid}
             {filteredCli.map(entry => {
+              if (disabledOfficial.has(entry.id)) {
+                return <McpCard key={entry.id} title={getRegistryEntryName(entry)} icon={entry.icon}
+                  description={i18nService.t('mcpTeamRestricted')} />;
+              }
               const enabled = enabledSkills.has(entry.id);
               return (
                 <McpCard key={entry.id} title={getRegistryEntryName(entry)} icon={entry.icon}
@@ -2051,6 +2119,25 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
               );
             })}
             {filteredInstalled.map((item) => {
+              const registryId = item.kind === 'registryGroup' ? item.registryId : item.server.registryId;
+              if (registryId && disabledOfficial.has(registryId)) {
+                const group = item.kind === 'registryGroup';
+                return (
+                  <McpCard key={item.id}
+                    title={group ? getRegistryGroupName(item) : getServerDisplayName(item.server)}
+                    icon={group ? item.registryEntry?.icon : getServerIcon(item.server)}
+                    description={i18nService.t('mcpTeamRestricted')}
+                    actions={(
+                      <button type="button" className="text-xs text-secondary hover:text-foreground"
+                        onClick={() => group
+                          ? handleRequestDeleteRegistry(item.registryId, getRegistryGroupName(item), item.servers, item.registryEntry)
+                          : handleRequestDelete(item.server)}>
+                        {i18nService.t('mcpUninstall')}
+                      </button>
+                    )}
+                  />
+                );
+              }
               if (item.kind === 'registryGroup') {
                 const groupName = getRegistryGroupName(item);
                 const groupDescription = getRegistryGroupDescription(item);
@@ -2213,13 +2300,13 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
 
       {/* Edit / Registry-install form modal */}
       <McpServerFormModal
-        isOpen={isFormOpen}
+        isOpen={isFormOpen && formAllowed}
         server={editingServer}
         registryEntry={installingRegistry}
         existingNames={existingNames}
         onClose={handleCloseForm}
         onSave={handleSaveForm}
-        onImportJson={handleImportJsonServers}
+        onImportJson={allowCustom ? handleImportJsonServers : undefined}
       />
     </div>
   );
