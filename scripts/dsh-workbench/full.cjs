@@ -6,6 +6,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const { WindowsSmoke, windowsRegression } = require('./ci-plan.cjs');
+const { compareArtifact } = require('./panel-pixels.cjs');
 
 function full({ ci = false } = {}) {
   const scope = ci ? 'ci' : 'full';
@@ -101,7 +102,7 @@ function full({ ci = false } = {}) {
           // Installed extensions intentionally add a launcher to Artifact.
           if (!plugins) {
             assert(artifact.data.pixels > 0);
-            assert.deepEqual(artifact.data, originalPanels.artifact);
+            compareArtifact(artifact.data, originalPanels.artifact);
             report.comparison = { controls: Object.keys(layout).length, pixels: artifact.data.pixels };
           }
         } catch (error) {

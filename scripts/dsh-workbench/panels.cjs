@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
 const { PNG } = require('playwright-core/lib/utilsBundle');
+const { cardPixels } = require('./panel-pixels.cjs');
 const { until } = require('./desktop.cjs');
 const { button, currentTask, session, waitMounted } = require('./sessions.cjs');
 const { expertName } = require('./catalogs.cjs');
@@ -28,7 +28,7 @@ async function artifactPixels(guide, captureGuide) {
       && x + width <= image.width && y + height <= image.height, 'Artifact launcher outside screenshot');
     const data = Buffer.alloc(width * height * 4);
     PNG.bitblt(image, { width, height, data }, x, y, width, height, 0, 0);
-    return { width, height, digest: createHash('sha256').update(data).digest('hex') };
+    return cardPixels({ width, height, data });
   });
   return { cards, pixels: cards.reduce((n, c) => n + c.width * c.height, 0) };
 }

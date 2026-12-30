@@ -6,7 +6,34 @@ import { expect, test } from 'vitest';
 const require = createRequire(import.meta.url);
 const { compare, metrics, restingCounters } = require('../scripts/dsh-workbench/compare.cjs');
 const { planGroups } = require('../scripts/dsh-workbench/full.cjs');
+const { cardPixels, compareArtifact } = require('../scripts/dsh-workbench/panel-pixels.cjs');
 const { waitForScrollFrame } = require('../scripts/dsh-workbench/performance.cjs');
+
+test('only Windows launcher arc RGB channels allow small antialiasing differences', () => {
+  const width = 201;
+  const height = 84;
+  const pixels = width * height;
+  const platform = { Windows: 'win32', Mac: 'darwin' } as const;
+  const capture = (os: NodeJS.Platform, x = 0, y = 0, change = 0, channel = 0) => {
+    const data = Buffer.alloc(pixels * 4, 200);
+    data[(y * width + x) * 4 + channel] += change;
+    return { pixels, cards: [cardPixels({ width, height, data }, os)] };
+  };
+  const baseline = capture(platform.Windows);
+  for (const [x, y] of [[10, 0], [190, 0], [10, 83], [190, 83]]) {
+    expect(() => compareArtifact(capture(platform.Windows, x, y, -3), baseline)).not.toThrow();
+    expect(() => compareArtifact(capture(platform.Windows, x, y, 4), baseline)).toThrow();
+    expect(() => compareArtifact(capture(platform.Windows, x, y, 1, 3), baseline)).toThrow();
+    expect(() => compareArtifact(capture(platform.Mac, x, y, 1), capture(platform.Mac))).toThrow();
+  }
+  for (const [x, y] of [[0, 0], [10, 2], [100, 0], [100, 42]]) {
+    expect(() => compareArtifact(capture(platform.Windows, x, y, 1), baseline)).toThrow();
+  }
+  const resized = capture(platform.Windows);
+  resized.cards[0].width++;
+  expect(() => compareArtifact(resized, baseline)).toThrow();
+  expect(() => compareArtifact({ pixels, cards: [] }, baseline)).toThrow();
+});
 
 test('CI shards preserve all groups, order, and both original comparisons', () => {
   const names = (shard?: string) => planGroups({ shard }).map(({ name }: { name: string }) => name);

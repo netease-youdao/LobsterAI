@@ -174,15 +174,17 @@ async function verifyStartupComposition({ desktop, step, model, capture }) {
     await session(page, title).first().click();
     await page.waitForFunction(id =>
       document.querySelector('[data-workbench-composer]')?.dataset.workbenchComposer === id, id);
-    assert.equal(await transcript(page).getAttribute('aria-busy'), 'true');
-    assert.equal(await transcript(page).locator('[data-turn-index]').count(), 0);
+    // A cold preview shows local history while the native view starts.
+    const local = transcript(page);
+    await local.getByText(second, { exact: true }).first().waitFor();
+    assert.equal(await local.getAttribute('aria-busy'), 'false');
     const editor = input();
     const prefix = '确认会议日期，';
     await editor.fill(prefix);
     const start = performance.now();
     let elapsed;
     await compose(editor, '明天', async () => {
-      assert.equal(await transcript(page).evaluate(n => n.inert), false, 'Expected a cold preview');
+      assert.equal(await local.evaluate(n => n.inert), false, 'Expected a cold preview');
       const client = await waitMounted(desktop, title);
       await client.getByText(second, { exact: true }).first().waitFor();
       elapsed = Math.round(performance.now() - start);
