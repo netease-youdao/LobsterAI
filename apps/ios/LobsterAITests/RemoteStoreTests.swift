@@ -1317,6 +1317,45 @@ final class RemoteStoreTests: XCTestCase {
         wait(for: [refreshed], timeout: 2)
     }
 
+    func testSnapshotDropsMissedApprovalCompletionFromMemoryAndReopenedStore() throws {
+        let scope = RemoteOwnerScope(userId: "user", scopeKey: "personal", mobileDeviceId: "phone")
+        let url = directoryURL.appendingPathComponent("approvals.sqlite")
+        let base = try RemoteSessionModelsTests.snapshot()
+        let pending = try RemoteSessionModelsTests.approval(resolution: nil)
+        func snapshot(_ approvals: [RemoteApproval], seq: String) -> RemoteSessionSnapshot {
+            RemoteSessionSnapshot(
+                session: base.session, snapshotSeq: seq, messages: base.messages, tools: [], toolsNextCursor: nil,
+                pendingApprovals: approvals, approvalsNextCursor: nil, pendingQuestions: [], questionsNextCursor: nil,
+                serverTime: base.serverTime
+            )
+        }
+        let initial = snapshot([pending], seq: "10")
+        let next = snapshot([], seq: "11")
+        let previous = RemoteSessionCache.projectedSnapshot(initial, preservingHistoryFrom: nil, storageEpoch: 0)
+        let projected = RemoteSessionCache.projectedSnapshot(next, preservingHistoryFrom: previous, storageEpoch: 0)
+        XCTAssertTrue(projected.approvals.isEmpty)
+        let store = RemoteStore(databaseURL: url)
+        let saved = expectation(description: "pending cached")
+        store.replaceSessionSnapshot(initial, scope: scope) { result in
+            XCTAssertEqual(try? result.get().approvals, [pending])
+            saved.fulfill()
+        }
+        wait(for: [saved], timeout: 3)
+        let refreshed = expectation(description: "authoritative snapshot persisted")
+        store.replaceSessionSnapshot(next, scope: scope) { result in
+            XCTAssertEqual(try? result.get().approvals, [])
+            refreshed.fulfill()
+        }
+        wait(for: [refreshed], timeout: 3)
+        let reopened = RemoteStore(databaseURL: url)
+        let loaded = expectation(description: "no stale card after reopening")
+        reopened.loadSessionCache(sessionId: base.session.sessionId, scope: scope) { result in
+            XCTAssertEqual(try? result.get()?.approvals, [])
+            loaded.fulfill()
+        }
+        wait(for: [loaded], timeout: 3)
+    }
+
     func testLegacyAndCorruptStoredApprovalsRecoverOnLoadAndSnapshotRefresh() throws {
         let url = directoryURL.appendingPathComponent("remote-v1.sqlite")
         let scope = RemoteOwnerScope(userId: "user", scopeKey: "personal", mobileDeviceId: "phone")

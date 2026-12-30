@@ -89,6 +89,58 @@ test.each([0, 59])('mobile approval after %i minutes requires the original owner
   expect(resolve).toHaveBeenCalledTimes(1);
 });
 
+const syncOnly = { enabled: false, projectionSupported: false, questionsEnabled: false, syncOnlyApprovals: true };
+const controlOn = { enabled: true, projectionSupported: true, questionsEnabled: false };
+
+test('sync-only approval stays redacted until enable, rejects stale decisions and dispatches once', async () => {
+  const { decisions, live, delivery, resolve } = setup();
+  decisions.configure(syncOnly);
+  expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+  const before = live.request.approval!;
+  expect(before).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+  expect(before.deferProjection).toBe(true);
+  const approve = (version: string) => decisions.submitApproval('req', { behavior: 'allow' }, {
+    source: 'mobile', expectedVersion: version, operationDigest: before.operationDigest,
+    submissionId: 'phone-' + version, beforeDispatch: vi.fn(),
+  });
+  expect((await approve(before.approvalVersion)).kind).toBe('known_not_applied');
+  decisions.configure(controlOn);
+  const after = decisions.approvals.getState('req')!;
+  expect(after).toMatchObject({ remoteAllowed: true, requiresLocalAction: false,
+    operationDigest: before.operationDigest, expiresAt: before.expiresAt });
+  expect(after.deferProjection).toBeUndefined();
+  expect(after.summary).toBe(before.summary);
+  expect((await approve(before.approvalVersion)).kind).toBe('known_not_applied');
+  expect(resolve).not.toHaveBeenCalled();
+  delivery.resolve(DshWaterfallReceipt.Applied);
+  expect((await approve(after.approvalVersion)).kind).toBe('confirmed');
+  decisions.configure(syncOnly);
+  decisions.configure(controlOn);
+  expect(decisions.approvals.getState('req')?.status).toBe('approved');
+  expect(resolve).toHaveBeenCalledTimes(1);
+});
+
+test.each(['owner', 'aborted', 'arguments', 'expired', 'unsafe'] as const)(
+  'does not promote a sync-only approval after %s', scenario => {
+    const { decisions, live, actor, abortController, resolve } = setup();
+    decisions.configure({ ...syncOnly, projectionSupported: true });
+    if (scenario === 'unsafe') live.nativeApproval.args.command = 'echo api_key=example';
+    expect(decisions.register(live, 'approval', 'turn')).toBe(true);
+    if (scenario === 'owner') actor.userId = 'other';
+    if (scenario === 'aborted') abortController.abort();
+    if (scenario === 'arguments') live.nativeApproval.args.command = 'ls';
+    if (scenario === 'expired') {
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_601_000);
+      onTestFinished(() => { clock.mockRestore(); });
+    }
+    decisions.configure(controlOn);
+    expect(decisions.approvals.getState('req')).toMatchObject({
+      remoteAllowed: false, requiresLocalAction: true, deferProjection: true, summary: live.request.approval!.summary,
+    });
+    expect(resolve).not.toHaveBeenCalled();
+  },
+);
+
 test('a desktop denial wins against a simultaneous and a later mobile approval', async () => {
   const { decisions, live, delivery, resolve } = setup();
   expect(decisions.register(live, 'approval', 'turn')).toBe(true);
@@ -860,12 +912,92 @@ test.each([
   expect(live.request.approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
 });
 
-test.each(['hard link', 'directory link', 'changed content'] as const)(
+function reviewFile(cwd: string, toolName: typeof NativeFileTool[keyof typeof NativeFileTool], args: Record<string, unknown>) {
+  const { decisions, live } = setup(cwd);
+  live.request.toolName = toolName;
+  const nativeApproval = {
+    ...live.nativeApproval, toolName, fsArgumentsAttested: true,
+    args: { ...args, sandbox_permissions: DshPermissionPreset.WorkspaceWrite },
+  };
+  expect(decisions.register({ ...live, nativeApproval }, 'approval', 'turn')).toBe(true);
+  return live.request.approval!;
+}
+
+test.each(['nested PPT draft', 'canonical PPT path', 'canonical DSH path'] as const)(
+  'long workspace previews recognize a %s', variant => {
+    const root = mkdtempSync(path.join(process.cwd(), 'approval-path-'));
+    onTestFinished(() => rmSync(root, { force: true, recursive: true }));
+    const cwd = path.join(root, 'workspace');
+    mkdirSync(cwd);
+    const alias = path.join(root, 'alias');
+    symlinkSync(cwd, alias, 'junction');
+    const first = mkdtempSync(path.join(cwd, '.ppt-work-'));
+    const nested = variant === 'nested PPT draft';
+    const folder = nested ? mkdtempSync(path.join(first, '.ppt-work-'))
+      : variant === 'canonical DSH path' ? path.join(cwd, '.dsh-temp') : first;
+    const args = { file_path: path.join(folder, 'plan.json'), content: '演示文稿'.repeat(600) };
+    const approval = reviewFile(nested ? cwd : alias, NativeFileTool.Write, args);
+    expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    expect(approval.summary).toContain(args.file_path);
+    expect(reviewFile(alias, NativeFileTool.Write, { ...args, file_path: path.join(root, '.dsh-temp', 'plan.json') })
+      .requiresLocalAction).toBe(true);
+  },
+);
+
+test('edits check both file contents consistently with write and keep paths strict', () => {
+  const review = (line: string, target = 'demo.html', original = 'before') => reviewFile(process.cwd(), NativeFileTool.Edit, {
+    file_path: target, old_string: original, new_string: line,
+  });
+  for (const text of ['\t<p>缩进</p>', '开发者 🧑🏽‍💻']) {
+    const approval = review(text, 'demo.html', '\t<p>🧑‍💻</p>');
+    expect(approval).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+    expect(approval.summary).toContain(text);
+  }
+  for (const suffix of ['a\tb', 'x\u200dy', '\u202e', 'api_key=private-value']) {
+    const approval = review('text\n'.repeat(1000) + suffix);
+    expect(approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+    expect(approval.summary).not.toContain('demo.html');
+    expect(review('after', 'demo.html', suffix).requiresLocalAction).toBe(true);
+  }
+  expect(review('ok', '🧑‍💻.html').requiresLocalAction).toBe(true);
+});
+
+test('long PPT previews require an existing workspace scratch directory and safe content', () => {
+  const cwd = mkdtempSync(path.join(process.cwd(), 'approval-ppt-'));
+  onTestFinished(() => rmSync(cwd, { force: true, recursive: true }));
+  const project = path.join(cwd, '演示文稿');
+  mkdirSync(project);
+  const folder = mkdtempSync(path.join(project, '.ppt-work-'));
+  const plan = path.join(folder, 'plan.json');
+  const review = (filePath: string, suffix = '', workspace = cwd) => reviewFile(workspace, NativeFileTool.Write, {
+    file_path: filePath, content: '演示文稿'.repeat(600) + suffix,
+  });
+  writeFileSync(plan, '{}');
+  expect(review(plan)).toMatchObject({ remoteAllowed: true, requiresLocalAction: false });
+  const lookalike = path.join(cwd, '.ppt-work-backup-old');
+  mkdirSync(lookalike);
+  for (const approval of [
+    review(plan, '', lookalike),
+    review(path.join(lookalike, 'plan.json')),
+    review(path.join(folder, '.ppt-work-AbC123', 'plan.json')),
+    review(path.join(folder, '.dsh-temp', 'plan.json')),
+    review(path.join(folder, 'plan.json:stream')),
+    review(path.join(folder, '.git', 'config')),
+    review(path.join(folder, '.env')),
+    review(plan, 'api_key=hidden'),
+    review(plan, '\u202e'),
+  ]) {
+    expect(approval).toMatchObject({ remoteAllowed: false, requiresLocalAction: true });
+    expect(approval.summary).not.toContain('演示文稿');
+  }
+});
+
+test.each(['hard link', 'directory link', 'changed content', 'PPT directory replaced'] as const)(
   'rechecks long temp writes before mobile dispatch (%s)', async change => {
     const cwd = mkdtempSync(path.join(process.cwd(), 'approval-review-'));
     onTestFinished(() => rmSync(cwd, { force: true, recursive: true }));
     const { decisions, live, delivery, resolve } = setup(cwd);
-    const temp = path.join(cwd, '.dsh-temp');
+    const temp = change === 'PPT directory replaced' ? mkdtempSync(path.join(cwd, '.ppt-work-')) : path.join(cwd, '.dsh-temp');
     const target = path.join(temp, 'report.txt');
     const original = path.join(cwd, '.env');
     writeFileSync(original, 'fixture');
@@ -887,7 +1019,8 @@ test.each(['hard link', 'directory link', 'changed content'] as const)(
         if (change === 'hard link') {
           mkdirSync(temp);
           linkSync(original, target);
-        } else if (change === 'directory link') {
+        } else if (change === 'directory link' || change === 'PPT directory replaced') {
+          if (change === 'PPT directory replaced') rmSync(temp, { recursive: true });
           symlinkSync(cwd, temp, 'junction');
         } else {
           nativeApproval.args.content = 'x'.repeat(4999) + 'y';
