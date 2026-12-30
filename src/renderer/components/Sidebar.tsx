@@ -113,6 +113,7 @@ interface SidebarProps {
   /** The expanded update card owns the sidebar bottom; temporarily hide the
    * promo banner while preserving it for a smooth return after collapse. */
   hideAdBanner?: boolean;
+  adExposureBlocked?: boolean;
   hideLogin?: boolean;
 }
 
@@ -244,6 +245,7 @@ const Sidebar: React.FC<SidebarProps> = ({
   onWidthChange,
   updateNotice,
   hideAdBanner,
+  adExposureBlocked,
   hideLogin,
 }) => {
   const dispatch = useDispatch();
@@ -1088,6 +1090,7 @@ const Sidebar: React.FC<SidebarProps> = ({
         {!isBatchMode && (
           <SidebarExperienceSlot
             hidden={hideAdBanner || paymentGuideOwnsSlot}
+            exposureBlocked={isCollapsed || adExposureBlocked}
             onVisibleChange={setIsSidebarBannerVisible}
           />
         )}

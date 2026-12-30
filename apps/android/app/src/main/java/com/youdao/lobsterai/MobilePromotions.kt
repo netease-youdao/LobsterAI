@@ -57,25 +57,35 @@ internal data class TrialOffer(
 }
 
 internal data class MobileAd(
-    val key: String, val modal: Boolean, val weight: Int, val frequency: String, val link: String, val secondaryLink: String,
+    val id: Long, val revision: Long, val placement: String, val weight: Int, val frequency: String,
+    val link: String, val secondaryLink: String,
     val headline: String, val highlight: String, val theme: String, val title: String, val body: String,
     val primary: String, val secondary: String, val image: String, val until: Long,
 ) {
+    val key = "$id.$revision"
+    val modal get() = placement == MODAL
+
+    fun report(entry: String? = null) {
+        AppAnalytics.record(RLogAction.AD, "operation" to if (entry == null) "impression" else "click",
+            "placement" to placement, "ad_id" to id, "ad_revision" to revision,
+            "creative_type" to if (image.isEmpty()) "card" else "image",
+            "entry" to (entry ?: "creative"))
+    }
+
     companion object {
+        private const val MODAL = "mobile_launch_modal"
+
         fun read(row: JSONObject, serverTime: Long, received: Long): MobileAd? {
             val card = row.getJSONObject("card")
             if (card.optString("platform") !in setOf("both", "android")) return null
             fun field(key: String) = if (card.isNull(key)) "" else card.optString(key)
-            val modal = when (row.getString("placement")) {
-                "mobile_home_banner" -> false
-                "mobile_launch_modal" -> true
-                else -> return null
-            }
+            val placement = row.getString("placement")
+            if (placement != "mobile_home_banner" && placement != MODAL) return null
             val link = row.getString("linkUrl")
             val image = row.optString("imageUrl")
             if (image.isNotEmpty() && !MobileRoute.web(image, httpsOnly = true)) return null
             if (image.isEmpty() && field("headline").isBlank()) return null
-            return MobileAd("${row.getLong("id")}.${row.getLong("revision")}", modal,
+            return MobileAd(row.getLong("id"), row.getLong("revision"), placement,
                 row.optInt("weight", 1).coerceIn(1, 100), row.optString("displayFrequency"), link, field("secondaryLink"),
                 field("headline"), field("highlight"), field("theme"), field("title"), field("body"), field("primary"),
                 field("secondary"), image, received + row.getLong("offlineAtEpochMs") - serverTime)

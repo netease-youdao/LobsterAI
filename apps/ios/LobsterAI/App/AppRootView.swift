@@ -908,6 +908,8 @@ struct AppRootView: View {
                          openLogin: { loginClient.login { _ in } },
                          drawerBadgeState: homeDrawerBadgeState, scheduleAgent: $scheduleAgent)
                     .environment(\.mobilePromotion.top, navigation.destination == .home ? promotions.top : nil)
+                    .environment(\.mobilePromotion.topVisible, appIsActive && !drawerContentActive &&
+                                 !isPresentingOverlay && !isShowingProfile && !showsAppUpdate)
                     .environment(\.scheduleCreation, { text in openSchedules(seed: text) })
                     .homeDailyCheckInFeedback(
                         isActive: navigation.destination == .home && !drawerContentActive && !isPresentingOverlay && !isShowingProfile,
@@ -2153,6 +2155,12 @@ private struct ColdLaunchAdSlotView: View {
     let onSkip: () -> Void
     let onRenderFailed: () -> Void
     let onDisappear: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
+
+    private func report(_ operation: String) {
+        AppAnalytics.record(.ad, [.operation: operation, .placement: "ios_cold_launch",
+                                  .adID: ad.id, .creativeType: "image", .entry: "creative"])
+    }
 
     var body: some View {
         ZStack {
@@ -2191,6 +2199,9 @@ private struct ColdLaunchAdSlotView: View {
             .padding(.bottom, 12)
             .padding(.horizontal, 16)
         }
+        .task(id: scenePhase) { @MainActor in
+            if image != nil && scenePhase == .active && !Task.isCancelled { report("impression") }
+        }
         .onAppear {
             if image == nil {
                 onRenderFailed()
@@ -2221,7 +2232,10 @@ private struct ColdLaunchAdSlotView: View {
         if ad.tapAction != nil {
             content
                 .contentShape(Rectangle())
-                .onTapGesture(perform: onTap)
+                .onTapGesture {
+                    report("click")
+                    onTap()
+                }
                 .accessibilityAddTraits(.isButton)
         } else {
             content

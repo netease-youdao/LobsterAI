@@ -17,6 +17,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
@@ -117,14 +119,20 @@ private fun Artwork(ad: MobileAd, image: ImageBitmap?) {
 internal val LocalHomeBannerAllowed = compositionLocalOf { false }
 
 @Composable
-internal fun MobileTopBanner(promotions: MobilePromotions, open: (String) -> Unit) {
+internal fun MobileTopBanner(promotions: MobilePromotions, active: Boolean, open: (String) -> Unit) {
     if (!LocalHomeBannerAllowed.current) return
     val ad = promotions.top ?: return
     val image = key(ad.key) { rememberAdImage(ad.image) }
     if (image == null && ad.image.isNotEmpty()) return
     key(ad.key) {
-        Box(Modifier.padding(horizontal = 16.dp, vertical = 6.dp).clip(RoundedCornerShape(15.dp))) {
-            Box(Modifier.clickable(role = Role.Button) { open(ad.link) }) { Artwork(ad, image) }
+        var inWindow by remember { mutableStateOf(false) }
+        if (active && inWindow) LaunchedEffect(Unit) { ad.report() }
+        Box(Modifier.padding(horizontal = 16.dp, vertical = 6.dp).clip(RoundedCornerShape(15.dp))
+            .onGloballyPositioned { inWindow = !it.boundsInWindow().isEmpty }) {
+            Box(Modifier.clickable(role = Role.Button) {
+                ad.report("creative")
+                open(ad.link)
+            }) { Artwork(ad, image) }
             IconButton(onClick = { promotions.close(ad) }, modifier = Modifier.align(Alignment.TopEnd).size(44.dp)) {
                 Box(Modifier.size(20.dp).background(Color.Black.copy(alpha = .28f), CircleShape), contentAlignment = Alignment.Center) {
                     LobsterIcon(LobsterIconName.Close, 13.dp, tint = Color.White,
@@ -143,14 +151,17 @@ internal fun MobilePromotionSheet(promotions: MobilePromotions, open: (String) -
     if (image == null && ad.image.isNotEmpty()) return
     key(ad.key) {
         val ink = drawerPalette().primary
-        fun finish(link: String = "") {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        fun finish(link: String = "", entry: String? = null) {
+            if (entry != null && link.isNotBlank()) ad.report(entry)
             promotions.close(ad)
             if (link.isNotEmpty()) open(link)
         }
         LobsterBottomSheet(onDismissRequest = { finish() }, modifier = Modifier.padding(8.dp),
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            sheetState = sheetState,
             shape = RoundedCornerShape(26.dp), dragHandle = null) {
             LaunchedEffect(ad.key) { promotions.mark(ad) }
+            if (sheetState.isVisible) LaunchedEffect(Unit) { ad.report() }
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Artwork(ad, image)
@@ -162,13 +173,13 @@ internal fun MobilePromotionSheet(promotions: MobilePromotions, open: (String) -
                         style = LobsterTypography.SecondaryBody, lineHeight = 24.sp,
                         color = drawerPalette().secondary, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(28.dp))
-                    Button(onClick = { finish(ad.link) }, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                    Button(onClick = { finish(ad.link, "primary") }, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                         shape = RoundedCornerShape(15.dp), colors = primaryActionButtonColors()) {
                         Text(ad.primary.ifBlank { promotionText("查看详情", "View details") }, style = LobsterTypography.CardTitle)
                     }
                     if (ad.secondary.isNotBlank()) {
                         Spacer(Modifier.height(12.dp))
-                        Button(onClick = { finish(ad.secondaryLink) }, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
+                        Button(onClick = { finish(ad.secondaryLink, "secondary") }, modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                             shape = RoundedCornerShape(15.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = ink.copy(alpha = .12f), contentColor = ink)) {
                             Text(ad.secondary, style = LobsterTypography.CardTitle)

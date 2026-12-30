@@ -2352,7 +2352,11 @@ class MainActivity : AdaptiveOrientationActivity() {
                         DrawerMenuIcon(t("打开菜单"), badge = badge)
                     }
                 }
-                    if (showsRecommendations) MobileTopBanner(promotions) { openPromotion(promotions, it) }
+                    if (showsRecommendations) {
+                        MobileTopBanner(promotions, isActive && readForeground && readWindowFocused && pendingUpdate == null) {
+                            openPromotion(promotions, it)
+                        }
+                    }
                     if (!awaitingCloudInitialTarget && availability?.placeholder != null) {
                         val cloud = workspace?.canSelectCloud == true
                         val other = remoteSnapshot?.items.orEmpty().any { it.id != device?.id && it.availableForHomeTask }
