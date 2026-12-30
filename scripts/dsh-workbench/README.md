@@ -14,7 +14,7 @@
 
 用 `npm run dsh:workbench:e2e -- artifact-formats` 检查同一历史任务里的文本、代码、JSON、HTML、SVG、PDF、CSV、视频、图片标记、浏览器标注和 Markdown 草稿恢复。同时验证 AgentBrowser 导航、前进后退、刷新与跨任务隔离。使用项目自带图标及本地生成的样例和测试网页。用实际浏览器视图的输入事件验证注释进入会话，确认测试网页无法调用桌面 API。恢复测试仅终止本轮独立的编辑器渲染进程。
 
-`panels-original` 和 `panels` 对照四个入口的原始 RGBA 像素。每个场景在同一帧中取出全部入口，由 Playwright 解码原始 PNG，避免 macOS 截图的 ICC 颜色转换导致误报。仅在 Windows 上，16 像素圆角弧线处允许 RGB 各通道有最多 3 级抗锯齿差异。透明度和其他像素仍须完全一致。完整运行还会比较两个布局与装有插件的布局。
+`panels-original` 和 `panels` 对照四个入口的原始 RGBA 像素。截图时临时为每张卡片单独分层，核实位置和尺寸不变，避免面板在窗口中的位置影响抗锯齿。每个场景在同一帧中取出全部入口，由 Playwright 解码原始 PNG，避免 macOS 截图的 ICC 颜色转换导致误报。完整运行还会比较两个布局与装有插件的布局。
 
 用 `npm run dsh:workbench:e2e -- home-tools` 从未发送消息的新建任务开始，检查查看 Shell 列表不写历史、实际终端在所选目录执行命令、草稿保留、首次发送复用会话并更新标题。设置含 `dsh-context` 的 `WORKBENCH_PLUGIN_SOURCE` 后还会从另一个新建任务直接打开原生插件页面。
 

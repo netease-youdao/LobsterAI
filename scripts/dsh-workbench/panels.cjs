@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const { PNG } = require('playwright-core/lib/utilsBundle');
-const { cardPixels } = require('./panel-pixels.cjs');
 const { until } = require('./desktop.cjs');
 const { button, currentTask, session, waitMounted } = require('./sessions.cjs');
 const { expertName } = require('./catalogs.cjs');
@@ -12,13 +12,31 @@ const artifactUI = require('./artifact-ui.cjs');
 async function artifactPixels(guide, captureGuide) {
   // One compositor frame for all four cards. Element screenshots scroll
   // each target separately and can move the last card under the pointer.
-  const rectangles = [];
-  for (const name of ['新建文档', '新建演示文稿', '文件', '浏览器']) {
-    const card = button(guide, name).first();
-    await card.waitFor({ state: 'visible' });
-    rectangles.push(await card.boundingBox());
+  const launchers = ['新建文档', '新建演示文稿', '文件', '浏览器'].map(name => button(guide, name).first());
+  const bounds = () => Promise.all(launchers.map(card => card.boundingBox()));
+  await Promise.all(launchers.map(card => card.waitFor({ state: 'visible' })));
+  const rectangles = await bounds();
+  // Rasterize each card in its own layer so the dock's different screen
+  // origin cannot change antialiasing at tile boundaries. Keep the exact
+  // RGBA comparison and verify that none of the cards moved.
+  const previous = [];
+  let shot;
+  try {
+    for (const card of launchers) {
+      previous.push(await card.evaluate(node => {
+        const value = node.style.willChange;
+        node.style.willChange = 'transform';
+        return value;
+      }));
+    }
+    await guide.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await bounds(), rectangles);
+    shot = await captureGuide();
+  } finally {
+    await Promise.all(previous.map((value, i) => launchers[i].evaluate((node, original) => {
+      node.style.willChange = original;
+    }, value)));
   }
-  const shot = await captureGuide();
   // Only the desktop PNG carries a display ICC profile on some Macs.
   // Compare every stored RGBA channel before canvas color conversion.
   const image = PNG.sync.read(shot);
@@ -28,7 +46,7 @@ async function artifactPixels(guide, captureGuide) {
       && x + width <= image.width && y + height <= image.height, 'Artifact launcher outside screenshot');
     const data = Buffer.alloc(width * height * 4);
     PNG.bitblt(image, { width, height, data }, x, y, width, height, 0, 0);
-    return cardPixels({ width, height, data });
+    return { width, height, digest: createHash('sha256').update(data).digest('hex') };
   });
   return { cards, pixels: cards.reduce((n, c) => n + c.width * c.height, 0) };
 }
