@@ -84,6 +84,24 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '43-turn-todos.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-todo/lib/index.js',
+    expect: 'if (event.type === "turn/end") return settleTurnTodos(state, event.data.reason);',
+    occurrences: 1,
+  },
+  {
+    patch: '43-turn-todos.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-todo/lib/index.js',
+    expect: 'if (event.type === "turn/start" || event.type === "turn/end") return { unfinishedTodos: null, assistantMessagesSinceAnchor: 0 };',
+    occurrences: 1,
+  },
+  {
+    patch: '42-workbench-sidebar.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-ui-layout/lib/client.js',
+    expect: 'const sidebarOccupied={getSnapshot:()=>!(typeof window!==`undefined`&&window.lobsterWorkbenchPreview)&&ctx.slots.entries(`sidebar`).length>0',
+    occurrences: 1,
+  },
+  {
     patch: '42-win32-picker-cancel.cjs',
     file: 'node_modules/@deepseek-ai/dsh-host-directory-picker-native/lib/index.js',
     expect: 'const protoEnumProc = lobsterPickerEnumProc ??= koffi.proto("__stdcall", "int", ["void *", "intptr"]);',
@@ -479,7 +497,7 @@ const PATCH_SENTINELS = [
     expect: 'plugin:lobsterai/quiet-job-receipt',
     occurrences: 1,
   },
-  ...['dsh-tool-skill', 'dsh-agent', 'dsh-working-directory', 'dsh-repeat-tool-reminder', 'dsh-tool-registry-ptc'].map((pkg) => ({
+  ...['dsh-tool-skill', 'dsh-agent', 'dsh-working-directory', 'dsh-repeat-tool-reminder', 'dsh-tool-todo', 'dsh-tool-registry-ptc'].map((pkg) => ({
     patch: '06-remote-passive-context.cjs',
     file: 'node_modules/@deepseek-ai/' + pkg + '/lib/index.js',
     expect: 'plugin:lobsterai/passive-context',

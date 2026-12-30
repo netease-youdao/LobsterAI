@@ -4,6 +4,8 @@ import type { PreviewRequest, WorkbenchApi, WorkbenchResult } from '@shared/dshE
 import type { RootState } from '@/store';
 import type { CoworkSession } from '@/types/cowork';
 
+import { extractDshSessionId } from '../cowork/sessionObservability';
+
 type Selection = Pick<CoworkSession, 'id' | 'agentId' | 'source' | 'status' | 'claudeSessionId' | 'imPlatform'
   | 'readOnlyHistory' | 'legacyContinuationToken' | 'historyRecoveryToken'>;
 interface SwitchState {
@@ -20,12 +22,25 @@ export interface PreparedSwitch {
   result: Promise<WorkbenchResult>;
 }
 
+export function isWorkbenchPreviewSession(
+  session: Pick<
+    CoworkSession,
+    'claudeSessionId' | 'imPlatform' | 'readOnlyHistory' | 'legacyContinuationToken' | 'historyRecoveryToken' | 'source'
+  > | null | undefined,
+): boolean {
+  if (!session || !extractDshSessionId(session.claudeSessionId)) return false;
+  if (session.imPlatform || session.readOnlyHistory || session.legacyContinuationToken || session.historyRecoveryToken) {
+    return false;
+  }
+  if (session.source && session.source !== CoworkSessionSource.Desktop) return false;
+  return true;
+}
+
 function selectedDesktopTask({ cowork }: SwitchState) {
   const session = cowork.currentSession;
-  if (!session || session.id !== cowork.currentSessionId || !session.agentId || !session.claudeSessionId
-    || session.status !== CoworkSessionStatusValue.Completed || session.imPlatform || session.readOnlyHistory
-    || session.legacyContinuationToken || session.historyRecoveryToken
-    || (session.source && session.source !== CoworkSessionSource.Desktop)
+  if (!session || session.id !== cowork.currentSessionId || !session.agentId
+    || !isWorkbenchPreviewSession(session)
+    || session.status === CoworkSessionStatusValue.Running
     || cowork.remoteManaged || cowork.pendingPermissions.length) return null;
   return session;
 }

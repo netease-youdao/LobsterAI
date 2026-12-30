@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const artifactUI = require('./artifact-ui.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { unzipSync, zipSync, strToU8, strFromU8 } = require('fflate');
@@ -67,11 +68,12 @@ async function verifyDocuments({ desktop, profile, model, step, capture }) {
   const switchBack = async file => {
     await session(page, prior).click();
     await waitMounted(desktop, prior);
-    assert.equal(await button(page, path.basename(file)).count(), 0);
+    assert.equal(await artifactUI.title(native(), path.basename(file)).count(), 0);
     await session(page, title).click();
     await waitMounted(desktop, title);
-    if (!await button(page, path.basename(file)).first().isVisible()) await link(file).click();
-    await button(page, path.basename(file)).first().waitFor();
+    const tab = artifactUI.title(native(), path.basename(file)).first();
+    if (!await tab.isVisible()) await link(file).click();
+    await tab.waitFor();
     assert.equal(await input().inputValue(), note);
     assert.equal(model.calls.length, 2);
   };
@@ -83,19 +85,20 @@ async function verifyDocuments({ desktop, profile, model, step, capture }) {
     await submit(title);
     await input().fill(note);
     await link(ledger).click();
-    const tab = page.getByRole('tab', { name: '核对' });
+    const editor = await artifactUI.surface(page, '[data-artifact-tab-body]');
+    const tab = editor.getByRole('tab', { name: '核对' });
     await tab.waitFor({ timeout: 30_000 });
-    await fillCell(page, '检查通过');
-    await page.keyboard.press('ControlOrMeta+s');
+    await fillCell(editor, '检查通过');
+    await editor.keyboard.press('ControlOrMeta+s');
     const saved = () => readPart(ledger, sheetXml).includes('检查通过');
     await until(saved, 'save workbook');
     await switchBack(ledger);
     await tab.waitFor();
-    await button(page, '撤销').first().click();
-    await page.keyboard.press('ControlOrMeta+s');
+    await button(editor, '撤销').first().click();
+    await editor.keyboard.press('ControlOrMeta+s');
     await until(() => !saved(), 'undo after task switch');
-    await button(page, '重做').first().click();
-    await page.keyboard.press('ControlOrMeta+s');
+    await button(editor, '重做').first().click();
+    await editor.keyboard.press('ControlOrMeta+s');
     await until(saved, 'redo after task switch');
     const result = XLSX.readFile(ledger);
     assert.equal(result.Sheets['核对'].H5000.f, 'B5000+C5000');
@@ -154,8 +157,9 @@ async function verifyDocuments({ desktop, profile, model, step, capture }) {
   });
   await step('A5 · 含宏标记的工作簿只读展示，保存快捷键保护源文件', async () => {
     await link(protectedFile).click();
-    await page.getByText(/包含宏.*只读/).first().waitFor({ timeout: 30_000 });
-    await page.keyboard.press('ControlOrMeta+s');
+    const editor = await artifactUI.surface(page, '[data-artifact-tab-body]');
+    await editor.getByText(/包含宏.*只读/).first().waitFor({ timeout: 30_000 });
+    await editor.keyboard.press('ControlOrMeta+s');
     assert(fs.readFileSync(protectedFile).equals(guarded));
     await capture(native(), 'read-only');
   });

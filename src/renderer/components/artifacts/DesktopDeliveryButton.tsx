@@ -1,6 +1,6 @@
 import { ArrowPathIcon, CheckCircleIcon, ClockIcon, CloudIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { DesktopDeliveryAction, type DesktopDeliveryItem, DesktopDeliveryState } from '@shared/remote/desktopDelivery';
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 import { desktopDelivery, desktopFileStatus, sendDesktopFiles } from '@/services/desktopDelivery';
 import { i18nService } from '@/services/i18n';
@@ -164,13 +164,15 @@ function DeliveryDialog({ sessionId, epoch, account, close }: DialogProps) {
   );
 }
 
-function DeliveryControl({ sessionId, epoch, account }: Omit<DialogProps, 'close'>) {
+export const ProjectedDeliveryContext = createContext<(() => void) | undefined>(undefined);
+
+function DeliveryControl({ sessionId, epoch, account, onOpen }: Omit<DialogProps, 'close'> & { onOpen?: () => void }) {
   const [open, setOpen] = useState(false);
   return (
     <>
       <Tooltip portal align={TooltipAlign.End} content={t('desktopDeliveryTitle')} delay={280} disabled={open}>
         <button type="button" className={iconButton} aria-label={t('desktopDeliveryTitle')} aria-haspopup="dialog"
-          aria-expanded={open} onClick={() => setOpen(true)}>
+          aria-expanded={open} onClick={() => onOpen ? onOpen() : setOpen(true)}>
           <CloudIcon className="h-4 w-4" />
         </button>
       </Tooltip>
@@ -179,11 +181,30 @@ function DeliveryControl({ sessionId, epoch, account }: Omit<DialogProps, 'close
   );
 }
 
-export function DesktopDeliveryButton({ sessionId }: { sessionId: string }) {
+export function useDesktopDestination() {
   const { state } = useSyncExternalStore(remoteSettingsService.subscribeSummary,
     remoteSettingsService.getSnapshot, remoteSettingsService.getSnapshot);
   if (!state?.owner || !state.accountEpoch || state.accountTransitionPending || !isCloudSyncEnabled(state)
     || !window.electron?.remote?.desktopDelivery) return null;
+  return state;
+}
+
+export function ProjectedDeliveryDialog({ sessionId, close }: Pick<DialogProps, 'sessionId' | 'close'>) {
+  const state = useDesktopDestination();
+  if (!state?.owner || !state.accountEpoch) return null;
+  return <DeliveryDialog key={state.accountEpoch} sessionId={sessionId} epoch={state.accountEpoch}
+    account={[state.owner.userId, state.owner.scopeKey].join(' · ')} close={close} />;
+}
+
+export function DesktopDeliveryButton({ sessionId }: { sessionId: string }) {
+  const onOpen = useContext(ProjectedDeliveryContext);
+  if (onOpen) return <DeliveryControl sessionId={sessionId} epoch="" account="" onOpen={onOpen} />;
+  return window.electron?.remote?.desktopDelivery ? <LocalDeliveryButton sessionId={sessionId} /> : null;
+}
+
+function LocalDeliveryButton({ sessionId }: { sessionId: string }) {
+  const state = useDesktopDestination();
+  if (!state?.owner || !state.accountEpoch) return null;
   return <DeliveryControl key={state.accountEpoch} sessionId={sessionId} epoch={state.accountEpoch}
     account={[state.owner.userId, state.owner.scopeKey].join(' · ')} />;
 }

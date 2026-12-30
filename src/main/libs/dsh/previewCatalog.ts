@@ -1,4 +1,5 @@
 import type { CoworkSessionSource } from '../../../shared/cowork/constants';
+import { isUnifiedRightSidebarEnabled } from '../../../shared/dshEngine/rightSidebarSlots';
 import { isTranscriptView, resolveTranscriptView } from '../../../shared/dshEngine/transcriptView';
 import { PreviewAction, type PreviewCatalog, type PreviewRequest, type PreviewShortcut, WorkbenchColors } from '../../../shared/dshEngine/workbench';
 import type { CoworkStore } from '../../coworkStore';
@@ -65,6 +66,7 @@ export function buildPreviewCatalog(
   };
   const catalog: PreviewCatalog = {
     language, dark, nativeInput, collapsed: left === 0, mac: process.platform === 'darwin',
+    unifiedRightbar: isUnifiedRightSidebarEnabled(),
     transcriptView: resolveTranscriptView(transcriptView),
   };
   if (palette) {
@@ -76,5 +78,6 @@ export function buildPreviewCatalog(
   }
   if (shortcuts) catalog.shortcuts = shortcuts.map(({ action, key, ctrl, meta, shift, alt, commandOrControl }) =>
     ({ action, key, ctrl, meta, shift, alt, commandOrControl }));
-  return { catalog, canOpen, bind, initialSessionId: currentSessionId ? bind(currentSessionId) : '' };
+  const boundSessionIds = () => Array.from(bound.keys()).filter(canOpen);
+  return { catalog, canOpen, bind, boundSessionIds, initialSessionId: currentSessionId ? bind(currentSessionId) : '' };
 }

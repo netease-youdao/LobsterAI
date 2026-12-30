@@ -6,6 +6,11 @@ import { contextCleanupService } from '../../services/contextCleanup';
 import { i18nService } from '../../services/i18n';
 import type { CoworkContextUsage } from '../../types/cowork';
 import { formatTokenCount } from '../../utils/tokenFormat';
+import Tooltip, {
+  TOOLTIP_DARK_BUBBLE_CLASS_NAME,
+  TooltipAlign,
+  TooltipPosition,
+} from '../ui/Tooltip';
 import ContextCleanupModal from './ContextCleanupModal';
 import { showContextCleanupUndoToast } from './contextCleanupToast';
 import {
@@ -14,7 +19,11 @@ import {
   ContextBreakdownSegmentKey,
 } from './contextUsagePopover';
 import {
+  ANCHORED_POPOVER_EXIT_DURATION_MS,
   type FixedPopoverPlacement,
+  isSameFixedPopoverPlacement,
+  PopoverOriginAlign,
+  PopoverPresenceState,
   resolveFixedPopoverPlacement,
   resolvePopoverBoundaryBounds,
 } from './popoverPlacement';
@@ -50,6 +59,7 @@ const POPOVER_DESIRED_WIDTH = 268;
 const POPOVER_ESTIMATED_HEIGHT = 224;
 const POPOVER_ESTIMATED_HEIGHT_WITH_TELEMETRY = 296;
 const POPOVER_GAP_PX = 8;
+const TOOLTIP_DELAY_MS = 350;
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 const SEGMENT_BAR_CLASS: Record<ContextBarSegmentKind, string> = {
@@ -105,11 +115,15 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
   const telemetryViewModel = useMemo(() => buildSessionTelemetryViewModel(usage), [usage]);
   const hasPerformanceMetrics = Boolean(telemetryViewModel.speed || telemetryViewModel.cacheHit);
   const [open, setOpen] = useState(false);
+  const [popoverMounted, setPopoverMounted] = useState(false);
   const [placement, setPlacement] = useState<FixedPopoverPlacement | null>(null);
-  const [cleanupScan, setCleanupScan] = useState<ContextCleanupScanResult | null>(null);
+  const [cleanupScan, setCleanupScan] = useState<ContextCleanupScanResult | null>(
+    () => contextCleanupService.getCachedScan(),
+  );
   const [cleanupModalOpen, setCleanupModalOpen] = useState(false);
   const mountedRef = useRef(true);
-  const rootRef = useRef<HTMLSpanElement | null>(null);
+  const openRef = useRef(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -119,30 +133,12 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
     };
   }, []);
 
-  const setOpenWithCallback = useCallback((nextOpen: boolean) => {
-    setOpen((prev) => {
-      if (prev === nextOpen) return prev;
-      onPopoverOpenChange?.(nextOpen);
-      return nextOpen;
-    });
-  }, [onPopoverOpenChange]);
-
-  useEffect(() => {
-    setOpen(false);
-  }, [sessionId]);
-
-  useEffect(() => {
-    if (!viewModel && open) {
-      setOpenWithCallback(false);
-    }
-  }, [open, setOpenWithCallback, viewModel]);
-
-  const updatePlacement = useCallback(() => {
+  const computePlacement = useCallback((): FixedPopoverPlacement | null => {
     const anchorEl = rootRef.current;
-    if (!anchorEl) return;
+    if (!anchorEl) return null;
     const anchorRect = anchorEl.getBoundingClientRect();
     const boundary = resolvePopoverBoundaryBounds(anchorEl);
-    setPlacement(resolveFixedPopoverPlacement({
+    return resolveFixedPopoverPlacement({
       anchor: {
         top: anchorRect.top,
         bottom: anchorRect.bottom,
@@ -158,12 +154,63 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
       gap: POPOVER_GAP_PX,
       boundary,
       preferredAlign: 'right',
-    }));
+    });
   }, [hasPerformanceMetrics]);
+
+  const updatePlacement = useCallback(() => {
+    const nextPlacement = computePlacement();
+    if (!nextPlacement) return;
+    setPlacement((prev) => (isSameFixedPopoverPlacement(prev, nextPlacement) ? prev : nextPlacement));
+  }, [computePlacement]);
+
+  const setOpenWithCallback = useCallback((nextOpen: boolean) => {
+    if (openRef.current === nextOpen) return;
+    openRef.current = nextOpen;
+    if (nextOpen) {
+      const nextPlacement = computePlacement();
+      if (nextPlacement) {
+        setPlacement((prev) => (isSameFixedPopoverPlacement(prev, nextPlacement) ? prev : nextPlacement));
+      }
+      const cachedScan = contextCleanupService.getCachedScan();
+      if (cachedScan) {
+        setCleanupScan(cachedScan);
+      }
+      setPopoverMounted(true);
+    }
+    setOpen(nextOpen);
+    onPopoverOpenChange?.(nextOpen);
+  }, [computePlacement, onPopoverOpenChange]);
+
+  useEffect(() => {
+    openRef.current = false;
+    setOpen(false);
+    setPopoverMounted(false);
+    setPlacement(null);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!viewModel && (openRef.current || popoverMounted)) {
+      setOpenWithCallback(false);
+      setPopoverMounted(false);
+      setPlacement(null);
+    }
+  }, [popoverMounted, setOpenWithCallback, viewModel]);
+
+  useEffect(() => {
+    if (open) {
+      setPopoverMounted(true);
+      return undefined;
+    }
+    if (!popoverMounted) return undefined;
+    const timer = setTimeout(() => {
+      setPopoverMounted(false);
+      setPlacement(null);
+    }, ANCHORED_POPOVER_EXIT_DURATION_MS);
+    return () => clearTimeout(timer);
+  }, [open, popoverMounted]);
 
   useIsomorphicLayoutEffect(() => {
     if (!open || !viewModel) {
-      setPlacement(null);
       return undefined;
     }
     updatePlacement();
@@ -229,6 +276,20 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
     setOpenWithCallback(!open);
   };
 
+  const handlePrefetchCleanupScan = () => {
+    if (!canOpenPopover) return;
+    const cached = contextCleanupService.getCachedScan();
+    if (cached) {
+      setCleanupScan((prev) => (prev === cached ? prev : cached));
+      return;
+    }
+    void contextCleanupService.scan().then((result) => {
+      if (mountedRef.current && result) {
+        setCleanupScan(result);
+      }
+    });
+  };
+
   const handleCompactClick = () => {
     if (isActionButtonDisabled) return;
     setOpenWithCallback(false);
@@ -263,6 +324,7 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
   const recommendedCleanupCount = cleanupScan
     ? cleanupScan.candidates.filter(c => c.defaultSelected).length
     : 0;
+  const showCleanupHint = Boolean(cleanupScan?.shouldPromptInPopover && recommendedCleanupCount > 0);
 
   const popoverStyle: React.CSSProperties | undefined = placement
     ? {
@@ -283,85 +345,103 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
       ? 'text-amber-500 dark:text-amber-400'
       : 'text-secondary';
 
+  const tooltipContent = (
+    <>
+      {tooltipLines.map((line, index) => (
+        <React.Fragment key={`${line}-${index}`}>
+          <span className={index === tooltipLines.length - 1 && canOpenPopover && !compacting ? 'text-white/70' : undefined}>
+            {line}
+          </span>
+          {index < tooltipLines.length - 1 && <br />}
+        </React.Fragment>
+      ))}
+    </>
+  );
+
   return (
-    <span ref={rootRef} className={`group relative inline-flex flex-shrink-0 ${className}`}>
-      <button
-        type="button"
-        onClick={handleTogglePopover}
-        disabled={!canOpenPopover}
-        aria-label={tooltip}
-        aria-haspopup={canOpenPopover ? 'dialog' : undefined}
-        aria-expanded={canOpenPopover ? open : undefined}
-        className={isInline
-          ? `relative inline-flex h-7 flex-shrink-0 items-center gap-1.5 rounded-lg px-2 text-[12px] leading-4 whitespace-nowrap transition-colors ${
-              !canOpenPopover
-                ? 'cursor-default text-secondary/70'
-                : open
-                  ? 'bg-surface-raised text-foreground'
-                  : 'text-secondary hover:bg-surface-raised hover:text-foreground'
-            }`
-          : `relative flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg transition-colors ${
-              !canOpenPopover
-                ? 'cursor-default text-secondary/70'
-                : open
-                  ? 'bg-surface-raised text-foreground'
-                  : 'text-secondary hover:bg-surface-raised hover:text-foreground'
-            }`}
+    <div ref={rootRef} className={`relative inline-flex flex-shrink-0 ${className}`}>
+      <Tooltip
+        portal
+        multiline
+        content={tooltipContent}
+        position={TooltipPosition.Top}
+        align={isInline ? TooltipAlign.End : TooltipAlign.Center}
+        delay={TOOLTIP_DELAY_MS}
+        maxWidth="min(260px, calc(100vw - 24px))"
+        disabled={open || !showTooltip}
+        bubbleClassName={TOOLTIP_DARK_BUBBLE_CLASS_NAME}
+        className="inline-flex shrink-0"
       >
-        <svg
-          viewBox="0 0 20 20"
-          className={`${isInline ? 'h-3.5 w-3.5' : 'h-5 w-5'} shrink-0 ${ringStatusClass} ${compacting ? 'animate-spin' : ''}`}
-          shapeRendering="geometricPrecision"
-          aria-hidden="true"
+        <button
+          type="button"
+          onClick={handleTogglePopover}
+          onMouseEnter={handlePrefetchCleanupScan}
+          onFocus={handlePrefetchCleanupScan}
+          disabled={!canOpenPopover}
+          aria-label={tooltip}
+          aria-haspopup={canOpenPopover ? 'dialog' : undefined}
+          aria-expanded={canOpenPopover ? open : undefined}
+          className={isInline
+            ? `relative inline-flex h-7 flex-shrink-0 items-center gap-1.5 rounded-lg px-2 text-[12px] leading-4 whitespace-nowrap transition-colors ${
+                !canOpenPopover
+                  ? 'cursor-default text-secondary/70'
+                  : open
+                    ? 'bg-surface-raised text-foreground'
+                    : 'text-secondary hover:bg-surface-raised hover:text-foreground'
+              }`
+            : `relative flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg transition-colors ${
+                !canOpenPopover
+                  ? 'cursor-default text-secondary/70'
+                  : open
+                    ? 'bg-surface-raised text-foreground'
+                    : 'text-secondary hover:bg-surface-raised hover:text-foreground'
+              }`}
         >
-          <circle
-            cx="10"
-            cy="10"
-            r={RADIUS}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={isInline ? '2.2' : '2'}
-            opacity={isInline ? '0.28' : '0.42'}
-          />
-          <circle
-            cx="10"
-            cy="10"
-            r={RADIUS}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={isInline ? '2.2' : '2'}
-            opacity="1"
-            strokeLinecap="round"
-            strokeDasharray={CIRCUMFERENCE}
-            strokeDashoffset={offset}
-            transform="rotate(-90 10 10)"
-          />
-        </svg>
-        {isInline && percent !== undefined && (
-          <span className="tabular-nums">{`${percent}%`}</span>
-        )}
-      </button>
-      {showTooltip && !open && (
-        <span className={`pointer-events-none absolute bottom-full z-50 mb-2 hidden min-w-max max-w-[min(260px,calc(100vw-24px))] whitespace-nowrap rounded-xl border border-border bg-surface px-3 py-2 text-left text-[12px] leading-5 text-foreground shadow-popover group-hover:block ${
-          isInline ? 'right-0' : 'left-1/2 -translate-x-1/2'
-        }`}>
-          {tooltipLines.map((line, index) => (
-            <React.Fragment key={`${line}-${index}`}>
-              <span className={index === tooltipLines.length - 1 && canOpenPopover && !compacting ? 'text-secondary' : undefined}>
-                {line}
-              </span>
-              {index < tooltipLines.length - 1 && <br />}
-            </React.Fragment>
-          ))}
-        </span>
-      )}
-      {open && viewModel && popoverStyle && typeof document !== 'undefined' && createPortal(
+          <svg
+            viewBox="0 0 20 20"
+            className={`${isInline ? 'h-3.5 w-3.5' : 'h-5 w-5'} shrink-0 ${ringStatusClass} ${compacting ? 'animate-spin' : ''}`}
+            shapeRendering="geometricPrecision"
+            aria-hidden="true"
+          >
+            <circle
+              cx="10"
+              cy="10"
+              r={RADIUS}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={isInline ? '2.2' : '2'}
+              opacity={isInline ? '0.28' : '0.42'}
+            />
+            <circle
+              cx="10"
+              cy="10"
+              r={RADIUS}
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={isInline ? '2.2' : '2'}
+              opacity="1"
+              strokeLinecap="round"
+              strokeDasharray={CIRCUMFERENCE}
+              strokeDashoffset={offset}
+              transform="rotate(-90 10 10)"
+            />
+          </svg>
+          {isInline && percent !== undefined && (
+            <span className="tabular-nums">{`${percent}%`}</span>
+          )}
+        </button>
+      </Tooltip>
+      {popoverMounted && viewModel && popoverStyle && typeof document !== 'undefined' && createPortal(
         <div
           ref={popoverRef}
           role="dialog"
           aria-label={i18nService.t('coworkContextUsagePercent').replace('{percent}', String(viewModel.percent))}
+          aria-hidden={!open || undefined}
+          data-state={open ? PopoverPresenceState.Open : PopoverPresenceState.Closed}
+          data-placement={placement?.direction}
+          data-align={PopoverOriginAlign.Right}
           style={popoverStyle}
-          className="z-[70] overflow-y-auto rounded-2xl border border-border bg-surface p-3.5 text-foreground shadow-popover"
+          className="anchored-popover z-[70] overflow-y-auto rounded-2xl border border-border bg-surface p-3.5 text-foreground shadow-popover"
         >
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-[13px] font-medium text-foreground tabular-nums">
@@ -432,22 +512,33 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
             </div>
           )}
 
-          {cleanupScan?.shouldPromptInPopover && recommendedCleanupCount > 0 && (
-            <div className="mt-3 flex items-center justify-between gap-2 rounded-xl bg-surface-raised/80 px-2.5 py-2 text-[11px]">
-              <span className="leading-4 text-secondary">
-                {i18nService.t('contextCleanupPopoverHint')
-                  .replace('{count}', String(recommendedCleanupCount))
-                  .replace('{tokens}', formatTokenCount(cleanupScan.recommendedSavableTokens))}
-              </span>
-              <button
-                type="button"
-                onClick={handleOpenCleanupModal}
-                className="flex-shrink-0 font-medium text-primary hover:underline"
-              >
-                {i18nService.t('contextCleanupPopoverAction')}
-              </button>
+          <div
+            className={`grid transition-[grid-template-rows,opacity,margin] duration-150 ease-out motion-reduce:transition-none ${
+              showCleanupHint
+                ? 'mt-3 grid-rows-[1fr] opacity-100'
+                : 'mt-0 grid-rows-[0fr] opacity-0'
+            }`}
+            aria-hidden={!showCleanupHint}
+          >
+            <div className="overflow-hidden">
+              {showCleanupHint && cleanupScan && (
+                <div className="flex items-center justify-between gap-2 rounded-xl bg-surface-raised/80 px-2.5 py-2 text-[11px]">
+                  <span className="leading-4 text-secondary">
+                    {i18nService.t('contextCleanupPopoverHint')
+                      .replace('{count}', String(recommendedCleanupCount))
+                      .replace('{tokens}', formatTokenCount(cleanupScan.recommendedSavableTokens))}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleOpenCleanupModal}
+                    className="flex-shrink-0 font-medium text-primary hover:underline"
+                  >
+                    {i18nService.t('contextCleanupPopoverAction')}
+                  </button>
+                </div>
+              )}
             </div>
-          )}
+          </div>
 
           {showCompactAction && onCompact && (
             <div className="mt-3 border-t border-border pt-2.5">
@@ -481,7 +572,7 @@ const ContextUsageIndicator: React.FC<ContextUsageIndicatorProps> = ({
         onClose={() => setCleanupModalOpen(false)}
         onApplied={handleCleanupApplied}
       />
-    </span>
+    </div>
   );
 };
 

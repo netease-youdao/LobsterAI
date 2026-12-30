@@ -231,7 +231,7 @@ export default defineConfig(({ command }) => {
       name: 'word-panel-dev-refresh',
       apply: 'serve',
       transformIndexHtml(html, context) {
-        if (context.path !== '/word-panel.html') return;
+        if (context.path !== '/word-panel.html' && context.path !== '/artifact-surface.html') return;
         // Vite injects an inline React Refresh preamble and uses a loopback WebSocket in development.
         return html.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'")
           .replace("connect-src 'self'", "connect-src 'self' ws://localhost:* ws://127.0.0.1:*");
@@ -261,6 +261,7 @@ export default defineConfig(({ command }) => {
       input: {
         main: path.resolve(__dirname, 'index.html'),
         wordPanel: path.resolve(__dirname, 'word-panel.html'),
+        artifactSurface: path.resolve(__dirname, 'artifact-surface.html'),
         desktopCompanion: path.resolve(__dirname, 'desktop-companion.html'),
         companionComposer: path.resolve(__dirname, 'companion-composer.html'),
         companionScreenshot: path.resolve(__dirname, 'companion-screenshot.html'),

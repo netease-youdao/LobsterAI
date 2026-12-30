@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const artifactUI = require('./artifact-ui.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -148,7 +149,6 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
     assert.equal(await card().count(), 1);
     assert((await card().innerText()).includes(name));
     await capture(native(), 'slides');
-    const list = page.getByRole('listbox', { name: '幻灯片列表' });
     const simulateClick = target => target.evaluate(async el => {
       // Neither the product editor nor DSH's fallback panel may open. The
       // latter can start resizing the conversation one frame after the click.
@@ -164,22 +164,26 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
     assert.deepEqual(synthetic, { reachedLink: false, openedPane: false });
     assert.deepEqual(await simulateClick(fileButton), synthetic);
     assert.deepEqual(await simulateClick(card()), synthetic);
-    assert.equal(await list.isVisible(), false);
+    for (const guest of page.context().pages()) {
+      assert.equal(await guest.getByRole('listbox', { name: '幻灯片列表' }).isVisible(), false);
+    }
     await link.click();
+    const editor = await artifactUI.surface(page, '[data-artifact-tab-body]');
+    const list = editor.getByRole('listbox', { name: '幻灯片列表' });
     await list.waitFor({ timeout: 20_000 });
     await waitForArtifact(page, native(), list);
     await card().waitFor();
-    const previewWidth = await native().evaluate(() => innerWidth);
+    const previewWidth = await editor.evaluate(() => innerWidth);
     await capture(native(), 'slides-preview');
-    const heading = page.getByText('季度经营汇报 1', { exact: true }).last();
+    const heading = editor.getByText('季度经营汇报 1', { exact: true }).last();
     const box = await heading.boundingBox();
-    await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
-    await page.keyboard.press('ControlOrMeta+a');
+    await editor.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2);
+    await editor.keyboard.press('ControlOrMeta+a');
     const updated = '季度经营汇报 · 复核版';
-    await page.keyboard.insertText(updated);
-    await page.keyboard.press('Escape');
-    await page.getByText(updated, { exact: true }).last().waitFor();
-    await page.keyboard.press('ControlOrMeta+s');
+    await editor.keyboard.insertText(updated);
+    await editor.keyboard.press('Escape');
+    await editor.getByText(updated, { exact: true }).last().waitFor();
+    await editor.keyboard.press('ControlOrMeta+s');
     await until(() => readPart(file, 'ppt/slides/slide1.xml').includes(updated), 'save generated slides');
     assert(readPart(file, 'ppt/charts/chart1.xml').includes('56'));
     assert(readPart(file, 'ppt/notesSlides/notesSlide1.xml').includes('核对工作表'));
@@ -197,19 +201,17 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
       assert(slideXml.includes('报告期') && slideXml.includes('一季度') && slideXml.includes('PingFang SC'));
       assert(slideXml.includes(slide === 1 ? updated : '季度经营汇报 ' + slide));
     }
-    await button(page, name).first().hover();
-    await button(page, '关闭标签页').first().click();
+    await artifactUI.closeTab(artifactUI.title(native(), name).first());
     await list.waitFor({ state: 'hidden' });
     await waitMounted(desktop, title);
     await fileButton.press('Enter');
     await list.waitFor();
-    await page.getByText(updated, { exact: true }).last().waitFor();
+    await editor.getByText(updated, { exact: true }).last().waitFor();
     await waitForArtifact(page, native(), list);
-    const restoredWidth = await native().evaluate(() => innerWidth);
+    const restoredWidth = await editor.evaluate(() => innerWidth);
     assert.equal(restoredWidth, previewWidth, 'Slide panel width changed after reopening');
     await capture(native(), 'slides-saved');
-    await button(page, name).first().hover();
-    await button(page, '关闭标签页').first().click();
+    await artifactUI.closeTab(artifactUI.title(native(), name).first());
     await list.waitFor({ state: 'hidden' });
     await home();
     await session(page, title).click();
@@ -218,10 +220,10 @@ async function verifyDelivery({ desktop, model, step, profile, capture }) {
     await card().click();
     await list.waitFor({ timeout: 20_000 });
     await waitForArtifact(page, native(), list);
-    await page.getByText(updated, { exact: true }).last().waitFor();
+    await editor.getByText(updated, { exact: true }).last().waitFor();
     assert.equal(await card().count(), 1);
     await capture(native(), 'slides-history');
-    await button(page, '收起预览面板').first().click();
+    await artifactUI.collapse(page, native());
     return { slides: 12, preservedParts: assets.length, previewWidth, restoredWidth, size: fs.statSync(file).size,
       synthetic, keyboardReopen: true, historyCard: true };
   });

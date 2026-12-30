@@ -2,6 +2,17 @@ import { contextBridge, ipcRenderer, sharedTexture, webUtils } from 'electron';
 
 import { userAttachmentBlock } from '../shared/cowork/userAttachmentLines';
 import { sanitizePluginSlots } from '../shared/dshEngine/pluginSlots';
+import {
+  RightSidebarSlotIpc,
+  sanitizeAgentBrowserCommand,
+  sanitizeCloseConfirmRequest,
+  sanitizeGuideInvokeRequest,
+  sanitizeGuideQueryRequest,
+  sanitizeRightSidebarLayout,
+  sanitizeSlotBoundsReport,
+  sanitizeSlotLifecycleReport,
+  UNIFIED_RIGHTBAR_ARGUMENT,
+} from '../shared/dshEngine/rightSidebarSlots';
 import { SessionExtensionIpc } from '../shared/dshEngine/sessionExtensions';
 import {
   CUA_TEXTURE_ARGUMENT,
@@ -13,7 +24,7 @@ import {
   type WorkbenchNavigation,
   workbenchOfficeFormat,
 } from '../shared/dshEngine/workbench';
-import { workbenchDocumentLinks, workbenchDocumentPath } from '../shared/dshEngine/workbenchDocuments';
+import { workbenchDocumentFormat, workbenchDocumentLinks, workbenchDocumentPath } from '../shared/dshEngine/workbenchDocuments';
 import { createCuaTextureReceiver } from './libs/dsh/cuaTextureReceiver';
 import { restoreDshDesktopLayout } from './libs/dsh/desktopLayout';
 import { readPreviewDrop } from './libs/dsh/previewDrop';
@@ -62,7 +73,10 @@ if (process.isMainFrame) {
       const button = event.target.closest<HTMLButtonElement>('[data-chat-flow] button[title]');
       const anchor = event.target.closest<HTMLAnchorElement>('[data-chat-flow] a[href^="file:" i]');
       const file = anchor ? workbenchDocumentPath(anchor.getAttribute('href') ?? '') : button?.title;
-      if (!file || !workbenchOfficeFormat(file)) return;
+      // Native path buttons already open DSH's file viewer. Only take over
+      // Office buttons, our turn cards and file: anchors Chromium cannot open.
+      if (!file || (!anchor && !button?.hasAttribute('data-lob-document') && !workbenchOfficeFormat(file))
+        || !workbenchDocumentFormat(file)) return;
       // Consume synthetic activations too. Letting them bubble opens DSH's
       // own Office pane and moves the link before a real user can click it.
       event.preventDefault();
@@ -74,18 +88,21 @@ if (process.isMainFrame) {
       // Pure display parsing. No local state or filesystem access.
       userAttachmentBlock,
       documentLinks: workbenchDocumentLinks,
+      unifiedRightbar: process.argv.includes(UNIFIED_RIGHTBAR_ARGUMENT),
       canOpen: (id: unknown) => typeof id === 'string' && id.length <= 256
         && ipcRenderer.invoke(WorkbenchIpc.CanOpenPreviewSession, id),
     });
   }
   let connected = !preview;
   let queued: WorkbenchNavigation | null = null;
+  let lastNavigate: WorkbenchNavigation | null = null;
   const deliver = (request: WorkbenchNavigation | null) => {
     window.postMessage({ type: WorkbenchIpc.Navigate, request }, window.location.origin);
   };
   ipcRenderer.on(WorkbenchIpc.Navigate, (_event, request: WorkbenchNavigation | null) => {
     sessionId = request?.sessionId;
     productNavigation = request?.preview?.nativeInput === false ? request.id : undefined;
+    lastNavigate = request;
     if (!connected) queued = request;
     else deliver(request);
   });
@@ -102,6 +119,20 @@ if (process.isMainFrame) {
   if (preview) ipcRenderer.on(WorkbenchIpc.PreviewTurnMeta, (_event, state: unknown) => {
     window.postMessage({ type: WorkbenchIpc.PreviewTurnMeta, state }, window.location.origin);
   });
+  if (preview) {
+    for (const channel of [
+      RightSidebarSlotIpc.OpenSlot,
+      RightSidebarSlotIpc.UpdateSlotMeta,
+      RightSidebarSlotIpc.PushSnapshot,
+      RightSidebarSlotIpc.ForceCloseTab,
+      RightSidebarSlotIpc.Toggle,
+      RightSidebarSlotIpc.GuideQueryResult,
+    ]) {
+      ipcRenderer.on(channel, (_event, payload: unknown) => {
+        window.postMessage({ type: channel, payload }, window.location.origin);
+      });
+    }
+  }
   window.addEventListener('message', (event) => {
     if (event.source !== window || event.origin !== window.location.origin) return;
     const data = event.data;
@@ -130,6 +161,32 @@ if (process.isMainFrame) {
           userMessageId: command.userMessageId,
         });
       }
+    } else if (preview && data?.type === RightSidebarSlotIpc.ClientReady) {
+      if (connected && lastNavigate) deliver(lastNavigate);
+    } else if (preview && data?.type === RightSidebarSlotIpc.ReportLayout) {
+      const payload = data.payload as { sessionId?: unknown } | undefined;
+      const layout = sanitizeRightSidebarLayout(payload);
+      if (layout && typeof payload?.sessionId === 'string' && payload.sessionId.length > 0 && payload.sessionId.length <= 256) {
+        ipcRenderer.send(RightSidebarSlotIpc.ReportLayout, payload.sessionId, layout);
+      }
+    } else if (preview && data?.type === RightSidebarSlotIpc.ReportSlotBounds) {
+      const report = sanitizeSlotBoundsReport(data.payload);
+      if (report) ipcRenderer.send(RightSidebarSlotIpc.ReportSlotBounds, report);
+    } else if (preview && data?.type === RightSidebarSlotIpc.SlotLifecycle) {
+      const report = sanitizeSlotLifecycleReport(data.payload);
+      if (report) ipcRenderer.send(RightSidebarSlotIpc.SlotLifecycle, report);
+    } else if (preview && data?.type === RightSidebarSlotIpc.RequestCloseConfirm) {
+      const request = sanitizeCloseConfirmRequest(data.payload);
+      if (request) ipcRenderer.send(RightSidebarSlotIpc.RequestCloseConfirm, request);
+    } else if (preview && data?.type === RightSidebarSlotIpc.GuideQuery) {
+      const request = sanitizeGuideQueryRequest(data.payload);
+      if (request) ipcRenderer.send(RightSidebarSlotIpc.GuideQuery, request);
+    } else if (preview && data?.type === RightSidebarSlotIpc.GuideInvoke) {
+      const request = sanitizeGuideInvokeRequest(data.payload);
+      if (request) ipcRenderer.send(RightSidebarSlotIpc.GuideInvoke, request);
+    } else if (preview && data?.type === RightSidebarSlotIpc.AgentBrowserCommand) {
+      const request = sanitizeAgentBrowserCommand(data.payload);
+      if (request) ipcRenderer.send(RightSidebarSlotIpc.AgentBrowserCommand, request);
     } else if (data?.type === WorkbenchIpc.Ready && !!data.preview === preview) {
       ipcRenderer.send(WorkbenchIpc.Ready);
       connected = true;

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest';
 
 import {
+  BETTER_SIDEBAR_PREFIX,
   BuiltinSessionViewId,
   DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
   EMPTY_SESSION_EXTENSION_CATALOG,
@@ -10,6 +11,7 @@ import {
 } from '../../../shared/dshEngine/sessionExtensions';
 import {
   computeSessionHeaderExtensionLayout,
+  homeSidebarTabs,
   resolveEffectiveSessionViewId,
   SessionExtensionLayoutMode,
   togglePinnedSessionView,
@@ -90,6 +92,20 @@ const richCatalog: SessionExtensionCatalogSnapshot = {
 };
 
 describe('sessionExtensionViewModel', () => {
+  test('Home shows only runtime sidebar slots in the current language and drops removed tabs', () => {
+    const tab = richCatalog.items.find(item => item.kind === SessionExtensionKind.RightSidebarTab)!;
+    const catalog = { ...richCatalog, items: [
+      ...richCatalog.items, { ...tab, id: 'unconfirmed', verifiedAtRuntime: false },
+      { ...tab, id: BETTER_SIDEBAR_PREFIX + 'git' },
+      { ...tab, id: 'dsh-context', localizedLabel: { zh: '上下文', en: 'Context' } },
+    ] };
+    expect(homeSidebarTabs(catalog, 'zh', t)).toEqual([
+      { id: tab.id, title: tab.label }, { id: 'dsh-context', title: '上下文' },
+    ]);
+    expect(homeSidebarTabs(catalog, 'en', t)).toContainEqual({ id: 'dsh-context', title: 'Context' });
+    expect(homeSidebarTabs(EMPTY_SESSION_EXTENSION_CATALOG, 'zh', t)).toEqual([]);
+  });
+
   test('renders nothing in default zero-noise state', () => {
     const layout = computeSessionHeaderExtensionLayout({
       catalog: EMPTY_SESSION_EXTENSION_CATALOG,

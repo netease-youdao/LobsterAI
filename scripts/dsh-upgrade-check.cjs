@@ -286,6 +286,10 @@ function checkDumpConfig(env) {
   if (editProgress?.name !== '@lobsterai/dsh-bundle/plugins/edit-progress.mjs' || editProgress.disabled === true) {
     fail('Expected edit progress protection in the active LobsterAI agent preset');
   }
+  const todo = lobsterPreset.config?.plugins?.find(plugin => plugin.id === 'tool-todo');
+  if (todo?.name !== '@deepseek-ai/dsh-tool-todo' || todo.disabled === true || todo.config?.reminder?.enabled !== true) {
+    fail('Expected native todo reminders in the active LobsterAI agent preset');
+  }
 
   for (const [id, pkg] of [
     ['command-goal', '@deepseek-ai/dsh-command-goal'],

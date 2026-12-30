@@ -2190,6 +2190,7 @@ const ModelSelector: React.FC<ModelSelectorProps> = ({
           disabled={disabled}
           onClick={toggleOpen}
           aria-label={iconOnly ? `${i18nService.t('model')}: ${triggerTooltipContent}` : undefined}
+          aria-haspopup="listbox"
           aria-expanded={isOpen}
           className={`flex min-w-0 items-center overflow-hidden hover:bg-surface-raised text-foreground transition-colors disabled:opacity-70 disabled:cursor-wait ${triggerClassName} ${selectedModel?.busy ? 'text-secondary opacity-60 grayscale' : ''} ${isOpen ? 'bg-surface-raised' : ''}`}
         >

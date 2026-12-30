@@ -699,6 +699,20 @@ const coworkSlice = createSlice({
     setHomeDraftDirectory(state, action: PayloadAction<CoworkState['homeDraftDirectory']>) {
       state.homeDraftDirectory = action.payload;
     },
+    adoptHomeDraft(state, { payload: id }: PayloadAction<string>) {
+      if (!id || id === HOME_DRAFT_KEY) return;
+      for (const drafts of [
+        state.draftPrompts, state.draftAttachments, state.draftSelectedTextSnippets, state.draftBrowserAnnotationBatches,
+        state.draftKitIds, state.draftSkillIds, state.draftInheritedSkillIds, state.draftExampleConnectorIds,
+        state.draftCollaborationModes, state.mediaSelection,
+      ]) {
+        if (drafts[HOME_DRAFT_KEY] === undefined) continue;
+        drafts[id] = drafts[HOME_DRAFT_KEY];
+        delete drafts[HOME_DRAFT_KEY];
+      }
+      delete state.homeDraftDirectory;
+    },
+
     setDraftPrompt(state, action: PayloadAction<{ sessionId: string; draft: string }>) {
       const { sessionId, draft } = action.payload;
       if (draft) {
@@ -1888,6 +1902,7 @@ export const {
   dismissDeletedDelegatedRun,
   updateActiveDelegatedRun,
   finishSessionNavigation,
+  adoptHomeDraft,
   setDraftPrompt,
   setHomeDraftDirectory,
   setSteerDraft,

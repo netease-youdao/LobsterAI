@@ -9,6 +9,7 @@ import { confirmReturnedDesktopInput, flushDesktopInput, hasUnflushedDesktopInpu
 // Session-local durable evidence. Inherited input belongs to the original request's session.
 const UNKNOWN = 'unknown';
 const CANCELLED = 'cancelled';
+const TODO_REMINDER = 'todo-reminder';
 const MAX_DIAGNOSTIC_FOREIGN_SOURCE_KINDS = 8;
 
 export const REMOTE_TURN_UNKNOWN_REASON = {
@@ -73,6 +74,16 @@ function isStepContext(message, ids) {
   if (source.kind === CUA_ACTIVITY) return ids.get(message.id) === source.kind && isCuaNotice(message);
   if (source.kind === PTC_MODE) return ids.get(message.id) === source.kind && isPtcResetNotice(message);
   if (source.kind === INTERRUPTED_TURN) return ids.get(message.id) === source.kind && isInterruptedTurnNotice(message);
+  // todo_write reminders are injected directly at pre-step, never through the inbox.
+  if (source.kind === TODO_REMINDER) {
+    const section = source.sections?.[0];
+    return ids.get(message.id) === TODO_REMINDER && message.role === 'user'
+      && source.form === 'snapshot' && source.sourceCommandId === undefined && message.sourceCommandId === undefined
+      && Array.isArray(source.sections) && source.sections.length === 1 && section?.name === TODO_REMINDER
+      && typeof section.text === 'string' && section.text.length > 0
+      && Array.isArray(message.content) && message.content.length === 1
+      && message.content[0]?.type === 'text' && message.content[0].text === section.text;
+  }
   if (source.kind === 'agent-instructions') return source.form === 'instructions' && Array.isArray(source.changes);
   return (source.kind === 'runtime-context' || source.kind === 'time-context')
     && source.form === 'snapshot' && Array.isArray(source.sections);

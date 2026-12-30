@@ -5,12 +5,6 @@ import type { LocalArtifactItem } from '@shared/library/types';
 import { dedupeArtifactsForDisplay, normalizeFilePathForDedup } from '@/services/artifactParser';
 import { type Artifact, ArtifactTypeValue } from '@/types/artifact';
 
-export const ArtifactNewTabMode = {
-  Work: 'work',
-  Code: 'code',
-} as const;
-export type ArtifactNewTabMode = typeof ArtifactNewTabMode[keyof typeof ArtifactNewTabMode];
-
 export const ArtifactNewTabCardId = {
   NewDocument: 'newDocument',
   NewPresentation: 'newPresentation',
@@ -18,11 +12,9 @@ export const ArtifactNewTabCardId = {
   NewMarkdown: 'newMarkdown',
   Files: 'files',
   Browser: 'browser',
-  WorkspaceChanges: 'workspaceChanges',
   SideChat: 'sideChat',
   Subagents: 'subagents',
   OpenLocalFile: 'openLocalFile',
-  RevealWorkspace: 'revealWorkspace',
 } as const;
 export type ArtifactNewTabCardId = typeof ArtifactNewTabCardId[keyof typeof ArtifactNewTabCardId];
 
@@ -84,62 +76,35 @@ export function classifyOmniBarInput(raw: string, language?: string): OmniBarInp
   };
 }
 
-export function resolveNewTabMode(isGitRepository: boolean): ArtifactNewTabMode {
-  return isGitRepository ? ArtifactNewTabMode.Code : ArtifactNewTabMode.Work;
-}
+// A workspace probe can update the footer, never the launcher order.
+export const NEW_TAB_PRIMARY_CARDS = [
+  ArtifactNewTabCardId.NewDocument, ArtifactNewTabCardId.NewPresentation,
+  ArtifactNewTabCardId.Files, ArtifactNewTabCardId.Browser,
+] as const;
 
-export function resolveNewTabPrimaryCards(
-  mode: ArtifactNewTabMode,
-  options?: { includeSideChat?: boolean },
-): ArtifactNewTabCardId[] {
-  const includeSideChat = options?.includeSideChat ?? false;
-  if (mode === ArtifactNewTabMode.Code) {
-    return [
-      ArtifactNewTabCardId.Files,
-      ArtifactNewTabCardId.WorkspaceChanges,
-      ArtifactNewTabCardId.Browser,
-      includeSideChat ? ArtifactNewTabCardId.SideChat : ArtifactNewTabCardId.NewMarkdown,
-    ];
-  }
-  if (includeSideChat) {
-    return [
-      ArtifactNewTabCardId.NewDocument,
-      ArtifactNewTabCardId.Files,
-      ArtifactNewTabCardId.Browser,
-      ArtifactNewTabCardId.SideChat,
-    ];
-  }
-  return [
-    ArtifactNewTabCardId.NewDocument,
-    ArtifactNewTabCardId.NewPresentation,
-    ArtifactNewTabCardId.Files,
-    ArtifactNewTabCardId.Browser,
-  ];
-}
-
-export function resolveNewTabOverflowItems(
-  mode: ArtifactNewTabMode,
-  options: {
-    isGitRepository: boolean;
-    hasWorkingDirectory: boolean;
-    includeSubagents?: boolean;
-    includeSideChat?: boolean;
-  },
-): ArtifactNewTabCardId[] {
-  if (mode === ArtifactNewTabMode.Code) {
-    return [
-      ArtifactNewTabCardId.NewDocument,
-      ArtifactNewTabCardId.NewPresentation,
-      ArtifactNewTabCardId.NewSpreadsheet,
-      ...(options.includeSideChat ? [ArtifactNewTabCardId.NewMarkdown] : []),
-    ];
-  }
-  return [
-    ...(options.includeSideChat ? [ArtifactNewTabCardId.NewPresentation] : []),
+export function resolveNewTabTools(pins: readonly string[], includeSideChat: boolean, includeSubagents: boolean) {
+  const available = [
     ArtifactNewTabCardId.NewSpreadsheet,
     ArtifactNewTabCardId.NewMarkdown,
-    ...(options.isGitRepository ? [ArtifactNewTabCardId.WorkspaceChanges] : []),
+    ...(includeSideChat ? [ArtifactNewTabCardId.SideChat] : []),
+    ...(includeSubagents ? [ArtifactNewTabCardId.Subagents] : []),
+    ArtifactNewTabCardId.OpenLocalFile,
   ];
+  return {
+    pinned: available.filter(id => pins.includes(id)).sort((a, b) => pins.indexOf(a) - pins.indexOf(b)),
+    overflow: available.filter(id => !pins.includes(id)),
+  };
+}
+
+// Resolve identity while full content is available (including inline media).
+// Opening a guide only needs search metadata and local service URLs. The
+// owning desktop session still holds the original payload for selection.
+export function guideArtifactIndex(artifacts: Artifact[]): Artifact[] {
+  return dedupeArtifactsForDisplay(artifacts).map(artifact => {
+    const { id, sessionId, messageId, type, title, fileName, filePath, createdAt } = artifact;
+    const url = type === ArtifactTypeValue.LocalService ? artifact.url || artifact.content : undefined;
+    return { id, sessionId, messageId, type, title, fileName, filePath, createdAt, url, content: '' };
+  });
 }
 
 export function filterSessionArtifactsForOmniBar(

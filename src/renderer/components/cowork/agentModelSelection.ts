@@ -79,6 +79,10 @@ export function resolveAgentModelSelection({
     return { selectedModel: fallbackModel, usesFallback: true, hasInvalidExplicitModel: true };
   }
 
+  if (sessionPresetId) {
+    const preset = availableModels.find(model => model.presetId === sessionPresetId);
+    return { selectedModel: preset ?? null, usesFallback: false, hasInvalidExplicitModel: !preset || preset.accessible === false };
+  }
   if (fallbackModel?.presetId) return { selectedModel: fallbackModel, usesFallback: false, hasInvalidExplicitModel: false };
   const normalizedAgentModel = agentModel.trim();
   if (normalizedAgentModel) {

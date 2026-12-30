@@ -28,6 +28,7 @@ import CreditsIcon from '../icons/CreditsIcon';
 import { resolveFixedPopoverPlacement, resolvePopoverBoundaryBounds } from './popoverPlacement';
 import {
   buildTurnModelTokenRows,
+  formatPartialTurnUsage,
   formatTurnCredits,
   formatTurnTokenAmount,
   formatTurnUsageCredits,
@@ -363,7 +364,7 @@ const TurnUsageChip: React.FC<TurnUsageChipProps> = ({ userMessageId, turnUsage,
             )}
             {turnUsage.status === CoworkTurnUsageStatus.Partial && (
               <div className="mt-2.5 flex items-center justify-between gap-2 text-warning" role="status">
-                <span>{i18nService.t('coworkTurnUsagePartial')}</span>
+                <span>{formatPartialTurnUsage(turnUsage, key => i18nService.t(key))}</span>
                 {refreshButton}
               </div>
             )}

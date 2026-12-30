@@ -76,6 +76,14 @@ describe('resolveModelThinkingLevel', () => {
 });
 
 describe('resolveAgentModelSelection', () => {
+  test('a new tool task keeps its pending preset even if the agent default changes', () => {
+    const preset: Model = { id: 'yd-fast', name: 'Fast', presetId: ModelPresetId.Balanced, isServerModel: true };
+    const input = { sessionModel: '', sessionPresetId: ModelPresetId.Balanced, agentModel: '',
+      fallbackModel: models[0], engine: 'dsh' as const };
+    expect(resolveAgentModelSelection({ ...input, availableModels: [preset] }).selectedModel).toBe(preset);
+    expect(resolveAgentModelSelection({ ...input, availableModels: models }).hasInvalidExplicitModel).toBe(true);
+  });
+
   test('a bound mode keeps current mode window policy and real-model capabilities', () => {
     const real: Model = { id: 'deepseek-flash', name: 'Flash', providerKey: 'lobsterai-server',
       isServerModel: true, contextWindow: 1_000_000, supportsImage: true };

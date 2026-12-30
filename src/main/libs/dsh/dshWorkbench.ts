@@ -4,12 +4,33 @@ import path from 'node:path';
 import { BaseWindow, type BrowserWindow, type IpcMainEvent, session, shell, type WebContents, WebContentsView } from 'electron';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
-import { BETTER_SIDEBAR_FILES, BETTER_SIDEBAR_PREFIX, SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
+import {
+  isUnifiedRightSidebarEnabled,
+  type RightSidebarAgentBrowserCommandRequest,
+  type RightSidebarCloseConfirmRequest,
+  type RightSidebarGuideInvokeRequest,
+  type RightSidebarGuideQueryRequest,
+  type RightSidebarLayoutState,
+  type RightSidebarRect,
+  type RightSidebarSlotBoundsReport,
+  RightSidebarSlotIpc,
+  type RightSidebarSlotLifecycleReport,
+  sanitizeAgentBrowserCommand,
+  sanitizeCloseConfirmRequest,
+  sanitizeGuideInvokeRequest,
+  sanitizeGuideQueryRequest,
+  sanitizeRightSidebarLayout,
+  sanitizeSlotBoundsReport,
+  sanitizeSlotLifecycleReport,
+  UNIFIED_RIGHTBAR_ARGUMENT,
+} from '../../../shared/dshEngine/rightSidebarSlots';
+import { BETTER_SIDEBAR_FILES, isPreviewSidebarTab, SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
 import {
   CUA_TEXTURE_ARGUMENT,
   PREVIEW_ARGUMENT,
   PreviewAction,
   type PreviewCatalog,
+  PreviewCoverAction,
   previewInteraction,
   type PreviewTurnCommand,
   PreviewTurnCommandKind,
@@ -40,6 +61,24 @@ import { holdWorkbenchFrame } from './workbenchSwitchFrame';
 // before the webContents event and could otherwise reload a revoked session.
 const previewContents = new WeakSet<WebContents>();
 
+// Request a compositor frame at the new size, then one after the responsive
+// panel has measured it. Never hold up the window for an unresponsive client.
+async function waitForResizedPreview(wc: WebContents): Promise<void> {
+  const pixel = { x: 0, y: 0, width: 1, height: 1 };
+  let timer: ReturnType<typeof setTimeout>;
+  const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, 300); });
+  try {
+    await Promise.race([deadline, (async () => {
+      await wc.capturePage(pixel);
+      await wc.capturePage(pixel);
+    })()]);
+  } catch {
+    // A failed readback must also restore the live view.
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
 // Electron can keep a partition alive after its WebContents is destroyed.
 // These long-lived handlers must never capture the view or its account.
 const denyPreviewPermission = () => false;
@@ -59,9 +98,12 @@ interface Mount {
   bottom: number;
   right: number;
   coverRevision: number;
+  coverPending?: boolean;
+  stagingResize?: boolean;
   needsAttach: boolean;
   sidebarFiles?: boolean;
   productNavigation?: string;
+  pendingTurnMeta?: PreviewTurnFooterState;
   confirmed: boolean;
   canOpen?: (id: string) => boolean;
   actions?: PreviewActions;
@@ -76,6 +118,17 @@ interface Navigation {
   awaitingLayout: boolean;
   reveal?: () => void;
   finish: (result: WorkbenchResult, reason?: WorkbenchOutcome) => void;
+}
+
+export interface DshWorkbenchRightSidebarBridge {
+  onContainerChanged(): void;
+  onLayoutReport(sessionId: string, layout: RightSidebarLayoutState): void;
+  onBoundsReport(report: RightSidebarSlotBoundsReport): void;
+  onLifecycleReport(report: RightSidebarSlotLifecycleReport): void;
+  onCloseConfirmRequest(request: RightSidebarCloseConfirmRequest): void;
+  onGuideQuery(request: RightSidebarGuideQueryRequest): void;
+  onGuideInvoke(request: RightSidebarGuideInvokeRequest): void;
+  onAgentBrowserCommand(request: RightSidebarAgentBrowserCommandRequest): void;
 }
 
 // One page per DSH Host. Moving its native view preserves the plugin's own
@@ -95,6 +148,7 @@ export class DshWorkbench {
   private previewCurrent?: () => boolean;
   private transport?: PreviewTransport;
   private retainPreview = false;
+  private rightSidebarBridge: DshWorkbenchRightSidebarBridge | null = null;
 
   constructor(
     private readonly title: string,
@@ -117,7 +171,11 @@ export class DshWorkbench {
         // A preview gets a fresh, non-persistent partition. Electron retains the
         // partition after the view closes, so its HTTP cache cannot be reused.
         session: session.fromPartition(`lobster-preview-${randomUUID()}`, { cache: false }),
-        additionalArguments: this.presentation ? [PREVIEW_ARGUMENT, CUA_TEXTURE_ARGUMENT] : [PREVIEW_ARGUMENT],
+        additionalArguments: [
+          PREVIEW_ARGUMENT,
+          ...(this.presentation ? [CUA_TEXTURE_ARGUMENT] : []),
+          ...(isUnifiedRightSidebarEnabled() ? [UNIFIED_RIGHTBAR_ARGUMENT] : []),
+        ],
         backgroundThrottling: false,
         // A hidden navigation must not commit the host composer's IME preedit.
         // Explicit native input receives focus after selection.
@@ -344,6 +402,54 @@ export class DshWorkbench {
       if (!valid(event) || !mount?.confirmed || !mount.current() || !Object.values(PreviewAction).includes(action)) return;
       mount.owner.webContents.send(WorkbenchIpc.PreviewAction, mount.id, action);
     });
+    if (preview) {
+      const allowRightSidebar = (event: IpcMainEvent, sessionId: string) => {
+        const mount = this.mount;
+        return valid(event) && !!mount?.confirmed && mount.sessionId === sessionId
+          && mount.current() && !!mount.canOpen?.(sessionId);
+      };
+      wc.ipc.on(RightSidebarSlotIpc.ReportLayout, (event, sessionId: unknown, rawLayout: unknown) => {
+        if (typeof sessionId !== 'string' || !allowRightSidebar(event, sessionId)) return;
+        const layout = sanitizeRightSidebarLayout(rawLayout);
+        if (layout) this.rightSidebarBridge?.onLayoutReport(sessionId, layout);
+      });
+      wc.ipc.on(RightSidebarSlotIpc.ReportSlotBounds, (event, rawReport: unknown) => {
+        const report = sanitizeSlotBoundsReport(rawReport);
+        if (report && allowRightSidebar(event, report.sessionId)) {
+          this.rightSidebarBridge?.onBoundsReport(report);
+        }
+      });
+      wc.ipc.on(RightSidebarSlotIpc.SlotLifecycle, (event, rawReport: unknown) => {
+        const report = sanitizeSlotLifecycleReport(rawReport);
+        if (report && allowRightSidebar(event, report.sessionId)) {
+          this.rightSidebarBridge?.onLifecycleReport(report);
+        }
+      });
+      wc.ipc.on(RightSidebarSlotIpc.RequestCloseConfirm, (event, rawReq: unknown) => {
+        const req = sanitizeCloseConfirmRequest(rawReq);
+        if (req && allowRightSidebar(event, req.sessionId)) {
+          this.rightSidebarBridge?.onCloseConfirmRequest(req);
+        }
+      });
+      wc.ipc.on(RightSidebarSlotIpc.GuideQuery, (event, rawReq: unknown) => {
+        const req = sanitizeGuideQueryRequest(rawReq);
+        if (req && allowRightSidebar(event, req.sessionId)) {
+          this.rightSidebarBridge?.onGuideQuery(req);
+        }
+      });
+      wc.ipc.on(RightSidebarSlotIpc.GuideInvoke, (event, rawReq: unknown) => {
+        const req = sanitizeGuideInvokeRequest(rawReq);
+        if (req && allowRightSidebar(event, req.sessionId)) {
+          this.rightSidebarBridge?.onGuideInvoke(req);
+        }
+      });
+      wc.ipc.on(RightSidebarSlotIpc.AgentBrowserCommand, (event, rawReq: unknown) => {
+        const req = sanitizeAgentBrowserCommand(rawReq);
+        if (req && allowRightSidebar(event, req.sessionId)) {
+          this.rightSidebarBridge?.onAgentBrowserCommand(req);
+        }
+      });
+    }
     if (preview) wc.ipc.on(WorkbenchIpc.PreviewTurnCommand, (event, command: unknown) => {
       const mount = this.mount;
       if (!valid(event) || !mount || !this.commandSession(mount.id) || !command || typeof command !== 'object') return;
@@ -406,9 +512,19 @@ export class DshWorkbench {
             () => this.view === view && this.mount === mounted && mounted.confirmed), pluginLinks, this.editorLinks);
         }
         if (nav.request.preview) this.syncSidebars(mounted);
+        if (mounted.pendingTurnMeta) {
+          wc.send(WorkbenchIpc.PreviewTurnMeta, mounted.pendingTurnMeta);
+          mounted.pendingTurnMeta = undefined;
+        }
         view.setVisible(true);
+        this.rightSidebarBridge?.onContainerChanged();
         if (!nav.request.preview || nav.request.preview.nativeInput) wc.focus();
-        nav.finish({ ok: true, tabMissing, tabs: this.tabs });
+        nav.finish({
+          ok: true,
+          tabMissing,
+          tabs: this.tabs,
+          ...(nav.request.preview?.unifiedRightbar ? { unifiedRightbar: true } : {}),
+        });
       };
       if (nav.awaitingLayout) nav.reveal = reveal;
       else reveal();
@@ -420,7 +536,7 @@ export class DshWorkbench {
         if (!catalog?.hasTabsInfo || !preview()) return;
         // The preview can serve the read-only explorer. Other Better Sidebar
         // panes require separate authority (Git writes, prompts or subagents).
-        const tabs = catalog.tabs.filter(tab => !tab.id.startsWith(BETTER_SIDEBAR_PREFIX) || tab.id === BETTER_SIDEBAR_FILES);
+        const tabs = catalog.tabs.filter(tab => isPreviewSidebarTab(tab.id));
         this.onRuntimeCatalog?.({ ...payload, tabs });
         this.tabs = tabs.map(({ id, title }) => ({
           id, title: id === BETTER_SIDEBAR_FILES ? t('workbenchBetterSidebar', { title }) : title,
@@ -448,7 +564,7 @@ export class DshWorkbench {
     this.unbindOwner();
     this.boundOwner = owner;
     owner.once('closed', this.ownerGone);
-    owner.webContents.once('did-start-loading', this.ownerGone);
+    owner.webContents.on('did-start-navigation', this.ownerNavigation);
     owner.webContents.once('render-process-gone', this.ownerGone);
   }
 
@@ -458,7 +574,7 @@ export class DshWorkbench {
     this.boundOwner = null;
     owner.off('closed', this.ownerGone);
     if (!owner.isDestroyed() && !owner.webContents.isDestroyed()) {
-      owner.webContents.off('did-start-loading', this.ownerGone);
+      owner.webContents.off('did-start-navigation', this.ownerNavigation);
       owner.webContents.off('render-process-gone', this.ownerGone);
     }
   }
@@ -496,8 +612,13 @@ export class DshWorkbench {
 
   sendTurnMeta(viewId: string, state: PreviewTurnFooterState): void {
     if (!this.previewCurrent || !this.view || this.view.webContents.isDestroyed()) return;
-    if (this.mountedSession(viewId) === null) return;
-    this.view.webContents.send(WorkbenchIpc.PreviewTurnMeta, state);
+    if (this.mountedSession(viewId) !== null) {
+      this.view.webContents.send(WorkbenchIpc.PreviewTurnMeta, state);
+      return;
+    }
+    if (this.mount?.id === viewId && this.mount.current()) {
+      this.mount.pendingTurnMeta = state;
+    }
   }
 
   commitPreview(owner: BrowserWindow, viewId: string): void {
@@ -558,11 +679,14 @@ export class DshWorkbench {
     if (options?.preview && (options.preview.nativeInput || tabId)) this.retainPreview = true;
     const previous = this.mount;
     const hold = options?.staged && options.preview?.nativeInput === false && previous?.productNavigation
-      && previous.owner === owner && previous.sessionId !== sessionId && previous.confirmed
+      && previous.owner === owner && previous.sessionId !== sessionId && previous.confirmed && !previous.stagingResize
       && !owner.isDestroyed() && view.getVisible() && previous.current() && previous.canOpen?.(previous.sessionId);
     this.cancel(WorkbenchOutcome.Superseded);
     if (attached) {
       this.mount.confirmed = false;
+      this.mount.stagingResize = false;
+      this.mount.coverRevision++;
+      this.mount.coverPending = false;
       this.mount.sidebarFiles = false;
     } else {
       const reuse = options?.preview && previous?.owner === owner && this.view === view && !owner.isDestroyed();
@@ -621,6 +745,12 @@ export class DshWorkbench {
     });
   }
 
+  // did-start-loading also fires for subframes created by a restored
+  // Artifact webview. Only replacing the owner document ends its lease.
+  private readonly ownerNavigation = (event: Electron.WebContentsDidStartNavigationEventParams) => {
+    if (event.isMainFrame && !event.isSameDocument) this.ownerGone();
+  };
+
   private readonly ownerGone = () => this.previewCurrent ? this.dispose() : this.unmount(true);
 
   private readonly layout = () => {
@@ -633,31 +763,111 @@ export class DshWorkbench {
     if (this.previewCurrent && this.view.webContents.getZoomFactor() !== zoom) this.view.webContents.setZoomFactor(zoom);
     const bottom = this.previewCurrent ? Math.ceil(mount.bottom * zoom) : 0;
     const right = this.previewCurrent ? Math.ceil(mount.right * zoom) : 0;
-    this.view.setBounds({ x, y, width: Math.max(0, width - x - right), height: Math.max(0, height - y - bottom) });
+    // Hidden native views can defer their first layout until shown on macOS.
+    // Keep one edge in the window so Chromium paints at the final size while
+    // the host displays the previous frame.
+    this.view.setBounds({
+      x: mount.stagingResize ? Math.max(0, width - 1) : x, y,
+      width: Math.max(0, width - x - right), height: Math.max(0, height - y - bottom),
+    });
     // On macOS a hidden child attached at 0 × 0 keeps that viewport until
     // first reveal. Size it before attaching so Chat can restore its anchor.
     if (mount.needsAttach) {
       mount.needsAttach = false;
-      mount.owner.contentView.addChildView(this.view);
+      // Home detaches the transcript but keeps prewarmed Artifact and Word
+      // views attached. Its loading placeholders must stay below those views.
+      if (this.previewCurrent) mount.owner.contentView.addChildView(this.view, 0);
+      else mount.owner.contentView.addChildView(this.view);
     }
+    if (this.previewCurrent) this.rightSidebarBridge?.onContainerChanged();
   };
+
+  setRightSidebarBridge(bridge: DshWorkbenchRightSidebarBridge | null): void {
+    this.rightSidebarBridge = bridge;
+  }
+
+  getMountedViewId(): string | null {
+    return this.mount?.confirmed && this.mount.current() ? this.mount.id : null;
+  }
+
+  getMountedSessionId(): string | null {
+    return this.mount?.confirmed && this.mount.current() ? (this.mount.sessionId || null) : null;
+  }
+
+  isPreviewVisible(): boolean {
+    return Boolean(this.previewCurrent && this.mount?.confirmed && !this.mount.stagingResize
+      && this.mount.current() && this.view?.getVisible());
+  }
+
+  getPreviewBounds(): RightSidebarRect | null {
+    const mount = this.mount;
+    if (!this.previewCurrent || !mount?.confirmed || !mount.current() || !this.view || mount.owner.isDestroyed()) return null;
+    if (mount.stagingResize || !this.view.getVisible()) return null;
+    const { width, height } = mount.owner.getContentBounds();
+    const zoom = mount.owner.webContents.getZoomFactor() || 1;
+    const dipWidth = width / zoom;
+    const dipHeight = height / zoom;
+    const x = Math.min(dipWidth, Math.max(0, mount.left));
+    const y = Math.min(dipHeight, Math.max(0, mount.top));
+    const right = Math.max(0, mount.right);
+    const bottom = Math.max(0, mount.bottom);
+    const w = Math.max(0, dipWidth - x - right);
+    const h = Math.max(0, dipHeight - y - bottom);
+    return w > 0 && h > 0 ? { x, y, width: w, height: h } : null;
+  }
+
+  sendRightSidebarMessage(channel: RightSidebarSlotIpc, payload: unknown): void {
+    if (!this.previewCurrent || !this.view || this.view.webContents.isDestroyed()) return;
+    this.view.webContents.send(channel, payload);
+  }
 
   // A WebContentsView always paints above the host's DOM. While a composer
   // popup is open, keep the same plugin page alive behind an in-memory still.
-  async cover(id: string, covered: boolean): Promise<string | null> {
+  async cover(id: string, covered: boolean | PreviewCoverAction): Promise<string | null> {
     const mount = this.mount;
     const view = this.view;
     if (!this.previewCurrent || !mount || !view || this.mountedSession(id) === null) return null;
-    const revision = ++mount.coverRevision;
-    if (!covered) {
+    if (covered === false || covered === PreviewCoverAction.Show) {
+      const revision = ++mount.coverRevision;
+      mount.coverPending = false;
+      if (mount.stagingResize) {
+        await waitForResizedPreview(view.webContents);
+        if (this.mount !== mount || this.view !== view || mount.coverRevision !== revision
+          || this.mountedSession(id) === null) return null;
+        mount.stagingResize = false;
+        this.layout();
+      }
       view.setVisible(true);
+      this.rightSidebarBridge?.onContainerChanged();
       return null;
     }
+    if (covered === PreviewCoverAction.StageResize) {
+      if (!mount.coverPending) return null;
+      mount.coverPending = false;
+      mount.stagingResize = true;
+      this.layout();
+      return null;
+    }
+    if (covered === PreviewCoverAction.Hide) {
+      if (!mount.coverPending) return null;
+      mount.coverPending = false;
+      view.setVisible(false);
+      this.rightSidebarBridge?.onContainerChanged();
+      return null;
+    }
+    const revision = ++mount.coverRevision;
+    mount.coverPending = false;
     const frame = await view.webContents.capturePage().catch((): null => null);
     if (this.mount !== mount || this.view !== view || mount.coverRevision !== revision
       || this.mountedSession(id) === null) return null;
+    const still = frame && !frame.isEmpty() ? frame.toDataURL() : null;
+    if (covered === PreviewCoverAction.Capture) {
+      mount.coverPending = true;
+      return still;
+    }
     view.setVisible(false);
-    return frame && !frame.isEmpty() ? frame.toDataURL() : null;
+    this.rightSidebarBridge?.onContainerChanged();
+    return still;
   }
 
   private syncSidebars(mount: Mount): void {
@@ -707,6 +917,7 @@ export class DshWorkbench {
     }
     if (this.view && !this.view.webContents.isDestroyed()) {
       this.view.setVisible(false);
+      if (this.previewCurrent) this.rightSidebarBridge?.onContainerChanged();
       if (this.previewCurrent && this.ready && !this.pending) {
         this.view.webContents.setBackgroundThrottling?.(true);
       }

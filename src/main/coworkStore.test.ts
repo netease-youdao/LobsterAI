@@ -279,6 +279,16 @@ beforeEach(() => {
   setupDb();
 });
 
+test('authorizes visible deliverable destinations without matching code or filename substrings', () => {
+  insertSession('delivery');
+  insertMessage('link', 'delivery', 'assistant',
+    '[成片](file:///work/My%20Files/成片.mp4) [网页](dist/index.html) `[example](hidden.png)`', null, 1);
+  expect(store.hasDocumentMention('delivery', '/work/My Files/成片.mp4')).toBe(true);
+  expect(store.hasDocumentMention('delivery', 'dist/index.html')).toBe(true);
+  expect(store.hasDocumentMention('delivery', 'index.html')).toBe(false);
+  expect(store.hasDocumentMention('delivery', 'hidden.png')).toBe(false);
+});
+
 test('matches partially escaped Office links only in the active conversation', () => {
   insertSession('slides');
   insertSession('other');

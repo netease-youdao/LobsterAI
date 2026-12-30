@@ -9,10 +9,10 @@ export interface TerminalLauncherProps {
   sessionId: string;
   create: (shellPath?: string) => void;
   busy: boolean;
-  compact?: boolean;
+  loadShells?: () => Promise<TerminalShell[]>;
 }
 
-export default function TerminalLauncher({ sessionId, create, busy, compact }: TerminalLauncherProps) {
+export default function TerminalLauncher({ sessionId, create, busy, loadShells }: TerminalLauncherProps) {
   const t = (key: string) => i18nService.t(key);
   const [open, setOpen] = useState(false);
   const [shells, setShells] = useState<TerminalShell[] | null>(null);
@@ -34,26 +34,27 @@ export default function TerminalLauncher({ sessionId, create, busy, compact }: T
     document.addEventListener('mousedown', close);
     document.addEventListener('keydown', escape);
     setShells(null);
-    void terminalService.shells(sessionId).then(result => {
-      if (!disposed) setShells(result.ok ? result.value : []);
+    const request = loadShells ? loadShells() : terminalService.shells(sessionId).then(result => result.ok ? result.value : []);
+    void request.catch(() => []).then(items => {
+      if (!disposed) setShells(items);
     });
     return () => {
       disposed = true;
       document.removeEventListener('mousedown', close);
       document.removeEventListener('keydown', escape);
     };
-  }, [open, retry, sessionId]);
+  }, [open, retry, sessionId, loadShells]);
 
   const launch = (path?: string) => { setOpen(false); create(path); };
   const selected = shells?.find(item => item.path === preferredShell()) ?? shells?.[0];
   return (
-    <div ref={root} className={compact ? 'relative' : 'relative mt-3 [container-type:inline-size]'}>
-      <div className={`flex items-stretch overflow-hidden ${compact ? 'h-8 rounded-lg' : 'h-11 rounded-2xl border border-border/60 bg-surface-raised/80 dark:bg-surface'}`}>
+    <div ref={root} className="relative mt-3 [container-type:inline-size]">
+      <div className="flex h-11 items-stretch overflow-hidden rounded-2xl border border-border/60 bg-surface-raised/80 dark:bg-surface">
         <button type="button" disabled={busy} onClick={() => launch()} aria-label={t('terminalNew')} aria-keyshortcuts="Control+`" title={t('terminalNew')}
-          className={`flex min-w-0 flex-1 items-center gap-2.5 text-[13px] hover:bg-surface-raised disabled:opacity-50 dark:hover:bg-surface-raised ${compact ? 'px-2.5' : 'pl-4 pr-2 font-medium [@container_(max-width:165px)]:gap-1 [@container_(max-width:165px)]:px-2'}`}>
-          <CommandLineIcon className={`shrink-0 text-indigo-500 dark:text-indigo-400 ${compact ? 'h-4 w-4' : 'h-5 w-5'}`} />
+          className="flex min-w-0 flex-1 items-center gap-2.5 text-[13px] hover:bg-surface-raised disabled:opacity-50 dark:hover:bg-surface-raised pl-4 pr-2 font-medium [@container_(max-width:165px)]:gap-1 [@container_(max-width:165px)]:px-2">
+          <CommandLineIcon className="h-5 w-5 shrink-0 text-indigo-500 dark:text-indigo-400" />
           <span className="truncate">{t(busy ? 'terminalStarting' : 'terminalNew')}</span>
-          {!compact && <kbd className="ml-auto shrink-0 font-sans text-xs font-normal text-muted [@container_(max-width:220px)]:hidden">Ctrl + &#96;</kbd>}
+          <kbd className="ml-auto shrink-0 font-sans text-xs font-normal text-muted [@container_(max-width:220px)]:hidden">Ctrl + &#96;</kbd>
         </button>
         <button type="button" ref={toggle} disabled={busy} onClick={() => setOpen(value => !value)}
           title={t('terminalShell')} aria-label={t('terminalShell')} aria-expanded={open}
@@ -62,7 +63,8 @@ export default function TerminalLauncher({ sessionId, create, busy, compact }: T
         </button>
       </div>
       {open && (
-        <div className={`z-40 max-h-52 overflow-auto rounded-xl border border-border bg-background p-1.5 text-[13px] shadow-lg dark:bg-surface-raised ${compact ? 'relative mt-1' : 'absolute bottom-full right-0 mb-1 w-52 max-w-full'}`}>
+        <div role="group" aria-label={t('terminalShell')}
+          className="absolute bottom-full right-0 z-40 mb-1 max-h-52 w-52 max-w-full overflow-auto rounded-xl border border-border bg-background p-1.5 text-[13px] shadow-lg dark:bg-surface-raised">
           {shells === null ? <div className="p-2 text-secondary">{t('loading')}</div> : !shells.length ? (
             <button type="button" className="p-2 text-secondary" onClick={() => setRetry(value => value + 1)}>
               {t('terminalShellFailed')} · {t('retry')}

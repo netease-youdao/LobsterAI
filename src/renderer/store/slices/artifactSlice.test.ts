@@ -1,13 +1,16 @@
 import { expect, test } from 'vitest';
 
+import { ArtifactSpecialTab } from '../../../shared/artifactPreview/tabs';
 import { ShareDeploymentCandidateSource } from '../../../shared/shareDeployment/constants';
-import { type Artifact, ArtifactTypeValue } from '../../types/artifact';
+import { type Artifact, ArtifactTypeValue, CoworkArtifactScope } from '../../types/artifact';
 import type { RootState } from '..';
 import artifactReducer, {
   activateArtifactNewTab,
   activateArtifactPreviewTab,
   addArtifact,
   addLinkedFileArtifact,
+  adoptHomeTabs,
+  consumeHomeTabs,
   MAX_CACHED_ARTIFACT_SESSIONS,
   MAX_INACTIVE_ARTIFACT_CONTENT_BYTES,
   openArtifactPreviewTab,
@@ -706,4 +709,24 @@ test('setSessionArtifacts evicts inactive sessions when inactive content exceeds
 
   expect(state.artifactsBySession['session-c']).toHaveLength(1);
   expect(state.artifactsBySession['session-a']).toBeUndefined();
+});
+
+test('home handoff moves only open previews once and the receiving session consumes it', () => {
+  const home = CoworkArtifactScope.Home;
+  const sessionId = 'new-session';
+  const artifacts = ['open', 'closed'].map(id => ({ ...makeVideoArtifact(id, '/work/' + id + '.mp4', id), title: id, fileName: id + '.mp4', sessionId: home }));
+  const handoff = { sessionId, special: ArtifactSpecialTab.NewTab, browsers: { tabs: [], activeTabId: null },
+    filesOpen: false, guideOpen: false };
+  let state = artifactReducer(undefined, setSessionArtifacts({ sessionId: home, artifacts }));
+  expect(artifactReducer(state, adoptHomeTabs(handoff))).toBe(state);
+  state = artifactReducer(state, openArtifactPreviewTab({ sessionId: home, artifactId: 'open' }));
+  const active = state.activePreviewTabIdBySession[home];
+  state = artifactReducer(state, adoptHomeTabs(handoff));
+  expect(state.artifactsBySession[sessionId]).toEqual([{ ...artifacts[0], sessionId }]);
+  expect(state.artifactsBySession[home]).toEqual([artifacts[1]]);
+  expect(state.activePreviewTabIdBySession[sessionId]).toBe(active);
+  expect(state.panelOpenBySession[home]).toBe(false);
+  expect(artifactReducer(state, adoptHomeTabs(handoff))).toBe(state);
+  expect(artifactReducer(state, consumeHomeTabs('other')).handoff).toEqual(handoff);
+  expect(artifactReducer(state, consumeHomeTabs(sessionId)).handoff).toBeUndefined();
 });

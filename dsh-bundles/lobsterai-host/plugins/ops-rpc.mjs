@@ -727,14 +727,6 @@ export function apply(ctx) {
               return jsonResponse({ ok: true, result: await remoteTurnOperation(ctx, payload, cancel, true) });
             } finally { modelWrites.delete(id); }
           }
-          case 'inspectUserTerminal': {
-            const controller = ctx.get('terminalController');
-            const agent = ctx.get('agents')?.get(payload?.sessionId);
-            const terminal = agent && controller?.list(agent.id).find(item => item.id === payload?.id && item.origin === 'user');
-            const idle = terminal && (terminal.state === 'exited'
-              || await controller.inspectActivity(agent, terminal.id) === 'idle');
-            return jsonResponse({ ok: true, result: { idle: Boolean(idle) } });
-          }
           case 'inspectSessionIdle':
             return jsonResponse({ ok: true, result: await inspectSessionIdle(ctx, payload) });
           case 'repairInterruptedRemoteTurn': {

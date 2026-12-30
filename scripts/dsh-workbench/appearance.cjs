@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { surface, toggle } = require('./artifact-ui.cjs');
 const { until } = require('./desktop.cjs');
 const { button, currentTask, waitMounted } = require('./sessions.cjs');
 
@@ -71,6 +72,24 @@ async function verifyAppearance({ desktop, model, step, capture }) {
         && width > 300 && height > 100 && x + width <= owner.getContentBounds().width + 1
         && y + height <= owner.getContentBounds().height + 1;
     }, { url: page.url(), value: factor }), 'matching zoom ' + factor, 4000);
+    if (custom || factor === 1) {
+      await panel.first().click();
+      const guest = await surface(page);
+      await button(guest, english ? 'New document' : '新建文档').first().waitFor();
+      await guest.waitForFunction(({ theme, dark, base, text, lang }) => {
+        const root = document.documentElement;
+        const style = getComputedStyle(root);
+        return root.lang === lang && root.dataset.theme === theme && root.classList.contains('dark') === dark
+          && style.getPropertyValue('--lobster-background').trim() === base
+          && style.getPropertyValue('--lobster-text-primary').trim() === text;
+      }, { ...expected, lang: english ? 'en' : 'zh' }, { timeout: 5000 });
+      await until(() => app.evaluate(({ BrowserWindow }, zoom) => BrowserWindow.getAllWindows().some(win =>
+        win.contentView.children.some(v => v.getVisible() && v.webContents?.getURL().includes('artifact-surface.html')
+          && Math.abs(v.webContents.getZoomFactor() - zoom) < 0.005)), factor), 'guide zoom ' + factor, 5000);
+      if (custom && factor === 1) await capture(guest, 'guide-custom-' + (english ? 'en' : 'zh'));
+      await toggle(client).click();
+      await panel.first().waitFor();
+    }
     await input().focus();
     assert(await input().evaluate(n => n === document.activeElement));
     assert.equal(await input().inputValue(), draft);

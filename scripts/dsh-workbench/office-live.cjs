@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const artifactUI = require('./artifact-ui.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { until } = require('./desktop.cjs');
@@ -13,8 +14,9 @@ const docx = 'word/document.xml';
 const draft = '仅保留在会话的草稿';
 
 async function newFile(page, name) {
-  if (name !== '新建文档') await button(page, '更多工具').click();
-  await button(page, name).click();
+  const entry = button(page, name).first();
+  if (!await entry.isVisible()) await button(page, '更多工具').first().click();
+  await entry.click();
 }
 
 async function fillCell(page, text, x = 70, y = 30) {
@@ -35,24 +37,32 @@ async function setTitle(page, text) {
 }
 
 async function verifyOffice({ desktop, model, profile, step, capture }, enabled = true) {
-  const { page, native, input, pages, send } = desktop;
+  const { page: main, native, input, pages, send } = desktop;
+  let page = main;
   const mode = enabled ? '工作台' : '现版';
   const file = name => path.join(profile.cwd, names[name]);
   const sheet = () => readPart(file('excel'), xlsx);
   const slides = () => readPart(file('ppt'), pptx);
   const word = () => readPart(file('word'), docx);
   const completed = () => until(() => currentTask(desktop, title)?.status === 'completed', 'office completion');
-  const control = name => button(page, name).first();
+  const control = name => {
+    if (enabled && Object.values(names).includes(name)) return artifactUI.title(native(), name).first();
+    if (enabled && name === '添加标签页') return button(native(), '新标签页').first();
+    if (enabled && name === '收起预览面板') return artifactUI.toggle(native());
+    return button(page, name).first();
+  };
   const baseline = model.calls.length;
   const checkSplit = async () => {
     if (!enabled) return;
     const client = native();
     await until(async () => {
-      const column = await transcript(page).boundingBox();
+      const column = await transcript(main).boundingBox();
       const width = await client.evaluate(() => innerWidth);
-      return column && width > 200 && width < 620 && Math.abs(column.width - width) <= 1;
+      const right = await client.locator('[data-sidebar-right-open]:visible').first().boundingBox();
+      return column && right && right.width > 200 && right.width < 620 && Math.abs(column.width - width) <= 1
+        && Math.abs(right.x + right.width - width) <= 2;
     }, 'separate native and editor bounds');
-    assert(await transcript(page).evaluate(node => node.inert));
+    assert(await transcript(main).evaluate(node => node.inert));
     assert.equal(await client.evaluate(() => typeof window.electron), 'undefined');
   };
   const frames = async name => {
@@ -64,9 +74,10 @@ async function verifyOffice({ desktop, model, profile, step, capture }, enabled 
     await send(title);
     await completed();
     assert.equal(fs.realpathSync(currentTask(desktop, title).cwd), fs.realpathSync(profile.cwd));
-    const client = enabled ? await waitMounted(desktop, title) : page;
+    const client = enabled ? await waitMounted(desktop, title) : main;
     await input().fill(draft);
     await button(client, '打开预览面板').click();
+    page = await artifactUI.guide(main, client);
     await newFile(page, '新建表格');
     await page.getByRole('tab', { name: 'Sheet1' }).waitFor({ timeout: 20_000 });
     await checkSplit();
@@ -83,7 +94,7 @@ async function verifyOffice({ desktop, model, profile, step, capture }, enabled 
 
   await step('A5 · ' + mode + '新建 PPTX、写入、撤销、重做和保存', async () => {
     await control('添加标签页').click();
-    await newFile(page, '新建演示文稿');
+    await newFile(await artifactUI.guide(main, enabled ? native() : main), '新建演示文稿');
     await page.getByRole('listbox', { name: '幻灯片列表' }).waitFor({ timeout: 20_000 });
     await checkSplit();
     const note = '交付回顾42';
@@ -170,7 +181,7 @@ async function verifyOffice({ desktop, model, profile, step, capture }, enabled 
 
   await step('A5 · ' + mode + '智能体读取 Word 段落、就地保存和重开', async () => {
     await control('添加标签页').click();
-    await newFile(page, '新建文档');
+    await newFile(await artifactUI.guide(main, enabled ? native() : main), '新建文档');
     const editor = await until(() => pages().find(p => p.url().includes('/word-panel.html')), 'Word editor');
     const area = editor.locator('.docx-pages:visible').first();
     await area.click({ position: { x: 91, y: 62 }, timeout: 20_000 });
@@ -187,7 +198,7 @@ async function verifyOffice({ desktop, model, profile, step, capture }, enabled 
     await capture(editor, 'agent-word');
     await checkSplit();
     await control('收起预览面板').click();
-    const client = enabled ? await waitMounted(desktop, title) : page;
+    const client = enabled ? await waitMounted(desktop, title) : main;
     await button(client, '打开预览面板').click();
     await control(names.word).click();
     await until(async () => (await area.innerText()).includes('交付定稿'), 'reopened DOCX');
@@ -199,6 +210,11 @@ async function verifyOffice({ desktop, model, profile, step, capture }, enabled 
     assert.equal(model.calls.length - baseline, 17);
     for (const name of Object.values(names)) {
       await control(name).click();
+      if (enabled) {
+        await artifactUI.closeTab(control(name));
+        await control(name).waitFor({ state: 'hidden' });
+        continue;
+      }
       await control(name).hover();
       const close = page.getByRole('button', { name: '关闭标签页', exact: true });
       const tabIndex = await control(name).evaluate(element => {

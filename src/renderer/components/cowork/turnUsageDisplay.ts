@@ -75,6 +75,31 @@ export const TurnUsageChipState = {
 export type TurnUsageChipState = typeof TurnUsageChipState[keyof typeof TurnUsageChipState];
 
 const numberFormatter = new Intl.NumberFormat('en-US');
+
+export function formatPartialTurnUsage(usage: CoworkTurnUsage, t: (key: string) => string): string {
+  const expected = usage.observedCompletedRequests;
+  if (!usage.mediaPending && expected && expected > usage.requestCount) {
+    return t('coworkTurnUsageIncomplete')
+      .replace('{received}', numberFormatter.format(usage.requestCount))
+      .replace('{expected}', numberFormatter.format(expected));
+  }
+  return t('coworkTurnUsagePartial');
+}
+
+// On history entry, recover interrupted settlements and stale partial
+// summaries without polling or repeating the main process's normal retry.
+export function turnUsageRecoveryTargets(turns: readonly ConversationTurn[], now: number) {
+  const ids = new Set<string>();
+  for (const turn of turns) {
+    const usage = getConversationTurnUsage(turn);
+    const id = turn.userMessage?.id ?? turn.inheritedTurnUsage?.userMessageId;
+    if (!usage || !id) continue;
+    if (usage.status === CoworkTurnUsageStatus.Pending
+      || (usage.status === CoworkTurnUsageStatus.Partial && now - usage.updatedAt >= 60_000)) ids.add(id);
+  }
+  return Array.from(ids).reverse();
+}
+
 const creditsFormatter = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
 const fixedCreditsFormatter = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 

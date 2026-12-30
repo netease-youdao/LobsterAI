@@ -65,9 +65,12 @@ async function verifyBetterSidebar({ desktop, profile, model, step, capture }) {
     await button(page, '文件').first().waitFor();
     await explorer.first().waitFor();
     await button(page, '更多工具').click();
-    await until(async () => await explorer.count() === 2, 'common and expanded tools');
+    await button(page, '新建表格').waitFor();
+    assert.equal(await explorer.count(), 1, 'already-visible plugin should not repeat in More tools');
     await capture(client, 'better-sidebar-tools');
-    return { originalFiles: true, commonAndMore: true, beforeSelectionBlocked: true };
+    await page.keyboard.press('Escape');
+    await button(page, '新建表格').waitFor({ state: 'hidden' });
+    return { originalFiles: true, deduplicatedMoreTools: true, beforeSelectionBlocked: true };
   });
   await step('Better Sidebar · 工作区目录与 Markdown 原文', async () => {
     await explorer.first().click();

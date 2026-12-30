@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { setTimeout: delay } = require('node:timers/promises');
 const { until } = require('./desktop.cjs');
 const { button, compose, currentTask, session, waitMounted, transcript } = require('./sessions.cjs');
 
@@ -117,11 +118,18 @@ async function verifyStability({ desktop, profile, model, step, capture }) {
       });
       await session(page, title).first().click();
       await until(() => client.evaluate(() => window.heldCount > 0), 'held navigation acknowledgement', 5000);
-      await transcript(page).getByText(second, { exact: true }).first().waitFor();
       await input().fill(draft);
+      // Past the old 650 ms cutoff, the pending view must still own the
+      // transcript. Only the real navigation timeout may restore local turns.
+      await delay(1000);
+      assert.equal(await transcript(page).getAttribute('aria-busy'), 'true');
+      assert.equal(await transcript(page).locator('[data-turn-index]').count(), 0);
+      await page.getByText('正在准备工作台…', { exact: true }).waitFor();
       const held = await client.evaluate(() => window.heldCount);
       assert.equal(held, 1, 'A single history click should dispatch one navigation');
       await page.getByText('工作台加载失败，已保留当前对话。').waitFor({ timeout: 20_000 });
+      await transcript(page).getByText(second, { exact: true }).first().waitFor();
+      assert.equal(await transcript(page).getAttribute('aria-busy'), 'false');
       await until(() => client.isClosed(), 'disposal of timed-out child', 5000);
       assert.equal(await transcript(page).evaluate(n => n.inert), false);
       assert.equal(await input().inputValue(), draft);
@@ -166,7 +174,8 @@ async function verifyStartupComposition({ desktop, step, model, capture }) {
     await session(page, title).first().click();
     await page.waitForFunction(id =>
       document.querySelector('[data-workbench-composer]')?.dataset.workbenchComposer === id, id);
-    await transcript(page).getByText(second, { exact: true }).first().waitFor();
+    assert.equal(await transcript(page).getAttribute('aria-busy'), 'true');
+    assert.equal(await transcript(page).locator('[data-turn-index]').count(), 0);
     const editor = input();
     const prefix = '确认会议日期，';
     await editor.fill(prefix);

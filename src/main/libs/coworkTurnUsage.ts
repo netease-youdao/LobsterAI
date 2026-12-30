@@ -11,6 +11,7 @@ import {
 } from '../../shared/cowork/llmTurnUsage';
 import type { CoworkMessage, CoworkMessageMetadata } from '../coworkStore';
 import type { CoworkSessionStats, CoworkStoppedTurn } from './agentEngine/types';
+import { completeTraceSummary } from './completeTraceSummary';
 import type { NativeRunTurnUsage } from './nativeRunTurnUsage';
 
 type TurnUsageStore = {
@@ -55,6 +56,7 @@ export type CoworkTurnUsageServiceDeps = {
   fetchWithAuth: (url: string, init?: RequestInit) => Promise<Response>;
   hasAuthTokens: () => boolean;
   getSessionKey?: () => string | null;
+  getEnterpriseId?: () => number | undefined;
   isTurnActive?: (sessionId: string, messageId: string) => boolean;
   /** Confirms a persisted trace belongs to the active account and server environment. */
   isTraceOwnedByCurrentAccount?: (message: CoworkMessage) => boolean;
@@ -475,11 +477,11 @@ export class CoworkTurnUsageService {
     if (!isCurrent()) return null;
     const params = new URLSearchParams({ since: String(Math.floor(startedAt)) });
     if (mediaTaskIds.length > 0) params.set('mediaTaskIds', mediaTaskIds.join(','));
-    const url = this.deps.buildServerUrl(`${LLM_TRACE_USAGE_API_PATH}/${traceId}?${params}`);
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), SUMMARY_REQUEST_TIMEOUT_MS);
-    try {
-      const response = await this.deps.fetchWithAuth(url, {
+    const read = async (path: string) => {
+      if (!isCurrent() || controller.signal.aborted) return null;
+      const response = await this.deps.fetchWithAuth(this.deps.buildServerUrl(path), {
         method: 'GET',
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-cache' },
         signal: controller.signal,
@@ -493,7 +495,17 @@ export class CoworkTurnUsageService {
         );
         return null;
       }
-      return { data: body.data };
+      return body.data;
+    };
+    try {
+      const summary = await read(`${LLM_TRACE_USAGE_API_PATH}/${traceId}?${params}`);
+      if (!summary || !isCurrent()) return null;
+      const data = await completeTraceSummary(traceId, summary, () => this.deps.getEnterpriseId?.(), read)
+        .catch(() => {
+          console.warn(`[TurnUsage] Full ledger unavailable for trace ${traceId}, retaining trace summary.`);
+          return summary;
+        });
+      return isCurrent() ? { data } : null;
     } catch (error) {
       console.warn(`[TurnUsage] summary request for trace ${traceId} errored.`, error);
       return null;

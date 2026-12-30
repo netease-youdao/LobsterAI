@@ -3660,6 +3660,7 @@ interface IMMessage {
 declare global {
   interface Window {
     wordPanelGuest?: WordPanelGuest;
+    artifactSurfaceGuest?: import('../../shared/dshEngine/artifactSurface').ArtifactSurfaceGuestBridge;
   }
   interface Window {
     electron: IElectronAPI;

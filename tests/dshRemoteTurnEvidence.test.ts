@@ -538,6 +538,33 @@ test.each([
   expect(inspectRemoteTurn([...prefix, row(8, 'user/message', spoof)], 0, 'a').canCancel).toBe(false);
 });
 
+test('only a directly injected todo reminder with a matching producer receipt preserves turn ownership', () => {
+  const kind = DshStepContextSource.TodoReminder;
+  const text = '<system-reminder>Review the current todo list.</system-reminder>';
+  const source = { kind, form: 'snapshot', sections: [{ name: kind, text }] };
+  const notice = { id: 'todo-context', role: 'user', source, content: [{ type: 'text', text }] };
+  const proof = { ...row(4, 'plugin:lobsterai/passive-context', { id: notice.id, kind }), ignorable: true };
+  const prefix = [inbox(0, [input('a')]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', input('a'))];
+  const message = (data: object) => row(5, 'user/message', data);
+  const valid = [...prefix, proof, message(notice)];
+  expect(inspectRemoteTurn(valid, 0, 'a')).toMatchObject({ status: 'running', canCancel: true });
+  expect(inspectRemoteTurn([...valid, end(6, 1)], 0, 'a')).toMatchObject({ status: 'succeeded', hasActiveRun: false });
+  for (const extra of [
+    [message(notice)],
+    [{ ...proof, ignorable: false }, message(notice)],
+    [proof, message({ ...notice, id: 'unrelated' })],
+    [proof, message({ ...notice, source: { ...source, rpcId: 'other' } })],
+    [proof, message({ ...notice, source: { ...source, sourceCommandId: 'other' } })],
+    [proof, message({ ...notice, source: { ...source, sections: [] } })],
+    [proof, message({ ...notice, content: [{ type: 'text', text: 'other input' }] })],
+    [proof, inbox(5, [notice]), inbox(6, [], 1), row(7, 'user/message', notice)],
+    [proof, message(notice), row(6, 'user/message', input('other'))],
+  ]) {
+    expect(inspectRemoteTurn([...prefix, ...extra], 0, 'a').canCancel).toBe(false);
+    expect(inspectRemoteTurn([...prefix, ...extra, end(8, 1)], 0, 'a').status).toBe('unknown');
+  }
+});
+
 test('a macOS activity projection with a producer receipt preserves desktop stop and completion', async () => {
   const notice = { id: 'window-notice', role: 'user', content: [{ type: 'text', text: 'Window activity' }],
     source: { kind: DshStepContextSource.CuaActivity, form: 'notice', summary: 'Computer use activity update' } };

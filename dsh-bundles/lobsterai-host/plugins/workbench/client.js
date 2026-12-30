@@ -255,7 +255,13 @@ window.__ModuleLoader__.load({
           for (let i = 0; i < 20 && matched() && !selected(); i++) {
             if (!pages(ctx).some(item => item.id === tab.id && item.kind === tab.kind)) return;
             try {
-              ctx.sidebarRight.openTab(tab.kind);
+              const active = ctx.sidebarRight.active?.();
+              if (preview && active?.kind === 'guide') {
+                ctx.sidebarRight.openTab(tab.kind, { replaceTab: active.id });
+                if (ctx.sidebarRight.openTabs?.getSnapshot().some(item => item.tabId === active.id && item.kind === 'guide')) {
+                  ctx.sidebarRight.close(active.id);
+                }
+              } else ctx.sidebarRight.openTab(tab.kind);
               break;
             } catch (error) {
               // Retry only this pre-commit condition. Never replay a plugin's own action.

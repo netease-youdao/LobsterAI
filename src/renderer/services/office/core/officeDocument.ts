@@ -154,6 +154,15 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
     this.schedule();
   };
 
+  private closePending = false;
+
+  setClosePending(pending: boolean): void {
+    if (this.closePending === pending) return;
+    this.closePending = pending;
+    if (pending) clearTimeout(this.timer);
+    else if (this.dirty && this.state.status === OfficeSaveState.Pending) this.schedule();
+  }
+
   private schedule(): void {
     clearTimeout(this.timer);
     this.timer = setTimeout(() => { void this.flush(); }, this.options.autosaveDelayMs);
@@ -191,6 +200,9 @@ export class OfficeDocument<TInfo extends OfficePackageInfo> {
         }
         this.durableRevision = checkpoint.revision;
         this.publish({});
+        // A close prompt may outlive the debounce. Keep the durable draft,
+        // but do not replace the source file before a decision arrives.
+        if (this.closePending) return;
         if (this.state.needsResolution) {
           this.publish({ status: OfficeSaveState.Conflict, errorCode: undefined });
           if (this.unsafe) continue;

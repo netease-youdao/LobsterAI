@@ -2,9 +2,10 @@ import { ArrowUturnLeftIcon } from '@heroicons/react/24/outline';
 import { CoworkSessionStatusValue, getPersistedCoworkSessionId } from '@shared/cowork/constants';
 import { isSpeechActive } from '@shared/desktopCompanion/languageTools';
 import { DshHostPhase } from '@shared/dshEngine/hostConstants';
+import { EMPTY_RIGHT_SIDEBAR_LAYOUT, type RightSidebarLayoutState } from '@shared/dshEngine/rightSidebarSlots';
 import { PreviewAction, type PreviewQuestion, PreviewTurnCommandKind, WorkbenchColors, WorkbenchOffice, type WorkbenchTab } from '@shared/dshEngine/workbench';
 import { HOME_SHOWCASE_PRIMARY_ORDER, type HomeShowcasePrimaryEntryId } from '@shared/homeShowcase/constants';
-import { useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { type CSSProperties, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { selectEnterpriseAccountContext } from '@/features/enterpriseAccount/selectors';
@@ -14,7 +15,7 @@ import { dshHostService } from '@/services/dshHost';
 import { i18nService } from '@/services/i18n';
 import { messageSpeechService } from '@/services/messageSpeech';
 import { type RootState, store } from '@/store';
-import { closePanel } from '@/store/slices/artifactSlice';
+import { closePanel, setPanelWidth } from '@/store/slices/artifactSlice';
 
 import { OPEN_CUA_SETTINGS } from '../../../shared/computerUse/constants';
 import { CoworkUiEvent } from '../cowork/constants';
@@ -26,13 +27,14 @@ import { SetCommandAccessContext } from './WorkbenchCommandContext';
 import { useWorkbenchComposer, watchComposerMenus, workbenchShortcuts } from './workbenchComposer';
 import { waitForPreviewHost } from './workbenchHostReady';
 import { watchIdlePreview } from './workbenchIdle';
+import { hasBlockingModalPortal, WorkbenchPreviewZIndex } from './workbenchOverlays';
 import { useWorkbenchPreference } from './workbenchPreference';
-import { type PreparedSwitch, watchWorkbenchSwitch } from './workbenchSwitch';
+import { isWorkbenchPreviewSession, type PreparedSwitch, watchWorkbenchSwitch } from './workbenchSwitch';
 import { buildPreviewTurnFooterState } from './workbenchTurnMeta';
 
 const t = (key: string) => i18nService.t(key);
-const WARM_RETRY_MS = 1_500;
-const WARM_MAX_ATTEMPTS = 20;
+const WARM_RETRY_MS = 500;
+const WARM_MAX_ATTEMPTS = 40;
 let warmedKey: string | null = null;
 
 export function WorkbenchOfficeSettings() {
@@ -72,7 +74,7 @@ function observePortals(notify: () => void) {
   observer.observe(document.body, { childList: true });
   return () => observer.disconnect();
 }
-const hasPortal = () => !!document.querySelector('body > [data-app-modal], body > [role="dialog"]');
+const hasPortal = () => hasBlockingModalPortal(document);
 
 export function WorkbenchPreview(props: PreviewProps) {
   const { enabled, key } = useWorkbenchPreference();
@@ -91,6 +93,7 @@ function ComposerPreview(props: ComposerPreviewProps) {
   const { currentSessionId, preferenceKey } = props;
   const transcriptView = useTranscriptView();
   const staged = useRef<PreparedSwitch | null>(null);
+  const hasShownTranscript = useRef(false);
 
   useLayoutEffect(() => {
     if (blocked || currentSessionId) return;
@@ -175,18 +178,22 @@ function ComposerPreview(props: ComposerPreviewProps) {
     if (currentSessionId || blocked) return;
     return watchIdlePreview(dshHostService.workbench, () => warmedKey === preferenceKey, ready => {
       warmedKey = ready ? preferenceKey : null;
+      // Hover can recreate a released view before its first transcript.
+      if (!ready) hasShownTranscript.current = false;
     });
   }, [currentSessionId, blocked, preferenceKey]);
 
   useLayoutEffect(() => {
-    if (!blocked) setAccess({ sessionId: currentSessionId });
+    if (!blocked) {
+      setAccess(prev => (prev && prev.sessionId === currentSessionId ? prev : { sessionId: currentSessionId }));
+    }
     return () => setAccess(null);
   }, [blocked, currentSessionId, setAccess]);
   return (
     <>
       <span ref={marker} hidden />
       {composer && getPersistedCoworkSessionId(currentSessionId) && !blocked && (
-        <PreviewFrame {...props} transcriptView={transcriptView} dock={composer} staged={staged} />
+        <PreviewFrame {...props} transcriptView={transcriptView} dock={composer} staged={staged} hasShownTranscript={hasShownTranscript} />
       )}
     </>
   );
@@ -212,6 +219,7 @@ function readPalette(dock: HTMLElement) {
 
 interface FrameProps extends ComposerPreviewProps {
   staged: { current: PreparedSwitch | null };
+  hasShownTranscript: { current: boolean };
   dock: HTMLElement;
   transcriptView: ReturnType<typeof useTranscriptView>;
 }
@@ -237,16 +245,14 @@ function PreviewFrame(props: FrameProps) {
   const currentSessionRef = useRef(currentSession);
   currentSessionRef.current = currentSession;
   const liveViewIds = useRef<Set<string>>(new Set());
-  const { staged } = props;
+  const { staged, hasShownTranscript } = props;
   const inertSiblings = useRef<HTMLElement[]>([]);
   const [attempt, setAttempt] = useState(0);
   const [editorSession, setEditorSession] = useState<string>();
   const nativeInput = !!currentSessionId && editorSession === currentSessionId;
-  const [still, setStill] = useState<string | null>(null);
-  const [readyView, setReadyView] = useState<{ id: string; sessionId?: string } | null>(null);
-  const [phase, setPhase] = useState<typeof Phase[keyof typeof Phase]>(
-    () => (warmedKey === preferenceKey ? Phase.Switching : Phase.Loading),
-  );
+  const [still, setStill] = useState<{ src: string; style?: CSSProperties } | null>(null);
+  const [activeView, setActiveView] = useState<{ id: string; sessionId?: string } | null>(null);
+  const [phase, setPhase] = useState<typeof Phase[keyof typeof Phase]>(Phase.Loading);
   const editorVisible = nativeInput && phase === Phase.Ready;
   useLayoutEffect(() => {
     if (!editorVisible) return;
@@ -264,11 +270,25 @@ function PreviewFrame(props: FrameProps) {
   const language = useSyncExternalStore(observeLanguage, currentLanguage);
   const theme = useSyncExternalStore(observeAppearance, selectedTheme);
   const skinId = useSkin().activeSkin?.id;
-  // The classic transcript can populate its Markdown cache while DSH navigates.
-  // Compute the footer once the target actually mounts, skipping stale switches.
+  const turnMetaDepsRef = useRef({
+    language,
+    isLoggedIn,
+    enterpriseId: enterpriseContext?.enterpriseId ?? null,
+    speechMessageId: speech.messageId,
+    speechStatus: speech.status,
+  });
+  turnMetaDepsRef.current = {
+    language,
+    isLoggedIn,
+    enterpriseId: enterpriseContext?.enterpriseId ?? null,
+    speechMessageId: speech.messageId,
+    speechStatus: speech.status,
+  };
+  // A recovered ledger can arrive while the local transcript is still
+  // visible. Keep the pending view's first footer in sync through handoff.
   useEffect(() => {
-    if (phase !== Phase.Ready || !readyView || !currentSession || currentSession.id !== currentSessionId
-      || currentSession.id !== readyView.sessionId) return;
+    if (phase === Phase.Error || phase === Phase.Original || !activeView || !currentSession
+      || currentSession.id !== currentSessionId || currentSession.id !== activeView.sessionId) return;
     const footer = buildPreviewTurnFooterState({
       session: currentSession,
       language,
@@ -278,13 +298,15 @@ function PreviewFrame(props: FrameProps) {
       speechStatus: speech.status,
       t,
     });
-    dshHostService.workbench.syncPreviewTurnMeta(readyView.id, footer);
-  }, [phase, readyView, currentSession, currentSessionId, language, isLoggedIn, enterpriseContext?.enterpriseId,
+    dshHostService.workbench.syncPreviewTurnMeta(activeView.id, footer);
+  }, [phase, activeView, currentSession, currentSessionId, language, isLoggedIn, enterpriseContext?.enterpriseId,
     speech.messageId, speech.status]);
 
+  // Keep the composer dock (and inline menus such as the "+" menu) above the
+  // preview still anchor, while staying below the sidebar resize handle and z-50 portals.
   useLayoutEffect(() => {
     const previousZ = dock.style.zIndex;
-    dock.style.zIndex = '60';
+    dock.style.zIndex = String(WorkbenchPreviewZIndex.ComposerDock);
     return () => { dock.style.zIndex = previousZ; };
   }, [dock]);
 
@@ -327,10 +349,11 @@ function PreviewFrame(props: FrameProps) {
       active = false;
       stopWatch?.();
       warmedKey = null;
+      hasShownTranscript.current = false;
       liveViewIds.current.clear();
       api.closePreview();
       siblings.forEach(node => { node.inert = false; });
-      setReadyView(null);
+      setActiveView(null);
       setAccess({ sessionId: currentSessionId });
       setPhase(Phase.Error);
     };
@@ -340,6 +363,8 @@ function PreviewFrame(props: FrameProps) {
     let question: PreviewQuestion | null = null;
     let tabs: WorkbenchTab[] | undefined;
     let chineseSlash = false;
+    let unifiedRightbar = false;
+    let rightSidebarLayout: RightSidebarLayoutState = EMPTY_RIGHT_SIDEBAR_LAYOUT;
     let confirmed = false;
     const openEditor = () => {
       if (active && !running.current && currentSessionRef.current?.id === currentSessionId) {
@@ -351,8 +376,50 @@ function PreviewFrame(props: FrameProps) {
         api.followPreviewSubmission?.(viewId);
       }
     };
+    const toggleRightSidebar = () => {
+      if (active && confirmed) api.toggleRightSidebar?.(viewId);
+    };
+    const openWordInRightSidebar = (filePath: string) => (
+      active && confirmed && api.openRightSidebarWord
+        ? api.openRightSidebarWord(viewId, filePath)
+        : Promise.resolve(false)
+    );
+    const openFileInRightSidebar = (filePath: string) => (
+      active && confirmed && api.openRightSidebarFile
+        ? api.openRightSidebarFile(viewId, filePath)
+        : Promise.resolve(false)
+    );
+    const openFilesInRightSidebar = () => (
+      active && confirmed && api.openRightSidebarFiles
+        ? api.openRightSidebarFiles(viewId)
+        : Promise.resolve(false)
+    );
+    const openAgentBrowserInRightSidebar = () => (
+      active && confirmed && api.openRightSidebarAgentBrowser
+        ? api.openRightSidebarAgentBrowser(viewId)
+        : Promise.resolve(false)
+    );
+    // Read once per mounted view. Custom skins scope colors to the composer.
+    const appearance = { language, dark, theme: theme ?? (dark ? 'dark' : 'light'), palette: readPalette(dock) };
     const publish = () => setAccess({
       sessionId: currentSessionId, viewId, question, tabs, openEditor, chineseSlash, followSubmission,
+      ...(unifiedRightbar ? {
+        appearance, rightSidebarLayout,
+        toggleRightSidebar,
+        openWordInRightSidebar,
+        openFileInRightSidebar,
+        openFilesInRightSidebar,
+        openAgentBrowserInRightSidebar,
+      } : {}),
+    });
+    const stopRightSidebarLayout = api.onRightSidebarLayout?.((id, nextLayout) => {
+      if (!active || id !== viewId || !liveViewIds.current.has(id)) return;
+      if (unifiedRightbar && nextLayout.userResized) dispatch(setPanelWidth(nextLayout.rightbarWidth));
+      if (rightSidebarLayout.expanded === nextLayout.expanded
+        && rightSidebarLayout.fullscreen === nextLayout.fullscreen
+        && rightSidebarLayout.rightbarWidth === nextLayout.rightbarWidth) return;
+      rightSidebarLayout = nextLayout;
+      if (confirmed) publish();
     });
     const stopInteraction = api.onPreviewInteraction((id, value) => {
       if (!active || id !== viewId || !liveViewIds.current.has(id)) return;
@@ -364,7 +431,7 @@ function PreviewFrame(props: FrameProps) {
         return;
       }
       if ('pluginPanelOpen' in value) {
-        if (value.pluginPanelOpen && currentSessionId && currentSessionRef.current?.id === currentSessionId) {
+        if (!unifiedRightbar && value.pluginPanelOpen && currentSessionId && currentSessionRef.current?.id === currentSessionId) {
           dispatch(closePanel({ sessionId: currentSessionId }));
         }
         return;
@@ -432,17 +499,27 @@ function PreviewFrame(props: FrameProps) {
       if (active && id === viewId) void coworkService.loadSession(sessionId, { isCurrent: () => active });
     });
     const bounds = () => {
-      const { left, top, bottom: edge } = root.getBoundingClientRect();
+      const { left, top, bottom: edge, right: rootRight } = root.getBoundingClientRect();
       const column = dock.getBoundingClientRect();
-      const bottom = nativeInput ? 36 : Math.max(0, edge - column.top);
-      const right = Math.max(0, window.innerWidth - column.right);
+      const dockHidden = column.height <= 0 || column.width <= 0;
+      const bottom = nativeInput ? 36 : (dockHidden ? 0 : Math.max(0, edge - column.top));
+      const right = dockHidden
+        ? Math.max(0, window.innerWidth - rootRight)
+        : Math.max(0, window.innerWidth - column.right);
       bar.style.bottom = bottom + 'px';
       bar.style.right = right + 'px';
       return { left: Math.max(0, left), top: Math.max(0, top), bottom, right };
     };
     let layout: ReturnType<typeof bounds> | undefined;
+    const sidebar = document.querySelector<HTMLElement>('[data-skin-sidebar]');
+    let sidebarFrame: CSSProperties | undefined;
     const resize = () => {
+      if (sidebarFrame) return;
       const next = bounds();
+      // On expand the border can resize the host one frame before transitionrun.
+      if (confirmed && !nativeInput && next.left !== layout?.left && sidebar?.getAnimations().some(
+        animation => animation instanceof CSSTransition && animation.transitionProperty === 'width',
+      )) return;
       if (layout && next.top === layout.top && next.left === layout.left
         && next.bottom === layout.bottom && next.right === layout.right) return;
       layout = next;
@@ -451,12 +528,30 @@ function PreviewFrame(props: FrameProps) {
     const observer = new ResizeObserver(resize);
     observer.observe(root);
     observer.observe(dock);
-    // Keep the native LobsterAI conversation visible and interactive while DSH
-    // prepares or switches in the background so users never wait on a blank screen.
+    // Warming creates a WebContentsView before the client has loaded. Only
+    // hide intermediate local turns on switches after a confirmed transcript.
+    const switching = warm && hasShownTranscript.current && currentSessionRef.current?.id === currentSessionId
+      && isWorkbenchPreviewSession(currentSessionRef.current);
+    layout = bounds();
     siblings.forEach(node => { node.inert = false; });
     setStill(null);
-    setReadyView(null);
-    setPhase(warm ? Phase.Switching : Phase.Loading);
+    setActiveView(null);
+    setPhase(switching ? Phase.Switching : Phase.Loading);
+    setAccess({ sessionId: currentSessionId, switching });
+    const pushInitialTurnMeta = (targetViewId: string) => {
+      const session = currentSessionRef.current;
+      if (!session || session.id !== currentSessionId) return;
+      const deps = turnMetaDepsRef.current;
+      api.syncPreviewTurnMeta(targetViewId, buildPreviewTurnFooterState({
+        session,
+        language: deps.language,
+        isLoggedIn: deps.isLoggedIn,
+        enterpriseId: deps.enterpriseId,
+        speechMessageId: deps.speechMessageId,
+        speechStatus: deps.speechStatus,
+        t,
+      }));
+    };
     const controller = new AbortController();
     const open = async () => {
       const deadline = Date.now() + 25_000;
@@ -480,15 +575,19 @@ function PreviewFrame(props: FrameProps) {
             || store.getState().cowork.currentSessionId !== currentSessionId) return;
           staged.current = null;
           api.resize(viewId, request.top, request.left, request.bottom, request.right);
+          pushInitialTurnMeta(viewId);
           api.commitPreview(viewId);
         }
-        const result = await (prepared?.result ?? api.preview(request));
+        const pendingResult = prepared?.result ?? api.preview(request);
+        setActiveView({ id: viewId, sessionId: currentSessionId });
+        if (!prepared) pushInitialTurnMeta(viewId);
+        const result = await pendingResult;
         if (!active) return;
         if (!result.ok) {
           if (hostReady && (await dshHostService.getStatus())?.phase !== DshHostPhase.Ready) {
             hostReady = false;
             warmedKey = null;
-            setPhase(Phase.Loading);
+            setActiveView(null);
             if (!(await waitHostReady())) return fail();
             continue;
           }
@@ -496,27 +595,39 @@ function PreviewFrame(props: FrameProps) {
         }
         if (!result.useOriginal) {
           warmedKey = preferenceKey;
+          hasShownTranscript.current = true;
           liveViewIds.current.clear();
           liveViewIds.current.add(viewId);
           siblings.forEach(node => { node.inert = true; });
-          setReadyView({ id: viewId, sessionId: currentSessionId });
+          setActiveView({ id: viewId, sessionId: currentSessionId });
           setPhase(Phase.Ready);
           tabs ??= result.tabs;
+          unifiedRightbar = result.unifiedRightbar === true;
           confirmed = true;
           publish();
           stopWatch = watchWorkbenchSwitch(store, api, request, staged, () => setAttempt(value => value + 1));
-          if (!nativeInput) stopMenus = watchComposerMenus(dock, viewId, setStill);
+          if (!nativeInput) stopMenus = watchComposerMenus(dock, viewId, src => {
+            setStill(src ? { src, style: sidebarFrame } : null);
+          }, bar, sidebar, moving => {
+            // Match the live view in window coordinates until the new layout
+            // is painted. Moving or stretching this image would jump twice.
+            sidebarFrame = moving && layout ? {
+              position: 'fixed', top: layout.top, left: layout.left,
+              width: window.innerWidth - layout.left - layout.right,
+            } : undefined;
+            if (!moving) resize();
+          });
           return;
         }
         // New Cowork tasks can render before their DSH binding has been persisted.
         hideLiveViews();
         siblings.forEach(node => { node.inert = false; });
-        setReadyView(null);
+        setActiveView(null);
         setAccess({ sessionId: currentSessionId });
         setPhase(Phase.Original);
         if (!running.current || Date.now() >= deadline) return;
         await new Promise(resolve => window.setTimeout(resolve, bindingDelay));
-        bindingDelay = Math.min(bindingDelay * 2, 1000);
+        bindingDelay = Math.min(bindingDelay + 50, 250);
       }
     };
     // A layout effect can be replaced within the same commit (including
@@ -531,22 +642,32 @@ function PreviewFrame(props: FrameProps) {
       stopMenus?.();
       setAccess(null);
       observer.disconnect();
+      stopRightSidebarLayout?.();
       stopInteraction();
       stopActions();
       stopTurnCommands();
       stopStarted();
       stopClosed();
     };
-  }, [attempt, currentSessionId, dark, dispatch, dock, language, nativeInput, preferenceKey, setAccess, skinId, staged, theme, transcriptView]);
+  }, [attempt, currentSessionId, dark, dispatch, dock, hasShownTranscript, language, nativeInput, preferenceKey, setAccess, skinId, staged, theme, transcriptView]);
+
+  const showAnchor = phase === Phase.Ready || phase === Phase.Switching;
 
   return (
     <>
-      <div ref={anchor} hidden={phase !== Phase.Ready}
-        className={phase !== Phase.Ready ? 'hidden' : 'non-draggable absolute inset-x-0 top-0 z-[50] flex flex-col bg-background text-foreground'}>
-        {still && <img alt="" draggable={false} className="pointer-events-none h-full w-full object-contain object-top" src={still} />}
+      <div ref={anchor} hidden={!showAnchor}
+        className={!showAnchor ? 'hidden' : 'non-draggable absolute inset-x-0 top-0 z-[35] flex flex-col overflow-hidden bg-background text-foreground'}>
+        {phase === Phase.Switching && (
+          <div role="status" className="m-auto flex items-center gap-2 text-sm text-secondary motion-safe:animate-[fade-in_120ms_ease-out_200ms_both]">
+            <span aria-hidden="true" className="h-4 w-4 rounded-full border-2 border-current border-t-transparent motion-safe:animate-spin" />
+            {t('workbenchPreviewLoading')}
+          </div>
+        )}
+        {still && <img alt="" draggable={false} className="pointer-events-none block h-auto w-full max-w-none shrink-0"
+          style={still.style} src={still.src} />}
       </div>
       {editorVisible && (
-        <div className="non-draggable absolute bottom-0 left-0 z-[61] flex h-9 items-center gap-2 px-4 text-xs text-secondary">
+        <div className="non-draggable absolute bottom-0 left-0 z-[43] flex h-9 items-center gap-2 px-4 text-xs text-secondary">
           <button type="button" className="flex items-center gap-1 rounded-md px-2 py-1 hover:bg-surface-raised hover:text-foreground"
             onClick={() => setEditorSession(undefined)}>
             <ArrowUturnLeftIcon className="h-3.5 w-3.5" />{t('workbenchStandardInput')}
@@ -554,7 +675,7 @@ function PreviewFrame(props: FrameProps) {
         </div>
       )}
       {phase === Phase.Error && (
-        <div role="status" className="non-draggable absolute right-4 top-14 z-[55] flex items-center gap-2.5 rounded-xl border border-border bg-surface px-3 py-2 text-xs text-secondary shadow-popover">
+        <div role="status" className="non-draggable absolute right-4 top-14 z-[38] flex items-center gap-2.5 rounded-xl border border-border bg-surface px-3 py-2 text-xs text-secondary shadow-popover">
           <span>{t('workbenchPreviewError')}</span>
           <button type="button" className="rounded-md bg-action px-2.5 py-1 text-xs font-medium text-action-foreground" onClick={() => setAttempt(value => value + 1)}>{t('retry')}</button>
         </div>
