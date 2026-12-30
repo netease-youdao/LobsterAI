@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { analyzeCommandDanger,CommandDangerReason } from '../../../common/commandDanger';
 import { type ApprovalDecisionOptions, type ApprovalReconcileOptions, RemoteApprovalBytes, type RemoteInteractionConfiguration } from '../../../shared/cowork/approval';
-import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
+import { DshOpsAction, DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
 import type { RemoteOwner } from '../../../shared/remote/constants';
 import { parseRemoteQuestionItems, type QuestionAnswers, type QuestionDecisionOptions, type QuestionStatus, type RemoteQuestionItem, RemoteQuestionStatus } from '../../../shared/remote/questions';
 import { t } from '../../i18n';
@@ -151,7 +151,7 @@ function describeTimestampedTrashMove(command: string) {
 // Publish the entire effect as a structured summary. Unrecognized shell operations
 // retain the desktop prompt, which can display their full private arguments.
 function describeTrashEscalation(args: Record<string, unknown>) {
-  if (process.platform !== 'darwin' || args.sandbox_permissions !== 'danger-full-access'
+  if (process.platform !== 'darwin' || args.sandbox_permissions !== DshPermissionPreset.FullAccess
     || typeof args.justification !== 'string' || typeof args.command !== 'string' || args.command.length > 2048
     || Object.keys(args).some(key => !['command', 'workdir', 'description', 'timeoutMs', 'sandbox_permissions', 'justification'].includes(key))) return;
   const command = args.command;
@@ -167,13 +167,31 @@ function describeTrashEscalation(args: Record<string, unknown>) {
   return { title: t('remoteDecisionTrashTitle'), summary: t('remoteDecisionTrashSummary', { source: '~/' + source }), remoteSafe: true };
 }
 
-const UNSAFE_DISPLAY_CHARS = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u;
+export const NativeFileTool = { Write: 'write', Edit: 'edit', ApplyPatch: 'apply_patch' } as const;
+const NATIVE_FILE_TOOLS = new Set<string>(Object.values(NativeFileTool));
+// Tabs and zero-width joiners have narrow exceptions in write bodies only.
+const ALWAYS_UNSAFE_DISPLAY_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b\u200c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u;
 const SENSITIVE_DISPLAY_PATTERN = /(?:password|passwd|secret|credential|api[_-]?key|access[_-]?token|authorization|cookie|bearer|private[ _-]key|:\/\/[^/\s]+@)/iu;
 
+function isSensitiveDisplayText(text: string): boolean {
+  return hasUnmaskedReplyText(text) || SENSITIVE_DISPLAY_PATTERN.test(text);
+}
+
 function isSafeRemoteDisplayText(text: string): boolean {
-  return !UNSAFE_DISPLAY_CHARS.test(text)
-    && !hasUnmaskedReplyText(text)
-    && !SENSITIVE_DISPLAY_PATTERN.test(text);
+  return !ALWAYS_UNSAFE_DISPLAY_CHARS.test(text) && !/[\t\u200d]/u.test(text) && !isSensitiveDisplayText(text);
+}
+
+// Check the original text without allocating a second copy for each exception.
+function hasUnsafeFileDisplayChars(text: string): boolean {
+  if (ALWAYS_UNSAFE_DISPLAY_CHARS.test(text)) return true;
+  // The first tab after non-indentation text is unsafe, even after spaces.
+  if (text.includes('\t') && /[^ \t\n] *\t/u.test(text)) return true;
+  if (!text.includes('\u200d')) return false;
+  // Only try the full emoji sequence at pictographs. Any remaining joiner is unsafe.
+  for (const match of text.matchAll(/(?=\p{Extended_Pictographic})\p{RGI_Emoji_ZWJ_Sequence}|\u200d/gv)) {
+    if (match[0] === '\u200d') return true;
+  }
+  return false;
 }
 
 function canShortenFilePreview(targetPath: string, workspace: string): boolean {
@@ -204,9 +222,11 @@ function canShortenFilePreview(targetPath: string, workspace: string): boolean {
   return false;
 }
 
-function truncateUtf8ToBytes(text: string, maxBytes: number): string {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+function truncateUtf8ToBytes(body: string, maxBytes: number): string {
   if (maxBytes <= 0) return '';
+  // Include the first omitted code point (up to two UTF-16 units) for the boundary check.
+  const text = body.slice(0, maxBytes + 2);
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
   let low = 0;
   let high = text.length;
   while (low < high) {
@@ -217,11 +237,8 @@ function truncateUtf8ToBytes(text: string, maxBytes: number): string {
       high = mid - 1;
     }
   }
-  let cut = low;
-  if (cut > 0 && cut < text.length) {
-    const prev = text.charCodeAt(cut - 1);
-    if (prev >= 0xd800 && prev <= 0xdbff) cut -= 1;
-  }
+  // The first omitted code unit can be inside a joined emoji or another grapheme.
+  const cut = new Intl.Segmenter().segment(text).containing(low)?.index ?? 0;
   return text.slice(0, cut).trimEnd();
 }
 
@@ -231,20 +248,20 @@ function formatBoundedFileSummary(
   body: string,
   allowTruncation: () => boolean,
 ): string | undefined {
+  const limit = RemoteApprovalBytes.LegacySummary;
   const header = `${prefix}\n${targetLine}`;
   if (!body) {
-    return Buffer.byteLength(header, 'utf8') <= 4096 ? header : undefined;
+    return Buffer.byteLength(header, 'utf8') <= limit ? header : undefined;
   }
-  const full = `${header}\n\n${body}`;
-  if (Buffer.byteLength(full, 'utf8') <= 4096) {
-    return full;
+  if (body.length <= limit && Buffer.byteLength(header) + 2 + Buffer.byteLength(body) <= limit) {
+    return `${header}\n\n${body}`;
   }
   if (!allowTruncation()) {
     return undefined;
   }
   const truncatedNote = t('remoteDecisionPreviewTruncated', { chars: String(body.length) });
   const overhead = Buffer.byteLength(`${header}\n\n\n${truncatedNote}`, 'utf8');
-  const budget = 4096 - overhead;
+  const budget = limit - overhead;
   if (budget < 64) {
     return undefined;
   }
@@ -253,7 +270,7 @@ function formatBoundedFileSummary(
     return undefined;
   }
   const summary = `${header}\n\n${preview}\n${truncatedNote}`;
-  return Buffer.byteLength(summary, 'utf8') <= 4096 ? summary : undefined;
+  return Buffer.byteLength(summary, 'utf8') <= limit ? summary : undefined;
 }
 
 function formatEditDiffPreview(oldText: string, newText: string): string {
@@ -282,13 +299,26 @@ function extractPatchTargets(patch: string, baseCwd: string): { targets: string[
   return { targets, hasDeletion };
 }
 
+// DSH canonicalizes the session directory, while Cowork may retain an alias such as /tmp on macOS.
+function matchesDefaultBashDirectory(workdir: string, workspace: string): boolean {
+  if (!path.isAbsolute(workspace)) return false;
+  if (path.resolve(workdir) === path.resolve(workspace)) return true;
+  // Do not probe a different UNC share synchronously during an approval.
+  if (/^[\\/]{2}/u.test(workdir) || /^[\\/]{2}/u.test(workspace)) return false;
+  try {
+    return realpathSync.native(workdir) === realpathSync.native(workspace);
+  } catch {
+    return false;
+  }
+}
+
 // A native shell request can be reviewed verbatim even when it has no compact
 // operation description. Never present a truncated or redacted script as actionable.
 function describeNativeScript(args: Record<string, unknown>, cwd: string, request: PermissionRequest, config: RemoteInteractionConfiguration) {
   const { requestId } = request;
   const command = args.command;
-  const escalated = args.sandbox_permissions === 'danger-full-access'
-    || args.sandbox_permissions === 'workspace-write';
+  const escalated = args.sandbox_permissions === DshPermissionPreset.FullAccess
+    || args.sandbox_permissions === DshPermissionPreset.WorkspaceWrite;
   const summaryLimit = config.extendedApprovals ? RemoteApprovalBytes.Summary : RemoteApprovalBytes.LegacySummary;
   const recordLimit = config.extendedApprovals ? RemoteApprovalBytes.Record : RemoteApprovalBytes.LegacyRecord;
   if (typeof command !== 'string'
@@ -320,22 +350,36 @@ function describeNativeScript(args: Record<string, unknown>, cwd: string, reques
 
 // Native filesystem mutation tools (`write`, `edit`, `apply_patch`) can request
 // sandbox escalation when targeting paths outside the workspace or under read-only mode.
-function describeNativeFileOperation(toolName: string, args: Record<string, unknown>, baseCwd: string, workspace: string) {
-  const escalated = args.sandbox_permissions === 'danger-full-access'
-    || args.sandbox_permissions === 'workspace-write';
-  if (args.sandbox_permissions !== undefined && !escalated) return;
+function describeNativeFileOperation(request: PermissionRequest, args: Record<string, unknown>, baseCwd: string, workspace: string) {
+  const { requestId, toolName } = request;
+  const escalated = args.sandbox_permissions === DshPermissionPreset.FullAccess
+    || args.sandbox_permissions === DshPermissionPreset.WorkspaceWrite;
+  if (args.sandbox_permissions !== undefined && !escalated) {
+    console.debug('[DshRemoteInteractions] Unsupported file approval permissions', { requestId });
+    return;
+  }
 
-  if (toolName === 'write') {
+  if (toolName === NativeFileTool.Write) {
     if (typeof args.file_path !== 'string' || !args.file_path.trim()
       || typeof args.content !== 'string'
       || Object.keys(args).some(key => !['file_path', 'content', 'sandbox_permissions', 'justification'].includes(key))) {
+      console.debug('[DshRemoteInteractions] Unsupported write arguments', { requestId });
       return;
     }
     const targetPath = path.isAbsolute(args.file_path)
       ? args.file_path
       : path.resolve(baseCwd, args.file_path);
     const normalizedContent = args.content.replace(/\r\n/g, '\n');
-    if (!isSafeRemoteDisplayText(targetPath) || !isSafeRemoteDisplayText(normalizedContent)) {
+    if (!isSafeRemoteDisplayText(targetPath)) {
+      console.debug('[DshRemoteInteractions] Write target failed remote display checks', { requestId });
+      return;
+    }
+    if (hasUnsafeFileDisplayChars(normalizedContent)) {
+      console.debug('[DshRemoteInteractions] Write contains unsafe display characters', { requestId });
+      return;
+    }
+    if (isSensitiveDisplayText(normalizedContent)) {
+      console.debug('[DshRemoteInteractions] Write failed remote privacy checks', { requestId });
       return;
     }
     const title = t('remoteDecisionFileWriteTitle');
@@ -346,10 +390,11 @@ function describeNativeFileOperation(toolName: string, args: Record<string, unkn
       normalizedContent,
       () => canShortenFilePreview(targetPath, workspace),
     );
+    if (!summary) console.debug('[DshRemoteInteractions] Write preview cannot be shortened safely', { requestId });
     return summary ? { title, summary, remoteSafe: true } : undefined;
   }
 
-  if (toolName === 'edit') {
+  if (toolName === NativeFileTool.Edit) {
     if (typeof args.file_path !== 'string' || !args.file_path.trim()
       || typeof args.old_string !== 'string'
       || typeof args.new_string !== 'string'
@@ -379,7 +424,7 @@ function describeNativeFileOperation(toolName: string, args: Record<string, unkn
     return summary ? { title, summary, remoteSafe: true } : undefined;
   }
 
-  if (toolName === 'apply_patch') {
+  if (toolName === NativeFileTool.ApplyPatch) {
     if (typeof args.input !== 'string' || !args.input.trim()
       || Object.keys(args).some(key => !['input', 'sandbox_permissions', 'justification'].includes(key))) {
       return;
@@ -469,15 +514,20 @@ export class DshRemoteInteractions {
       && args
       && session,
     );
-    if (sessionTrusted && native && args && session
-      && (native.toolName === 'write' || native.toolName === 'edit' || native.toolName === 'apply_patch')
-      && native.fsArgumentsAttested) {
-      const baseCwd = typeof native.effectiveWorkdir === 'string' && path.isAbsolute(native.effectiveWorkdir)
-        ? native.effectiveWorkdir
-        : session.cwd;
-      if (path.isAbsolute(baseCwd)) {
-        const fsDescription = describeNativeFileOperation(native.toolName, args, baseCwd, session.cwd);
-        if (fsDescription) return fsDescription;
+    if (NATIVE_FILE_TOOLS.has(item.request.toolName)) {
+      const { requestId } = item.request;
+      if (!sessionTrusted || !native?.fsArgumentsAttested || !args || !session) {
+        console.debug('[DshRemoteInteractions] File approval lacks trusted session or arguments', { requestId });
+      } else {
+        const baseCwd = typeof native.effectiveWorkdir === 'string' && path.isAbsolute(native.effectiveWorkdir)
+          ? native.effectiveWorkdir
+          : session.cwd;
+        if (path.isAbsolute(baseCwd)) {
+          const fsDescription = describeNativeFileOperation(item.request, args, baseCwd, session.cwd);
+          if (fsDescription) return fsDescription;
+        } else {
+          console.debug('[DshRemoteInteractions] File approval lacks absolute working directory', { requestId });
+        }
       }
     }
     if (sessionTrusted && native?.toolName === 'pwsh' && args && native.pwshArgumentsAttested
@@ -498,8 +548,11 @@ export class DshRemoteInteractions {
     const description = describeExecApproval({ command: basic ? String(args.command) : undefined, cwd: basic ? workdir : null },
       session ? { cwd: session.cwd, name: path.basename(session.cwd) } : null, trusted ? native.workspaceDeletion : undefined);
     const explicitWorkdir = typeof args?.workdir === 'string' && path.isAbsolute(args.workdir);
-    if (description.remoteSafe || !trusted || !native.bashArgumentsAttested || !session
-      || (!explicitWorkdir && path.resolve(workdir) !== path.resolve(session.cwd))) return description;
+    if (description.remoteSafe || !trusted || !native.bashArgumentsAttested || !session) return description;
+    if (!explicitWorkdir && !matchesDefaultBashDirectory(workdir, session.cwd)) {
+      console.debug('[DshRemoteInteractions] Default Bash directory could not be verified', { requestId: item.request.requestId });
+      return description;
+    }
     return describeNativeScript(args, workdir, item.request, this.configuration) ?? description;
   }
 

@@ -1015,7 +1015,9 @@ test.skipIf(!HAS_DSH_RUNTIME).each([DshPermissionPreset.WorkspaceWrite, DshPermi
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-approval-'));
   const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-write-outside-'));
   const targetFile = path.join(outsideDir, 'lobster_write_probe.md');
-  const content = '# Sandbox write probe\n\nApproved from mobile.\n';
+  const content = preset === DshPermissionPreset.ReadOnly
+    ? '# Sandbox write probe\n\t<section>🧑‍💻 专注计时</section>\n'
+    : '# Sandbox write probe\n\nApproved from mobile.\n';
   const origin = (await startServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(chunk));
