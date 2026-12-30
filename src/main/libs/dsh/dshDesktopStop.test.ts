@@ -5,7 +5,7 @@ import { CoworkSessionStatusValue } from '../../../shared/cowork/constants';
 import { DesktopStopStage } from '../../../shared/cowork/desktopStop';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshStepContextSource } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
-import { RemoteStore } from '../../remote/remoteStore';
+import { LocalDispatchOrigin, LocalDispatchPhase, RemoteStore } from '../../remote/remoteStore';
 import { DshDesktopStop } from './dshDesktopStop';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from './dshRemoteTurnEvidence';
 import type { DshTypertClient } from './dshTypertClient';
@@ -149,14 +149,19 @@ test('a healthy service with an inconclusive stop does not offer shared restart 
   expect(stops.isPending('s')).toBe(false);
 });
 
-test('recovery of a delivered reply after CUA reset rechecks ownership and pending input after inspection', async () => {
+test.each([true, false])('CUA reset recovery rechecks ownership and pending input (prior boot: %s)', async isPriorBoot => {
   const sessionKey = 'session-original', runId = 'desktop-resume';
   const binding = { sessionKey, runId, remoteRunId: 'original', gatewayBootId: DSH_REMOTE_BINDING_VERSION };
   let fenced = false;
+  let ownsDispatch = true;
   const remote = {
     run: () => ({ runId: binding.remoteRunId, status: RemoteRunStatus.Reconciling }),
     get: (key: string) => key === 'gatewayRun:s' ? binding : key === 'inputFence:s' && fenced ? {} : null,
-    isPriorDesktopDispatch: () => true,
+    isPriorDesktopDispatch: () => isPriorBoot,
+    getDispatchSummary: () => ownsDispatch ? {
+      origin: LocalDispatchOrigin.Local, phase: LocalDispatchPhase.Dispatching, isPriorBoot,
+    } : null,
+    pendingDecisionStatus: () => null,
   } as unknown as RemoteStore;
   const unknown = { status: DshRemoteTurnStatus.Unknown, turn: 2, hasActiveRun: false, accepted: true,
     unknownReason: DshRemoteTurnUnknownReason.ForeignInput, foreignSourceKinds: [DshStepContextSource.PtcMode] };
@@ -164,6 +169,7 @@ test('recovery of a delivered reply after CUA reset rechecks ownership and pendi
   const callOps = vi.fn().mockResolvedValueOnce(unknown)
     .mockResolvedValueOnce(unknown).mockResolvedValueOnce({ ...proof, turn: 1 })
     .mockResolvedValueOnce(unknown).mockImplementationOnce(async () => { fenced = true; return proof; })
+    .mockResolvedValueOnce(unknown).mockImplementationOnce(async () => { ownsDispatch = false; return proof; })
     .mockResolvedValueOnce(unknown).mockResolvedValueOnce(proof);
   const evidence = new DshRemoteTurnEvidence(() => ({
     remote, runSessionTransaction: operation => operation(),
@@ -176,6 +182,9 @@ test('recovery of a delivered reply after CUA reset rechecks ownership and pendi
   expect((await recover())?.status).toBe(DshRemoteTurnStatus.Unknown);
   expect(fenced).toBe(true);
   fenced = false;
+  expect((await recover())?.status).toBe(DshRemoteTurnStatus.Unknown);
+  expect(ownsDispatch).toBe(false);
+  ownsDispatch = true;
   expect((await recover())?.status).toBe(DshRemoteTurnStatus.Succeeded);
   expect(callOps).toHaveBeenLastCalledWith(DshOpsAction.InspectDesktopTurn,
     { sessionId: sessionKey, requestId: runId, recoverCompletedCua: true }, expect.any(AbortSignal));
