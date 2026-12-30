@@ -367,7 +367,9 @@ export class RemoteNetworkTransport {
   private receive(message: any): void {
     if (!message || typeof message !== 'object') return;
     if (message.type === Message.Alive) {
-      if (typeof message.rss === 'number' && message.rss > 192 * 1024 * 1024) {
+      // On Windows, the Electron executable alone can put the worker's startup RSS above 260 MiB.
+      const rssLimitMiB = process.platform === 'win32' ? 384 : 192;
+      if (typeof message.rss === 'number' && message.rss > rssLimitMiB * 1024 * 1024) {
         remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Instant, { workerPid: this.child?.pid, rssBytes: message.rss, reason: PerformanceReason.MemoryLimit, outcome: PerformanceOutcome.Failed });
         if (this.child) this.failed(this.child, 'WORKER_MEMORY_LIMIT'); return;
       }
