@@ -19,6 +19,7 @@ import {
   resolveCompanionContextActions,
 } from '../../../shared/desktopCompanion/contextActions';
 import { buildSelectionTaskPrompt } from '../../../shared/desktopCompanion/selectionTaskContext';
+import { selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
 import { agentService } from '../../services/agent';
 import { authService } from '../../services/auth';
 import { coworkService } from '../../services/cowork';
@@ -90,7 +91,7 @@ export default function CompanionComposer() {
   const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
   const loadedAccountGenerationRef = useRef<number | null>(null);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
-  const skills = useSelector((state: RootState) => state.skill.skills);
+  const skills = useSelector(selectAvailableSkills);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
   const installedKits = useSelector((state: RootState) => state.kit.installedKits);
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);

@@ -3,6 +3,7 @@ import type {
   EnterpriseQuotaReason,
   EnterpriseQuotaRequestType,
 } from './constants';
+import type { SkillPolicy } from './skillPolicy';
 
 export interface EnterpriseAccountPermissions {
   manageEnterprise: boolean;
@@ -27,6 +28,7 @@ export interface EnterpriseCreditPool {
 }
 
 export interface EnterpriseAccountContext {
+  skillPolicy?: SkillPolicy;
   accountMode: 'enterprise';
   enterpriseId: number;
   memberId: number;

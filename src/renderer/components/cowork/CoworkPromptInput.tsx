@@ -72,6 +72,7 @@ import { isManualContextWindowSession } from '../../../shared/providers/modelCon
 import { SkinPackKitId } from '../../../shared/skin/kit';
 import { ShortcutAction } from '../../config';
 import { getImConnectorChatChip } from '../../data/mcpRegistry';
+import { selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
 import {
   type AttachmentIntakeError,
   discardStagedAttachment,
@@ -825,7 +826,7 @@ const CoworkPromptInput = React.forwardRef<CoworkPromptInputRef, CoworkPromptInp
   }));
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
-  const skills = useSelector((state: RootState) => state.skill.skills);
+  const skills = useSelector(selectAvailableSkills);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
   const installedKits = useSelector((state: RootState) => state.kit.installedKits);
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);

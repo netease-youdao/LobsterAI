@@ -46,6 +46,7 @@ import {
   resolveActiveEnterpriseQuotaSignal,
 } from '../../features/enterpriseAccount/quotaPromptState';
 import { selectEnterpriseAccountContext } from '../../features/enterpriseAccount/selectors';
+import { selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
 import {
   collectSessionArtifacts,
   DEFAULT_ARTIFACT_LOAD_CONCURRENCY,
@@ -1452,7 +1453,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const remoteManaged = useSelector(selectRemoteManaged) || readOnlyHistory;
   const lastMessageContent = useSelector(selectLastMessageContent);
   const messagesLength = useSelector(selectCurrentMessagesLength);
-  const skills = useSelector((state: RootState) => state.skill.skills);
+  const skills = useSelector(selectAvailableSkills);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
   const installedKits = useSelector((state: RootState) => state.kit.installedKits);

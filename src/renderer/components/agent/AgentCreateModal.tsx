@@ -24,6 +24,7 @@ import { ProviderName } from '@shared/providers';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
+import { selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
 import { agentService } from '../../services/agent';
 import { getAgentImPlatforms } from '../../services/agentImBindings';
 import { saveAgentOnboardingMeta } from '../../services/agentOnboarding';
@@ -130,7 +131,7 @@ const AgentCreateModal: React.FC<AgentCreateModalProps> = ({
 }) => {
   const globalSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
   const agents = useSelector((state: RootState) => state.agent.agents);
-  const skills = useSelector((state: RootState) => state.skill.skills);
+  const skills = useSelector(selectAvailableSkills);
   const mcpServers = useSelector((state: RootState) => state.mcp.servers);
 
   const [name, setName] = useState('');

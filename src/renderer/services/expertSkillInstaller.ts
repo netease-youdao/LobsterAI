@@ -1,5 +1,6 @@
 import type { SkillSecurityReport as SkillSecurityReportData } from '../../main/libs/skillSecurity/skillSecurityTypes';
 import { AgentUiEvent } from '../../shared/agent/constants';
+import { allowedMarket } from '../features/enterpriseAccount/teamSkills';
 import { store } from '../store';
 import { setSkills } from '../store/slices/skillSlice';
 import type { Agent } from '../types/agent';
@@ -170,7 +171,10 @@ export async function autoInstallMissingSkillsForAgent(
   }
 
   const summary = await installMissingSkillsFromMarketplace(missingSkillIds, {
-    fetchMarketplace: () => skillService.fetchMarketplaceSkills(),
+    fetchMarketplace: async () => {
+      const result = await skillService.fetchMarketplaceSkills();
+      return { ...result, skills: allowedMarket(result.skills, store.getState().enterpriseAccount?.context?.skillPolicy) };
+    },
     downloadSkill: (url) => skillService.downloadSkill(url),
     onSkillsUpdated: (nextSkills) => {
       if (Array.isArray(nextSkills) && nextSkills.length > 0) {

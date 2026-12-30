@@ -5,13 +5,14 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import type { SkillSecurityReport as SkillSecurityReportData } from '../../../main/libs/skillSecurity/skillSecurityTypes';
 import { AgentUiEvent } from '../../../shared/agent/constants';
+import { allowedMarket, selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
 import {
   installMissingSkillsFromMarketplace,
   resolveMissingAgentSkillIds,
 } from '../../services/expertSkillInstaller';
 import { i18nService } from '../../services/i18n';
 import { skillService } from '../../services/skill';
-import { RootState } from '../../store';
+import type { RootState } from '../../store';
 import { setSkills } from '../../store/slices/skillSlice';
 import SearchIcon from '../icons/SearchIcon';
 import SkillIcon from '../icons/SkillIcon';
@@ -24,7 +25,8 @@ interface AgentSkillSelectorProps {
 
 const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillIds, onChange }) => {
   const dispatch = useDispatch();
-  const skills = useSelector((state: RootState) => state.skill.skills);
+  const skills = useSelector(selectAvailableSkills);
+  const policy = useSelector((state: RootState) => state.enterpriseAccount.context?.skillPolicy);
   const [search, setSearch] = useState('');
   const [i18nReady, setI18nReady] = useState(() => skillService.hasLocalizedSkillDescriptions());
   const [installingIds, setInstallingIds] = useState<string[]>([]);
@@ -80,7 +82,10 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
     setInstallingIds(targetIds);
     try {
       const summary = await installMissingSkillsFromMarketplace(targetIds, {
-        fetchMarketplace: () => skillService.fetchMarketplaceSkills(),
+        fetchMarketplace: async () => {
+          const result = await skillService.fetchMarketplaceSkills();
+          return { ...result, skills: allowedMarket(result.skills, policy) };
+        },
         downloadSkill: (url) => skillService.downloadSkill(url),
         onSkillsUpdated: (nextSkills) => {
           dispatch(setSkills(nextSkills));

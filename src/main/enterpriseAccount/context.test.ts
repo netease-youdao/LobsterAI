@@ -167,7 +167,8 @@ describe('enterprise account context refresh', () => {
     const context = createContext();
     const result = await fetchEnterpriseAccountContext({
       getServerBaseUrl: () => 'https://example.test',
-      fetchWithAuth: async (_url, options) => {
+      fetchWithAuth: async (url, options) => {
+        expect(url).toBe('https://example.test/api/enterprise/context?includeSkills=true');
         expect(options?.headers).toEqual({ Accept: 'application/json' });
         expect(options?.signal).toBeInstanceOf(AbortSignal);
         return jsonResponse({ code: 0, data: context });

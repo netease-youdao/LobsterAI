@@ -29,6 +29,7 @@ import {
   selectEnterpriseAccountContext,
   selectIsEnterpriseAccount,
 } from '../../features/enterpriseAccount/selectors';
+import { selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
 import { agentService } from '../../services/agent';
 import { openWorkspaceDirectoryInSystem } from '../../services/artifactWorkspace';
 import { coworkService } from '../../services/cowork';
@@ -285,7 +286,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   });
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
-  const skills = useSelector((state: RootState) => state.skill.skills);
+  const skills = useSelector(selectAvailableSkills);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
   const installedKits = useSelector((state: RootState) => state.kit.installedKits);
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
