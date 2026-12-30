@@ -47,7 +47,9 @@ async function verifyAppearance({ desktop, model, step, capture }) {
     await tile.click();
     // Skin deactivation can publish aria-pressed=false before the queued
     // theme selection finishes. Tiles stay disabled through both operations.
-    await until(() => tile.isEnabled(), 'theme saved', 5000);
+    // Use the normal settings deadline for persistence. The 5s rendering
+    // checks start once we know which theme was actually saved.
+    await until(() => tile.isEnabled(), 'theme saved');
   };
   const zoom = value => app.evaluate(({ BrowserWindow }, { url, value }) => {
     const owner = BrowserWindow.getAllWindows().find(win => win.webContents.getURL() === url);
@@ -158,22 +160,26 @@ async function verifyAppearance({ desktop, model, step, capture }) {
       await openAppearance();
       const activate = settings.locator('article button[aria-pressed]').filter({ visible: true }).first();
       assert((await activate.getAttribute('aria-label')).includes(skinName));
+      const applyStart = performance.now();
       await activate.click();
       await until(() => activate.getAttribute('aria-pressed').then(v => v === 'true'), 'skin applied');
-      await until(() => activate.isEnabled(), 'skin saved', 5000);
+      await until(() => activate.isEnabled(), 'skin saved');
+      const applyMs = Math.round(performance.now() - applyStart);
       await page.keyboard.press('Escape');
       await settings.waitFor({ state: 'hidden' });
       const scales = [0.9, 1.2, 1];
       for (const factor of scales) await check(english, factor, true);
       await capture(native(), 'custom-' + (english ? 'en' : 'zh'));
       await openAppearance();
+      const restoreStart = performance.now();
       await selectTheme(0);
       await until(() => activate.getAttribute('aria-pressed').then(v => v === 'false'), 'skin cleared');
+      const restoreMs = Math.round(performance.now() - restoreStart);
       await page.keyboard.press('Escape');
       await settings.waitFor({ state: 'hidden' });
       assert.equal(await check(english, 1), firstTheme, 'restored the selected built-in theme');
       assert.equal(model.calls.length, 1);
-      return { name: skinName, scales, combinations: scales.length };
+      return { name: skinName, scales, combinations: scales.length, applyMs, restoreMs };
     });
   }
 }
