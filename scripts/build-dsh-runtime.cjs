@@ -84,6 +84,12 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '42-win32-picker-cancel.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-host-directory-picker-native/lib/index.js',
+    expect: 'const protoEnumProc = lobsterPickerEnumProc ??= koffi.proto("__stdcall", "int", ["void *", "intptr"]);',
+    occurrences: 1,
+  },
+  {
     patch: '41-bundled-overlays.cjs',
     file: 'node_modules/@deepseek-ai/dsh-app-boot/lib/index.js',
     expect: 'return lobsterBundledOverlay(file, content) ?? parsePatchList(',
