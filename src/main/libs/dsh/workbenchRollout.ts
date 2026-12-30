@@ -5,7 +5,7 @@ import { WorkbenchOffice, type WorkbenchPreferences } from '../../../shared/dshE
 
 // Re-run the native plugin, access, rollback and Office suites before changing
 // this version. A different runtime must fall back to the existing renderer.
-export const WORKBENCH_RUNTIME = '0.4.0-rc.1';
+export const WORKBENCH_RUNTIME = '0.4.0-rc.2';
 
 export interface WorkbenchRelease {
   platforms: readonly NodeJS.Platform[];

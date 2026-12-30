@@ -8,6 +8,7 @@ import { build } from 'vite';
 import { describe, expect, test } from 'vitest';
 import { parse } from 'yaml';
 
+import { dsh } from '../package.json';
 import { withWorkbenchReady } from '../vite.build-options';
 
 const { WorkflowEvent, Tier, WindowsSmoke, changedTier, classify, shards } =
@@ -17,7 +18,7 @@ const workflow = parse(readFileSync('.github/workflows/dsh-workbench.yml', 'utf8
 const release = parse(readFileSync('.github/workflows/build-platforms.yml', 'utf8'));
 const { changes, suites, desktop } = workflow.jobs;
 const Result = { Passed: 'success', Skipped: 'skipped', Failed: 'failure', Cancelled: 'cancelled' } as const;
-const revision = '0.4.0-rc.1-' + 'a'.repeat(64);
+const revision = dsh.version + '-' + 'a'.repeat(64);
 const win = 'win-x64-' + revision;
 const linux = 'linux-x64-' + revision;
 const smoke = { windows_sessions: win, windows_recovery: win, linux };
@@ -327,7 +328,7 @@ describe('DSH desktop CI', () => {
     }
     expect(gate({ windows_all: win, linux }, options)).toBe(1);
     expect(gate({ ...regression, windows_ui: linux, linux: win }, options)).toBe(1);
-    expect(gate({ ...regression, linux: linux.replace('0.4.0', '0.3.0') }, options)).toBe(1);
+    expect(gate({ ...regression, linux: linux.replace(dsh.version, '0.0.0') }, options)).toBe(1);
   });
 
   test('extended runs require both the full Windows plan and installer validation', () => {

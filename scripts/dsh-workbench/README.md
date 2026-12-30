@@ -100,9 +100,9 @@ CI 使用内置回环插件源和生成的历史，长会话对照各启动 1 �
 - `daily` 默认生成 1,600 条历史。`WORKBENCH_HISTORY` 可传入现有 SQLite 文件的绝对路径，脚本只读统计主智能体已完成的非定时根会话数、平均标题长度和最近 1,000 条非空答复的平均长度与行数。测试库按统计值生成模拟文本，最多 10,000 条历史。Electron 和 DSH 使用独立配置。`WORKBENCH_DAILY_ROUNDS` 可设为 1 至 100，每轮连点三个任务，默认 6 轮。
 - `WORKBENCH_PLUGIN_SOURCE` 指向已安装样本的 DSH 配置目录，测试只复制其 `node_modules`，随后新建测试清单。需包含 @zseven-w/dsh-openpencil 0.1.0-rc.16 和同版本平台依赖、@zseven-w/dsh-game-studio 0.1.0-rc.9、dsh-context 0.97.0、dsh-guizang-design 0.1.4。插件会在独立 Host 里执行，请使用可信的测试代码。
 - `better-sidebar` 单独运行，不改变 `full` 的六个插件样本和 A9 对照条件。把 `WORKBENCH_PLUGIN_SOURCE` 指向只装了 `dsh-better-sidebar@0.36.0` 和依赖的临时目录，执行 `WORKBENCH_PLUGIN_SOURCE="$sidebar_dir" npm run dsh:workbench:e2e -- better-sidebar`。使用插件原包，无需版本豁免。工作台只开放当前会话工作目录内的只读文件面板，保留龙虾原有的文件和 Artifact 入口。
-- 歸藏设计 0.1.4 声明的 DSH 版本上限为 `<0.3.0`。0.4.0-rc.1 默认拒绝加载，设置中保留失败信息。仅当已审查该测试样本并愿意在一次性目录中执行时，设置 `WORKBENCH_TEST_GUIZANG_RC1=1` 可重跑依赖该面板的原有用例。脚本只为这两个精确版本写入临时 `compatibility.json`，报告记录 `versionExemptions`。该结果不代表默认配置能运行此插件。
+- 歸藏设计 0.1.4 声明的 DSH 版本上限为 `<0.3.0`。0.4.0-rc.2 默认拒绝加载，设置中保留失败信息。仅当已审查该测试样本并愿意在一次性目录中执行时，设置 `WORKBENCH_TEST_GUIZANG_RC2=1` 可重跑依赖该面板的原有用例。脚本只为这两个精确版本写入临时 `compatibility.json`，报告记录 `versionExemptions`。该结果不代表默认配置能运行此插件。
 - `WORKBENCH_SAMPLES` 指向含 `deep-view/package` 和 `dsh-zh-slash/package` 两个已解包样本的父目录。对应 deep-view 0.1.2 和 dsh-zh-slash 0.1.1。与上一项一起使用。
-- `WORKBENCH_COUNT_LAB` 指向本地测试程序 `CountLab.app`。使用已解锁的 Apple 芯片 Mac、具备辅助功能和屏幕录制权限的官方原生组件。开发版从 `/Applications/DeepSeek Harness.app` 按固定摘要校验 0.4.0-rc.1 或兼容的 0.3.0-rc.5 签名投屏组件，协议版本为 2。测试不设置启用变量，直接验证默认路径。测试仅对隔离配置中的 CountLab 发起请求。锁屏时独立验证 `SESSION_LOCKED`、计数和帧数为零，后续授权、投屏、停止、续作、重连和撤销记入 `blocked`。执行中出错仍按失败处理。`report.json` 的 `counterFailure` 保留操作前后计数、目标次数、当前工具回执分类和帧接收、释放数，无原始界面文本。计数已变但投屏失败时，可据此区分原生操作和投屏的状态。脚本不会自动重发本轮动作。
+- `WORKBENCH_COUNT_LAB` 指向本地测试程序 `CountLab.app`。使用已解锁的 Apple 芯片 Mac、具备辅助功能和屏幕录制权限的官方原生组件。DSH 0.4.0-rc.2 开发版从 `/Applications/DeepSeek Harness.app` 按固定摘要校验 0.4.0-rc.1 或兼容的 0.3.0-rc.5 签名投屏组件，协议版本为 2。测试不设置启用变量，直接验证默认路径。测试仅对隔离配置中的 CountLab 发起请求。锁屏时独立验证 `SESSION_LOCKED`、计数和帧数为零，后续授权、投屏、停止、续作、重连和撤销记入 `blocked`。执行中出错仍按失败处理。`report.json` 的 `counterFailure` 保留操作前后计数、目标次数、当前工具回执分类和帧接收、释放数，无原始界面文本。计数已变但投屏失败时，可据此区分原生操作和投屏的状态。脚本不会自动重发本轮动作。
 
 可用随附的 Swift 源文件构建本地计数器。临时签名只用于开发测试。
 

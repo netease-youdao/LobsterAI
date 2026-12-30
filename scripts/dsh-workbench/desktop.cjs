@@ -86,10 +86,11 @@ function createProfile(model, pluginSource, requested = plugins) {
     }));
     // Test the legacy fixture in a disposable profile only. Production and all
     // other versions keep the Host's normal compatibility checks.
-    if (requested === plugins && process.env.WORKBENCH_TEST_GUIZANG_RC1 === '1') {
+    if (requested === plugins && process.env.WORKBENCH_TEST_GUIZANG_RC2 === '1') {
       assert.equal(versions['dsh-guizang-design'], '0.1.4');
-      assert.equal(require('../../package.json').dsh.version, '0.4.0-rc.1');
-      versionExemptions['dsh-guizang-design@0.1.4'] = ['0.4.0-rc.1'];
+      const runtime = require('../../package.json').dsh.version;
+      assert.equal(runtime, '0.4.0-rc.2');
+      versionExemptions['dsh-guizang-design@0.1.4'] = [runtime];
       fs.writeFileSync(path.join(profile, 'compatibility.json'), JSON.stringify(versionExemptions),
         { flag: 'wx', mode: 0o600 });
     }

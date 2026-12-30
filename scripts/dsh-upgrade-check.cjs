@@ -241,6 +241,11 @@ function checkDumpConfig(env) {
   const walk = (entries) => {
     for (const entry of entries) {
       if (!entry || typeof entry !== 'object') continue;
+      // Even a second registration under another ID would run per-turn Git
+      // snapshots without the retired cancellation and sparse checkout fixes.
+      if (entry.name === '@deepseek-ai/dsh-workspace-changes' && entry.disabled !== true) {
+        fail('Automatic workspace snapshots must stay disabled. LobsterAI reads Git changes on demand.');
+      }
       if (typeof entry.id === 'string') byId.set(entry.id, entry);
       if (Array.isArray(entry.config)) walk(entry.config);
     }
