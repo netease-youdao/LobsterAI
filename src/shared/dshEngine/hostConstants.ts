@@ -176,7 +176,6 @@ export const DshOpsAction = {
   ApplyModelOperation: 'applyModelOperation',
   InspectModelOperation: 'inspectModelOperation',
   InspectRemoteTurn: 'inspectRemoteTurn',
-  InspectUserTerminal: 'inspectUserTerminal',
   InspectSessionIdle: 'inspectSessionIdle',
   RepairInterruptedRemoteTurn: 'repairInterruptedRemoteTurn',
   RecoverDesktopSteers: 'recoverDesktopSteers',
@@ -224,6 +223,7 @@ export type DshSessionIdleReason = typeof DshSessionIdleReason[keyof typeof DshS
 export const DshStepContextSource = {
   CuaActivity: 'cua-activity',
   PtcMode: 'ptc-mode',
+  TodoReminder: 'todo-reminder',
 } as const;
 export type DshStepContextSource = typeof DshStepContextSource[keyof typeof DshStepContextSource];
 

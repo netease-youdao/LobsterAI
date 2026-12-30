@@ -1,6 +1,8 @@
 package com.youdao.lobsterai
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -10,7 +12,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -27,8 +32,10 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.net.toUri
 import org.json.JSONObject
 import java.math.BigDecimal
+import java.math.RoundingMode
 import java.text.NumberFormat
 import java.time.Instant
 import java.time.ZoneId
@@ -249,7 +256,7 @@ internal fun SubscriptionConfirmation(
                         it.amountFen("estimatedRefundAmountFen")?.let { refund ->
                             SubscriptionDetailRow(checkoutLabel("原套餐预计退款", "Estimated previous-plan refund"), checkoutMoney(refund))
                         }
-                        it.value("availableCredits")?.let { credits -> SubscriptionDetailRow(checkoutLabel("升级后预计可用积分", "Estimated credits after upgrade"), credits) }
+                        UpgradeCreditDetails(it, credits)
                     }
                     orderDetails.forEach { Text(it, color = muted, style = LobsterTypography.SecondaryBody) }
                     endAt?.let { raw -> runCatching {
@@ -349,6 +356,84 @@ private fun SubscriptionPageDialog(
     }
 }
 
+private fun upgradeGuideUrl(): String {
+    val portal = if (AppConfiguration.environment == AppEnvironment.TEST) {
+        LoginGateway.browserLogin?.portalBase(AppConfiguration.apiBaseUrl.toExternalForm())
+            ?.toUri()?.takeIf { it.scheme == "https" && !it.host.isNullOrBlank() }
+    } else null
+    val site = portal ?: "https://lobsterai.youdao.com".toUri()
+    return site.buildUpon().path(checkoutLabel("/docs/plan", "/en/docs/plan"))
+        .clearQuery().fragment("upgrade").build().toString()
+}
+
+@Composable
+private fun UpgradeCreditDetails(settlement: JSONObject, credits: JSONObject?) {
+    val details = WechatUpgradeCredits.read(settlement, credits)
+    val available = details?.available
+        ?: settlement.optString("availableCredits").toBigDecimalOrNull()?.takeIf { it.signum() >= 0 } ?: return
+    val settled = settlement.value("stage") == "settled"
+    val title = if (settled) checkoutLabel("升级后可用积分", "Credits after upgrade")
+        else checkoutLabel("升级后预计可用积分", "Estimated credits after upgrade")
+    val formatter = remember(L10n.languageTag) {
+        NumberFormat.getNumberInstance(Locale.forLanguageTag(L10n.languageTag)).apply {
+            maximumFractionDigits = 3
+            roundingMode = RoundingMode.HALF_UP
+        }
+    }
+    val palette = drawerPalette()
+    val link = if (isLobsterInDarkTheme()) LobsterColors.DarkDeviceHelpLink else LobsterColors.DeviceHelpLink
+    val context = LocalContext.current
+    val uris = LocalUriHandler.current
+    var expanded by remember(settlement.value("targetPlanId"), settled) { mutableStateOf(true) }
+    Column(Modifier.fillMaxWidth()) {
+        HorizontalDivider(color = palette.separator)
+        if (details == null) {
+            Box(Modifier.padding(top = 12.dp)) { SubscriptionDetailRow(title, formatter.format(available)) }
+        } else {
+            Row(Modifier.fillMaxWidth().clickable(role = Role.Button,
+                onClickLabel = if (expanded) checkoutLabel("收起明细", "Hide details") else checkoutLabel("展开明细", "Show details"),
+                onClick = { expanded = !expanded }).heightIn(min = 48.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(title, Modifier.weight(1f), style = LobsterTypography.Emphasis, color = palette.primary)
+                if (expanded) Text(checkoutLabel("收起明细", "Hide details"), color = link, style = LobsterTypography.Caption)
+                else Text(formatter.format(available), color = palette.primary, style = LobsterTypography.CardTitle)
+                LobsterIcon(LobsterIconName.ChevronDown, 14.dp, Modifier.rotate(if (expanded) 180f else 0f), tint = link)
+            }
+            if (expanded) {
+                Surface(shape = RoundedCornerShape(12.dp), color = palette.primary.copy(alpha = .04f),
+                    border = BorderStroke(.5.dp, palette.separator)) {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        val bonus = formattedCreditCount(credits?.value("bonus"))
+                        SubscriptionDetailRow(checkoutLabel("新套餐积分", "New plan credits"), "+ " + formatter.format(details.plan),
+                            bonus?.let { checkoutLabel("含赠分 $it", "Includes $it bonus credits") })
+                        SubscriptionDetailRow(checkoutLabel("原套餐已消耗", "Previous plan usage"), "− " + formatter.format(details.used))
+                        if (details.waived.signum() > 0) {
+                            SubscriptionDetailRow(checkoutLabel("赠分减免", "Bonus credits waived"), "+ " + formatter.format(details.waived))
+                        }
+                        HorizontalDivider(color = palette.separator)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(if (settled) checkoutLabel("本次到账", "Credits received") else checkoutLabel("本次预计到账", "Estimated total"),
+                                Modifier.weight(1f), color = palette.primary, style = LobsterTypography.Emphasis)
+                            Text(formatter.format(available), color = palette.primary, style = LobsterTypography.NavigationTitle)
+                        }
+                    }
+                }
+            }
+        }
+        if (expanded || details == null) {
+            Row(Modifier.clickable(role = Role.Button) {
+                runCatching { uris.openUri(upgradeGuideUrl()) }.onFailure {
+                    Toast.makeText(context, L10n.source("无法打开链接"), Toast.LENGTH_SHORT).show()
+                }
+            }.heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(checkoutLabel("查看升级折算规则", "View upgrade rules"), color = link, style = LobsterTypography.Caption)
+                LobsterIcon(LobsterIconName.ChevronRight, 14.dp, tint = link)
+            }
+        }
+    }
+}
+
 private fun formattedCreditCount(raw: String?): String? {
     val value = raw?.trim()?.toBigDecimalOrNull()?.stripTrailingZeros() ?: return null
     if (value.signum() <= 0) return null
@@ -363,9 +448,12 @@ internal fun formatQuoteCredits(raw: String?): String? {
 }
 
 @Composable
-internal fun SubscriptionDetailRow(title: String, value: String) {
+internal fun SubscriptionDetailRow(title: String, value: String, note: String? = null) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(title, Modifier.weight(1f), color = drawerPalette().secondary, style = LobsterTypography.SecondaryBody)
+        Column(Modifier.weight(1f)) {
+            Text(title, color = drawerPalette().secondary, style = LobsterTypography.SecondaryBody)
+            if (note != null) Text(note, color = drawerPalette().secondary, style = LobsterTypography.Caption)
+        }
         Text(value, color = drawerPalette().primary, style = LobsterTypography.Emphasis)
     }
 }

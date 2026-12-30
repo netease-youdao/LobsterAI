@@ -137,6 +137,7 @@ const BrowserAnnotationAttachmentBadge: React.FC<BrowserAnnotationAttachmentBadg
             setOpen(value => !value);
           }}
           className={`inline-flex h-full items-center gap-1.5 rounded-l-full pl-3 ${(!readOnly && onClear) ? 'pr-2' : 'rounded-r-full pr-3'}`}
+          aria-haspopup="dialog"
           aria-expanded={open}
         >
           <ChatBubbleLeftIcon className="h-3.5 w-3.5" />

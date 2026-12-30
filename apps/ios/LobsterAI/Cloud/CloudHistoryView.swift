@@ -406,6 +406,7 @@ struct CloudTaskDetailView: View {
         return cloud.snapshot?.run?.id != scheduleTarget
     }
     @State private var followup = ""
+    @State private var scheduleReviewRequest = 0
     @State private var voiceInput = VoiceInputController()
     @State private var showsAttachments = false
     @State private var files: [HomeAttachment] = []
@@ -847,7 +848,8 @@ struct CloudTaskDetailView: View {
                 startsInHistory: readingEarlierRun,
                 initialEntryID: searchStopped ? nil : target,
                 onHistoryInteraction: { searchStopped = true },
-                onReturnToLatest: { viewingLatest = true }
+                onReturnToLatest: { viewingLatest = true },
+                returnToLatestRequest: scheduleReviewRequest
             ) {
                 timeline(
                     snapshot,
@@ -1177,6 +1179,19 @@ struct CloudTaskDetailView: View {
     private func sendFollowup(_ task: CloudTaskSummary, text: String, analytics: AnalyticsOperation) -> Bool {
         guard !readingEarlierRun, uploadStatus == nil, !cloud.sending, cloud.snapshot?.task.id == task.id,
               cloud.snapshot?.canSendFollowup == true else { return false }
+        if files.isEmpty, explicitModel == nil, cloud.capabilities?.supportsScheduleAgent == true,
+           let current = cloud.snapshot, let review = ScheduleCardReference.creationReview(for: text, in: current) {
+            guard isActive, applicationActive, scheduleVisible, !cloud.detailLoading, !cloud.hasPendingTurn,
+                  cloud.pendingControl == nil, cloud.openedTask?.id == task.id, current.task.version == task.version else {
+                showComposerFeedback(L10n.text("cloud.turn.changed"))
+                return false
+            }
+            resetFollowup()
+            scheduleReviewRequest &+= 1
+            showComposerFeedback(L10n.text(review.card.valid(at: Date())
+                ? "cloud.schedule.agent.tapToCreate" : "cloud.schedule.agent.stale"))
+            return true
+        }
         let draft = draftID, identity = cloud.identityGeneration, request = UUID()
         let selected = files
         let model = explicitModel == nil ? nil : selectedFollowupModel
@@ -1869,8 +1884,11 @@ struct CloudTaskDetailView: View {
         } else if !item.displayText.isEmpty {
             if item.role == "user", let text = ScheduleAgentDraft.untag(item.displayText) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Label(L10n.text("cloud.schedule.title"), systemImage: "clock")
-                        .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock").accessibilityHidden(true)
+                        Text(L10n.text("cloud.schedule.title"))
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
                     ConversationUserMessageText(source: text)
                 }
             } else if item.role == "user" { ConversationUserMessageText(source: item.displayText) }

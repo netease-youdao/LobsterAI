@@ -2,7 +2,7 @@ import { CoworkSessionSource, CoworkSessionStatusValue } from '@shared/cowork/co
 import type { PreviewRequest } from '@shared/dshEngine/workbench';
 import { describe, expect, test, vi } from 'vitest';
 
-import { type PreparedSwitch, watchWorkbenchSwitch } from './workbenchSwitch';
+import { isWorkbenchPreviewSession, type PreparedSwitch, watchWorkbenchSwitch } from './workbenchSwitch';
 
 function fixture({ previousPreload = false, home = false } = {}) {
   type Store = Parameters<typeof watchWorkbenchSwitch>[0];
@@ -115,5 +115,24 @@ describe('workbench session switches', () => {
     f.state.auth.accountGeneration++;
     f.select('second');
     expect(f.api.preview).not.toHaveBeenCalled();
+  });
+
+  test('stages error and idle desktop DSH history sessions and classifies preview eligibility', () => {
+    const f = fixture();
+    f.select('errored', { status: CoworkSessionStatusValue.Error });
+    expect(f.pending.current?.sessionId).toBe('errored');
+    f.select('idle-task', { status: CoworkSessionStatusValue.Idle });
+    expect(f.pending.current?.sessionId).toBe('idle-task');
+    expect(f.api.preview).toHaveBeenCalledTimes(2);
+
+    expect(isWorkbenchPreviewSession({ claudeSessionId: 'dsh:abc', source: CoworkSessionSource.Desktop })).toBe(true);
+    expect(isWorkbenchPreviewSession({ claudeSessionId: 'dsh:abc' })).toBe(true);
+    expect(isWorkbenchPreviewSession({ claudeSessionId: null })).toBe(false);
+    expect(isWorkbenchPreviewSession({ claudeSessionId: 'legacy-1' })).toBe(false);
+    expect(isWorkbenchPreviewSession({ claudeSessionId: 'dsh:abc', source: CoworkSessionSource.Im })).toBe(false);
+    expect(isWorkbenchPreviewSession({ claudeSessionId: 'dsh:abc', readOnlyHistory: true })).toBe(false);
+    expect(isWorkbenchPreviewSession({ claudeSessionId: 'dsh:abc', imPlatform: 'feishu' })).toBe(false);
+    expect(isWorkbenchPreviewSession({ claudeSessionId: 'dsh:abc', historyRecoveryToken: 'tok' })).toBe(false);
+    expect(isWorkbenchPreviewSession({ claudeSessionId: 'dsh:abc', legacyContinuationToken: 'tok' })).toBe(false);
   });
 });

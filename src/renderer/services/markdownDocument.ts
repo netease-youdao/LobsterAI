@@ -93,6 +93,15 @@ export class MarkdownDocument {
     }
   }
 
+  private closePending = false;
+
+  setClosePending(pending: boolean): void {
+    if (this.closePending === pending) return;
+    this.closePending = pending;
+    if (pending) clearTimeout(this.timer);
+    else if (this.dirty && this.state.status === MarkdownSaveState.Pending) this.scheduleSave();
+  }
+
   private scheduleSave(): void {
     if (this.timer) clearTimeout(this.timer);
     this.timer = setTimeout(() => { void this.flush(); }, AUTOSAVE_DELAY_MS);
@@ -180,8 +189,8 @@ export class MarkdownDocument {
   };
 
   private async saveChanges(): Promise<void> {
-    if (!this.base || this.state.status === MarkdownSaveState.Conflict) return;
-    while (this.dirty) {
+    if (this.closePending || !this.base || this.state.status === MarkdownSaveState.Conflict) return;
+    while (this.dirty && !this.closePending) {
       const content = this.state.content;
       this.writingContent = content;
       this.publish({ status: MarkdownSaveState.Saving, errorCode: undefined });
@@ -204,7 +213,7 @@ export class MarkdownDocument {
         return;
       }
     }
-    this.publish({ status: MarkdownSaveState.Saved, errorCode: undefined });
+    if (!this.dirty) this.publish({ status: MarkdownSaveState.Saved, errorCode: undefined });
     this.persistDraft();
   }
 

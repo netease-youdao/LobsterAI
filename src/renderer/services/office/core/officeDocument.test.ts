@@ -51,6 +51,19 @@ describe.each(FORMATS)('$name document revisions and recovery', format => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
 
+  test('a pending close checkpoints the edit without replacing the file, then resumes on cancel', async () => {
+    const { document, api } = await harness();
+    document.changed();
+    document.setClosePending(true);
+    await document.flush();
+    await vi.advanceTimersByTimeAsync(AUTOSAVE_MS * 2);
+    expect(api.checkpoint).toHaveBeenCalledOnce();
+    expect(api.save).not.toHaveBeenCalled();
+    document.setClosePending(false);
+    await vi.advanceTimersByTimeAsync(AUTOSAVE_MS * 2);
+    expect(api.save).toHaveBeenCalledOnce();
+  });
+
   test('autosaves without a mounted React subscriber; dirty edits are immediately unsafe', async () => {
     const { document, api } = await harness();
     document.changed();

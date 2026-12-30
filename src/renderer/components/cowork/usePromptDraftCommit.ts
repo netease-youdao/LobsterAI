@@ -33,4 +33,5 @@ export function usePromptDraftCommit(
     const timer = window.setTimeout(commit, 300);
     return () => window.clearTimeout(timer);
   }, [key, text, stored, generation, steer]);
+  return () => pending.current?.();
 }

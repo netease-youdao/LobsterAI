@@ -3,7 +3,7 @@ import { describe, expect, test } from 'vitest';
 import { WorkbenchOffice } from './workbench';
 import { workbenchDocumentLinks, workbenchDocumentPath } from './workbenchDocuments';
 
-describe('workbench Office links', () => {
+describe('workbench deliverable links', () => {
   test('matches stored and browser-encoded links, including spaces and non-ASCII filenames', () => {
     const target = 'file:///work/Obsidian%20Vault/老人与海.pptx';
     const file = '/work/Obsidian Vault/老人与海.pptx';
@@ -26,8 +26,18 @@ describe('workbench Office links', () => {
       { path: 'reports/a.xlsx', name: 'a.xlsx', format: WorkbenchOffice.Sheet },
       { path: 'other/a.xlsx', name: 'a.xlsx', format: WorkbenchOffice.Sheet },
       { path: 'notes.docx', name: 'notes.docx', format: WorkbenchOffice.Word },
+      { path: 'notes.md', name: 'notes.md', format: 'md' },
     ]);
     expect(workbenchDocumentLinks(null)).toEqual([]);
+  });
+
+  test('lists mixed media in reply order and keeps distinct paths with identical basenames', () => {
+    const paths = ['dist/index.html', 'film/preview.mp4', 'film/poster.jpg', 'shots/ui.png', 'shots/mobile/ui.png', 'README.md'];
+    const reply = paths.map(file => '[查看](file:///My%20Files/' + file + ')').join(' · ');
+    expect(workbenchDocumentLinks(reply + ' [code](helper.js) [remote](https://example.org/page.html) [secret](.env.local)'))
+      .toEqual(paths.map(file => ({
+        path: '/My Files/' + file, name: file.split('/').pop(), format: file.split('.').pop(),
+      })));
   });
 
   test('rejects ambiguous, malformed and non-local destinations', () => {

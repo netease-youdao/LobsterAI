@@ -17,6 +17,7 @@ export interface PreviewForkResult {
 
 export interface PreviewActions {
   productComposer?: boolean;
+  boundSessionIds?: () => string[];
   listSessions?: (sessionId: string) => Promise<{ items: Array<Record<string, unknown>> }>;
   nativeCommandAllowed?: (id: string, line: string, attachments: boolean) => Promise<boolean>;
   sidebarDirectory?: (id: string) => string | undefined;
@@ -126,15 +127,21 @@ export class PreviewTransport {
     // there is no selected conversation, and the sidebar belongs to Cowork.
     if (method === PreviewRpc.List) {
       const empty = () => envelope(rpcId, { ok: true, value: { items: [] } });
-      if (!actions?.current()) return empty();
+      if (!actions?.current() || !actions.listSessions) return empty();
       const pending = this.preparedList;
       this.preparedList = undefined;
       const snapshot = pending?.owner === actions && pending.expires >= Date.now() ? await pending.response : undefined;
       if (this.mounted() !== actions || !actions.current()) return empty();
-      const reply = snapshot ? { ok: true, value: snapshot } : (await (await forward()).json())?.result;
+      // The first client request can arrive after the single-use snapshot
+      // expires. A plain session/list would project every task on disk before
+      // filtering it here. Refresh only this mount's live bindings instead.
+      const list = actions.listSessions;
+      const result = snapshot ?? await Promise.all((actions.boundSessionIds?.() ?? []).map(id => list(id)))
+        .then(replies => ({ items: replies.flatMap(reply => reply.items) }))
+        .catch((): undefined => undefined);
       if (this.mounted() !== actions || !actions.current()) return empty();
-      if (!reply?.ok || !Array.isArray(reply.value?.items)) return denied();
-      const items = reply.value.items.filter((item: { sessionId?: string } | null) =>
+      if (!result) return denied();
+      const items = result.items.filter(item =>
         typeof item?.sessionId === 'string' && actions.canOpen(item.sessionId));
       return envelope(rpcId, { ok: true, value: { items } });
     }

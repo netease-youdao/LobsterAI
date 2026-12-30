@@ -84,6 +84,30 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '43-turn-todos.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-todo/lib/index.js',
+    expect: 'if (event.type === "turn/end") return settleTurnTodos(state, event.data.reason);',
+    occurrences: 1,
+  },
+  {
+    patch: '43-turn-todos.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-tool-todo/lib/index.js',
+    expect: 'if (event.type === "turn/start" || event.type === "turn/end") return { unfinishedTodos: null, assistantMessagesSinceAnchor: 0 };',
+    occurrences: 1,
+  },
+  {
+    patch: '42-workbench-sidebar.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-client-ui-layout/lib/client.js',
+    expect: 'const sidebarOccupied={getSnapshot:()=>!(typeof window!==`undefined`&&window.lobsterWorkbenchPreview)&&ctx.slots.entries(`sidebar`).length>0',
+    occurrences: 1,
+  },
+  {
+    patch: '42-win32-picker-cancel.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-host-directory-picker-native/lib/index.js',
+    expect: 'const protoEnumProc = lobsterPickerEnumProc ??= koffi.proto("__stdcall", "int", ["void *", "intptr"]);',
+    occurrences: 1,
+  },
+  {
     patch: '41-bundled-overlays.cjs',
     file: 'node_modules/@deepseek-ai/dsh-app-boot/lib/index.js',
     expect: 'return lobsterBundledOverlay(file, content) ?? parsePatchList(',
@@ -340,12 +364,6 @@ const PATCH_SENTINELS = [
     expect,
     occurrences: 1,
   })),
-  {
-    patch: '20-gateway-retry.cjs',
-    file: 'node_modules/@deepseek-ai/dsh-llm-retry/lib/index.js',
-    expect: 'ctx.bail("lobsterai/gateway-retry-policy", policy, failure)',
-    occurrences: 1,
-  },
   ...[
     ['dsh-atomic-write/lib/credential-lock.mjs', 'async function recoverCredentialLock('],
     ['dsh-atomic-write/lib/index.js', 'if (managed) await publishCredentialLock(lockPath);'],
@@ -422,28 +440,6 @@ const PATCH_SENTINELS = [
     occurrences: 1,
   })),
   {
-    patch: '16-worktree-sparse-filters.cjs',
-    file: 'node_modules/@deepseek-ai/dsh-workspace-changes/lib/index.js',
-    expect: 'const visibleFiles = tagged.filter(',
-    occurrences: 1,
-  },
-  ...[
-    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorder.settled(), exec.signal)'],
-    ['dsh-workspace-changes', 'await waitForWorkspaceSnapshot(recorders.get(agent.session)?.stopping(turn), signal)'],
-    ['dsh-workspace-changes', 'state.onlyWorkspaceReads === true'],
-    ['dsh-workspace-changes', 'const definition = exec.definition;'],
-    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read",'],
-    ['dsh-tool-fs', 'defineWorkspaceReadTool({\n\t\tname: "read_image",'],
-    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "glob",'],
-    ['dsh-tool-fs-search', 'defineWorkspaceReadTool({\n\t\tname: "grep",'],
-    ['dsh-tool-skill', 'defineWorkspaceReadTool({\n\t\tname: "skill",'],
-  ].map(([pkg, expect]) => ({
-    patch: '14-cancellable-workspace-waits.cjs',
-    file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
-    expect,
-    occurrences: 1,
-  })),
-  {
     patch: '13-edit-recovery.cjs',
     file: 'node_modules/@deepseek-ai/dsh-util-file-operations/lib/index.js',
     expect: 'editMismatchHint(content, oldString)',
@@ -479,7 +475,7 @@ const PATCH_SENTINELS = [
     expect: 'plugin:lobsterai/quiet-job-receipt',
     occurrences: 1,
   },
-  ...['dsh-tool-skill', 'dsh-agent', 'dsh-working-directory', 'dsh-repeat-tool-reminder', 'dsh-tool-registry-ptc'].map((pkg) => ({
+  ...['dsh-tool-skill', 'dsh-agent', 'dsh-working-directory', 'dsh-repeat-tool-reminder', 'dsh-tool-todo', 'dsh-tool-registry-ptc'].map((pkg) => ({
     patch: '06-remote-passive-context.cjs',
     file: 'node_modules/@deepseek-ai/' + pkg + '/lib/index.js',
     expect: 'plugin:lobsterai/passive-context',

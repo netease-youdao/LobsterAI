@@ -13,6 +13,7 @@ import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
 import { stripGoalCommandPrefixForDisplay } from '../../../common/sessionTitle';
+import { PromptAnalyticsSurface } from '../../../shared/analytics/constants';
 import { BlankDocumentKind } from '../../../shared/artifactPreview/blankDocument';
 import {
   BrowserDisplayMode,
@@ -108,6 +109,7 @@ import {
   ArtifactSpecialTab,
   closeArtifactPreviewTab,
   closePanel,
+  consumeHomeTabs,
   MAX_PANEL_WIDTH,
   MIN_PANEL_WIDTH,
   openArtifactPreviewTab,
@@ -153,7 +155,7 @@ import { useShortcutHint } from '../agentSidebar/useShortcutHint';
 import {
   AgentBrowserInAppPanel,
   ArtifactNewTabContent,
-  ArtifactPanel,
+  ArtifactWorkspace,
   type LocalServiceDeploymentRequest,
   SideChatPanelContent,
   SubagentPanelContent,
@@ -191,11 +193,17 @@ import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery';
 import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import { DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
+import { isEngineBlockingError } from '../dsh/engineRecoveryViewModel';
 import { ExternalAgentChoice } from '../dsh/ExternalAgentChoice';
 import { useTranscriptView } from '../dsh/useTranscriptView';
+import {
+  computeUnifiedPromptPaddingRight,
+  useUnifiedRightSidebarFallback,
+  useUnifiedRightSidebarFullscreenInput,
+} from '../dsh/useUnifiedRightSidebar';
 import { useWorkbenchDocument } from '../dsh/useWorkbenchDocument';
 import { useWorkbenchQuestions } from '../dsh/useWorkbenchQuestions';
-import { useMountedWorkbench } from '../dsh/WorkbenchCommandContext';
+import { useMountedWorkbench, useWorkbenchSwitching } from '../dsh/WorkbenchCommandContext';
 import { useWorkbenchOffice } from '../dsh/workbenchPreference';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
@@ -307,6 +315,7 @@ import {
 } from './interactions/approvalDockModel';
 import QuestionDock from './interactions/QuestionDock';
 import LazyRenderTurn from './LazyRenderTurn';
+import LowCreditComposerFloat from './LowCreditComposerFloat';
 import { buildMediaTaskPresentations } from './mediaTaskPresentation';
 import {
   buildConversationTurns,
@@ -373,6 +382,8 @@ import { useConversationSessionRestore } from './useConversationSessionRestore';
 import { useCoworkConversationSearch } from './useCoworkConversationSearch';
 import { useCoworkMarkdownLinkOpener } from './useCoworkMarkdownLinkOpener';
 import { useCoworkSideChats } from './useCoworkSideChats';
+import { useHistoryTurnUsage } from './useHistoryTurnUsage';
+import { type HomeToolLaunch, usePendingHomeTool } from './useHomeArtifactTools';
 import { useNewerMessagePage } from './useNewerMessagePage';
 import { useOlderMessagePrefetch } from './useOlderMessagePrefetch';
 import { expandCollapsedUserMessage } from './userMessageCollapse';
@@ -386,6 +397,7 @@ import { useUserMessageEdit } from './useUserMessageEdit';
 import { WecomRecoveryNotice } from './WecomRecoveryNotice';
 
 interface CoworkSessionDetailProps {
+  homeTool?: HomeToolLaunch;
   onManageSkills?: () => void;
   onManageKits?: () => void;
   onContinue: (
@@ -1441,15 +1453,20 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   onRespondToPermission,
   engineStatus,
   engineDockNudgeTick,
+  homeTool,
 }) => {
   const dispatch = useDispatch();
   const isMac = window.electron.platform === 'darwin';
   const isWindows = window.electron.platform === 'win32';
   const toggleArtifactPanelShortcutHint = useShortcutHint(ShortcutAction.ToggleArtifacts);
   const currentSession = useSelector(selectCurrentSession);
+  const toolPinScope = useSelector((state: RootState) => state.auth.ownerAccountKey);
   const readOnlyHistory = currentSession?.readOnlyHistory === true;
   useRemoteSessionRead(readOnlyHistory ? null : currentSession);
   const sessionId = currentSession?.id;
+  const mountedWorkbench = useMountedWorkbench(sessionId ?? '');
+  const isWorkbenchSwitching = useWorkbenchSwitching(sessionId ?? '');
+  const showLocalTurns = !mountedWorkbench && !isWorkbenchSwitching;
   useEffect(() => {
     if (readOnlyHistory && sessionId) return coworkService.watchReadOnlyRecovery(sessionId);
   }, [readOnlyHistory, sessionId]);
@@ -1906,7 +1923,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const captureCurrentViewportSnapshot = useCallback((): SessionViewportSnapshot | null => {
     const activeSession = currentSessionRef.current;
     const container = scrollContainerRef.current;
-    if (!activeSession?.id || !container) return null;
+    if (!showLocalTurns || !activeSession?.id || !container) return null;
 
     // Never overwrite a valid saved snapshot before initial restore has settled.
     if (
@@ -1979,7 +1996,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       railIndex: currentRailIndexRef.current,
       savedAt: Date.now(),
     };
-  }, [isRestoringSessionScrollRef]);
+  }, [isRestoringSessionScrollRef, showLocalTurns]);
 
   const scheduleViewportSnapshotSave = useCallback(() => {
     if (isRestoringSessionScrollRef.current || isExportingImageRef.current) return;
@@ -2382,7 +2399,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   }, [getConversationControlAnalyticsParams]);
 
   // ─── Artifact detection ─────────────────────────────────────────────
-  const isPanelOpen = useSelector((state: RootState) => selectIsPanelOpen(state, sessionId));
+  const projectedSidebar = Boolean(mountedWorkbench?.toggleRightSidebar);
+  const hasArtifactSelection = useSelector((state: RootState) => selectIsPanelOpen(state, sessionId));
+  // Do not mount the same browser/editor a second time in the desktop
+  // document while the selected history is still claiming its native tab.
+  const isPanelOpen = hasArtifactSelection && !projectedSidebar && !isWorkbenchSwitching;
   const panelWidth = useSelector(selectPanelWidth);
   const [shouldRenderArtifactPanel, setShouldRenderArtifactPanel] = useState(isPanelOpen);
   const [isArtifactPanelVisible, setIsArtifactPanelVisible] = useState(isPanelOpen);
@@ -2429,6 +2450,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const [selectedSubagent, setSelectedSubagent] = useState<SubagentSessionSummary | null>(null);
   const [contentRowWidth, setContentRowWidth] = useState(0);
   const [promptInputAreaHeight, setPromptInputAreaHeight] = useState(0);
+  const [isLowCreditFloatVisible, setIsLowCreditFloatVisible] = useState(false);
   const [isArtifactPanelExpanded, setIsArtifactPanelExpanded] = useState(false);
   const [renamingArtifactTabId, setRenamingArtifactTabId] = useState<string | null>(null);
   const [renamingSideChatTabId, setRenamingSideChatTabId] = useState<string | null>(null);
@@ -2557,8 +2579,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     [currentSession],
   );
   // The workbench requires a stored binding and stays guarded against remote/recovery/approval/export states.
-  const mountedWorkbench = useMountedWorkbench(currentSession?.id ?? '');
-  const workbenchPanelAllowed = useWorkbenchOffice(isArtifactPanelVisible
+  const rightSidebarLayout = mountedWorkbench?.rightSidebarLayout;
+  const isUnifiedRightSidebarFullscreen = Boolean(rightSidebarLayout?.expanded && rightSidebarLayout.fullscreen && !isPanelOpen);
+  const unifiedPromptPaddingRight = computeUnifiedPromptPaddingRight(isPanelOpen, rightSidebarLayout);
+  const {
+    isUnifiedFullscreenInputHidden,
+    toggleUnifiedFullscreenInput,
+  } = useUnifiedRightSidebarFullscreenInput(isUnifiedRightSidebarFullscreen);
+  const workbenchPanelAllowed = useWorkbenchOffice(hasArtifactSelection
     ? artifactTabsWithArtifacts.find(({ tab }) => tab.id === activeArtifactPreviewTab?.id)?.artifact.filePath : undefined);
   const questions = useWorkbenchQuestions(pendingPermissions, currentSession?.id ?? '', mountedWorkbench);
   const workbenchEligible = Boolean(
@@ -2778,6 +2806,20 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     setIsExpandedConversationPreviewOpen(false);
   }, [isPanelOpen]);
 
+  const homeHandoff = useSelector((state: RootState) => state.artifact.handoff);
+  useLayoutEffect(() => {
+    if (!sessionId || homeHandoff?.sessionId !== sessionId) return;
+    newTabPreviewTabOpenBySessionRef.current[sessionId] = homeHandoff.guideOpen;
+    fileListPreviewTabOpenBySessionRef.current[sessionId] = homeHandoff.filesOpen;
+    browserTabsBySessionRef.current[sessionId] = homeHandoff.browsers;
+    activeSpecialPreviewTabBySessionRef.current[sessionId] = homeHandoff.special;
+    setIsNewTabPreviewTabOpen(homeHandoff.guideOpen);
+    setIsFileListPreviewTabOpen(homeHandoff.filesOpen);
+    setBrowserTabsState(homeHandoff.browsers);
+    setActiveSpecialPreviewTab(homeHandoff.special);
+    dispatch(consumeHomeTabs(sessionId));
+  }, [dispatch, homeHandoff, sessionId]);
+
   useEffect(() => {
     setIsNewTabPreviewTabOpen(sessionId ? newTabPreviewTabOpenBySessionRef.current[sessionId] ?? false : false);
     setIsFileListPreviewTabOpen(sessionId ? fileListPreviewTabOpenBySessionRef.current[sessionId] ?? false : false);
@@ -2906,6 +2948,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     select: setSessionActiveSpecialPreviewTab,
     showNewTab: setSessionNewTabPreviewTabOpen,
   });
+  usePendingHomeTool(homeTool, sessionId, terminals.launcher, mountedWorkbench,
+    !workbenchPanelAllowed && canOpenWorkbench ? sessionExtensions.openWorkbench : undefined);
   const activateTerminal = terminals.activateCurrent;
 
   const handleFallbackAfterSideChatClose = useCallback(() => {
@@ -2967,7 +3011,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
 
   const sideChats = useCoworkSideChats({
     sessionId,
-    isPanelOpen,
+    isPanelOpen: hasArtifactSelection,
     activeSpecialPreviewTab,
     hasActiveArtifactPreviewTab: Boolean(activeArtifactPreviewTab),
     setSessionActiveSpecialPreviewTab,
@@ -3853,6 +3897,19 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     handleOpenArtifactSubagentTab();
   }, [handleOpenArtifactSubagentTab, setSessionNewTabPreviewTabOpen]);
 
+  useUnifiedRightSidebarFallback(sessionId, {
+    onToggleInput: isUnifiedRightSidebarFullscreen ? toggleUnifiedFullscreenInput : undefined,
+    onCreateBlankDocument: kind => { void handleNewTabCreateBlankDocument(kind); },
+    onOpenFileList: handleNewTabOpenFileList,
+    onOpenBrowser: handleNewTabOpenBrowserUrl,
+    onOpenSideChat: () => {
+      if (!remoteManaged) void sideChats.openNewSideChat({ fromNewTab: true });
+    },
+    onOpenLocalFile: () => { void handleNewTabOpenLocalFilePicker(); },
+    onOpenFilePath: filePath => { void handleNewTabOpenLocalFilePath(filePath); },
+    onAddSelectedText: addSelectedTextSnippetToDraft,
+  });
+
   const handleNewTabOpenWorkspaceChanges = useCallback(async () => {
     if (!sessionId) return;
     try {
@@ -4568,6 +4625,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       return;
     }
 
+    if (mountedWorkbench?.toggleRightSidebar) {
+      mountedWorkbench.toggleRightSidebar();
+      return;
+    }
+
     if (!sessionId) {
       dispatch(togglePanel(undefined));
       return;
@@ -4610,6 +4672,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     isUserAttachmentPreviewTabOpen,
     isPanelOpen,
     markAutoPreviewTurnHandled,
+    mountedWorkbench,
     sessionId,
     setSessionActiveSpecialPreviewTab,
     setSessionNewTabPreviewTabOpen,
@@ -5792,6 +5855,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   // Extend the active window if its content does not fill the viewport, because
   // no scroll event can reach either pagination edge in that state.
   useEffect(() => {
+    // DSH owns its own pagination. Its empty backing container never fills.
+    if (!showLocalTurns) return;
     const container = scrollContainerRef.current;
     if (!container || isLoadingMoreMessages || isLoadingMoreMessagesRef.current) return;
     const sessionId = currentSession?.id;
@@ -5824,6 +5889,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     loadNewerMessages,
     loadOlderMessages,
     pendingNewerPageRef,
+    showLocalTurns,
   ]);
 
   const navigateToRailItem = useCallback((
@@ -6204,6 +6270,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     () => buildConversationTurns(displayItems, { leadingTurnStartTimestamp, leadingTurnUsage }),
     [displayItems, leadingTurnStartTimestamp, leadingTurnUsage],
   );
+  useHistoryTurnUsage(sessionId, turns, isStreaming);
 
   // ─── Message version switching ──────────────────────────────────────
   // The conversation below the switched message is replaced in place. The
@@ -6892,7 +6959,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     const pendingTurn = turns.find(turn => turn.id === autoPreviewPendingTurnId);
     if (!pendingTurn) return;
 
-    if (isPanelOpen) {
+    if (isPanelOpen || rightSidebarLayout?.expanded) {
       markAutoPreviewTurnHandled(sessionId, autoPreviewPendingTurnId);
       return;
     }
@@ -6951,15 +7018,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     handleOpenLocalServiceArtifact,
     isPanelOpen,
     markAutoPreviewTurnHandled,
+    rightSidebarLayout?.expanded,
     rawSessionArtifacts,
     sessionId,
     setCurrentAutoPreviewPendingTurnId,
     turns,
   ]);
 
-  // The original turns unmount when the native view takes over. Rebuild
-  // navigation targets on return even if the messages have not changed.
-  const showLocalTurns = !mountedWorkbench;
+  // Rebuild the local rail on fallback even when the messages have not changed.
   useEffect(() => {
     const container = scrollContainerRef.current;
     turnElsCacheRef.current = showLocalTurns && container
@@ -7193,6 +7259,20 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     legacyContinuationToken: currentSession.legacyContinuationToken,
     historyRecoveryToken: currentSession.historyRecoveryToken,
   });
+  // The low-credit float sits above the whole input area, so nothing inside it
+  // can overlap. It still waits for a running turn to finish and for prompts
+  // that already own the user's attention, and it never shows where the user
+  // cannot act on it.
+  const lowCreditFloatDeferred = isSessionBusy
+    || Boolean(recoveryPresentation.primaryNoticeKey)
+    || Boolean(minimizedPermission)
+    || hasDockedInteraction
+    || isEngineBlockingError(engineStatus ?? null);
+  const lowCreditFloatBlocked = remoteManaged
+    || Boolean(exportImageProgress)
+    || effectiveSessionViewMode !== CoworkSessionViewMode.Chat
+    || (isArtifactPanelExpanded && isExpandedPromptInputHidden)
+    || isUnifiedFullscreenInputHidden;
   const recoveryActions = recoveryPresentation.hasAnyRecovery
     ? {
       onContinueLegacy: recoveryPresentation.hasLegacyContinuation
@@ -7991,7 +8071,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       >
       {!remoteManaged && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken && <WecomRecoveryNotice key={currentSession.id}
         sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
-      <div data-workbench-transcript className="relative z-10 flex-1 min-h-0">
+      <div data-workbench-transcript aria-busy={isWorkbenchSwitching} className="relative z-10 flex-1 min-h-0">
         {dshSessionId && sessionExtensions.hasActivatedView && sessionExtensions.mountedViewId && (
           <DshSessionViewHost
             dshSessionId={dshSessionId}
@@ -8066,7 +8146,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         </div>
 
         {/* Turn Navigation Rail — to the left of scrollbar */}
-        {!mountedWorkbench && shouldShowTurnNavigationRail && !exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
+        {showLocalTurns && shouldShowTurnNavigationRail && !exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
           <ConversationTurnRail
             sessionId={sessionId}
             railItems={railItems}
@@ -8075,13 +8155,14 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
             onNavigateToRailItem={navigateToRailItem}
           />
         )}
-        {!mountedWorkbench && !exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
+        {showLocalTurns && !exportImageProgress && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
           <ConversationScrollToBottomButton
             visible={shouldShowScrollToBottom}
             hasNewProgress={hasNewProgressBelow}
             scrollContainerRef={scrollContainerRef}
             onClick={handleScrollToBottom}
             onWheel={handleScrollToBottomWheel}
+            raised={isLowCreditFloatVisible}
           />
         )}
       </div>
@@ -8094,12 +8175,20 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           && effectiveSessionViewMode === CoworkSessionViewMode.Chat ? currentSession.id : undefined}
         className={`relative shrink-0 ${COWORK_DETAIL_GUTTER_CLASS} ${
           isArtifactPanelExpanded ? 'z-50 bg-background pb-2 pt-1' : 'pb-1 pt-0'
-        } ${isArtifactPanelExpanded && isExpandedPromptInputHidden ? 'hidden' : ''}`}
+        } ${(isArtifactPanelExpanded && isExpandedPromptInputHidden) || isUnifiedFullscreenInputHidden ? 'hidden' : ''}`}
+        style={unifiedPromptPaddingRight > 0 ? { paddingRight: unifiedPromptPaddingRight } : undefined}
       >
-        {isArtifactPanelExpanded && !isExpandedPromptInputHidden && (
+        <LowCreditComposerFloat
+          deferred={lowCreditFloatDeferred}
+          blocked={lowCreditFloatBlocked}
+          surface={PromptAnalyticsSurface.Conversation}
+          onVisibleChange={setIsLowCreditFloatVisible}
+        />
+        {((isArtifactPanelExpanded && !isExpandedPromptInputHidden)
+          || (isUnifiedRightSidebarFullscreen && !isUnifiedFullscreenInputHidden)) && (
           <button
             type="button"
-            onClick={handleToggleExpandedPromptInput}
+            onClick={isUnifiedRightSidebarFullscreen ? toggleUnifiedFullscreenInput : handleToggleExpandedPromptInput}
             className="absolute right-3 top-1 z-20 inline-flex h-5 w-5 items-center justify-center rounded-md border border-border bg-surface-raised text-muted shadow-sm transition-colors hover:bg-surface-hover hover:text-foreground"
             aria-label={i18nService.t('artifactBrowserHideInput')}
             title={i18nService.t('artifactBrowserHideInput')}
@@ -8436,8 +8525,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
         </button>
       )}
     </div>
-    {(shouldRenderArtifactPanel || Boolean(localServiceDeploymentRequest)) && (
+    {!isWorkbenchSwitching && (projectedSidebar || shouldRenderArtifactPanel || Boolean(localServiceDeploymentRequest)) && (
       <div
+        hidden={projectedSidebar}
         className={`${
           artifactPanelIsOverlay
             ? 'absolute inset-x-0 top-0 z-40 overflow-hidden bg-background'
@@ -8464,7 +8554,12 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           style={{ width: artifactPanelInnerWidth }}
         >
           <ArtifactPanelErrorBoundary onClose={() => dispatch(closePanel({ sessionId: currentSession.id }))}>
-            <ArtifactPanel
+            <ArtifactWorkspace
+              targets={artifactTabActionTargets}
+              terminal={terminals.surface}
+              onGuide={handleActivateArtifactNewTab}
+              selected={hasArtifactSelection}
+              preferredWidth={defaultArtifactPanelContentWidth}
               key={currentSession.id}
               sessionId={currentSession.id}
               artifacts={sessionArtifacts}
@@ -8488,6 +8583,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
               newTabPanel={(
                 <ArtifactNewTabContent
                   sessionId={currentSession.id}
+                  toolPinScope={toolPinScope}
                   workingDirectory={currentSession.cwd}
                   artifacts={sessionArtifacts}
                   subagents={subagents}

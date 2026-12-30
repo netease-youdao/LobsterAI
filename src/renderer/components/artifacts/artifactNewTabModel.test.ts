@@ -12,16 +12,15 @@ import { type Artifact, ArtifactTypeValue } from '@/types/artifact';
 
 import {
   ArtifactNewTabCardId,
-  ArtifactNewTabMode,
   classifyOmniBarInput,
   dedupeLibraryItemsAgainstSession,
   extractSessionLocalServicePorts,
   filterSessionArtifactsForOmniBar,
   getWorkspaceDisplayName,
+  guideArtifactIndex,
+  NEW_TAB_PRIMARY_CARDS,
   OmniBarInputKind,
-  resolveNewTabMode,
-  resolveNewTabOverflowItems,
-  resolveNewTabPrimaryCards,
+  resolveNewTabTools,
 } from './artifactNewTabModel';
 
 const makeArtifact = (id: string, fileName: string, filePath?: string): Artifact => ({
@@ -34,6 +33,23 @@ const makeArtifact = (id: string, fileName: string, filePath?: string): Artifact
   filePath,
   content: '',
   createdAt: 1,
+});
+
+test('indexes historical files without copying bodies, preserving search identity and local ports', () => {
+  const data = 'data:image/png;base64,' + 'a'.repeat(200000);
+  const image = { ...makeArtifact('1', '图.png'), type: ArtifactTypeValue.Image, content: data };
+  const files = [
+    image, { ...image, id: 'later' }, { ...makeArtifact('3', '笔记.md', '/work/note.md'), content: data },
+    { ...makeArtifact('4', 'dev'), type: ArtifactTypeValue.LocalService, content: 'http://localhost:4401' },
+  ];
+  const index = guideArtifactIndex(files);
+  expect(JSON.stringify(index).length).toBeLessThan(1024);
+  for (const query of ['', '图', 'note']) {
+    const ids = (items: Artifact[]) => filterSessionArtifactsForOmniBar(items, query).map(item => item.id);
+    expect(ids(index)).toEqual(ids(files));
+  }
+  expect(extractSessionLocalServicePorts(index)).toEqual([4401]);
+  expect(files[0].content).toBe(data);
 });
 
 const makeLibraryItem = (
@@ -98,72 +114,37 @@ describe('classifyOmniBarInput', () => {
 });
 
 describe('NewTab card layout selection', () => {
-  test('selects Work mode by default and Code mode for Git repositories', () => {
-    expect(resolveNewTabMode(false)).toBe(ArtifactNewTabMode.Work);
-    expect(resolveNewTabMode(true)).toBe(ArtifactNewTabMode.Code);
-
-    expect(resolveNewTabPrimaryCards(ArtifactNewTabMode.Work)).toEqual([
-      ArtifactNewTabCardId.NewDocument,
-      ArtifactNewTabCardId.NewPresentation,
-      ArtifactNewTabCardId.Files,
-      ArtifactNewTabCardId.Browser,
+  test('keeps the four launchers in the same order across home, sessions and pin choices', () => {
+    expect(NEW_TAB_PRIMARY_CARDS).toEqual([
+      ArtifactNewTabCardId.NewDocument, ArtifactNewTabCardId.NewPresentation,
+      ArtifactNewTabCardId.Files, ArtifactNewTabCardId.Browser,
     ]);
-    expect(resolveNewTabPrimaryCards(ArtifactNewTabMode.Work, { includeSideChat: true })).toEqual([
-      ArtifactNewTabCardId.NewDocument,
-      ArtifactNewTabCardId.Files,
-      ArtifactNewTabCardId.Browser,
-      ArtifactNewTabCardId.SideChat,
+    const home = resolveNewTabTools([], false, false);
+    expect(home.pinned).toEqual([]);
+    expect(home.overflow).toEqual([
+      ArtifactNewTabCardId.NewSpreadsheet, ArtifactNewTabCardId.NewMarkdown, ArtifactNewTabCardId.OpenLocalFile,
     ]);
-    expect(resolveNewTabPrimaryCards(ArtifactNewTabMode.Code)).toEqual([
-      ArtifactNewTabCardId.Files,
-      ArtifactNewTabCardId.WorkspaceChanges,
-      ArtifactNewTabCardId.Browser,
-      ArtifactNewTabCardId.NewMarkdown,
-    ]);
-    expect(resolveNewTabPrimaryCards(ArtifactNewTabMode.Code, { includeSideChat: true })).toEqual([
-      ArtifactNewTabCardId.Files,
-      ArtifactNewTabCardId.WorkspaceChanges,
-      ArtifactNewTabCardId.Browser,
-      ArtifactNewTabCardId.SideChat,
+    const task = resolveNewTabTools([...NEW_TAB_PRIMARY_CARDS, ArtifactNewTabCardId.NewMarkdown], true, true);
+    expect(task.pinned).toEqual([ArtifactNewTabCardId.NewMarkdown]);
+    expect(task.overflow).toEqual([
+      ArtifactNewTabCardId.NewSpreadsheet, ArtifactNewTabCardId.SideChat, ArtifactNewTabCardId.Subagents,
+      ArtifactNewTabCardId.OpenLocalFile,
     ]);
   });
 
-  test('surfaces complementary creation tools in the overflow menu without legacy utility rows', () => {
-    const workSessionOverflow = resolveNewTabOverflowItems(ArtifactNewTabMode.Work, {
-      isGitRepository: false,
-      hasWorkingDirectory: true,
-      includeSideChat: true,
-    });
-    expect(workSessionOverflow).toEqual([
-      ArtifactNewTabCardId.NewPresentation,
-      ArtifactNewTabCardId.NewSpreadsheet,
-      ArtifactNewTabCardId.NewMarkdown,
-    ]);
-    expect(workSessionOverflow).not.toContain(ArtifactNewTabCardId.OpenLocalFile);
-    expect(workSessionOverflow).not.toContain(ArtifactNewTabCardId.Subagents);
-    expect(workSessionOverflow).not.toContain(ArtifactNewTabCardId.RevealWorkspace);
+  test('keeps unavailable session tools out of both lists without discarding their pins', () => {
+    const pins = [ArtifactNewTabCardId.SideChat, ArtifactNewTabCardId.Subagents, 'missing'];
+    const home = resolveNewTabTools(pins, false, false);
+    expect(home).toEqual(resolveNewTabTools([], false, false));
+    expect(resolveNewTabTools(pins, false, true).pinned).toEqual([ArtifactNewTabCardId.Subagents]);
+    expect(resolveNewTabTools(pins, true, true).pinned).toEqual(pins.slice(0, 2));
+  });
 
-    const codeOverflow = resolveNewTabOverflowItems(ArtifactNewTabMode.Code, {
-      isGitRepository: true,
-      hasWorkingDirectory: false,
-      includeSideChat: true,
-    });
-    expect(codeOverflow).toEqual([
-      ArtifactNewTabCardId.NewDocument,
-      ArtifactNewTabCardId.NewPresentation,
-      ArtifactNewTabCardId.NewSpreadsheet,
-      ArtifactNewTabCardId.NewMarkdown,
-    ]);
-
-    const homeOverflow = resolveNewTabOverflowItems(ArtifactNewTabMode.Work, {
-      isGitRepository: false,
-      hasWorkingDirectory: true,
-      includeSubagents: false,
-    });
-    expect(homeOverflow).toEqual([
-      ArtifactNewTabCardId.NewSpreadsheet,
-      ArtifactNewTabCardId.NewMarkdown,
-    ]);
+  test('adds shortcuts in the order picked and removes each shortcut from More', () => {
+    const pins = [
+      ArtifactNewTabCardId.OpenLocalFile, ArtifactNewTabCardId.NewMarkdown, ArtifactNewTabCardId.NewSpreadsheet,
+    ];
+    expect(resolveNewTabTools(pins, false, false)).toEqual({ pinned: pins, overflow: [] });
   });
 });
 

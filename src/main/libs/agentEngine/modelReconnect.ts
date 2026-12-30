@@ -5,6 +5,7 @@ import { ModelRetryPhase } from './constants';
 
 /** The runtime retries one model request within the current step. */
 export type ModelRetryEvent = {
+  retryId?: string;
   phase: ModelRetryPhase;
   attempt: number;
   maxAttempts: number;
@@ -18,6 +19,10 @@ export type ModelRetryEvent = {
 /** Turn-scoped reconnect progress, persisted as one system message per drop. */
 export type ModelReconnectState = {
   messageId: string | null;
+  retryId?: string;
+  delayMs?: number;
+  retryAt?: number;
+  retryStarted?: boolean;
   status: ModelReconnectStatus;
   attempt: number;
   maxAttempts: number;
@@ -77,7 +82,7 @@ export function applyModelRetryEvent(
   event: ModelRetryEvent,
   now: number,
 ): ModelReconnectState {
-  const continuing = current?.status === ModelReconnectStatus.Retrying;
+  const continuing = current?.status === ModelReconnectStatus.Retrying && current.retryId === event.retryId;
   return {
     messageId: continuing ? current.messageId : null,
     status: event.phase === ModelRetryPhase.Exhausted
@@ -86,6 +91,12 @@ export function applyModelRetryEvent(
     attempt: event.attempt,
     maxAttempts: event.maxAttempts,
     startedAt: continuing ? current.startedAt : now,
+    ...(event.retryId ? {
+      retryId: event.retryId,
+      delayMs: event.delayMs ?? 0,
+      retryAt: now + (event.delayMs ?? 0),
+      retryStarted: false,
+    } : {}),
     ...(event.step ? { step: event.step } : {}),
     ...(event.httpCode ? { httpCode: event.httpCode } : {}),
     ...(event.error ? { error: event.error } : {}),
@@ -105,14 +116,29 @@ export function buildModelReconnectMetadata(
     maxAttempts: state.maxAttempts,
     runId,
     startedAt: state.startedAt,
+    ...(state.retryId ? {
+      retryId: state.retryId,
+      delayMs: state.delayMs,
+      retryAt: state.retryAt,
+      retryStarted: state.retryStarted,
+      step: state.step,
+      // Cowork merges patches. Do not carry a previous gateway status into a timeout.
+      httpCode: state.httpCode ?? null,
+    } : {}),
     ...(state.errorCode ? { errorCode: state.errorCode } : {}),
-    ...(state.httpCode ? { httpCode: state.httpCode } : {}),
+    ...(!state.retryId && state.httpCode ? { httpCode: state.httpCode } : {}),
     ...(state.status !== ModelReconnectStatus.Retrying ? { completedAt: now } : {}),
   };
 }
 
 /** Persisted fallback text; the renderer labels the row from its metadata. */
 export function getModelReconnectContent(state: ModelReconnectState): string {
+  if (state.retryId) {
+    const label = state.status === ModelReconnectStatus.Retrying ? 'Retrying model request'
+      : state.status === ModelReconnectStatus.Stopped && !state.retryStarted ? 'Model request retry cancelled'
+        : 'Retried model request';
+    return label + ' (' + state.attempt + '/' + (state.maxAttempts || '∞') + ')';
+  }
   if (state.httpCode) {
     return gatewayRetryLabel(state.status, state.httpCode, String(state.attempt), String(state.maxAttempts), t);
   }
@@ -139,7 +165,7 @@ export function resolveModelReconnectErrorOverride(
   state: ModelReconnectState | undefined,
   rawErrorMessage: string,
 ): { errorMessage: string; detailRawErrorMessage: string } | null {
-  if (!state) return null;
+  if (!state || state.retryId) return null;
   // Exhaustion is reported right before the run surfaces its error, so that
   // error is the reconnect failing. A pending reconnect only explains the
   // runtime's generic drop copy; a different error stays as it is.

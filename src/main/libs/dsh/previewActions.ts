@@ -1,9 +1,12 @@
+import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 import { AgentId } from '../../../shared/agent/constants';
 import { CoworkForkMode, CoworkSessionSource } from '../../../shared/cowork/constants';
 import { CoworkTurnOutcome, getCoworkTurnOutcome } from '../../../shared/cowork/turnOutcome';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction, parseDshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
+import type { HomeToolTarget } from '../../../shared/dshEngine/workbench';
+import { parseModelPresetId } from '../../../shared/modelPresets/constants';
 import { parseModelThinkingLevel } from '../../../shared/providers/modelThinking';
 import type { CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
@@ -22,6 +25,7 @@ interface ActionDeps {
   bootstrap: DshBootstrap;
   current: () => boolean;
   canOpen: (id: string) => boolean;
+  boundSessionIds: () => string[];
   changed: (localId: string) => void;
   started: (localId: string) => void;
   forked?: (localId: string, sourceDshId: string) => void;
@@ -67,6 +71,57 @@ export function editorScope(
   };
 }
 
+export async function sameWorkspace(actual: string, expected: string) {
+  if (path.resolve(actual) === path.resolve(expected)) return true;
+  const [left, right] = await Promise.all([realpath(actual), realpath(expected)]);
+  return left === right;
+}
+
+// Only a draft issued to this view can be adopted. Check the live host before
+// binding. A workspace match alone never identifies a session.
+export async function bindPreviewDraft(
+  deps: Pick<ActionDeps, 'store' | 'bootstrap' | 'current' | 'changed'>, id: string, prompt: string, home?: HomeToolTarget,
+) {
+  const { store, bootstrap, changed } = deps;
+  const { runtimeAdapter: runtime, localDshBindingStore: bindings } = bootstrap;
+  const unavailable = () => new Error(t('workbenchUnavailable'));
+  const release = bootstrap.externalSessionSync?.beginPendingBinding(id);
+  try {
+    const state = await bootstrap.hostManager.getClient().getSessionProjections(id, AbortSignal.timeout(8_000));
+    const values = state?.values as DraftProjection | undefined;
+    const cwd = values?.workingDirectory;
+    if (values?.sessionListMetadata?.blank !== true || typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw unavailable();
+    if (home && !await sameWorkspace(cwd, home.cwd)) throw unavailable();
+    const agentId = home?.agentId ?? AgentId.Main;
+    const nativeKey = DSH_SESSION_ID_PREFIX + id;
+    const localId = store.runSessionTransaction(() => {
+      if (!canUsePreviewDraft(id, deps) || !store.getVisibleAgent(agentId, store.remoteCreationOwner())?.enabled) throw unavailable();
+      const model = home ? {
+        modelOverride: home.modelOverride, thinkingLevel: parseModelThinkingLevel(home.thinkingLevel) ?? '' as const,
+      } : selection(values.modelSelection?.next);
+      const title = Array.from(prompt.trim().replace(/\s+/g, ' ')).slice(0, 48).join('');
+      const session = store.createSession(title, cwd, store.getConfig().systemPrompt ?? '', 'local', [],
+        agentId, model?.modelOverride, {
+          source: CoworkSessionSource.Desktop,
+          dshAgentPreset: home ? home.agentPreset : values.agentPreset,
+          permissionPreset: home ? undefined : parseDshPermissionPreset(values.permissions?.currentValue),
+          thinkingLevel: model?.thinkingLevel,
+        });
+      // Like a new chat, a virtual model is resolved only at the first
+      // submission, when we also know whether the prompt contains images.
+      const preset = home && !home.modelOverride && parseModelPresetId(home.modelPresetId);
+      store.updateSession(session.id, { claudeSessionId: nativeKey, ...(preset ? { modelPresetId: preset } : {}) });
+      bindings.upsertBinding({ coworkSessionId: session.id, dshSessionId: id, syncedSeq: -1 });
+      return session.id;
+    });
+    runtime.registerDshSessionMapping(id, localId);
+    changed(localId);
+    return localId;
+  } finally {
+    release?.();
+  }
+}
+
 export function previewActions(deps: ActionDeps): PreviewActions {
   const { store, bootstrap, current, canOpen, changed, submit } = deps;
   const { runtimeAdapter: runtime, localDshBindingStore: bindings } = bootstrap;
@@ -78,41 +133,8 @@ export function previewActions(deps: ActionDeps): PreviewActions {
     return local;
   };
 
-  // Only sessions created by this view qualify. Check the live host before
-  // adopting a blank editor. Never infer ownership from a workspace path.
-  const create = async (id: string, prompt: string) => {
-    const release = bootstrap.externalSessionSync?.beginPendingBinding(id);
-    try {
-      const state = await bootstrap.hostManager.getClient().getSessionProjections(id, AbortSignal.timeout(8_000));
-      const values = state?.values as DraftProjection | undefined;
-      const cwd = values?.workingDirectory;
-      if (values?.sessionListMetadata?.blank !== true || typeof cwd !== 'string' || !path.isAbsolute(cwd)) throw unavailable();
-      const nativeKey = DSH_SESSION_ID_PREFIX + id;
-      const localId = store.runSessionTransaction(() => {
-        if (!canUseDraft(id) || !store.getVisibleAgent(AgentId.Main, store.remoteCreationOwner())?.enabled) throw unavailable();
-        const model = selection(values.modelSelection?.next);
-        const title = Array.from(prompt.trim().replace(/\s+/g, ' ')).slice(0, 48).join('');
-        const session = store.createSession(title, cwd, store.getConfig().systemPrompt ?? '', 'local', [],
-          AgentId.Main, model?.modelOverride, {
-            source: CoworkSessionSource.Desktop,
-            dshAgentPreset: values.agentPreset,
-            permissionPreset: parseDshPermissionPreset(values.permissions?.currentValue),
-            thinkingLevel: model?.thinkingLevel,
-          });
-        store.updateSession(session.id, { claudeSessionId: nativeKey });
-        bindings.upsertBinding({ coworkSessionId: session.id, dshSessionId: id, syncedSeq: -1 });
-        return session.id;
-      });
-      runtime.registerDshSessionMapping(id, localId);
-      changed(localId);
-      return localId;
-    } finally {
-      release?.();
-    }
-  };
-
   return {
-    current, canOpen, canUseDraft, productComposer: true,
+    current, canOpen, canUseDraft, boundSessionIds: deps.boundSessionIds, productComposer: true,
     listSessions: lobsterSessionId => bootstrap.hostManager.getClient().call(
       PreviewRpc.List, { _request: { lobsterSessionId } }, AbortSignal.timeout(4_000),
     ),
@@ -138,7 +160,7 @@ export function previewActions(deps: ActionDeps): PreviewActions {
       let localId = bindings.getByDshSessionId(id)?.coworkSessionId;
       const turn = new WorkbenchSubmission(input, () => current() && canOpen(id)
         && bindings.getByDshSessionId(id)?.coworkSessionId === localId);
-      if (!localId && draft) localId = await create(id, turn.prompt);
+      if (!localId && draft) localId = await bindPreviewDraft(deps, id, turn.prompt);
       if (!localId || resolve(id) !== localId) throw unavailable();
       const prior = store.getUserMessageByRequestId(localId, turn.requestId);
       if (prior) {

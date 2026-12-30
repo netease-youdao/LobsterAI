@@ -21,6 +21,8 @@ interface PendingCall {
 
 export interface OfficeAgentBridgeOptions {
   getContents: () => WebContents | null;
+  getExtraContents?: () => readonly WebContents[];
+  resolveTarget?: (args: Record<string, unknown>) => WebContents | null;
   tools: readonly string[];
   acknowledgedReadTool?: string;
   requestChannel: string;
@@ -36,20 +38,33 @@ export interface OfficeAgentBridgeOptions {
  */
 export class OfficeAgentBridge {
   private readonly pending = new Map<string, PendingCall>();
-  private readyFrame?: WebContents['mainFrame'];
+  private readonly readyFrames = new WeakSet<WebContents['mainFrame']>();
   private readonly tools: Set<string>;
 
   constructor(private readonly options: OfficeAgentBridgeOptions) {
     this.tools = new Set(options.tools);
   }
 
-  /** Accept a reply from the renderer; anything else is ignored. */
+  private isAllowedSender(event: Pick<IpcMainEvent, 'sender' | 'senderFrame'>): WebContents | null {
+    const primary = this.options.getContents();
+    if (primary && !primary.isDestroyed() && event.sender === primary && event.senderFrame === primary.mainFrame) {
+      return primary;
+    }
+    for (const extra of this.options.getExtraContents?.() ?? []) {
+      if (extra && !extra.isDestroyed() && event.sender === extra && event.senderFrame === extra.mainFrame) {
+        return extra;
+      }
+    }
+    return null;
+  }
+
+  /** Accept a reply from a trusted renderer; anything else is ignored. */
   handleResponse = (event: Pick<IpcMainEvent, 'sender' | 'senderFrame'>, response: unknown): void => {
-    const owner = this.options.getContents();
-    if (!owner || event.sender !== owner || event.senderFrame !== owner.mainFrame) return;
+    const owner = this.isAllowedSender(event);
+    if (!owner) return;
     const signal = (response as { signal?: unknown } | null)?.signal;
     if (signal === OfficeAgentSignal.Ready) {
-      this.readyFrame = owner.mainFrame;
+      this.readyFrames.add(owner.mainFrame);
       for (const call of this.pending.values()) call.dispatchRead?.();
       return;
     }
@@ -69,7 +84,7 @@ export class OfficeAgentBridge {
   call(tool: string, args: Record<string, unknown>): Promise<OfficeAgentToolResult> {
     const { editorName } = this.options;
     if (!this.tools.has(tool)) return Promise.resolve(failure(`Unknown ${editorName} tool "${tool}".`));
-    const contents = this.options.getContents();
+    const contents = this.options.resolveTarget?.(args) ?? this.options.getContents();
     if (!contents || contents.isDestroyed()) {
       return Promise.resolve(failure(`LobsterAI's main window is not open, so the ${editorName} editor is unavailable.`));
     }
@@ -89,11 +104,11 @@ export class OfficeAgentBridge {
         return;
       }
       const send = () => {
-        if (contents === this.options.getContents() && !contents.isDestroyed()) contents.send(this.options.requestChannel, request);
+        if (!contents.isDestroyed()) contents.send(this.options.requestChannel, request);
       };
       let receiptOverdue = false;
       call.dispatchRead = () => {
-        if (!receiptOverdue || contents.isDestroyed() || this.readyFrame !== contents.mainFrame) return;
+        if (!receiptOverdue || contents.isDestroyed() || !this.readyFrames.has(contents.mainFrame)) return;
         call.dispatchRead = undefined;
         console.warn(`${this.options.logTag} No receipt for ${tool}; redelivering read once`);
         send();

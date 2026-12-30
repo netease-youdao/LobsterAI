@@ -5315,14 +5315,20 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     seq?: number,
   ): void {
     const retryEvent = parseDshLlmRetryEvent(data);
-    if (!retryEvent) {
-      if (turn.modelReconnect?.httpCode) this.settleModelReconnect(turn, ModelReconnectStatus.Stopped);
-      return;
+    if (!retryEvent) return;
+    const current = turn.modelReconnect;
+    if (current?.retryId && current.retryId !== retryEvent.retryId) {
+      this.settleModelReconnect(turn, current.retryStarted ? ModelReconnectStatus.Recovered : ModelReconnectStatus.Stopped);
     }
+    if (current?.retryId && current.retryId === retryEvent.retryId && retryEvent.attempt <= current.attempt) return;
     const now = Date.now();
     const nextState = applyModelRetryEvent(turn.modelReconnect, retryEvent, now);
     logGatewayRetry(turn, nextState, now, retryEvent.delayMs);
     turn.modelRequestStartedAt = undefined;
+    this.persistModelRetry(turn, nextState, now, seq);
+  }
+
+  private persistModelRetry(turn: ActiveTurnState, nextState: ModelReconnectState, now: number, seq?: number): void {
     const metadata = {
       ...buildModelReconnectMetadata(nextState, turn.dshSessionId, now),
       ...(seq !== undefined ? { seq } : {}),
@@ -5353,7 +5359,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     const now = Date.now();
     const settled: ModelReconnectState = {
       ...state, status,
-      ...(finalHttpCode ? { httpCode: finalHttpCode, errorCode: MODEL_SERVER_ERROR } : {}),
+      ...(!state.retryId && finalHttpCode ? { httpCode: finalHttpCode, errorCode: MODEL_SERVER_ERROR } : {}),
     };
     logGatewayRetry(turn, settled, now);
     turn.modelReconnect = settled;
@@ -5391,10 +5397,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       `[DSH] Turn failed for session ${turn.coworkSessionId}: code=${getDshFailureLogCode(errorCode)} trace=${turn.traceId}`,
     );
     if (formatted.errorText) {
+      const failureCode = getDshFailureLogCode(errorCode);
       const errorMessage = this.store.addMessage(turn.coworkSessionId, {
         type: 'system',
         content: '',
-        metadata: buildPersistedDshErrorMetadata(formatted),
+        metadata: {
+          ...buildPersistedDshErrorMetadata(formatted),
+          dshTurnFailure: true,
+          ...(failureCode !== 'other' && failureCode !== 'none' ? { failureCode } : {}),
+        },
       });
       this.emit('message', turn.coworkSessionId, errorMessage);
     }
@@ -5928,6 +5939,15 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         turn.lastCommittedAssistantSeq = null;
         if (!this.controlStreamRunning) {
           turn.pendingContextUsageRefresh = this.refreshAndEmitContextUsage(coworkSessionId, turn.checkAccess);
+        }
+        return false;
+      }
+
+      if (evType === 'llm/retry-started') {
+        const state = turn.modelReconnect;
+        if (state?.status === ModelReconnectStatus.Retrying && state.retryId && !state.retryStarted
+          && state.retryId === data.retryId && state.attempt === data.retry) {
+          this.persistModelRetry(turn, { ...state, retryStarted: true }, Date.now());
         }
         return false;
       }

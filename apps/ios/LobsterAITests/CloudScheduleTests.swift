@@ -41,6 +41,37 @@ final class CloudScheduleTests: XCTestCase {
         XCTAssertFalse(ref.matches(later))
     }
 
+    func testChatAssentKeepsOnlyTheCurrentCreationCard() throws {
+        let data = """
+        {"snapshotId":"s","snapshotSeq":"2","task":{"id":"task","title":"Report","version":"1","canContinue":true},
+         "run":{"taskId":"task","id":"run","status":"succeeded","version":"1"},
+         "messages":{"snapshotId":"s","snapshotSeq":"2","items":[]},"tools":{"snapshotId":"s","snapshotSeq":"2","items":[]},
+         "questions":{"snapshotId":"s","snapshotSeq":"2","items":[]},"artifacts":{"snapshotId":"s","snapshotSeq":"2","items":[]}}
+        """
+        var snapshot = try JSONDecoder().decode(CloudTaskSnapshot.self, from: Data(data.utf8))
+        let tool = try agentTool()
+        snapshot.tools.items = [tool]
+        for text in ["确认。", "确认", " 确认创建！ ", "OK", "Yes."] {
+            let card = try XCTUnwrap(ScheduleCardReference.creationReview(for: text, in: snapshot))
+            XCTAssertTrue(card.matches(tool))
+            XCTAssertTrue(card.card.valid(at: now))
+            XCTAssertFalse(card.card.valid(at: now.addingTimeInterval(601)))
+        }
+        for text in ["不确认", "确认，改成明天", "yes, but later", "确认？", ""] {
+            XCTAssertNil(ScheduleCardReference.creationReview(for: text, in: snapshot))
+        }
+        var old = tool
+        old.runId = "previous"
+        for items in [[old], [tool, tool], [try agentTool("cancelled")],
+                      [try agentTool("created", extra: ",\"scheduleId\":\"plan\"")]] {
+            snapshot.tools.items = items
+            XCTAssertNil(ScheduleCardReference.creationReview(for: "确认", in: snapshot))
+        }
+        snapshot.tools.items = [tool]
+        snapshot.run?.taskId = "another"
+        XCTAssertNil(ScheduleCardReference.creationReview(for: "确认", in: snapshot))
+    }
+
     func testOnlyMatchingToolReceiptsCanIndicateSuccessfulCreation() throws {
         XCTAssertNil(ScheduleCardReference(task: "task", item: try agentTool("created")))
         XCTAssertNil(ScheduleCardReference(task: "task", item: try agentTool(name: "schedule_run")))
@@ -679,6 +710,19 @@ extension CloudScheduleTests {
         XCTAssertEqual(ScheduleDraft(now: now).validation(policy: nil, mode: nil), L10n.text("cloud.schedule.selectModel"))
     }
 
+    func testTimedOutScheduleOffersProgressOnlyForAnOpenableConversation() throws {
+        let json = """
+        {"id":"occ","scheduleId":"sch","timeZone":"Asia/Shanghai","kind":"scheduled",
+         "createdAt":"2026-12-15T01:40:00Z","outcome":"accepted","runStatus":"failed",
+         "taskId":"task","runId":"run","runReason":"UPSTREAM_TIMEOUT"}
+        """
+        let run = try JSONDecoder().decode(ScheduleOccurrence.self, from: Data(json.utf8))
+        XCTAssertEqual(run.statusText(now: now), L10n.text("cloud.schedule.modelTimeoutDetails"))
+        let missing = json.replacingOccurrences(of: #""taskId":"task","#, with: "")
+        let unavailable = try JSONDecoder().decode(ScheduleOccurrence.self, from: Data(missing.utf8))
+        XCTAssertEqual(unavailable.statusText(now: now), L10n.text("cloud.schedule.modelTimeout"))
+    }
+
     func testResolvedBillingCannotRegressOrCrossTask() {
         let cloud = CloudWorkspace()
         for (scope, status, amount) in [("task","settled","3.00"),("task","partial","1.00"),("other","settled","5.00")] {
@@ -824,6 +868,26 @@ extension CloudScheduleTests {
             XCTAssertNil(rejected.rule, text)
             XCTAssertNotNil(rejected.timeIssue, text)
             XCTAssertEqual(rejected.prompt, text)
+        }
+    }
+
+    func testMonthlyExamplesPreserveTheInstructionAndRejectInvalidDays() {
+        let base = ScheduleDraft(now: now, zone: shanghai)
+        for (sentence, prompt) in [
+            ("每月 1 日 09:00，汇总上月国内航天发射动态", "汇总上月国内航天发射动态"),
+            ("Every month on day 1 at 09:00 summarize space launches in China from the previous month",
+             "summarize space launches in China from the previous month")
+        ] {
+            XCTAssertTrue(ScheduleChatInput.matches(sentence))
+            let draft = ScheduleChatInput.parse(sentence, now: now, base: base)
+            XCTAssertEqual(draft.rule?.frequency, .monthly)
+            XCTAssertEqual(draft.rule?.dayOfMonth, 1)
+            XCTAssertEqual(draft.rule?.localTime, "09:00")
+            XCTAssertEqual(draft.prompt, prompt)
+        }
+        for day in ["0", "32", "113"] {
+            let sentence = "Every month on day \(day) at 09:00 summarize space launches"
+            XCTAssertNil(ScheduleChatInput.parse(sentence, now: now, base: base).rule)
         }
     }
 

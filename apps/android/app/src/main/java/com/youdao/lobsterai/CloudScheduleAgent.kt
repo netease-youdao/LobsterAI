@@ -9,6 +9,12 @@ import java.time.Instant
 private const val SCHEDULE_ZH_PREFIX = "请创建云端定时任务：\n"
 private const val SCHEDULE_EN_PREFIX = "Create a cloud schedule:\n"
 private val scheduleToolRevision = Regex("[0-9]{1,19}")
+// Match the server's CloudScheduleAgentIntent.CONFIRM. Chat text never approves a write.
+private val scheduleConfirmation = Regex(
+    "(?:确认(?:创建)?|确定|可以|好的?|就这样|按这个来|同意|yes|ok(?:ay)?|confirm(?:ed)?)[。.!！]*", RegexOption.IGNORE_CASE)
+
+internal val scheduleCreationExpired get() = scheduleText(
+    "创建确认已失效，请重新说明执行时间。", "This confirmation has expired. Please specify the run time again.")
 
 internal fun scheduleTaggedPrompt(text: String): String =
     scheduleText(SCHEDULE_ZH_PREFIX, SCHEDULE_EN_PREFIX) + text
@@ -74,7 +80,14 @@ internal data class ScheduleAgentResult(
     val expiresAt: Instant? = null,
     val warnings: List<String> = emptyList(),
 ) {
-    fun valid(now: Instant) = action == ScheduleAgentAction.REVIEW && expiresAt?.isAfter(now) == true
+    val reviewDeadline: Instant?
+        get() {
+            val expiry = expiresAt ?: return null
+            if (operation != ScheduleAgentOperation.CREATE) return expiry
+            return minOf(expiry, ScheduleClock.parse(nextFireAt) ?: return null)
+        }
+
+    fun valid(now: Instant) = action == ScheduleAgentAction.REVIEW && reviewDeadline?.isAfter(now) == true
 
     companion object {
         // Ignore unsupported or malformed results without losing the rest of the conversation.
@@ -121,6 +134,11 @@ internal data class ScheduleCardReference(
 ) {
     val path get() = "tasks/$task/runs/$run/tools/$call/schedule-confirm"
     fun request(approve: Boolean) = cloudObject("approve" to approve, "revision" to revision)
+
+    fun matchesCreationConfirmation(snapshot: JSONObject?, text: String, hasAttachments: Boolean, hasSelection: Boolean) =
+        !hasAttachments && !hasSelection && card.operation == ScheduleAgentOperation.CREATE &&
+            card.action == ScheduleAgentAction.REVIEW && card.plan?.scheduleId == null &&
+            scheduleConfirmation.matches(text.trim()) && matches(snapshot)
 
     fun accepts(receipt: JSONObject, approve: Boolean): Boolean {
         val result = ScheduleAgentResult.from(receipt) ?: return false

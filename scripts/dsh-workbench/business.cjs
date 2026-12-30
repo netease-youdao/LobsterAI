@@ -58,8 +58,11 @@ async function verifyBusiness({ desktop, model, step, capture }) {
     assert.equal(messages.at(-1).type, 'assistant');
     assert.equal(count('核对旁路'), 0);
     assert.equal(model.calls.length - start, 1);
-    await capture(page, 'btw');
-    await button(page, '关闭标签页').first().click();
+    const ui = require('./artifact-ui.cjs');
+    const chat = await ui.surface(page, '[data-artifact-surface="lobster-sidechat"]');
+    await chat.getByText('核对旁路', { exact: true }).first().waitFor();
+    await capture(chat, 'btw');
+    await ui.closeTab(ui.title(native(), /侧边聊天|Side chat/i).first());
     await waitMounted(desktop, title);
   });
 

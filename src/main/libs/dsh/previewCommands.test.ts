@@ -2,7 +2,9 @@ import path from 'node:path';
 
 import { describe, expect, test, vi } from 'vitest';
 
+import { BETTER_SIDEBAR_PREFIX } from '../../../shared/dshEngine/sessionExtensions';
 import { WorkbenchCommandScope } from '../../../shared/dshEngine/workbenchCommands';
+import { ModelPresetId } from '../../../shared/modelPresets/constants';
 import type { CoworkStore } from '../../coworkStore';
 import type { DshBootstrap } from './dshBootstrap';
 import { commandCatalog, PreviewCommands } from './previewCommands';
@@ -15,6 +17,7 @@ const line = '/game-studio status {"project":"two words"}';
 function fixture() {
   const state = { current: true, mounted: true, busy: false, blank: true, cwd: home.cwd, bound: false };
   const client = {
+    call: vi.fn(async () => [{ name: 'shell', path: '/bin/shell' }]),
     listCommands: vi.fn(async () => [descriptor]),
     listSessionSkills: vi.fn(async (): Promise<{ skills: unknown[] }> => ({ skills: [] })),
     executeCommand: vi.fn(async () => ({ result: { kind: 'success', text: 'ok' } })),
@@ -25,19 +28,26 @@ function fixture() {
     promptSession: vi.fn(),
   };
   const setPermissionPreset = vi.fn();
-  const createSession = vi.fn();
+  const createSession = vi.fn(() => ({ id: 'new-local' }));
+  const upsertBinding = vi.fn();
+  const registerDshSessionMapping = vi.fn();
   const access = {
     current: () => state.current,
     store: {
+      runSessionTransaction: (action: () => unknown) => action(),
+      getConfig: () => ({}), updateSession: vi.fn(),
       getVisibleAgent: () => ({ enabled: true }), remoteCreationOwner: () => null,
       getSessionIdByClaudeSessionId: () => null, createSession,
     } as unknown as CoworkStore,
     bootstrap: {
+      sessionExtensionRegistry: { hasKnownRightSidebarTab: (id: string) => id === 'context' || id.startsWith(BETTER_SIDEBAR_PREFIX) },
       runtimeAdapter: {
+        registerDshSessionMapping,
         isInternalDshSession: () => false, isLocallyActiveTurn: () => state.busy,
         getEffectivePermissionPreset: () => 'read-only',
       },
       localDshBindingStore: {
+        upsertBinding,
         getByDshSessionId: (id: string) => id === 'native' || state.bound ? { coworkSessionId: 'local' } : undefined,
         isExcludedSession: () => false, isHistoryStillReferenced: () => false,
       },
@@ -45,8 +55,63 @@ function fixture() {
       hostManager: { getClient: () => client, setPermissionPreset },
     } as unknown as DshBootstrap,
   };
-  return { access, client, state, commands: new PreviewCommands(), createSession, setPermissionPreset };
+  return { access, client, state, commands: new PreviewCommands(), createSession, setPermissionPreset,
+    upsertBinding, registerDshSessionMapping };
 }
+
+describe('home sidebar tools', () => {
+  const task = { cwd: process.cwd(), agentId: 'research', agentPreset: 'code', modelOverride: 'provider/model' };
+
+  test('listing shells reuses an unbound draft, then one explicit click binds it without prompting', async () => {
+    const { access, client, commands, state, createSession, registerDshSessionMapping, upsertBinding } = fixture();
+    state.cwd = task.cwd;
+    const changed = vi.fn();
+    expect(await commands.homeShells(task, access)).toEqual([{ name: 'shell', path: '/bin/shell' }]);
+    expect(createSession).not.toHaveBeenCalled();
+    const launches = await Promise.all([undefined, 'context'].map(id => commands.prepareHomeTool(task, id, access, changed)));
+    expect(launches.filter(Boolean)).toEqual(['new-local']);
+    expect(client.createSession).toHaveBeenCalledOnce();
+    expect(client.createSession).toHaveBeenCalledWith({ cwd: task.cwd, agentPreset: task.agentPreset });
+    expect(createSession).toHaveBeenCalledWith(expect.any(String), task.cwd, '', 'local', [], task.agentId,
+      task.modelOverride, expect.objectContaining({ dshAgentPreset: task.agentPreset }));
+    expect(upsertBinding).toHaveBeenCalledWith({ coworkSessionId: 'new-local', dshSessionId: 'blank', syncedSeq: -1 });
+    expect(registerDshSessionMapping).toHaveBeenCalledWith('blank', 'new-local');
+    expect(changed).toHaveBeenCalledOnce();
+    expect(client.promptSession).not.toHaveBeenCalled();
+    expect(client.executeCommand).not.toHaveBeenCalled();
+  });
+
+  test('a native sidebar tab remembers a pending model preset without contacting the model', async () => {
+    const { access, client, commands, state } = fixture();
+    state.cwd = task.cwd;
+    const pending = { ...task, modelOverride: '', modelPresetId: ModelPresetId.Balanced };
+    expect(await commands.prepareHomeTool(pending, 'context', access, vi.fn())).toBe('new-local');
+    expect(access.store.updateSession).toHaveBeenCalledWith('new-local', expect.objectContaining({
+      modelPresetId: ModelPresetId.Balanced,
+    }));
+    expect(client.promptSession).not.toHaveBeenCalled();
+  });
+
+  test('rejects unknown tabs, restricted panes, invalid directories and stale account or workspace', async () => {
+    const { access, client, commands, state, createSession } = fixture();
+    const changed = vi.fn();
+    for (const id of ['gone', BETTER_SIDEBAR_PREFIX + 'git']) {
+      expect(await commands.prepareHomeTool(task, id, access, changed)).toBeNull();
+    }
+    expect(await commands.prepareHomeTool({ ...task, cwd: '..' }, undefined, access, changed)).toBeNull();
+    expect(client.createSession).not.toHaveBeenCalled();
+    state.cwd = path.dirname(task.cwd);
+    await expect(commands.prepareHomeTool(task, 'context', access, changed)).rejects.toThrow();
+    state.cwd = task.cwd;
+    client.getSessionProjections.mockImplementationOnce(async () => {
+      state.current = false;
+      return { values: { workingDirectory: task.cwd, sessionListMetadata: { blank: true } } };
+    });
+    await expect(commands.prepareHomeTool(task, 'context', access, changed)).rejects.toThrow();
+    expect(createSession).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+  });
+});
 
 describe('DSH command execution from the Cowork composer', () => {
   test('keeps command precedence and exposes only explicit skills as prompt references', async () => {

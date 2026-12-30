@@ -1185,6 +1185,12 @@ const readReconnectCount = (value: unknown): string => (
 export const getModelReconnectMessageLabel = (message: CoworkMessage): string => {
   const attempt = readReconnectCount(message.metadata?.attempt);
   const max = readReconnectCount(message.metadata?.maxAttempts);
+  if (message.metadata?.retryId) {
+    const { status, retryStarted, maxAttempts } = message.metadata;
+    const key = status === ModelReconnectStatus.Retrying ? 'coworkDshRetrying'
+      : status === ModelReconnectStatus.Stopped && !retryStarted ? 'coworkDshRetryCancelled' : 'coworkDshRetried';
+    return i18nService.t(key).replace('{attempt}', attempt).replace('{max}', maxAttempts === 0 ? '∞' : max);
+  }
   const code = getGatewayHttpCode(message.metadata?.errorCode, message.metadata?.httpCode);
   if (code) return gatewayRetryLabel(message.metadata?.status, code, attempt, max, key => i18nService.t(key));
   switch (message.metadata?.status) {

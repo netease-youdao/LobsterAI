@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const artifactUI = require('./artifact-ui.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { unzipSync } = require('fflate');
@@ -17,7 +18,7 @@ async function verifyWord({ desktop, model, profile, step, capture }) {
   const { page, pages, send, input } = desktop;
   const note = '工作台 Word 交付检查';
   const file = path.join(profile.cwd, '未命名文档.docx');
-  const wordTab = button(page.locator('[data-skin-session-titlebar]'), path.basename(file));
+  let wordTab;
   const word = () => pages().find(p => p.url().includes('/word-panel.html'));
   await step('A5 · 从会话原生标题栏打开可信 Word 编辑器', async () => {
     await send(title);
@@ -26,7 +27,8 @@ async function verifyWord({ desktop, model, profile, step, capture }) {
     const start = model.calls.length;
     await input().fill('待核对的文档');
     await button(client, panel).click();
-    await button(page, '新建文档').click();
+    await button(await waitForArtifact(page, client), '新建文档').first().click();
+    wordTab = artifactUI.title(client, path.basename(file));
     const editor = await until(word, 'trusted Word panel');
     await editor.locator('.docx-pages').waitFor({ timeout: 20_000 });
     assert.equal(await client.evaluate(() => typeof window.electron), 'undefined');
@@ -49,13 +51,10 @@ async function verifyWord({ desktop, model, profile, step, capture }) {
     if (profile.versions['dsh-context']) {
       const client = await waitMounted(desktop, title);
       const before = model.calls.length;
-      await button(page, '添加标签页').click();
-      await waitForArtifact(page, client);
-      await button(page.getByRole('group', { name: '插件', exact: true }), '上下文').click();
+      const guide = await artifactUI.showGuide(page, client);
+      await button(guide.getByRole('group', { name: '插件', exact: true }), '上下文').click();
       await waitForPluginPanel(page, client);
       await client.locator('[data-sidebar-right-open]').getByText('Token 统计', { exact: true }).first().waitFor();
-      await button(client, panel).click();
-      await waitForArtifact(page, client);
       await wordTab.click();
       await until(hasNote, 'unsaved Word content after plugin switch');
       assert(await wordTab.isVisible() && await hasNote());
@@ -66,12 +65,13 @@ async function verifyWord({ desktop, model, profile, step, capture }) {
     await editor.keyboard.press('ControlOrMeta+s');
     await until(() => readPart(file, 'word/document.xml').includes(note), 'saved Word content');
     await capture(editor, 'word');
-    await button(page, '收起预览面板').click();
+    await artifactUI.collapse(page, desktop.native());
     const client = await waitMounted(desktop, title);
     assert.equal(await input().inputValue(), '待核对的文档');
     await button(client, panel).click();
     await until(() => transcript(page).evaluate(n => n.inert), 'panel re-open alongside DSH');
-    await until(async () => await client.evaluate(() => window.innerWidth < 600), 'native view respects panel bounds');
+    await until(async () => await editor.evaluate(() => innerWidth > 200 && innerWidth < 600)
+      && await artifactUI.toggle(client).isVisible(), 'native view respects panel bounds');
     await until(hasNote, 'Word retained text');
     await area.click({ position: { x: 90, y: 64 } });
     await editor.keyboard.press('ControlOrMeta+z');
@@ -79,7 +79,7 @@ async function verifyWord({ desktop, model, profile, step, capture }) {
     await editor.keyboard.press('ControlOrMeta+Shift+z');
     await until(hasNote, 'redo after hide');
     await editor.keyboard.press('ControlOrMeta+s');
-    await button(page, '关闭标签页').first().click();
+    await artifactUI.closeTab(wordTab);
     await wordTab.waitFor({ state: 'hidden' });
     await waitMounted(desktop, title);
     assert(readPart(file, 'word/document.xml').includes(note));

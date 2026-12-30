@@ -5,6 +5,7 @@ const sqlite = require('better-sqlite3');
 const { setEmergencyDisabled, until } = require('./desktop.cjs');
 const { currentTask, session, waitMounted, transcript, button } = require('./sessions.cjs');
 const { names, fillCell, newFile } = require('./office-live.cjs');
+const artifactUI = require('./artifact-ui.cjs');
 const { readPart } = require('./office.cjs');
 
 const title = 'WB-40 回退演练';
@@ -64,7 +65,7 @@ async function verifyRollback({ desktop, model, profile, capture, step }) {
     assert.equal(await button(page, '切回现版').count(), 0);
     await capture(client, 'default-conversation');
     await button(client, '打开预览面板').click();
-    await newFile(page, '新建表格');
+    await newFile(await artifactUI.guide(page, client), '新建表格');
     await page.getByRole('tab', { name: 'Sheet1' }).waitFor({ timeout: 20_000 });
     await until(() => transcript(page).evaluate(n => !n.inert), 'sheet-only fallback');
     await transcript(page).getByText('工作台测试完成').first().waitFor();
@@ -81,21 +82,33 @@ async function verifyRollback({ desktop, model, profile, capture, step }) {
     await page.keyboard.press('Escape');
     const client = await waitMounted(desktop, title);
     await input().fill(note);
+    // Re-enabling the format may already have restored the active DSH tab.
+    if (await artifactUI.toggle(client).isVisible()) await artifactUI.collapse(page, client);
     await button(client, '打开预览面板').click();
-    await page.getByRole('tab', { name: 'Sheet1' }).waitFor();
+    const editor = await artifactUI.surface(page, '[data-artifact-tab-body]');
+    await editor.getByRole('tab', { name: 'Sheet1' }).waitFor();
     await until(() => transcript(page).evaluate(n => n.inert), 'side by side');
     const file = path.join(profile.cwd, names.excel);
     const hasText = () => readPart(file, 'xl/worksheets/sheet1.xml').includes('回退演练');
-    await fillCell(page, '回退演练');
+    await fillCell(editor, '回退演练');
     await fallback(desktop);
     await until(hasText, 'pending edit persisted');
     assert.equal(await input().inputValue(), note);
-    await button(page, '撤销').click();
+    // The session keeps its trusted editor (and native undo manager)
+    // while the conversation returns to the desktop transcript.
+    await page.locator('[data-retained-editor]').waitFor({ timeout: 5000 });
+    const exposed = () => desktop.app.evaluate(({ BrowserWindow }, url) => BrowserWindow.getAllWindows()
+      .some(w => w.contentView.children.some(v => v.webContents?.getURL() === url && v.getVisible()
+        && v.getBounds().width > 100 && v.getBounds().height > 100)), editor.url());
+    await until(exposed, 'editor visible over local panel', 5000);
+    await button(editor, '撤销').click();
     await until(() => !hasText(), 'undo after rollback');
-    await button(page, '重做').click();
+    await button(editor, '重做').click();
     await until(hasText, 'redo after rollback');
     await capture(page, 'editing-rollback');
+    await capture(editor, 'editing-rollback-sheet');
     await button(page, '收起预览面板').click();
+    await until(async () => !await exposed(), 'released fallback preview');
     assert.deepEqual(current(desktop), source);
     assert.equal(model.calls.length, before + 1);
   });

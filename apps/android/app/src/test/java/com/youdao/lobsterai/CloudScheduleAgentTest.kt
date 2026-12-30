@@ -39,6 +39,43 @@ class CloudScheduleAgentTest {
         assertNull(untagSchedulePrompt("Create a cloud schedule:\n"))
     }
 
+    @Test fun onlyBareAssentOnTheCurrentCreationReviewStaysOnTheCard() {
+        val ref = requireNotNull(ScheduleCardReference.from("thread", tool()))
+        val view = snapshot(tool())
+        for (text in listOf("确认", "确认。", " 确认创建。", "确定", "可以", "好", "好的", "就这样", "按这个来", "同意！",
+            "YES!", "ok", "Okay.", "Confirm", "Confirmed")) {
+            assertTrue(text, ref.matchesCreationConfirmation(view, text, false, false))
+        }
+        for (text in listOf("", "确认，改成明天", "确认创建并启用", "我确认", "确认？", "不要确认", "okay but change it")) {
+            assertFalse(text, ref.matchesCreationConfirmation(view, text, false, false))
+        }
+        assertFalse(ref.matchesCreationConfirmation(view, "确认", true, false))
+        assertFalse(ref.matchesCreationConfirmation(view, "确认", false, true))
+        assertFalse(ref.matchesCreationConfirmation(snapshot(tool().put("revision", "3")), "确认", false, false))
+        for ((key, value) in listOf("id" to "new", "status" to "running", "status" to "failed")) {
+            val changed = snapshot(tool()).apply { getJSONObject("run").put(key, value) }
+            assertFalse(ref.matchesCreationConfirmation(changed, "确认", false, false))
+        }
+        val other = tool(proposal().put("operation", "pause").put("scheduleId", "plan")).put("name", "schedule_pause")
+        val created = tool(proposal().put("action", "created").put("scheduleId", "plan"))
+        for (item in listOf(other, created, tool(proposal().put("action", "cancelled")))) {
+            val card = requireNotNull(ScheduleCardReference.from("thread", item))
+            assertFalse(card.matchesCreationConfirmation(snapshot(item), "确认", false, false))
+        }
+    }
+
+    @Test fun expiredCreationConfirmationCanExplainWhyTheOriginalButtonIsUnavailable() {
+        val cutoff = Instant.parse("2026-12-15T01:50:00Z")
+        for (field in listOf("nextFireAt", "expiresAt")) {
+            val item = tool(proposal().put(field, cutoff.toString()))
+            val ref = requireNotNull(ScheduleCardReference.from("thread", item))
+            assertTrue(ref.matchesCreationConfirmation(snapshot(item), "确认", false, false))
+            assertTrue(ref.card.valid(cutoff.minusMillis(1)))
+            assertFalse(ref.card.valid(cutoff))
+            assertFalse(ref.card.valid(cutoff.plusSeconds(1)))
+        }
+    }
+
     @Test fun cardAppearsOnceAtEndOfTurnOutsideFoldedProcess() {
         val entries = snapshot(tool()).cloudTimelineEntries()
         assertEquals(listOf("messages", "process", "messages", SCHEDULE_CARD_SECTION, "messages"), entries.map { it.section })

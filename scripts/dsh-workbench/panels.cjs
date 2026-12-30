@@ -1,54 +1,74 @@
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { PNG } = require('playwright-core/lib/utilsBundle');
 const { until } = require('./desktop.cjs');
 const { button, currentTask, session, waitMounted } = require('./sessions.cjs');
 const { expertName } = require('./catalogs.cjs');
 
-// Compare the same visible region on both sides of the local A/B run.
-// Hash decoded RGBA rather than PNG metadata or compression choices.
-async function artifactPixels(page, screenshot) {
-  assert(screenshot, 'Missing combined window screenshot');
-  return button(page, '新建文档').evaluate(async (card, png) => {
-    const panel = card.closest('aside')?.getBoundingClientRect();
-    if (!panel?.width || Math.abs(panel.right - innerWidth) > 1) throw new Error('Missing right-hand Artifact panel');
-    const image = new Image();
-    image.src = 'data:image/png;base64,' + png;
-    await image.decode();
-    // Include the header above the document area. macOS can constrain
-    // the saved 1280 by 800 window to the active display's work area.
-    const width = Math.floor(panel.width);
-    const height = image.height;
-    if (image.width !== innerWidth || height !== innerHeight) throw new Error('Unexpected panel screenshot dimensions');
-    const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
-    const context = canvas.getContext('2d');
-    context.drawImage(image, width - image.width, 0);
-    const pixels = context.getImageData(0, 0, width, height).data;
-    const digest = await crypto.subtle.digest('SHA-256', pixels);
-    return { width, height, pixels: width * height, digest: new Uint8Array(digest).toHex() };
-  }, screenshot.toString('base64'));
+const artifactUI = require('./artifact-ui.cjs');
+
+// The native dock owns its header. Compare the shared launcher artwork
+// itself, using the same decoded RGBA pixels on both sides.
+async function artifactPixels(guide, captureGuide) {
+  // One compositor frame for all four cards. Element screenshots scroll
+  // each target separately and can move the last card under the pointer.
+  const launchers = ['新建文档', '新建演示文稿', '文件', '浏览器'].map(name => button(guide, name).first());
+  const bounds = () => Promise.all(launchers.map(card => card.boundingBox()));
+  await Promise.all(launchers.map(card => card.waitFor({ state: 'visible' })));
+  const rectangles = await bounds();
+  // Rasterize each card in its own layer so the dock's different screen
+  // origin cannot change antialiasing at tile boundaries. Keep the exact
+  // RGBA comparison and verify that none of the cards moved.
+  const previous = [];
+  let shot;
+  try {
+    for (const card of launchers) {
+      previous.push(await card.evaluate(node => {
+        const value = node.style.willChange;
+        node.style.willChange = 'transform';
+        return value;
+      }));
+    }
+    await guide.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.deepEqual(await bounds(), rectangles);
+    shot = await captureGuide();
+  } finally {
+    await Promise.all(previous.map((value, i) => launchers[i].evaluate((node, original) => {
+      node.style.willChange = original;
+    }, value)));
+  }
+  // Only the desktop PNG carries a display ICC profile on some Macs.
+  // Compare every stored RGBA channel before canvas color conversion.
+  const image = PNG.sync.read(shot);
+  const cards = rectangles.map(box => {
+    const [x, y, width, height] = [box.x, box.y, box.width, box.height].map(Math.round);
+    assert(width > 0 && height > 0 && x >= 0 && y >= 0
+      && x + width <= image.width && y + height <= image.height, 'Artifact launcher outside screenshot');
+    const data = Buffer.alloc(width * height * 4);
+    PNG.bitblt(image, { width, height, data }, x, y, width, height, 0, 0);
+    return { width, height, digest: createHash('sha256').update(data).digest('hex') };
+  });
+  return { cards, pixels: cards.reduce((n, c) => n + c.width * c.height, 0) };
 }
 
-async function waitForArtifact(page, client, card = button(page, '新建文档')) {
-  await card.waitFor({ timeout: 5000 });
-  await until(() => card.evaluate(element => {
+async function waitForArtifact(page, client, card) {
+  if (card) {
+    await card.waitFor({ timeout: 12000 });
+    return page;
+  }
+  const guide = await artifactUI.guide(page, client);
+  await until(() => guide.locator('[data-artifact-new-tab]').evaluate(element => {
     for (let node = element; node; node = node.parentElement) {
       if (getComputedStyle(node).opacity === '0' || node.getAnimations().some(a => a.playState === 'running')) return false;
     }
     return true;
   }), 'Artifact transition', 4000);
-  if (client !== page) {
-    await button(client, '打开预览面板').waitFor({ state: 'hidden' });
-    const width = await page.locator('[data-workbench-composer]').evaluate(node => node.getBoundingClientRect().width);
-    await until(() => client.evaluate(expected => Math.abs(innerWidth - expected) < 2, width), 'Artifact bounds', 4000);
-    assert.equal(await client.locator('[data-sidebar-right-open]').count(), 0);
-    assert.equal(await client.locator('[data-dockkit-host="dock"]:visible').count(), 0);
-  }
+  return guide;
 }
 
 async function waitForPluginPanel(page, client) {
   await button(page, '新建文档').waitFor({ state: 'hidden' });
-  await button(client, '打开预览面板').waitFor();
+  await artifactUI.toggle(client).waitFor();
   const width = await page.locator('[data-workbench-composer]').evaluate(node => node.getBoundingClientRect().width);
   await until(() => client.evaluate(expected => {
     const panel = document.querySelector('[data-sidebar-right-open]');
@@ -134,42 +154,46 @@ async function verifyPanels({ desktop, model, step, capture, profile }, enabled)
     assert.equal(model.calls.length, start + 1);
     return layout;
   });
-  await step('A1 / A5 · ' + mode + '从会话最右上角打开原版预览面板', async () => {
+  await step('A1 / A5 · ' + mode + '从会话最右上角打开预览面板', async () => {
     const source = enabled ? await waitMounted(desktop, title) : page;
-    // Use the visible corner. Looking up the button by label alone missed
-    // the second, almost identical icon beside the session title.
-    const corner = await source.evaluate(() => ({ x: innerWidth - 32, y: 24 }));
+    // The Windows caption bar sits above the original session header.
+    // The rightmost control must still be the preview, not a second lookalike.
+    const toggle = button(source, '打开预览面板');
+    const atCorner = await toggle.evaluate(node => {
+      const header = node.closest('[data-skin-session-titlebar], [data-slot="conversation.header"] > header');
+      if (!header) return false;
+      const { top, height } = header.getBoundingClientRect();
+      return node.contains(document.elementFromPoint(innerWidth - 32, top + height / 2));
+    });
+    assert(atCorner, 'Expected the preview toggle at the right edge of the session header');
     await capture(source, 'artifact-closed');
-    await source.mouse.click(corner.x, corner.y);
+    await toggle.click();
     // Keep the pointer off the cards for original/workbench image comparison.
     await page.mouse.move(90, 540);
-    await waitForArtifact(page, source);
-    await button(page, '更多工具').waitFor();
-    await button(page, '文件').first().waitFor();
-    await button(page, '浏览器').first().waitFor();
-    await button(page, '侧边聊天').first().waitFor();
-    const artifact = await artifactPixels(page, await capture(source, 'artifact-open'));
+    const guide = await waitForArtifact(page, source);
+    await button(guide, '更多工具').click();
+    await button(guide, '侧边聊天').first().waitFor();
+    await guide.keyboard.press('Escape');
+    await guide.mouse.move(2, 2);
+    if (enabled) await capture(source, 'artifact-open');
+    const artifact = await artifactPixels(guide, () => capture(guide, enabled ? 'artifact-content' : 'artifact-open'));
     if (!enabled || !profile.versions['dsh-context']) {
-      assert.equal(await page.getByRole('group', { name: '插件', exact: true }).count(), 0);
+      assert.equal(await guide.getByRole('group', { name: '插件', exact: true }).count(), 0);
     }
-    await button(page, '收起预览面板').click();
-    await button(source, '打开预览面板').waitFor();
+    await artifactUI.collapse(page, source);
     await button(page, '新建文档').waitFor({ state: 'hidden' });
     assert.equal(await input().inputValue(), draft);
     assert.equal(model.calls.length, start + 1);
     return artifact;
   });
   if (enabled && profile.versions['dsh-context']) {
-    await step('A2 / A5 · 原版预览面板打开上下文与游戏墙并切回', async () => {
+    await step('A2 / A5 · 预览面板打开上下文与游戏墙并切回', async () => {
       const client = native();
       const original = currentTask(desktop, title);
       const right = client.locator('[data-sidebar-right-open]');
-      const plugins = page.getByRole('group', { name: '插件', exact: true });
-      const openArtifact = async () => {
-        await button(client, '打开预览面板').click();
-        await waitForArtifact(page, client);
-      };
-      await openArtifact();
+      const openArtifact = () => artifactUI.showGuide(page, client);
+      const guide = await openArtifact();
+      const plugins = guide.getByRole('group', { name: '插件', exact: true });
       await button(plugins, '上下文').click();
       await waitForPluginPanel(page, client);
       await right.getByText('Token 统计', { exact: true }).first().waitFor();
@@ -177,14 +201,18 @@ async function verifyPanels({ desktop, model, step, capture, profile }, enabled)
       await right.getByText('系统提示词', { exact: true }).first().waitFor();
       await capture(client, 'artifact-context');
       await openArtifact();
-      await button(page, '更多工具').click();
+      await button(guide, '更多工具').click();
+      await button(guide, '新建表格').waitFor();
+      assert.equal(await plugins.count(), 1, 'already-visible plugins should not repeat in More tools');
       await capture(client, 'artifact-tools');
+      await guide.keyboard.press('Escape');
+      await button(guide, '新建表格').waitFor({ state: 'hidden' });
       await plugins.first().getByRole('button', { name: /游戏工坊.*游戏墙/ }).click();
       await waitForPluginPanel(page, client);
       await right.getByText('游戏墙', { exact: true }).first().waitFor();
       await capture(client, 'artifact-wall');
       await openArtifact();
-      await button(page, '收起预览面板').click();
+      await artifactUI.collapse(page, client);
       await button(client, '打开预览面板').waitFor();
       assert.equal(await input().inputValue(), draft);
       assert.deepEqual(currentTask(desktop, title), original);
@@ -206,8 +234,9 @@ async function verifyPanels({ desktop, model, step, capture, profile }, enabled)
     await show(button(page, '外观'), 'settings');
     await page.keyboard.press('Escape');
     await press('Shift+b');
-    await button(page, '新建文档').waitFor();
-    await button(page, '收起预览面板').click();
+    const target = enabled ? native() : page;
+    await waitForArtifact(page, target);
+    await artifactUI.collapse(page, target);
     await press('l');
     await until(() => input().evaluate(node => node === document.activeElement), 'focus shortcut');
     assert.equal(await input().inputValue(), draft);

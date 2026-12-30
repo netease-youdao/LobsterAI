@@ -4,7 +4,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { classifyErrorKey, CoworkErrorI18nKey } from '../../../common/coworkErrorClassify';
-import { ContextCompactionStatus, CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
+import { ContextCompactionStatus, CoworkSystemMessageKind, ModelReconnectStatus } from '../../../common/coworkSystemMessages';
 import { getScheduledReminderDisplayText } from '../../../scheduledTask/reminderText';
 import {
   type CoworkErrorDetail,
@@ -620,6 +620,9 @@ const AssistantTurnBlock: React.FC<{
     }),
     [turn.assistantItems, hideCreditQuotaBanner, hideRecoveryErrorMessages, isStreamingTurn],
   );
+  const retryActive = visibleAssistantItems.some(item => item.type === 'system'
+    && isModelReconnectMessage(item.message) && item.message.metadata?.retryId
+    && item.message.metadata.status === ModelReconnectStatus.Retrying);
   const taskPresentations = useMemo(
     () => mediaTaskPresentations ?? buildMediaTaskPresentations([turn]),
     [mediaTaskPresentations, turn],
@@ -816,6 +819,7 @@ const AssistantTurnBlock: React.FC<{
           label={getModelReconnectMessageLabel(message)}
           gateway={!!getGatewayHttpCode(message.metadata?.errorCode, message.metadata?.httpCode)}
           status={message.metadata?.status}
+          metadata={message.metadata}
         />
       );
     }
@@ -874,6 +878,14 @@ const AssistantTurnBlock: React.FC<{
             : <InformationCircleIcon className="h-4 w-4 text-secondary flex-shrink-0" />
           }
           <div className="min-w-0 text-xs text-secondary">
+            {isError && message.metadata?.dshTurnFailure === true && (
+              <div className="mb-1 font-medium">
+                {i18nService.t('coworkDshTurnFailed')}
+                {typeof message.metadata.failureCode === 'string' && (
+                  <code className="ml-2 text-muted">{message.metadata.failureCode}</code>
+                )}
+              </div>
+            )}
             <MarkdownContent
               content={content}
               className="!text-xs !leading-5 [&_a]:!text-primary [&_p]:!my-0 [&_p]:!text-secondary [&_p]:!leading-5"
@@ -1255,7 +1267,7 @@ const AssistantTurnBlock: React.FC<{
             ) : (
               renderChunks.map((chunk, chunkIndex) => renderChunk(chunk, chunkIndex))
             )}
-            {showActivityIndicator && (activityStatusOverride || !isLiveMediaPlaceholder) && (transcriptView ? (
+            {showActivityIndicator && !retryActive && (activityStatusOverride || !isLiveMediaPlaceholder) && (transcriptView ? (
               <WorkStepStatus
                 view={transcriptView}
                 startTimestamp={activityStartedAt ?? workStartTimestamp}

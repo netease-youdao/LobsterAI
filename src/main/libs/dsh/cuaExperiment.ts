@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const VERSION = '0.4.0-rc.1';
+const VERSION = '0.4.0-rc.2';
 const TARGET = process.platform + '-' + process.arch;
 export const CuaTarget = {
   AppleSilicon: 'darwin-arm64', IntelMac: 'darwin-x64', Windows: 'win32-x64',
@@ -10,8 +10,8 @@ export const CuaTarget = {
 export const CUA_RESOURCE = 'dsh-cua';
 export const CUA_MANIFEST = 'dshCuaTransport';
 // The npm runtime includes the capture companion but omits the three Desktop
-// transport addons. These signed 0.3.0-rc.5 Desktop inputs remain pinned:
-// both native source trees are identical in 0.4.0-rc.1 (protocol 2).
+// transport addons. The signed 0.4.0-rc.1 and 0.3.0-rc.5 Desktop inputs
+// remain pinned. The rc.2 receiver still uses protocol 2.
 const LEGACY_FILES = {
   'frame-forwarding.json': '803e6f35b9c0c7aba86b82585f3bb831587f48bce8d4d67fe0baa6895dcbd32d',
   'frame-forwarding.node': 'b63e887a8f619365f2fb1bc47470282ab214a0d4b3028630fef978b924855c7b',

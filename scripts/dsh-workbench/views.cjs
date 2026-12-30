@@ -3,6 +3,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { until, launch } = require('./desktop.cjs');
 const { openFromHistory, readyCanvas, title } = require('./plugins.cjs');
 const { button, session, waitMounted } = require('./sessions.cjs');
+const artifactUI = require('./artifact-ui.cjs');
 const { memory, scrollFrames, summary } = require('./performance.cjs');
 
 async function measureCanvas(desktop, enabled) {
@@ -40,10 +41,11 @@ async function measureDocuments(desktop, enabled, prefix = 'WB-多文档-') {
   const before = await memory(desktop);
   const source = enabled ? await waitMounted(desktop, title) : page;
   await button(source, '打开预览面板').click();
-  const tabs = page.getByRole('button', { name: /\.docx$/ });
+  const tabs = enabled ? artifactUI.title(source, /\.docx$/) : page.getByRole('button', { name: /\.docx$/ });
   for (let i = 0; i < 2; i++) {
-    if (i) await button(page, '添加标签页').first().click();
-    await button(page, '新建文档').click();
+    if (i) await button(source, enabled ? '新标签页' : '添加标签页').first().click();
+    const guide = await artifactUI.guide(page, source);
+    await button(guide, '新建文档').first().click();
     await until(async () => (await tabs.count()) === i + 1, 'Word tab');
     const word = await until(() => pages().find(p => p.url().includes('/word-panel.html')), 'Word');
     await word.locator('.docx-pages:visible').first().waitFor({ timeout: 15_000 });
@@ -72,8 +74,11 @@ async function measureDocuments(desktop, enabled, prefix = 'WB-多文档-') {
   });
   assert(wordFonts.registered > 0, 'Expected loaded Word fonts');
   assert.equal(wordFonts.registered, wordFonts.unique, 'Repeated Word font registrations across documents');
-  await button(page, '关闭标签页').last().click();
-  await button(page, '关闭标签页').last().click();
+  for (let remaining = 2; remaining; remaining--) {
+    if (enabled) await artifactUI.closeTab(tabs.last());
+    else await button(page, '关闭标签页').last().click();
+    await until(async () => await tabs.count() === remaining - 1, 'closed Word tab');
+  }
   await delay(900);
   return {
     switches: summary(times), scroll: summary(frames.intervals), wheel: frames.wheel, wordFonts,

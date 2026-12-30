@@ -19,6 +19,15 @@ async function verifyCompanion({ desktop, model, step, capture }) {
     await input().fill(draft);
     await page.evaluate(() => window.electron.desktopCompanion.togglePanel());
     const panel = await until(() => pages().find(p => p.url().includes('/companion-composer.html')), 'companion composer');
+    // The textbox can accept fill() before panelReady shows the native window.
+    // Windows drops pointer events during that first resize. Wait for the
+    // composer to finish entering, ignoring animations elsewhere in the panel.
+    await panel.waitForFunction(() => {
+      const input = document.querySelector('textarea:enabled');
+      return document.visibilityState === 'visible' && document.hasFocus()
+        && input?.checkVisibility({ opacityProperty: true })
+        && !document.getAnimations().some(({ effect }) => effect?.target?.contains(input));
+    });
     await panel.getByRole('textbox').fill(title);
     await button(panel, '发送消息').click();
     await until(() => completed(title), 'companion task');

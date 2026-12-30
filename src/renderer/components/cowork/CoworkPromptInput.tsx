@@ -467,6 +467,7 @@ const AgentContextAvatar: React.FC<{ agent: AgentPickerOption; className?: strin
 };
 
 export interface CoworkPromptInputRef {
+  flushDraft?: () => void;
   openModelSelector: () => void;
   isModelChangePending: () => boolean;
   /** 设置输入框值 */
@@ -757,6 +758,7 @@ const PromptEditor = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputPro
 
   // 暴露方法给父组件
   React.useImperativeHandle(ref, () => ({
+    flushDraft: () => flushDraft(),
     isModelChangePending: () => modelChangePending || !!pendingModelSwitch,
     openModelSelector: () => {
       if (!openModelMenuRef.current?.()) {
@@ -1370,7 +1372,7 @@ const PromptEditor = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputPro
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draftKey]); // intentionally omit other deps to only trigger on session switch
 
-  usePromptDraftCommit(draftKey, value, draftPrompt, authAccountGeneration);
+  const flushDraft = usePromptDraftCommit(draftKey, value, draftPrompt, authAccountGeneration);
   usePromptDraftCommit(sessionId, steerValue, steerDraft, authAccountGeneration, true);
   usePromptDraftSelection(textareaRef, draftKey, authAccountGeneration, value, draftPrompt, steerInputActive);
 
@@ -4193,6 +4195,7 @@ const PromptEditor = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputPro
                 }`
             }`}
             aria-label={`${i18nService.t('coworkWorkingDirectory')}: ${truncatePath(workingDirectory)}`}
+            aria-haspopup="dialog"
             aria-expanded={showFolderMenu}
             title={workingDirectory || i18nService.t('noFolderSelected')}
           >
@@ -4240,6 +4243,7 @@ const PromptEditor = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputPro
               showAgentMenu ? (narrow ? 'bg-surface-raised text-foreground' : 'bg-black/[0.05] text-foreground dark:bg-white/[0.08]') : ''
             }`}
             aria-label={`${i18nService.t('coworkSelectAgent')}: ${currentAgentName}`}
+            aria-haspopup="menu"
             aria-expanded={showAgentMenu}
             title={narrow ? undefined : `${i18nService.t('coworkCurrentAgent')}: ${currentAgentName}`}
           >

@@ -3,9 +3,11 @@ import { type BrowserWindow, ipcMain, type IpcMainEvent, type IpcMainInvokeEvent
 import { CoworkIpcChannel, CoworkSessionSource } from '../../../shared/cowork/constants';
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import {
+  type HomeToolTarget,
   type PluginToolChoice,
   PluginToolId,
   PluginToolMode,
+  PreviewCoverAction,
   type PreviewTurnFooterState,
   WorkbenchIpc,
   WorkbenchModelSource,
@@ -120,7 +122,7 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
       }
       const { canOpen } = index;
       const actions = previewActions({
-        store, bootstrap, current, canOpen, submit: deps.submit,
+        store, bootstrap, current, canOpen, boundSessionIds: index.boundSessionIds, submit: deps.submit,
         started: localId => {
           if (previewWorkbench.mountedSession(target.viewId) === '') {
             owner.webContents.send(WorkbenchIpc.PreviewStarted, target.viewId, localId);
@@ -164,6 +166,33 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
   });
 
   const commands = new PreviewCommands();
+  const homeAccess = async (event: IpcMainInvokeEvent) => {
+    const owner = sender(event);
+    if (!owner) return;
+    const account = deps.captureAccount();
+    await deps.waitForAccount();
+    const store = deps.previewStore?.();
+    const bootstrap = deps.getBootstrap();
+    if (!store || !bootstrap || !account() || sender(event) !== owner) return;
+    const { hostManager } = bootstrap;
+    if (!hostManager.isReady()) await bootstrap.start();
+    const client = hostManager.getClient();
+    const current = () => account() && sender(event) === owner && deps.previewStore?.() === store
+      && deps.getBootstrap() === bootstrap && hostManager.isReady() && hostManager.getClient() === client;
+    const changed = (id: string) => {
+      if (current()) owner.webContents.send(CoworkIpcChannel.SessionsChanged, { sessionIds: [id] });
+    };
+    return current() ? { store, bootstrap, current, changed } : undefined;
+  };
+  ipcMain.handle(WorkbenchIpc.HomeShells, async (event, target: HomeToolTarget) => {
+    const access = await homeAccess(event);
+    return access ? commands.homeShells(target, access) : [];
+  });
+  ipcMain.handle(WorkbenchIpc.PrepareHomeTool, async (event, target: HomeToolTarget, tabId?: string) => {
+    const access = await homeAccess(event);
+    return access ? commands.prepareHomeTool(target, tabId, access, access.changed) : null;
+  });
+
   const commandAccess = (event: IpcMainInvokeEvent) => {
     const owner = sender(event);
     const store = deps.previewStore?.();
@@ -186,8 +215,11 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
     const access = commandAccess(event);
     return access ? commands.run(target, line, access, files) : { ok: false };
   });
-  ipcMain.handle(WorkbenchIpc.CoverPreview, (event, viewId: string, covered: boolean) => {
-    if (!sender(event) || typeof viewId !== 'string' || typeof covered !== 'boolean') return null;
+  const isCoverInput = (value: unknown): value is boolean | PreviewCoverAction =>
+    typeof value === 'boolean'
+    || (typeof value === 'string' && Object.values(PreviewCoverAction).includes(value as PreviewCoverAction));
+  ipcMain.handle(WorkbenchIpc.CoverPreview, (event, viewId: string, covered: boolean | PreviewCoverAction) => {
+    if (!sender(event) || typeof viewId !== 'string' || !isCoverInput(covered)) return null;
     return deps.getBootstrap()?.previewWorkbench?.cover(viewId, covered) ?? null;
   });
   const warm = (owner: BrowserWindow | null, catalogOnly = false): boolean => {

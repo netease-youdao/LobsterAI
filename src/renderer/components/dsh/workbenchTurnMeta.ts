@@ -43,6 +43,7 @@ import {
 import { hasMessageSpeechText } from '../cowork/messageSpeech/text';
 import {
   buildTurnModelTokenRows,
+  formatPartialTurnUsage,
   formatTurnCredits,
   formatTurnTokenAmount,
   formatTurnUsageCredits,
@@ -158,7 +159,7 @@ function buildTurnCredits(
       failedLabel: t('coworkTurnUsageFailed'),
     }),
     ...(periodLabel ? { periodLabel } : {}),
-    ...(turnUsage.status === CoworkTurnUsageStatus.Partial ? { partialLabel: t('coworkTurnUsagePartial') } : {}),
+    ...(turnUsage.status === CoworkTurnUsageStatus.Partial ? { partialLabel: formatPartialTurnUsage(turnUsage, t) } : {}),
     ...(turnUsage.failedRequestCount > 0
       ? { failedRequestsLabel: t('coworkTurnUsageFailedRequests').replace('{count}', String(turnUsage.failedRequestCount)) }
       : {}),

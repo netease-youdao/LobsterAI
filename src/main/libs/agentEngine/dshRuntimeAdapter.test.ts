@@ -1000,13 +1000,17 @@ describe('DshRuntimeAdapter', () => {
           yield { type: 'assistant-stream', frame: { type: 'start' } };
           yield {
             type: 'event',
-            event: { type: 'llm/retry', seq: retry, data: { retry, maxRetries: 5, delayMs: 1000, failure } },
+            event: { type: 'llm/retry', seq: retry * 2, data: { retryId: 'gateway-retry', retry, maxRetries: 5, delayMs: 1000, failure } },
+          };
+          yield {
+            type: 'event',
+            event: { type: 'llm/retry-started', seq: retry * 2 + 1, data: { retryId: 'gateway-retry', retry } },
           };
         }
         yield { type: 'assistant-stream', frame: { type: 'start' } };
         yield {
           type: 'event',
-          event: { type: 'turn/end', seq: 6, data: { reason: { kind: 'error', error: { ...failure, status: 504 } } } },
+          event: { type: 'turn/end', seq: 12, data: { reason: { kind: 'error', error: { ...failure, status: 504 } } } },
         };
       }),
     };
@@ -1027,9 +1031,9 @@ describe('DshRuntimeAdapter', () => {
     expect(errors).toEqual([t('coworkGatewayExhausted', { code: '504', attempt: 5 })]);
     const rows = messages.filter(m => m.metadata?.kind === CoworkSystemMessageKind.ModelReconnect);
     expect(rows).toHaveLength(1);
-    expect(rows[0].metadata).toMatchObject({ status: ModelReconnectStatus.Failed, attempt: 5, maxAttempts: 5, httpCode: '504' });
+    expect(rows[0].metadata).toMatchObject({ status: ModelReconnectStatus.Failed, attempt: 5, maxAttempts: 5, retryStarted: true, httpCode: '502' });
     expect(messages.filter(m => m.metadata?.error).map(m => m.metadata)).toMatchObject([{
-      error: errors[0],
+      error: errors[0], dshTurnFailure: true, failureCode: MODEL_SERVER_ERROR,
       errorDetail: {
         provider: 'custom_5', model: 'deepseek-v4.1-flash', providerErrorType: MODEL_SERVER_ERROR,
         httpCode: '504', retryAttempts: '5',

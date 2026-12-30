@@ -1,0 +1,11 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' data: blob: http://127.0.0.1:* http://localhost:* ws://localhost:* ws://127.0.0.1:*; img-src 'self' data: blob: http: https: file: localfile://local; media-src 'self' data: blob: http: https: file: localfile://local; font-src 'self' data: blob:; frame-src 'self' data: blob: http://127.0.0.1:* http://localhost:*; base-uri 'none'">
+    <title>LobsterAI Surface</title>
+    <style>html, html body, #root { min-width: 0; height: 100%; margin: 0; overflow: hidden; }</style>
+  </head>
+  <body><div id="root"></div><script type="module" src="/src/renderer/artifactSurface.tsx"></script></body>
+</html>

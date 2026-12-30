@@ -7,7 +7,7 @@ const expertName = '本机 Word 文档精修师';
 // These catalogs use separate Overmind and CDN endpoints, independent of
 // LOBSTER_SERVER_BASE_URL. Serve deterministic inputs in the disposable
 // Electron process, keeping manifest validation, IPC and rendering intact.
-async function serveCatalogs(app, model) {
+function prepareCatalogs(model) {
   const { createExpertCatalogFixture } = require('../../dist-electron/shared/agent/expertCatalogFixture.js');
   const catalog = createExpertCatalogFixture();
   Object.assign(catalog.experts[0], {
@@ -24,9 +24,6 @@ async function serveCatalogs(app, model) {
     sha256: createHash('sha256').update(JSON.stringify(catalog)).digest('hex'),
   };
   const imageUrl = 'https://shared.ydstatic.com/workbench-fixture/example.png';
-  await app.context().route(imageUrl, route => route.fulfill({
-    path: path.resolve(__dirname, '../../build/icons/png/256x256.png'), contentType: 'image/png',
-  }));
   const slide = { zh: '季度经营汇报', en: 'Quarterly report' };
   const image = { zh: '设计一个原创角色', en: 'Design a character' };
   const example = { schemaVersion: 1, version: 'fixture.1', enabled: true };
@@ -59,33 +56,24 @@ async function serveCatalogs(app, model) {
     return model.url + path;
   };
   routes[catalogUrl] = serve('experts.json', catalog);
-  for (const [name, value] of Object.entries(inputs)) {
-    const target = serve(name, { code: 0, data: { value } });
-    for (const env of ['prod', 'test']) {
-      routes['https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/' + env + '/' + name] = target;
-    }
+  const base = 'https://api-overmind.youdao.com/openapi/get/luna/hardware/lobsterai/test/';
+  for (const [name, value] of Object.entries({ ...inputs, update: {}, 'update-manual': {} })) {
+    routes[base + name] = serve(name, { code: 0, data: { value } });
   }
-  await app.evaluate(({ net }, entries) => {
-    const local = new Map(entries);
-    const http = process.getBuiltinModule('node:http');
-    const https = process.getBuiltinModule('node:https');
-    const get = https.get;
-    const netFetch = net.fetch.bind(net);
-    const webFetch = globalThis.fetch;
-    https.get = (url, ...args) => {
-      const target = local.get(String(url));
-      return target ? http.get(target, args.at(-1)) : get(url, ...args);
-    };
-    net.fetch = (url, options) => netFetch(local.get(String(url)) ?? url, options);
-    globalThis.fetch = (url, options) => webFetch(local.get(String(url)) ?? url, options);
-  }, Object.entries(routes));
-  return panels => {
+  const attach = async app => {
+    await app.context().route(imageUrl, route => route.fulfill({
+      path: path.resolve(__dirname, '../../build/icons/png/256x256.png'), contentType: 'image/png',
+    }));
+    return verify;
+  };
+  function verify(panels) {
     const required = panels ? Object.keys(inputs) : ['expert-store'];
     for (const name of [...required, 'experts.json']) {
       assert(hits.has(name), 'Expected local catalog request for ' + name);
     }
     return [...hits].sort();
-  };
+  }
+  return { routes, attach };
 }
 
-module.exports = { expertName, serveCatalogs };
+module.exports = { expertName, prepareCatalogs };

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { spawnSync } = require('node:child_process');
+const { WindowsSmoke, windowsRegression } = require('./ci-plan.cjs');
 
 function full({ ci = false } = {}) {
   const scope = ci ? 'ci' : 'full';
@@ -158,8 +159,7 @@ function planGroups({ pluginSource, counter, shard } = {}) {
   run('byok');
   run('accounts');
   run('recovery', !!pluginSource);
-  // Balance measured group times, keeping both pairs of original/Workbench
-  // comparisons on their respective machines (conversation and panels).
+  // Preserve the two legacy local shards (1 and 2).
   const pivot = groups.length;
   run('companion');
   run('boundaries', !!pluginSource);
@@ -180,14 +180,27 @@ function planGroups({ pluginSource, counter, shard } = {}) {
   run('performance', false, 'performance-empty');
   if (pluginSource) run('performance', true, 'performance-installed');
   if (shard === undefined || shard === 'all') return groups;
-  if (shard === 'smoke') {
-    // Exercise real Electron sessions on Windows without repeating the Mac matrix on every PR.
-    const smoke = ['sessions', 'recovery', 'boundaries', 'office-recovery'];
-    const selected = groups.filter(group => smoke.includes(group.name));
-    assert.deepEqual(selected.map(group => group.name), smoke);
+  if (Object.hasOwn(windowsRegression, shard)) {
+    // Fail every shard if a new group is unassigned or one is scheduled twice.
+    const assigned = Object.values(windowsRegression).flat().sort();
+    assert.deepEqual(assigned, groups.map(group => group.name).sort(), 'Incomplete Windows regression plan');
+    const selected = groups.filter(group => windowsRegression[shard].includes(group.name));
+    assert(selected.length, 'Empty Windows regression shard: ' + shard);
     return selected;
   }
-  assert(shard === '1' || shard === '2', 'WORKBENCH_CI_SHARD must be 1, 2, smoke or all');
+  // The sessions VM also runs the foundation E2E, so the other VM has room
+  // for three groups. Keep one Electron window active at a time on each VM.
+  const smoke = new Map([
+    [WindowsSmoke.Sessions, ['sessions']],
+    [WindowsSmoke.Recovery, ['recovery', 'boundaries', 'office-recovery']],
+  ]);
+  if (shard === 'smoke' || smoke.has(shard)) {
+    const expected = smoke.get(shard) ?? [...smoke.values()].flat();
+    const selected = groups.filter(group => expected.includes(group.name));
+    assert.deepEqual(selected.map(group => group.name).sort(), [...expected].sort());
+    return selected;
+  }
+  assert(shard === '1' || shard === '2', 'Unknown WORKBENCH_CI_SHARD: ' + shard);
   return shard === '1' ? groups.slice(0, pivot) : groups.slice(pivot);
 }
 

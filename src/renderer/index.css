@@ -715,6 +715,77 @@ select::-ms-expand {
   }
 }
 
+/* Fixed-position anchored popovers (context usage, telemetry details, session context):
+   emerge smoothly from their anchor edge and retract gently on close.
+   Keep the exit duration in sync with ANCHORED_POPOVER_EXIT_DURATION_MS in popoverPlacement.ts. */
+.anchored-popover {
+  transform-origin: center bottom;
+  animation: anchored-popover-in-up 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.anchored-popover[data-placement='up'] {
+  transform-origin: center bottom;
+  animation-name: anchored-popover-in-up;
+}
+
+.anchored-popover[data-placement='up'][data-align='right'] {
+  transform-origin: right bottom;
+}
+
+.anchored-popover[data-placement='up'][data-align='left'] {
+  transform-origin: left bottom;
+}
+
+.anchored-popover[data-placement='down'] {
+  transform-origin: center top;
+  animation-name: anchored-popover-in-down;
+}
+
+.anchored-popover[data-placement='down'][data-align='right'] {
+  transform-origin: right top;
+}
+
+.anchored-popover[data-placement='down'][data-align='left'] {
+  transform-origin: left top;
+}
+
+.anchored-popover[data-state='closed'] {
+  pointer-events: none;
+  animation: anchored-popover-out-up 110ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.anchored-popover[data-placement='down'][data-state='closed'] {
+  animation-name: anchored-popover-out-down;
+}
+
+@keyframes anchored-popover-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+}
+
+@keyframes anchored-popover-out-up {
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+
+@keyframes anchored-popover-in-down {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.97);
+  }
+}
+
+@keyframes anchored-popover-out-down {
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .sidebar-capabilities-menu {
     animation-name: sidebar-capabilities-menu-fade;
@@ -736,6 +807,20 @@ select::-ms-expand {
 
   .remote-control-popover {
     animation-name: sidebar-capabilities-menu-fade;
+  }
+
+  .anchored-popover,
+  .anchored-popover[data-placement='up'],
+  .anchored-popover[data-placement='down'] {
+    animation-name: sidebar-capabilities-menu-fade;
+  }
+
+  .anchored-popover[data-state='closed'],
+  .anchored-popover[data-placement='up'][data-state='closed'],
+  .anchored-popover[data-placement='down'][data-state='closed'] {
+    animation-name: sidebar-capabilities-menu-fade;
+    animation-direction: reverse;
+    animation-fill-mode: forwards;
   }
 }
 

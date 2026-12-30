@@ -1078,6 +1078,15 @@
 "iap.change.scheduled_date" = "当前继续享用%@，%@将于下次续订（%@）生效。";
 "iap.change.upgrade_hint" = "使用原 Apple 账户升级后立即生效。如有退款，Apple 按剩余时长计算。";
 "iap.upgrade.estimate_at" = "使用原 Apple 账户升级后立即生效。按 %@ 的剩余时长估算退款，积分用量和升级时间都会影响结算。";
+"iap.upgrade.details_title" = "升级后预计可用积分";
+"iap.upgrade.hide_details" = "收起明细";
+"iap.upgrade.show_details" = "展开明细";
+"iap.upgrade.plan_credits" = "新套餐积分";
+"iap.upgrade.expected_bonus" = "预计补发";
+"iap.upgrade.expected_freeze" = "预计冻结";
+"iap.upgrade.no_adjustment" = "预计无需调整";
+"iap.upgrade.expected_total" = "本次预计到账";
+"iap.upgrade.rules" = "查看升级折算规则";
 "iap.upgrade.preview_bonus" = "预计补发 %@ 积分，升级后本期可用 %@ 积分";
 "iap.upgrade.preview_freeze" = "预计冻结 %@ 积分，升级后本期可用 %@ 积分";
 "iap.upgrade.even" = "预计无需调整，升级后本期可用 %@ 积分";
@@ -2762,6 +2771,7 @@
 "cloud.schedule.agent.afterResume" = "启用后预计首次执行 %@";
 "cloud.schedule.agent.zoneChange" = "任务时区与当前设备不同，请核对执行时间。";
 "cloud.schedule.agent.review" = "确认定时任务";
+"cloud.schedule.agent.tapToCreate" = "请在卡片上点「创建并启用」完成确认。";
 "cloud.schedule.agent.accepted" = "已受理本次运行";
 "cloud.schedule.agent.cancelled" = "操作已取消";
 "cloud.schedule.agent.more" = "查看全部 %ld 个任务";
@@ -2773,7 +2783,7 @@
 "cloud.schedule.agentTag.notice" = "对话和定时执行可能消耗积分";
 "cloud.schedule.agentTag.busy" = "请等当前请求完成后再新建定时任务。";
 "cloud.schedule.dialogHeading" = "想定时做什么？";
-"cloud.schedule.dialogPlaceholder" = "例如，每天早上 8 点播报天气";
+"cloud.schedule.dialogPlaceholder" = "输入执行时间和任务内容";
 "cloud.schedule.discard" = "放弃本次修改？";
 "cloud.schedule.discardAction" = "放弃";
 "cloud.schedule.discardMessage" = "未保存的内容将丢失。";
@@ -2790,8 +2800,8 @@
 "cloud.schedule.enterPrompt" = "请输入任务指令";
 "cloud.schedule.enterprise" = "当前企业空间";
 "cloud.schedule.example1" = "每天 08:30，整理三条 AI 新闻";
-"cloud.schedule.example2" = "每周五 17:00，推荐周末活动";
-"cloud.schedule.example3" = "每月 1 日 09:00，列出复盘提纲";
+"cloud.schedule.example2" = "每周五 17:00，推荐三部适合周末看的科幻电影";
+"cloud.schedule.example3" = "每月 1 日 09:00，汇总上月国内航天发射动态";
 "cloud.schedule.expand" = "展开";
 "cloud.schedule.expired" = "本次确认已过期，请重新确认后再运行。";
 "cloud.schedule.failed" = "服务暂时不可用，请稍后重试。";
@@ -2880,6 +2890,8 @@
 "cloud.schedule.runFailed" = "执行失败";
 "cloud.schedule.runMessage" = "本次运行可能消耗积分，不改变原定计划。如果下次计划时间到达时仍在运行，该次自动执行会跳过。";
 "cloud.schedule.runOnce" = "立即运行";
+"cloud.schedule.modelTimeout" = "模型响应超时";
+"cloud.schedule.modelTimeoutDetails" = "模型响应超时，可打开会话查看进度。";
 "cloud.schedule.runTimeout" = "已达到执行时长上限";
 "cloud.schedule.running" = "运行中";
 "cloud.schedule.save" = "保存修改";

@@ -1078,6 +1078,15 @@
 "iap.change.scheduled_date" = "Your %@ plan remains active. %@ starts at the next renewal (%@).";
 "iap.change.upgrade_hint" = "With the same Apple Account, upgrades take effect immediately. Apple prorates any refund for unused time.";
 "iap.upgrade.estimate_at" = "Upgrades take effect immediately with the same Apple Account. The estimated refund uses time left at %@. The final adjustment depends on when you upgrade and how many credits you use.";
+"iap.upgrade.details_title" = "Estimated credits after upgrade";
+"iap.upgrade.hide_details" = "Hide details";
+"iap.upgrade.show_details" = "Show details";
+"iap.upgrade.plan_credits" = "New plan credits";
+"iap.upgrade.expected_bonus" = "Estimated extra credits";
+"iap.upgrade.expected_freeze" = "Estimated credits withheld";
+"iap.upgrade.no_adjustment" = "No adjustment expected";
+"iap.upgrade.expected_total" = "Estimated total";
+"iap.upgrade.rules" = "View upgrade rules";
 "iap.upgrade.preview_bonus" = "Estimated %@ extra credits · %@ available after upgrade";
 "iap.upgrade.preview_freeze" = "Estimated %@ credits withheld · %@ available after upgrade";
 "iap.upgrade.even" = "No adjustment expected · %@ credits available after upgrade";
@@ -2762,6 +2771,7 @@
 "cloud.schedule.agent.afterResume" = "First run after enabling: %@";
 "cloud.schedule.agent.zoneChange" = "This task uses a different time zone. Check the run time before confirming.";
 "cloud.schedule.agent.review" = "Review scheduled task";
+"cloud.schedule.agent.tapToCreate" = "Tap “Create and enable” on the card to confirm.";
 "cloud.schedule.agent.accepted" = "Run request accepted";
 "cloud.schedule.agent.cancelled" = "Cancelled";
 "cloud.schedule.agent.more" = "View all %ld tasks";
@@ -2773,7 +2783,7 @@
 "cloud.schedule.agentTag.notice" = "Chat and scheduled runs may use credits";
 "cloud.schedule.agentTag.busy" = "Wait for the current request to finish before creating a schedule.";
 "cloud.schedule.dialogHeading" = "What should run, and when?";
-"cloud.schedule.dialogPlaceholder" = "Every day at 8:00 check the weather";
+"cloud.schedule.dialogPlaceholder" = "Enter the schedule and task";
 "cloud.schedule.discard" = "Discard changes?";
 "cloud.schedule.discardAction" = "Discard";
 "cloud.schedule.discardMessage" = "Unsaved changes will be lost.";
@@ -2790,8 +2800,8 @@
 "cloud.schedule.enterPrompt" = "Enter task instructions.";
 "cloud.schedule.enterprise" = "your current organization";
 "cloud.schedule.example1" = "Every day at 08:30 summarize three AI stories";
-"cloud.schedule.example2" = "Every Friday at 17:00 suggest weekend activities";
-"cloud.schedule.example3" = "Every Monday at 09:00 outline a weekly review";
+"cloud.schedule.example2" = "Every Friday at 17:00 suggest three sci-fi films for the weekend";
+"cloud.schedule.example3" = "Every month on day 1 at 09:00 summarize space launches in China from the previous month";
 "cloud.schedule.expand" = "Show more";
 "cloud.schedule.expired" = "This confirmation expired. Confirm again to run.";
 "cloud.schedule.failed" = "Service unavailable. Try again shortly.";
@@ -2880,6 +2890,8 @@
 "cloud.schedule.runFailed" = "Run failed";
 "cloud.schedule.runMessage" = "This may use credits. The schedule stays unchanged. If this run is still active when the next one is due, that automatic run will be skipped.";
 "cloud.schedule.runOnce" = "Run now";
+"cloud.schedule.modelTimeout" = "The model timed out.";
+"cloud.schedule.modelTimeoutDetails" = "The model timed out. Open the conversation to check progress.";
 "cloud.schedule.runTimeout" = "Execution time limit reached";
 "cloud.schedule.running" = "Running";
 "cloud.schedule.save" = "Save changes";

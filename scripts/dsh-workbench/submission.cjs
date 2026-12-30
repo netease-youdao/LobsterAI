@@ -32,6 +32,11 @@ async function visibleReply(client, answer) {
   }), 'new reply inside the visible transcript at the bottom', 5000);
 }
 
+function jumpToThirdTurn(client, preview) {
+  // A remounted preview may have only the last two turns in its first page.
+  return button(client, preview ? /^(?:加载并)?跳转到第 3 轮$/ : '第 3 / 8 轮').click();
+}
+
 async function verifySubmission({ desktop, profile, model, step, capture }, preview, title, draft) {
   const { page, input } = desktop;
   const before = model.calls.length;
@@ -45,7 +50,7 @@ async function verifySubmission({ desktop, profile, model, step, capture }, prev
   const reading = () => third.evaluate(el => el.getBoundingClientRect().top);
   const overlay = page.locator('[data-page-file-drop-overlay]');
   await step('A1 · 拖入提示、取消保留阅读位置、正文接收一份附件', async () => {
-    await button(client, preview ? '跳转到第 3 轮' : '第 3 / 8 轮').click();
+    await jumpToThirdTurn(client, preview);
     await client.mouse.move(410, 50);
     let previous;
     const top = await until(async () => {
@@ -141,4 +146,4 @@ async function verifySubmission({ desktop, profile, model, step, capture }, prev
   });
 }
 
-module.exports = { verifySubmission };
+module.exports = { jumpToThirdTurn, verifySubmission };

@@ -189,7 +189,7 @@ struct ScheduleDraft: Equatable {
         let days = ["monday","tuesday","wednesday","thursday","friday","saturday","sunday"]
         let zh = "一二三四五六日天"
         let number = #"[0-9一二两三四五六七八九十零]{1,3}"#
-        let period = #"每天|每日|今天|明天|后天|每周[一二三四五六日天](?:\s*[至到\-]\s*(?:周)?[一二三四五六日天])?|每月\s*"# + number + #"\s*[日号]|today|tomorrow|every\s+(?:day|weekday|"# + days.joined(separator: "|") + ")"
+        let period = #"每天|每日|今天|明天|后天|每周[一二三四五六日天](?:\s*[至到\-]\s*(?:周)?[一二三四五六日天])?|每月\s*"# + number + #"\s*[日号]|today|tomorrow|every\s+(?:day|weekday|month\s+on\s+day\s+[0-9]{1,2}\b|"# + days.joined(separator: "|") + ")"
         if normalized.range(of: #"^(每隔|每[0-9一两二三四五六七八九十]+(小时|分钟)|every\s+\d+\s+(hours?|minutes?))"#, options: [.regularExpression,.caseInsensitive]) != nil {
             timeIssue = L10n.text("cloud.schedule.intervalUnsupported")
             return
@@ -232,8 +232,9 @@ struct ScheduleDraft: Equatable {
             guard let next = calendar.date(byAdding: .day, value: offset, to: now) else { return }
             date = Self.format("yyyy-MM-dd", zone: calendar.timeZone).string(from: next)
             frequency = .once
-        } else if prefix.hasPrefix("每月") {
-            guard let day = Self.integer(String(prefix.dropFirst(2).dropLast())), (1...31).contains(day) else { return }
+        } else if prefix.hasPrefix("每月") || prefix.hasPrefix("everymonthonday") {
+            let dayText = prefix.hasPrefix("每月") ? prefix.dropFirst(2).dropLast() : prefix.dropFirst("everymonthonday".count)
+            guard let day = Self.integer(String(dayText)), (1...31).contains(day) else { return }
             frequency = .monthly
             dayOfMonth = day
         } else {
@@ -259,7 +260,7 @@ struct ScheduleDraft: Equatable {
 enum ScheduleChatInput {
     private static let options: String.CompareOptions = [.regularExpression, .caseInsensitive]
     private static let create = #"^(?:(?:创建|新建|添加|设置|安排|建|设)(?:一个|一条|个)?(?:定时任务|定时提醒|定时计划)(?!的|时|后|功能|流程|需要|失败|有什么)|(?:create|add|set up) (?:a )?(?:scheduled|recurring) (?:task|reminder)\b)[\s,，:：]*"#
-    private static let period = #"^(?:每天|每日|今天|明天|后天|每周[一二三四五六日天](?:\s*[至到\-]\s*周?[一二三四五六日天])?|每月\s*[0-9０-９一二两三四五六七八九十零]{1,3}\s*[日号]|(?:today|tomorrow|every\s+(?:day|weekday|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b)"#
+    private static let period = #"^(?:每天|每日|今天|明天|后天|每周[一二三四五六日天](?:\s*[至到\-]\s*周?[一二三四五六日天])?|每月\s*[0-9０-９一二两三四五六七八九十零]{1,3}\s*[日号]|(?:today|tomorrow|every\s+(?:day|weekday|month\s+on\s+day\s+[0-9]{1,2}\b|monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b)"#
     private static let clock = #"(?:[0-9０-９]{1,2}\s*[:：]\s*[0-9０-９]{2}|[0-9０-９一二两三四五六七八九十零]{1,3}\s*[点时](?!间|区))"#
     private static let timePrefix = #"^(?:at\s+|早上|上午|清晨|下午|中午|晚上)?\s*"# + clock
     private static let directed = #"^(?:都|自动|请)*(?:帮我|给我|为我|替我|发我|提醒我|通知我|(?:send me|remind me|notify me)\b)"#

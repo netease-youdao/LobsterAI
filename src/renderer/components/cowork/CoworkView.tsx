@@ -4,6 +4,7 @@ import { useDispatch, useSelector } from 'react-redux';
 
 import { buildGoalSettingMessageMetadata } from '../../../common/goalCommandDisplay';
 import { buildSessionTitleFromInput, buildSessionTitleInput } from '../../../common/sessionTitle';
+import { PromptAnalyticsSurface } from '../../../shared/analytics/constants';
 import { BlankDocumentKind } from '../../../shared/artifactPreview/blankDocument';
 import { StagedAttachmentKind } from '../../../shared/attachments/constants';
 import type { CoworkStagedAttachmentInput } from '../../../shared/attachments/types';
@@ -74,7 +75,7 @@ import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { isDefaultAgentId, usesManagedPresetAvatar } from '../../utils/agentDisplay';
 import { applyOptimisticGoalCommand } from '../../utils/goalCommand';
 import AgentSettingsPanel from '../agent/AgentSettingsPanel';
-import { ArtifactNewTabContent, ArtifactPanel } from '../artifacts';
+import { ArtifactNewTabContent, ArtifactWorkspace } from '../artifacts';
 import { ArtifactFileShareProvider } from '../artifacts/ArtifactFileShareController';
 import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
@@ -116,6 +117,7 @@ import {
 import DelegatedRunDetailView from './DelegatedRunDetailView';
 import { resolveEffectiveNewSessionDshAgentPresetId } from './dshAgentPresetViewModel';
 import HomeArtifactPanelHeader from './HomeArtifactPanelHeader';
+import LowCreditComposerFloat from './LowCreditComposerFloat';
 import {
   COWORK_DETAIL_CONTENT_CLASS,
   COWORK_DETAIL_GUTTER_CLASS,
@@ -124,6 +126,7 @@ import { reportPromptTemplateAction } from './promptAnalytics';
 import SessionSwipeNavigator from './SessionSwipeNavigator';
 import { buildCoworkContinuationSystemPrompt } from './skillSystemPrompt';
 import { useHomeArtifactPanel } from './useHomeArtifactPanel';
+import { nameHomeToolTask, useHomeArtifactTools } from './useHomeArtifactTools';
 import { useHomeStartContext } from './useHomeStartContext';
 
 export const HOME_HEADLINE_FONT_FAMILY = '"Lobster Home Serif", "Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", Georgia, Cambria, "Times New Roman", "Songti SC", "STSong", serif';
@@ -286,6 +289,21 @@ const CoworkView: React.FC<CoworkViewProps> = ({
     workingDirectory: currentAgentWorkingDirectory,
     promptInputRef,
   });
+
+  const homeTools = useHomeArtifactTools(
+    isHomeView && !activeDelegatedRun && !sessionNavigationTargetId, isHomeView && homePanel.isPanelOpen,
+    {
+      cwd: currentAgentWorkingDirectory, agentId: currentAgentId,
+      agentPreset: selectedDshAgentPreset === DEFAULT_DSH_AGENT_PRESET_ID ? undefined : selectedDshAgentPreset,
+      modelOverride: homeStartModel.crossesBillingSide ? homeStartModel.unavailableModelRef ?? '' : currentAgentSelectedModelRef,
+      modelPresetId: currentAgentSelectedModel?.presetId, thinkingLevel: currentAgentThinkingLevel,
+    },
+    sessionId => {
+      promptInputRef.current?.flushDraft?.();
+      homePanel.adoptForSession(sessionId);
+      setDraftDshAgentPresetOverride(null);
+    },
+  );
 
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const skills = useSelector((state: RootState) => state.skill.skills);
@@ -733,6 +751,10 @@ const CoworkView: React.FC<CoworkViewProps> = ({
         if (getPendingCancellationAction() === 'delete') await coworkService.deleteSession(startedSession.id);
         return false;
       }
+      if (currentSessionIdRef.current === startedSession.id
+        && store.getState().auth.accountGeneration === authAccountGeneration) {
+        homePanel.adoptForSession(startedSession.id);
+      }
       if (!startedSession.goal && optimisticGoal !== undefined) {
         const startedGoal = applyOptimisticGoalCommand(prompt, null, startedSession.id, Date.now());
         if (startedGoal !== undefined) {
@@ -865,6 +887,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       });
       const latest = store.getState();
       if (sent && latest.cowork.currentSession?.id === currentSession.id) {
+        if (!currentSession.totalMessages) nameHomeToolTask(latest.cowork.currentSession, titleInput ?? buildSessionTitleInput(prompt));
         if (sessionSkillIds.length && latest.skill.activeSkillIds === activeSkillIds) {
           dispatch(clearActiveSkills());
           dispatch(setDraftSkillIds({ draftKey: currentSession.id, skillIds: [] }));
@@ -1149,8 +1172,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
       <SkinAmbientEffects visible={!shouldPresentConversation} />
 
       {currentSession ? (
-        <div className="relative z-10 flex-1 flex flex-col h-full">
+        // Do not add z-* here: creating a stacking context traps the composer
+        // dock and its inline popovers behind sibling WorkbenchPreview's still overlay.
+        <div className="relative flex-1 flex flex-col h-full">
           <CoworkSessionDetail
+            homeTool={homeTools.pending}
             onManageSkills={() => onShowSkills?.()}
             onManageKits={() => onShowKits?.()}
             onContinue={handleContinueSession}
@@ -1298,6 +1324,11 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                       : 'z-30 pb-6 pt-2'
                   } ${homePanel.isArtifactPanelExpanded && homePanel.isExpandedPromptInputHidden ? 'hidden' : ''}`}
                 >
+                  <LowCreditComposerFloat
+                    deferred={isStreaming || !isEngineReady}
+                    blocked={homePanel.isArtifactPanelExpanded && homePanel.isExpandedPromptInputHidden}
+                    surface={PromptAnalyticsSurface.Home}
+                  />
                   {homePanel.isArtifactPanelExpanded && !homePanel.isExpandedPromptInputHidden && (
                     <button
                       type="button"
@@ -1422,7 +1453,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                     style={{ width: homePanel.layout.artifactPanelInnerWidth }}
                   >
                     <ArtifactPanelErrorBoundary onClose={homePanel.handleClosePanel}>
-                      <ArtifactPanel
+                      <ArtifactWorkspace
                         key={homePanel.sessionId}
                         sessionId={homePanel.sessionId}
                         artifacts={homePanel.homeArtifacts}
@@ -1444,6 +1475,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                         newTabPanel={(
                           <ArtifactNewTabContent
                             sessionId={homePanel.sessionId}
+                            toolPinScope={authOwnerAccountKey}
+                            terminal={homeTools.terminal}
+                            plugins={homeTools.plugins}
                             workingDirectory={currentAgentWorkingDirectory}
                             artifacts={homePanel.homeArtifacts}
                             subagents={EMPTY_SUBAGENTS}

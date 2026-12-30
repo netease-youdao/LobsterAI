@@ -2,7 +2,7 @@ import type { BrowserWindow } from 'electron';
 import { describe, expect, test, vi } from 'vitest';
 
 import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
-import { PluginToolId, PluginToolMode, WorkbenchIpc, WorkbenchModelSource } from '../../../shared/dshEngine/workbench';
+import { PluginToolId, PluginToolMode, PreviewCoverAction, WorkbenchIpc, WorkbenchModelSource } from '../../../shared/dshEngine/workbench';
 import type { CoworkStore } from '../../coworkStore';
 import type { DshBootstrap } from '../../libs/dsh/dshBootstrap';
 import { WorkbenchOutcome } from '../../libs/dsh/workbenchDiagnostics';
@@ -215,9 +215,16 @@ describe('workbench IPC', () => {
     expect(cover({}, true)).toBeNull();
     expect(cover({ ...f.event, senderFrame: {} }, true)).toBeNull();
     expect(cover(f.event, 'true')).toBeNull();
+    expect(cover(f.event, 'invalid')).toBeNull();
     expect(f.preview.cover).not.toHaveBeenCalled();
     cover(f.event, true);
     expect(f.preview.cover).toHaveBeenCalledWith(f.target.viewId, true);
+    cover(f.event, PreviewCoverAction.Capture);
+    expect(f.preview.cover).toHaveBeenLastCalledWith(f.target.viewId, PreviewCoverAction.Capture);
+    cover(f.event, PreviewCoverAction.Hide);
+    expect(f.preview.cover).toHaveBeenLastCalledWith(f.target.viewId, PreviewCoverAction.Hide);
+    cover(f.event, PreviewCoverAction.Show);
+    expect(f.preview.cover).toHaveBeenLastCalledWith(f.target.viewId, PreviewCoverAction.Show);
   });
 
   test('only opens the preview for the current desktop frame and an eligible local account', async () => {

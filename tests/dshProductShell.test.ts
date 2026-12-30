@@ -15,8 +15,8 @@ type SessionOpenState = typeof SessionOpenState[keyof typeof SessionOpenState];
 
 function fixture(preview = true, observeQuestions = false) {
   const state = { allowed: true, ready: false, session: '', composer: true, sessions: { a: { id: 'a' }, b: { id: 'b' } } as Record<string, { id: string }> };
-  const history: { openState: SessionOpenState; loadingOlder: boolean } = {
-    openState: SessionOpenState.Open, loadingOlder: false,
+  const history: { openState: SessionOpenState; loadingOlder: boolean; hasMore: boolean } = {
+    openState: SessionOpenState.Open, loadingOlder: false, hasMore: false,
   };
   let catalogChanged = () => {};
   let refreshing = false;
@@ -84,6 +84,7 @@ function fixture(preview = true, observeQuestions = false) {
   const react = {
     flushSync,
     MarkdownText: 'MarkdownText',
+    FileTypeIcon: 'FileTypeIcon',
     createElement: (type: unknown, props: Node['props'], ...children: Node['children']) => {
       const normalized = { type, props: props ?? {}, children: children.flat() };
       if (typeof type === 'function') return type({ ...(props ?? {}), children: normalized.children });
@@ -161,6 +162,7 @@ function fixture(preview = true, observeQuestions = false) {
     workspaces: { list: { getSnapshot: () => ({ phase: 'ready', archivedSessionIds: [] }) } },
     effect: (start: () => () => void) => { dispose = start(); },
   };
+  const viewport = { clientHeight: 620, scrollHeight: 620 };
   const document = {
     createElement: () => {
       const el = { textContent: '', remove: vi.fn(), setAttribute: vi.fn() };
@@ -171,7 +173,11 @@ function fixture(preview = true, observeQuestions = false) {
     head: { append: vi.fn() },
     documentElement: { style: {} }, body: { toggleAttribute: vi.fn() },
     querySelector: (selector: string) => {
+      if (selector.includes('data-conversation-scroll')) return viewport;
       if (selector === '[aria-modal="true"]') return modal;
+      if (selector.includes('data-sidebar-right-panel')) {
+        return expanded && state.session && selector.includes(`"${state.session}"`) ? {} : null;
+      }
       const symbolMatch = selector.match(/#(dsw-icon-[a-z-]+)$/);
       if (symbolMatch) return symbols.get(symbolMatch[1]) ?? null;
       return selector.includes('composer.bar') ? (state.composer ? bar : null) : true;
@@ -190,9 +196,9 @@ function fixture(preview = true, observeQuestions = false) {
     removeEventListener: vi.fn(), setTimeout, clearTimeout, location: { origin }, postMessage: post,
   };
   runInNewContext(client, { window, document, location: window.location, MutationObserver: PanelObserver });
-  const send = (id: string, sessionId = '', source = window, nativeInput = !sessionId) => receive({
+  const send = (id: string, sessionId = '', source = window, nativeInput = !sessionId, unifiedRightbar = false) => receive({
     source, origin, data: { type: WorkbenchIpc.Navigate, request: {
-      id, sessionId, preview: { collapsed: false, mac: true, language: 'zh', dark: false, nativeInput },
+      id, sessionId, preview: { collapsed: false, mac: true, language: 'zh', dark: false, nativeInput, unifiedRightbar },
     } },
   });
   const render = (name: string, id?: string, props?: Record<string, unknown>) => {
@@ -208,7 +214,7 @@ function fixture(preview = true, observeQuestions = false) {
     source: window, origin, data: { type: WorkbenchIpc.PreviewSidebar, collapsed: true, artifactsOpen },
   });
   return {
-    history, window,
+    history, window, viewport,
     setQuestion: (item?: unknown) => {
       if (item) questions.set(state.session, item);
       else questions.delete(state.session);
@@ -222,6 +228,7 @@ function fixture(preview = true, observeQuestions = false) {
     unlisten: window.removeEventListener,
     setRefreshing: (value: boolean) => { refreshing = value; catalogChanged(); },
     toggleExpanded, disconnect, showPlugin: () => { expanded = true; panelChanged(); },
+    setExpandedSilent: (value: boolean) => { expanded = value; },
     body: document.body, getSymbol: (id: string) => symbols.get(id),
   };
 }
@@ -268,6 +275,23 @@ describe('DSH product shell client', () => {
     expect(css).toContain('.lob-file-list:not(.lob-documents) button.lob-file:is(:hover,:focus-visible)');
     expect(css).toContain('.lob-documents button.lob-file:hover {');
     expect(css).not.toContain('.lob-file-list button.lob-file:is(:hover,:focus-visible)');
+    f.dispose();
+  });
+
+  test('shows mixed reply files with native icons and expands the long list on demand', () => {
+    const f = fixture();
+    const paths = ['dist/index.html', 'film/preview.mp4', 'cover.jpg', 'shots/ui.png', 'shots/mobile/ui.png', 'README.md'];
+    const text = paths.map(file => '[查看](file:///work/' + file + ')').join(' ');
+    const turn = { data: new Map([['turn-tail', { closing: { blocks: [{ kind: 'text', text }] } }]]) };
+    const render = () => f.render('conversation.chat.turnTail', 'lobster-documents', { turn })!.children;
+    const collapsed = render();
+    expect(collapsed).toHaveLength(5);
+    expect(JSON.stringify(collapsed)).toContain('FileTypeIcon');
+    const toggle = collapsed[collapsed.length - 1] as { props: { onClick(): void } };
+    toggle.props.onClick();
+    expect(render().slice(0, -1)).toMatchObject(paths.map(file => ({ props: { title: '/work/' + file } })));
+    toggle.props.onClick();
+    expect(render()).toHaveLength(5);
     f.dispose();
   });
 
@@ -566,6 +590,39 @@ describe('DSH product shell client', () => {
     f.dispose();
   });
 
+  test('lets the first viewport measurement start a short-page fill after session open', async () => {
+    const f = fixture();
+    f.state.ready = true;
+    f.history.hasMore = true;
+    let measure = () => {};
+    const disconnect = vi.fn();
+    Object.assign(f.window, {
+      ResizeObserver: class {
+        constructor(callback: () => void) { measure = callback; }
+        observe = vi.fn();
+        disconnect = disconnect;
+      },
+    });
+    f.post.mockClear();
+    f.send('paged', 'a');
+    await vi.advanceTimersByTimeAsync(54);
+    expect(f.post).not.toHaveBeenCalled();
+    measure();
+    f.history.loadingOlder = true;
+    await vi.advanceTimersByTimeAsync(48);
+    expect(disconnect).toHaveBeenCalled();
+    expect(f.post).not.toHaveBeenCalled();
+    f.viewport.scrollHeight = 1_200;
+    f.history.loadingOlder = false;
+    await vi.advanceTimersByTimeAsync(48);
+    expect(f.post).toHaveBeenCalledExactlyOnceWith({ type: WorkbenchIpc.Reply, id: 'paged', matched: true }, origin);
+    f.viewport.scrollHeight = f.viewport.clientHeight;
+    f.send('hidden', 'b');
+    await vi.advanceTimersByTimeAsync(150);
+    expect(f.post).toHaveBeenLastCalledWith({ type: WorkbenchIpc.Reply, id: 'hidden', matched: true }, origin);
+    f.dispose();
+  });
+
   test('waiting again for the same history requires a measured viewport and a completed replay', async () => {
     const f = fixture();
     f.state.ready = true;
@@ -688,6 +745,53 @@ describe('DSH product shell client', () => {
     // Navigating to a different session clears stale turn metadata immediately.
     f.send('switch-b', 'b');
     expect(f.render('conversation.chat.assistant-actions', 'read-aloud', { messageId: 'dsh-msg-1', useChat })).toBeNull();
+    f.dispose();
+  });
+
+  test('completes transcript readiness without stalling when hidden-view requestAnimationFrame is throttled', async () => {
+    const f = fixture();
+    // Simulate a hidden macOS WebContentsView where rAF is throttled to ~1 Hz.
+    f.window.requestAnimationFrame = (fn: () => void) => setTimeout(fn, 1_000);
+    f.state.ready = true;
+    f.history.openState = SessionOpenState.Loading;
+    f.post.mockClear();
+    f.send('throttled-a', 'a');
+    await vi.advanceTimersByTimeAsync(16);
+    expect(f.post).not.toHaveBeenCalled();
+    f.history.openState = SessionOpenState.Open;
+    await vi.advanceTimersByTimeAsync(32);
+    expect(f.post).toHaveBeenCalledExactlyOnceWith({ type: WorkbenchIpc.Reply, id: 'throttled-a', matched: true }, origin);
+    f.dispose();
+  });
+
+  test('unifiedRightbar corner toggle drives DSH sidebarRight directly and stays visible after switching to a collapsed session', () => {
+    const f = fixture();
+    f.state.ready = true;
+    f.state.session = 'a';
+    f.send('unified-a', 'a', f.window, false, true);
+    const corner = f.render('conversation.session.header.corner', undefined, { sessionId: 'a' });
+    expect(corner).not.toBeNull();
+    corner?.props.onClick?.();
+    expect(f.toggleExpanded).toHaveBeenCalledTimes(1);
+    f.showPlugin();
+    expect(f.render('conversation.session.header.corner', undefined, { sessionId: 'a' })).toBeNull();
+    // 1) Even before mounted catches up from 'a' -> 'b', session 'b' sees its own collapsed state.
+    expect(f.render('conversation.session.header.corner', undefined, { sessionId: 'b' })).not.toBeNull();
+    // 2) After mounted switches to collapsed session 'b' without any panelObserver mutation, button stays visible.
+    f.setExpandedSilent(false);
+    f.state.session = 'b';
+    const cornerB = f.render('conversation.session.header.corner', undefined, { sessionId: 'b' });
+    expect(cornerB).not.toBeNull();
+    f.dispose();
+  });
+
+  test('hides DSH sidebar track and spans main column unconditionally across wide viewports', () => {
+    const f = fixture();
+    const cssText = f.styles.map(el => el.textContent).join('\n');
+    expect(cssText).toContain(':has(> [data-rightbar-col]) > :has(> [data-slot="sidebar"])');
+    expect(cssText).toContain(':has(> [data-rightbar-col]) > :has([data-slot="main"])');
+    expect(cssText).toContain(':has(> [data-rightbar-col]),');
+    expect(cssText).toContain('--dsh-frame-leading-clearance:0px !important;');
     f.dispose();
   });
 });

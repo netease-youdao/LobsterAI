@@ -1,4 +1,4 @@
-import type { LogEventAction } from '../../shared/analytics/constants';
+import type { LogEventAction, PromptAnalyticsSurface } from '../../shared/analytics/constants';
 import type { LowCreditPurchaseOffer } from '../store/slices/authSlice';
 import { reportYdAnalyzer } from './logReporter';
 
@@ -19,6 +19,7 @@ interface LowCreditPurchaseAnalyticsContext {
   offerTokenAttached?: boolean;
   portalTab?: 'boost' | 'subscription';
   subscriptionButtonVisible?: boolean;
+  surface?: PromptAnalyticsSurface;
 }
 
 export function reportLowCreditPurchaseEvent(
@@ -38,5 +39,6 @@ export function reportLowCreditPurchaseEvent(
     offerTokenAttached: context.offerTokenAttached,
     portalTab: context.portalTab,
     subscriptionButtonVisible: context.subscriptionButtonVisible,
+    surface: context.surface,
   });
 }

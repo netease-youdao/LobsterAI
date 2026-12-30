@@ -103,13 +103,14 @@ describe('native workbench transport', () => {
     const list = () => ({ items: [item, { sessionId: 'hidden' }] });
     actions.canOpen = id => state.visible && id === input.sessionId;
     const gate = Promise.withResolvers<ReturnType<typeof list>>();
-    actions.listSessions = vi.fn().mockResolvedValueOnce(list()).mockReturnValueOnce(gate.promise);
+    actions.boundSessionIds = () => [input.sessionId];
+    actions.listSessions = vi.fn().mockResolvedValueOnce(list()).mockResolvedValueOnce(list()).mockReturnValueOnce(gate.promise);
     transport.prepareList(input.sessionId);
     expect((await (await call(PreviewRpc.List)).json()).result.value.items).toEqual([item]);
     expect(forward).not.toHaveBeenCalled();
-    forward.mockResolvedValueOnce(Response.json({ result: { ok: true, value: list() } }));
-    await call(PreviewRpc.List);
-    expect(forward).toHaveBeenCalledTimes(1);
+    expect((await (await call(PreviewRpc.List)).json()).result.value.items).toEqual([item]);
+    expect(actions.listSessions).toHaveBeenCalledTimes(2);
+    expect(forward).not.toHaveBeenCalled();
     transport.prepareList(input.sessionId);
     const next = call(PreviewRpc.List);
     state.live = false;
@@ -117,24 +118,48 @@ describe('native workbench transport', () => {
     expect((await (await next).json()).result.value.items).toEqual([]);
   });
 
+  test('late cold starts and failed prefetches never fall back to a whole profile scan', async () => {
+    const { actions, transport, call, forward, state } = setup();
+    const item = { sessionId: input.sessionId };
+    actions.boundSessionIds = () => state.visible ? [input.sessionId] : [];
+    actions.listSessions = vi.fn().mockResolvedValueOnce({ items: [{ ...item, stale: true }] })
+      .mockResolvedValueOnce({ items: [item] }).mockRejectedValueOnce(new Error('prefetch failed'))
+      .mockResolvedValue({ items: [item] });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      transport.prepareList(input.sessionId);
+      clock.mockReturnValue(3_500);
+      expect((await (await call(PreviewRpc.List)).json()).result.value.items).toEqual([item]);
+      transport.prepareList(input.sessionId);
+      expect((await (await call(PreviewRpc.List)).json()).result.value.items).toEqual([item]);
+      state.visible = false;
+      expect((await (await call(PreviewRpc.List)).json()).result.value.items).toEqual([]);
+      expect(vi.mocked(actions.listSessions).mock.calls).toEqual(Array(4).fill([input.sessionId]));
+      expect(forward).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   test('scopes lists, attachments and event history to the live selection, including after an account switch', async () => {
     const { actions, call, forward, state } = setup();
     actions.canOpen = id => id === input.sessionId;
     const item = { sessionId: input.sessionId };
     const result = () => Response.json({ result: { ok: true, value: { items: [item, { sessionId: 'other' }] } } });
-    forward.mockImplementationOnce(async () => result());
+    actions.boundSessionIds = () => [input.sessionId];
+    actions.listSessions = vi.fn().mockResolvedValue({ items: [item, { sessionId: 'other' }] });
     expect((await (await call(PreviewRpc.List, {})).json()).result.value.items).toEqual([item]);
     const request = { address: { sessionId: 'other' } };
     expect((await call(PreviewRpc.Events, { request })).status).toBe(403);
     expect((await call(PreviewRpc.Attachment, { request: { ...item, ...request } })).status).toBe(403);
-    expect(forward).toHaveBeenCalledOnce();
+    expect(forward).not.toHaveBeenCalled();
     forward.mockImplementationOnce(async () => {
       state.live = false;
       return result();
     });
     expect((await call(PreviewRpc.Projections, { request: item })).status).toBe(403);
     expect((await (await call(PreviewRpc.List)).json()).result.value.items).toEqual([]);
-    expect(forward).toHaveBeenCalledTimes(2);
+    expect(forward).toHaveBeenCalledOnce();
   });
 
   test('the shared plugin page cannot change product settings or answer on behalf of the composer', async () => {

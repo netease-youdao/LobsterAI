@@ -13,11 +13,13 @@ export const WordPanelIpc = {
 export const WordPanelAction = {
   Share: 'share', Download: 'download', Refresh: 'refresh', Reveal: 'reveal',
   FileList: 'file-list', OpenExternal: 'open-external', AddToChat: 'add-to-chat',
-  Toast: 'toast', Failed: 'failed', Snapshot: 'snapshot', Shortcut: 'shortcut',
+  Dirty: 'dirty', Toast: 'toast', Failed: 'failed', Snapshot: 'snapshot', Shortcut: 'shortcut',
 } as const;
 export type WordPanelAction = typeof WordPanelAction[keyof typeof WordPanelAction];
 
-export const WordPanelSessionAction = { Refresh: 'refresh', Close: 'close' } as const;
+export const WordPanelSessionAction = {
+  Hold: 'hold', Resume: 'resume', Discard: 'discard', Save: 'save', Refresh: 'refresh', Close: 'close',
+} as const;
 export type WordPanelSessionAction = typeof WordPanelSessionAction[keyof typeof WordPanelSessionAction];
 
 export interface WordPanelPresentation {
@@ -37,6 +39,7 @@ export interface WordPanelEvent {
   token: string;
   action: WordPanelAction;
   text?: string;
+  dirty?: boolean;
   shortcut?: { key: string; code: string; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean };
 }
 

@@ -18,28 +18,19 @@
  * - reasoning-only / empty-content `stop` completions as `EMPTY_RESPONSE`
  * - transient in-stream `PI_AI_ERROR` failures (excluding deterministic auth,
  *   quota, context-overflow, content-safety, and invalid-request errors) as
- *   `STREAM_CLOSED` so `dsh-llm-retry` automatically retries and Cowork surfaces
- *   reconnect progress and continuation recovery.
+ *   `STREAM_CLOSED` for the provider retry policy to evaluate.
  */
 
 export const EMPTY_RESPONSE_CODE = 'EMPTY_RESPONSE';
 export const STREAM_CLOSED_CODE = 'STREAM_CLOSED';
 export const PI_AI_ERROR_CODE = 'PI_AI_ERROR';
 
-export const DEFAULT_LOBSTER_RETRY_POLICY = Object.freeze({
-  mode: 'normal',
-  maxRetries: 3,
-  retryableCodes: [
-    EMPTY_RESPONSE_CODE,
-    STREAM_CLOSED_CODE,
-    'MALFORMED_RESPONSE',
-    'INVALID_TOOL_ARGUMENTS',
-    'RATE_LIMIT',
-    'SERVER',
-    'TIMEOUT',
-    'TRANSPORT',
-  ],
-});
+// Structured rejections take precedence over transport classifications. DSH
+// alone decides whether to retry the resulting code.
+const OVERRIDABLE_FAILURES = new Set([
+  PI_AI_ERROR_CODE, EMPTY_RESPONSE_CODE, STREAM_CLOSED_CODE, 'MALFORMED_RESPONSE',
+  'INVALID_TOOL_ARGUMENTS', 'RATE_LIMIT', 'SERVER', 'TIMEOUT', 'TRANSPORT',
+]);
 
 // Keep only fixed categories, never arbitrary provider fields. The specific
 // code takes precedence over a generic type such as invalid_request_error.
@@ -136,7 +127,7 @@ const TRANSIENT_INCOMPLETE_STREAM_PATTERN = new RegExp([
 
 /**
  * Determine whether a `PI_AI_ERROR` failure represents a transient mid-stream
- * failure that should be reclassified as `STREAM_CLOSED` for automatic retry.
+ * failure that should be reclassified as `STREAM_CLOSED`.
  *
  * Mirrors DSH's native DeepSeek adapter (`status === undefined` -> retryable
  * after excluding deterministic failures) and reuses DSH's quota/context
@@ -223,9 +214,9 @@ function chunkHasStreamedContent(chunk) {
 /**
  * Wrap one DSH `llm/stream` async iterable so:
  * - a `finish` chunk with `reason.kind === 'stop'` and zero actionable output
- *   becomes a retryable `EMPTY_RESPONSE` error finish chunk;
+ *   becomes a `EMPTY_RESPONSE` error finish chunk;
  * - a `finish` chunk with `reason.kind === 'error'` and a transient in-stream
- *   `PI_AI_ERROR` becomes a retryable `STREAM_CLOSED` error finish chunk.
+ *   `PI_AI_ERROR` becomes a `STREAM_CLOSED` error finish chunk.
  */
 export async function* guardEmptyStopStream(source, options, logger, guardContext) {
   let hasActionableOutput = false;
@@ -261,7 +252,7 @@ export async function* guardEmptyStopStream(source, options, logger, guardContex
           ? 'reasoning-only stop with no visible text or tool calls'
           : 'empty stop with no visible text or tool calls';
         logger?.warn?.(
-          `[LobsterAI:ModelBridge] ${detail}; reclassifying as ${EMPTY_RESPONSE_CODE} for automatic retry`,
+          `[LobsterAI:ModelBridge] ${detail}; reclassifying as ${EMPTY_RESPONSE_CODE}`,
         );
         yield {
           type: 'finish',
@@ -281,7 +272,7 @@ export async function* guardEmptyStopStream(source, options, logger, guardContex
         const failure = chunk.reason.failure;
         const rejection = guardContext?.getStreamRejection?.();
         if (rejection && failure?.status == null && lastResponseStatus >= 200 && lastResponseStatus < 300
-          && (failure?.code === PI_AI_ERROR_CODE || DEFAULT_LOBSTER_RETRY_POLICY.retryableCodes.includes(failure?.code))) {
+          && OVERRIDABLE_FAILURES.has(failure?.code)) {
           const message = failure.message ?? '';
           const hint = rejection.hint;
           yield {
@@ -307,7 +298,7 @@ export async function* guardEmptyStopStream(source, options, logger, guardContex
           logger?.warn?.(
             `[LobsterAI:ModelBridge] transient in-stream ${PI_AI_ERROR_CODE} `
             + `(httpStatus=${lastResponseStatus ?? 'none'}, streamed=${hasStreamedOutput}); `
-            + `reclassifying as ${STREAM_CLOSED_CODE} for automatic retry`,
+            + `reclassifying as ${STREAM_CLOSED_CODE}`,
           );
           yield {
             ...chunk,

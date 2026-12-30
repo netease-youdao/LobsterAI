@@ -11,9 +11,42 @@ const home = async page => {
   await button(page.getByRole('complementary'), '新建任务').first().click();
   await page.getByRole('heading', { name: '我能为你做什么？' }).waitFor();
 };
+
+// Sample the host from the click, including the time before the first native
+// frame. Checking only the DSH document misses a flash of local file cards.
+async function selectHistory(desktop, title, last) {
+  const id = currentTask(desktop, title).id;
+  const target = session(desktop.page, title).first();
+  await target.evaluate((node, { id, last }) => node.addEventListener('click', () => {
+    window.historyClick = performance.now();
+    const sample = window.historyOpen = { localFrames: 0, blankAfterContent: false, waitingFrames: 0 };
+    const observe = () => {
+      if (window.historyOpen !== sample || performance.now() - window.historyClick > 30_000) return;
+      const host = document.querySelector('[data-workbench-transcript]');
+      const selected = document.querySelector('[data-workbench-composer]')?.dataset.workbenchComposer === id;
+      if (selected && host?.inert) return;
+      if (selected && host?.getAttribute('aria-busy') === 'true') sample.waitingFrames++;
+      if (selected && host?.querySelector('[data-turn-index]') && host.textContent.includes(last)) {
+        sample.localFrames++;
+        sample.localMs ??= Math.round(performance.now() - window.historyClick);
+      } else if (sample.localFrames) sample.blankAfterContent = true;
+      requestAnimationFrame(observe);
+    };
+    requestAnimationFrame(observe);
+  }, { capture: true, once: true }), { id, last });
+  await target.click();
+  return id;
+}
+
+async function checkHistoryOpen(page) {
+  assert.equal(await page.evaluate(() => window.historyOpen.localFrames), 0,
+    'The local transcript appeared before the native history was ready');
+}
+
 const open = async (desktop, title) => {
-  await session(desktop.page, title).first().click();
+  await selectHistory(desktop, title, title + ' 末轮内容');
   const client = await waitMounted(desktop, title);
+  await checkHistoryOpen(desktop.page);
   await client.getByText(title + ' 末轮内容', { exact: false }).first().waitFor();
   return client;
 };
@@ -55,21 +88,15 @@ async function preparePages(context) {
   assert.equal(model.calls.length, 16 + shortTurns);
 }
 
-// Click on the first usable Home instead of waiting for the Host, type as soon
-// as the matching local transcript appears. A warm machine may finish first.
+// The trusted composer remains usable while the native history is loading.
 async function typeDuringOpen(desktop, title, draft, last) {
   const { page, input } = desktop;
-  const id = currentTask(desktop, title).id;
-  const target = session(page, title).first();
-  await target.evaluate(node => node.addEventListener('click', () => {
-    window.historyClick = performance.now();
-  }, { capture: true, once: true }));
-  await target.click();
-  await page.waitForFunction(({ id, last }) => {
+  const id = await selectHistory(desktop, title, last);
+  await page.waitForFunction(id => {
     const host = document.querySelector('[data-workbench-transcript]');
     return document.querySelector('[data-workbench-composer]')?.dataset.workbenchComposer === id
-      && host && (host.inert || host.textContent.includes(last));
-  }, { id, last });
+      && host && (host.inert || host.getAttribute('aria-busy') === 'true' || host.querySelector('[data-turn-index]'));
+  }, id);
   await input().focus();
   await page.keyboard.insertText(draft);
   assert.equal(await input().inputValue(), draft);
@@ -79,6 +106,8 @@ async function typeDuringOpen(desktop, title, draft, last) {
 async function openWithDraft(desktop, title, draft) {
   const { page, input } = desktop;
   await typeDuringOpen(desktop, title, draft, title + ' 末轮内容');
+  const { DshHostPhase } = require('../../dist-electron/shared/dshEngine/hostConstants.js');
+  const phase = await page.evaluate(async () => (await window.electron.dshHost.getStatus()).phase);
   const keyboard = await input().evaluate(el => {
     el.setSelectionRange(1, 4, 'backward');
     return {
@@ -87,6 +116,13 @@ async function openWithDraft(desktop, title, draft) {
     };
   });
   const client = await waitMounted(desktop, title);
+  // On a cold restart, the already loaded local reply may be visible
+  // throughout startup. Never drop it for an empty intermediate frame.
+  const sample = await page.evaluate(() => window.historyOpen);
+  if (phase !== DshHostPhase.Ready) assert(sample.localFrames > 0, 'Cold startup hid the selected local reply');
+  assert.equal(sample.waitingFrames, 0, 'The first history was covered by the switch placeholder');
+  assert.equal(sample.blankAfterContent, false);
+  keyboard.localMs = sample.localMs;
   await client.getByText(title + ' 末轮内容', { exact: false }).first().waitFor();
   assert.equal(await input().inputValue(), draft);
   assert.deepEqual(await input().evaluate(el => [
@@ -124,11 +160,18 @@ async function verifyPages({ desktop, step, capture, model }) {
     await session(desktop.page, titles[0]).first().hover();
     const warm = await until(() => desktop.native(), 'restart on history intent', 6000);
     assert.notEqual(warm, client);
-    const restored = await open(desktop, titles[0]);
+    // The preview that displayed the first reply has been destroyed.
+    // Hovering creates a new client, not a warm conversation switch.
+    await selectHistory(desktop, titles[0], titles[0] + ' 末轮内容');
+    const restored = await waitMounted(desktop, titles[0]);
     assert.equal(restored, warm);
+    const reopened = await desktop.page.evaluate(() => window.historyOpen);
+    assert.equal(reopened.waitingFrames, 0, 'Rewarmed view hid the local transcript');
+    assert.equal(reopened.blankAfterContent, false);
+    await restored.getByText(titles[0] + ' 末轮内容', { exact: false }).first().waitFor();
     assert.equal(await desktop.input().inputValue(), draft);
     assert.equal(model.calls.length, count);
-    return { keyboard, loaded, idle, releasedMs, initialCache, restoredCache: await previewCache(desktop, restored) };
+    return { keyboard, loaded, idle, releasedMs, reopened, initialCache, restoredCache: await previewCache(desktop, restored) };
   });
   await step('A9 · 首屏只读末两轮，加载并定位第一轮，返回末尾', async () => {
     const client = desktop.native();
@@ -380,4 +423,4 @@ async function verifyFirstSend({ desktop, model, step, capture }, relaunch) {
   }
 }
 
-module.exports = { preparePages, verifyPages, verifyFirstSend };
+module.exports = { preparePages, verifyPages, verifyFirstSend, selectHistory };

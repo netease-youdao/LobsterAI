@@ -31,6 +31,7 @@ window.__ModuleLoader__.load({
         cards: ['制作幻灯片', '深度调研', '创建网站', '图像创作', '探索更多'],
         submitted: '已提交', canceled: '已取消', confirmed: '确认', declined: '取消',
         revealFile: '点击在文件夹中显示', file: '文件', folder: '文件夹',
+        moreFiles: '展开其余 {count} 个文件', fewerFiles: '收起文件',
         openPreview: '打开预览', documents: { docx: '文档', xlsx: '表格', pptx: '幻灯片' },
         readOnly: '只读', showSource: '查看原文', backToPreview: '返回预览', noPreview: '此文件暂时无法预览',
         markdown: { code: { copyLabel: '复制', copiedLabel: '已复制' }, footnotes: '脚注' },
@@ -43,6 +44,7 @@ window.__ModuleLoader__.load({
         cards: ['Make slides', 'Research', 'Build a website', 'Create images', 'Explore more'],
         submitted: 'Submitted', canceled: 'Canceled', confirmed: 'Confirm', declined: 'Cancel',
         revealFile: 'Click to reveal in folder', file: 'File', folder: 'Folder',
+        moreFiles: 'Show remaining files ({count})', fewerFiles: 'Show fewer files',
         openPreview: 'Open preview', documents: { docx: 'Document', xlsx: 'Spreadsheet', pptx: 'Presentation' },
         readOnly: 'Read-only', showSource: 'Show source', backToPreview: 'Back to preview', noPreview: 'Preview unavailable',
         markdown: { code: { copyLabel: 'Copy', copiedLabel: 'Copied' }, footnotes: 'Footnotes' },
@@ -210,12 +212,16 @@ window.__ModuleLoader__.load({
       .lob-reader-bar button { border:0; color:var(--lob-text); background:var(--lob-shelf); border-radius:6px; padding:3px 8px; cursor:pointer; font:inherit; }
       .lob-reader-body { flex:1; overflow:auto; padding:14px 16px; overflow-wrap:anywhere; user-select:text; }
       .lob-reader-body > pre { white-space:pre-wrap; margin:0; font:13px/1.6 ui-monospace,monospace; }
-      /* The host already owns navigation. Span its unused DSH grid track, leaving
-         the live rightbar, splitter, overlay and all conversation slots intact. */
+      /* The host already owns navigation. Hide DSH's sidebar column and span its
+         unused grid track unconditionally (not only under [data-sidebar-collapsed]),
+         leaving the live rightbar, splitter, overlay and all conversation slots intact. */
+      :has(> [data-rightbar-col]) > :has(> [data-slot="sidebar"]),
       [data-sidebar-collapsed] > :has(> [data-slot="sidebar"]),
       [data-side="sidebar"], [data-shell-leading], [data-sidebar-mask],
       [data-mobile-nav="toggle"], [data-mobile-nav="files"], [data-mobile-nav="fab"] { display:none !important; }
+      :has(> [data-rightbar-col]) > :has([data-slot="main"]),
       [data-sidebar-collapsed] > :has([data-slot="main"]) { grid-column:1 / 3 !important; }
+      :has(> [data-rightbar-col]),
       [data-sidebar-collapsed] { --dsh-frame-leading-clearance:0px !important; }
       body { --lob-text:#1b1b1b; --lob-muted:#808080; --lob-card:#fff; --lob-shelf:#f5f5f5; --lob-line:rgb(0 0 0 / .07); --lob-accent:#5084e9; --lob-warn:#d97706; --lob-ok:#10b981; --lob-inset:0px; }
       body[data-ds-dark-theme] { --lob-text:var(--dsw-alias-label-primary); --lob-muted:var(--dsw-alias-label-secondary); --lob-card:var(--dsw-specific-input-major); --lob-shelf:var(--dsw-alias-interactive-bg-hover); --lob-line:rgb(255 255 255 / .12); --lob-accent:#6ea1ff; --lob-warn:#f59e0b; --lob-ok:#34d399; }
@@ -319,6 +325,14 @@ window.__ModuleLoader__.load({
         box-shadow:0 1px 2px rgb(0 0 0 / .035);
         transition:background-color 140ms ease,border-color 140ms ease,box-shadow 160ms ease;
       }
+      .lob-documents[data-multiple] .lob-file {
+        flex:1 1 calc(50% - 4px); min-width:min(100%, 244px); height:60px; gap:10px;
+      }
+      .lob-documents .lob-more-files {
+        display:flex; justify-content:center; align-items:center; gap:4px; flex-basis:100%; padding:4px 0;
+        color:var(--lob-muted); background:transparent; border:0; border-radius:8px; font-size:13px; cursor:pointer;
+      }
+      .lob-documents .lob-more-files:hover { color:var(--lob-text); }
       .lob-documents button.lob-file:hover {
         background-color:color-mix(in srgb, var(--lob-shelf) 36%, var(--lob-card));
         border-color:color-mix(in srgb, var(--lob-text) 13%, transparent);
@@ -506,19 +520,41 @@ window.__ModuleLoader__.load({
       let catalog = {};
       let turnFooter = null;
       const changes = new Set();
+      const rightbarChanges = new Set();
       const observe = fn => { changes.add(fn); return () => changes.delete(fn); };
+      const observeRightbar = fn => { rightbarChanges.add(fn); return () => rightbarChanges.delete(fn); };
+      const notifyRightbar = () => { rightbarChanges.forEach(fn => fn()); };
       const useCatalog = () => useSyncExternalStore(observe, () => catalog);
+      const escapeAttr = value => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(value)
+        : String(value).replace(/["\\]/g, '\\$&'));
+      const isSessionRightbarExpanded = sessionId => {
+        const activeId = ctx.sidebarRight?.mounted?.getSnapshot?.();
+        if (sessionId) {
+          if (activeId === sessionId) return Boolean(ctx.sidebarRight?.isExpanded?.());
+          const panel = document.querySelector(
+            `[data-sidebar-right-panel][data-sidebar-right-session="${escapeAttr(sessionId)}"][data-sidebar-right-open]`,
+          );
+          return Boolean(panel && typeof panel === 'object' && !panel.closest?.('[hidden]'));
+        }
+        if (lastHostSession && activeId && activeId !== lastHostSession) return false;
+        return Boolean(ctx.sidebarRight?.isExpanded?.());
+      };
+      const useRightbarExpanded = sessionId => useSyncExternalStore(
+        observeRightbar,
+        () => isSessionRightbarExpanded(sessionId),
+      );
       // A sidebar resize or a task change should not redraw every turn footer.
       const useLabels = () => useSyncExternalStore(observe, () => labels);
+      let MarkdownText, FileTypeIcon;
+      try { ({ MarkdownText, FileTypeIcon } = require('@deepseek-ai/dsh-client-ui-primitives/client')); }
+      catch { /* Older clients still have the plain-text reader and a generic file icon. */ }
       // The real plugin's editor offers save even if its Host writes are
       // blocked. Its viewer registry lets us keep navigation and the file
       // tree, but mount a reader in the restricted preview only.
       ctx.inject?.(['betterSidebar'], scope => {
         const service = scope.betterSidebar;
         if (typeof service?.registerFileViewer !== 'function') return;
-        let MarkdownText;
-        try { ({ MarkdownText } = require('@deepseek-ai/dsh-client-ui-primitives/client')); }
-        catch { /* Older clients still have the plain-text reader. */ }
 
         function FileReaderView(props) {
           const copy = useLabels();
@@ -583,30 +619,39 @@ window.__ModuleLoader__.load({
       register('conversation.user.text.node', FileCards, { key: attachmentKey, priority: 100 });
       // Derive the card from this completed turn, including on history
       // remounts. The isolated preload handles activation just like a file link.
-      const officeIcons = {
-        docx: ['W', '#2563eb'], xlsx: ['X', '#19975e'], pptx: ['P', '#ea681b'],
-      };
+      // Match DSH's collapsed presented-files row for long deliveries.
+      const collapsedFileCount = 4;
       function DocumentCards({ turn }) {
         const copy = useLabels();
         const blocks = turn.data.get('turn-tail')?.closing?.blocks;
         const files = useMemo(() => preview.documentLinks?.(collectTailText(blocks)), [blocks]);
+        const [expanded, setExpanded] = useState(false);
         if (!files?.length) return null;
-        return h('div', { className: 'lob-file-list lob-documents', 'data-turn-card': '' }, files.map(file => {
-          const [letter, color] = officeIcons[file.format];
+        const shown = expanded ? files : files.slice(0, collapsedFileCount);
+        const cards = shown.map(file => {
+          const folder = file.path.split(/[\\/]/u).at(-2);
+          const label = copy.documents[file.format] || folder || copy.file;
           return h('button', {
             key: file.path, className: 'lob-file', type: 'button', title: file.path,
             'data-lob-document': file.format, 'aria-label': file.name + ' — ' + copy.openPreview,
           },
-            h('span', { className: 'lob-file-icon' }, h('svg', {
-              viewBox: '0 0 24 24', width: 24, height: 24, 'aria-hidden': true,
-            }, h('path', { d: 'M5 2h9l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 1-2z', fill: color }),
-            h('path', { d: 'M14 2v6h6', fill: '#fff', opacity: 0.5 }),
-            h('text', { x: 12, y: 17, textAnchor: 'middle', fontSize: 10, fontWeight: 700, fill: '#fff' }, letter))),
+            h('span', { className: 'lob-file-icon', 'aria-hidden': true }, FileTypeIcon
+              ? h(FileTypeIcon, { path: file.path, size: 24 }) : svgPath('M5 2h9l6 6v14H5zM14 2v6h6', 20)),
             h('span', { className: 'lob-file-info' }, h('span', null, file.name),
-              h('small', { className: 'lob-doc-meta' }, copy.documents[file.format] + ' · ' + file.format.toUpperCase()),
+              h('small', { className: 'lob-doc-meta' }, label + ' · ' + file.format.toUpperCase()),
               h('small', { className: 'lob-doc-hover', 'aria-hidden': true }, copy.openPreview)),
             svgPath('M9 6l6 6-6 6', 16));
-        }));
+        });
+        if (files.length > collapsedFileCount) {
+          cards.push(h('button', {
+            key: 'more', type: 'button', className: 'lob-more-files', 'aria-expanded': expanded,
+            onClick: () => setExpanded(value => !value),
+          }, expanded ? copy.fewerFiles : copy.moreFiles.replace('{count}', String(files.length - collapsedFileCount)),
+          svgPath(expanded ? 'M6 15l6-6 6 6' : 'M6 9l6 6 6-6')));
+        }
+        return h('div', {
+          className: 'lob-file-list lob-documents', 'data-turn-card': '', 'data-multiple': files.length > 1 ? '' : undefined,
+        }, cards);
       }
       register('conversation.chat.turnTail', DocumentCards, { id: 'lobster-documents' });
       // The Host receives the structured answer. Use the native text rule
@@ -752,22 +797,95 @@ window.__ModuleLoader__.load({
       const SessionOpenState = { Open: 'open', Error: 'error' };
       // The right pane publishes its selection before Chat has replayed history.
       // Check again after layout, when ResizeObserver has had a chance to fill
-      // a short first page. Hidden Electron views can wait a second for another
-      // animation frame. The host cancels this selection on timeout or hide.
+      // a short first page. Hidden Electron views throttle requestAnimationFrame
+      // (up to ~1s on macOS) even with backgroundThrottling disabled, so race
+      // rAF against a 16ms timer and subscribe to session/resize signals.
       const waitForTranscript = (id, isCurrent) => new Promise(resolve => {
-        const check = afterLayout => {
-          if (!isCurrent()) return resolve(false);
-          const state = mounted.getSnapshot() === id ? ctx.sessions.binding(id)?.session.getSnapshot() : null;
-          if (state?.openState === SessionOpenState.Error) return resolve(false);
-          if (state?.openState !== SessionOpenState.Open || state.loadingOlder || !window.innerWidth || !window.innerHeight) {
-            window.requestAnimationFrame(() => check(false));
-          } else if (afterLayout) {
-            resolve(true);
-          } else {
-            window.setTimeout(() => check(true), 0);
+        let done = false;
+        let timer;
+        let frame;
+        let measurement;
+        let unsubSession;
+        let subscribedSession = null;
+        const clearScheduled = () => {
+          measurement?.disconnect();
+          measurement = undefined;
+          window.clearTimeout(timer);
+          timer = undefined;
+          if (frame !== undefined && typeof window.cancelAnimationFrame === 'function') {
+            window.cancelAnimationFrame(frame);
+          }
+          frame = undefined;
+        };
+        const finish = value => {
+          if (done) return;
+          done = true;
+          clearScheduled();
+          window.removeEventListener?.('resize', onSignal);
+          unsubSession?.();
+          resolve(value);
+        };
+        const scheduleNext = () => {
+          if (done || timer !== undefined || frame !== undefined) return;
+          let fired = false;
+          const run = () => {
+            if (fired || done) return;
+            fired = true;
+            clearScheduled();
+            check(false);
+          };
+          timer = window.setTimeout(run, 16);
+          if (typeof window.requestAnimationFrame === 'function') {
+            frame = window.requestAnimationFrame(run);
           }
         };
-        window.requestAnimationFrame(() => check(false));
+        const onSignal = () => {
+          if (done) return;
+          clearScheduled();
+          check(false);
+        };
+        const afterMeasure = () => {
+          clearScheduled();
+          timer = window.setTimeout(() => {
+            timer = undefined;
+            check(true);
+          }, 0);
+        };
+        const ensureSessionSub = session => {
+          if (session === subscribedSession) return;
+          unsubSession?.();
+          unsubSession = undefined;
+          subscribedSession = session;
+          if (typeof session?.subscribe === 'function') {
+            unsubSession = session.subscribe(onSignal);
+          }
+        };
+        const check = afterLayout => {
+          if (done) return;
+          if (!isCurrent()) return finish(false);
+          const session = mounted.getSnapshot() === id ? ctx.sessions.binding(id)?.session : null;
+          ensureSessionSub(session);
+          const state = session?.getSnapshot?.() ?? null;
+          if (state?.openState === SessionOpenState.Error) return finish(false);
+          if (state?.openState !== SessionOpenState.Open || state.loadingOlder || !window.innerWidth || !window.innerHeight) {
+            scheduleNext();
+          } else if (afterLayout) {
+            finish(true);
+          } else {
+            // DSH starts the short-page fill from ResizeObserver, after rAF.
+            // A timer can win before either runs. Wait for that same layout
+            // pass only when the first page could need filling.
+            const viewport = state.hasMore && document.querySelector('[data-slot="main.conversation"] [data-conversation-scroll]');
+            if (viewport?.clientHeight && viewport.scrollHeight <= viewport.clientHeight && window.ResizeObserver) {
+              measurement = new window.ResizeObserver(afterMeasure);
+              measurement.observe(viewport);
+              // A hidden or detached view may never deliver a resize.
+              timer = window.setTimeout(afterMeasure, 100);
+            } else afterMeasure();
+          }
+        };
+        window.addEventListener?.('resize', onSignal);
+        scheduleNext();
       });
       async function selectSession(id, allowed, onFailure) {
         const sequence = ++selection;
@@ -1088,14 +1206,23 @@ window.__ModuleLoader__.load({
       });
       register('conversation.session.header.actions', () => null, { id: 'agent-preset', order: -10 });
       register('conversation.session.header.actions', () => null, { id: 'mobile-nav-toggle', order: 10 });
-      // Replace the corner toggle only. Plugins still own their DSH panes,
-      // while the product's Artifact panel owns files, tabs and editing.
-      register('conversation.session.header.corner', () => {
-        const { artifactsOpen } = useCatalog();
+      // Replace the corner toggle only. In unified rightbar mode, toggle DSH's
+      // single right sidebar directly so no second panel system competes here.
+      register('conversation.session.header.corner', ({ sessionId } = {}) => {
+        const { artifactsOpen, unifiedRightbar } = useCatalog();
+        const expanded = useRightbarExpanded(sessionId);
         if (artifactsOpen) return null;
+        if (unifiedRightbar && expanded) return null;
         return h('button', {
           className: 'lob-preview', type: 'button', title: labels.artifacts, 'aria-label': labels.artifacts,
-          onClick: () => action('artifacts'),
+          onClick: () => {
+            if (unifiedRightbar) {
+              ctx.sidebarRight.toggleExpanded();
+              notifyRightbar();
+            } else {
+              action('artifacts');
+            }
+          },
         }, h('svg', {
           width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor',
           strokeWidth: 1.25, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true,
@@ -1149,17 +1276,22 @@ window.__ModuleLoader__.load({
         // changes on session switches, so observe its expansion flag as well.
         const pluginPaneOpen = () => lastHostSession && mounted.getSnapshot() === lastHostSession
           && ctx.sidebarRight.isExpanded();
+        const stopMounted = mounted.subscribe?.(notifyRightbar);
         const panelObserver = typeof MutationObserver === 'function' ? new MutationObserver(() => {
+          notifyRightbar();
           if (catalog.mixed === 'beside' && lastHostSession && mounted.getSnapshot() === lastHostSession
               && !ctx.sidebarRight.isExpanded()) {
             catalog = { ...catalog, mixed: null };
             applyAppearance();
             post({ type: channel.interaction, sessionId: lastHostSession, pluginPanelOpen: false });
-          } else if (catalog.artifactsOpen && !catalog.mixed && pluginPaneOpen()) {
+          } else if (!catalog.unifiedRightbar && catalog.artifactsOpen && !catalog.mixed && pluginPaneOpen()) {
             post({ type: channel.interaction, sessionId: lastHostSession, pluginPanelOpen: true });
           }
         }) : null;
-        panelObserver?.observe(document.body, { attributes: true, subtree: true, attributeFilter: ['data-sidebar-right-open'] });
+        panelObserver?.observe(document.body, {
+          attributes: true, childList: true, subtree: true,
+          attributeFilter: ['data-sidebar-right-open', 'hidden'],
+        });
         let reportedChineseSlash = false;
         let reportAfterReveal = false;
         const reportInputExtensions = () => {
@@ -1193,7 +1325,7 @@ window.__ModuleLoader__.load({
             const { collapsed, artifactsOpen = false } = event.data;
             if (collapsed === catalog.collapsed && artifactsOpen === Boolean(catalog.artifactsOpen)
                 && (artifactsOpen || !catalog.mixed)) return;
-            if (artifactsOpen && !catalog.artifactsOpen && pluginPaneOpen()) {
+            if (!catalog.unifiedRightbar && artifactsOpen && !catalog.artifactsOpen && pluginPaneOpen()) {
               ctx.sidebarRight.toggleExpanded();
             }
             catalog = { ...catalog, collapsed, artifactsOpen: artifactsOpen === true,
@@ -1293,6 +1425,7 @@ window.__ModuleLoader__.load({
             if (!initialized) applyIcons();
             initialized = true;
             reportAfterReveal = true;
+            notifyRightbar();
             post({ type: channel.reply, id: request.id, matched: true });
           };
           checkReady = confirm;
@@ -1323,6 +1456,7 @@ window.__ModuleLoader__.load({
           stopLocale?.();
           stopSessions?.();
           stopWorkspaces?.();
+          stopMounted?.();
           panelObserver?.disconnect();
           stopInputUpdates?.();
           window.clearTimeout(timer);

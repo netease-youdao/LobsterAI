@@ -1,9 +1,10 @@
 import { type BrowserWindow, type Event, ImageView, type WebContentsView } from 'electron';
 
-// Bound the readback separately from the handoff. A slow or missing frame
-// should leave the product's local transcript available as usual.
+// Never delay navigation for a slow capture. Once captured, keep the still
+// through an ordinary switch (often 300–500 ms). The matching reply releases
+// it immediately. Only slower loads need the renderer's progress indicator.
 const CAPTURE_LIMIT_MS = 48;
-const HOLD_LIMIT_MS = 250;
+const HOLD_LIMIT_MS = 800;
 
 export function holdWorkbenchFrame(
   owner: BrowserWindow,

@@ -21,6 +21,11 @@ const { verifyRecovery, verifyHistory } = require('./recovery.cjs');
 const { verifyBoundaries, seedHistory, verifyDisabled, verifyEnabled } = require('./boundaries.cjs');
 
 async function main() {
+  if (process.argv[2] === 'home-tools') return require('./home-tools.cjs').run();
+  if (process.argv[2] === 'artifact-guide') return require('./artifact-guide.cjs').run();
+  if (process.argv[2] === 'artifact-history') return require('./artifact-history.cjs').run();
+  if (process.argv[2] === 'unified-artifact-history') return require('./unified-artifact.cjs').runHistory();
+  if (process.argv[2] === 'unified-artifact') return require('./unified-artifact.cjs').run();
   if (process.argv[2] === 'compare') {
     assert.equal(process.argv.length, 5, 'compare <earlier full directory> <later full directory>');
     return require('./compare.cjs').assess(process.argv[3], process.argv[4]);
@@ -121,6 +126,7 @@ async function main() {
     };
     if (betterSidebar) await require('./better-sidebar.cjs').verifyBetterSidebar(context());
     if (only === 'appearance') await require('./appearance.cjs').verifyAppearance(context());
+    if (only === 'artifact-formats') await require('./artifact-formats.cjs').verifyFormats(context());
     if (only === 'documents') await require('./documents.cjs').verifyDocuments(context());
     if (only === 'media') await require('./media.cjs').verifyMedia(context());
     else if (only === 'delivery') await require('./delivery.cjs').verifyDelivery(context());
@@ -199,7 +205,9 @@ async function main() {
       await require('./conversation.cjs').verifyConversation(context(), !standard);
     }
     if (only === 'work-details') await require('./work-details.cjs').verifyWorkDetails(context(), relaunch);
+    if (only === 'todos') await require('./todos.cjs').verifyTodos(context(), relaunch);
     if (firstSend) await require('./history-pages.cjs').verifyFirstSend(context(), relaunch);
+    if (only === 'history-recovery') await require('./history-recovery.cjs').verifyHistoryRecovery(context(), relaunch);
     if (only === 'history-pages') {
       const pages = require('./history-pages.cjs');
       await step('A9 · 核对两条八轮长会话与十六轮短答落库', () => pages.preparePages(context()));
@@ -259,6 +267,12 @@ async function main() {
       }
       await capture(desktop.page, 'failure').catch(() => {});
       if (client) await capture(client, 'failure-native').catch(() => {});
+      // A DSH screenshot contains the placeholder underneath native content.
+      // Save each trusted document surface to diagnose the actual failed view.
+      const surfaces = desktop.pages().filter(p => /\/(?:artifact-surface|word-panel)\.html(?:[?#]|$)/.test(p.url()));
+      for (const [index, guest] of surfaces.entries()) {
+        await capture(guest, 'failure-surface-' + index).catch(() => {});
+      }
     }
     throw error;
   } finally {

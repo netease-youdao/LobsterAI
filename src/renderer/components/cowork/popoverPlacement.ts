@@ -47,6 +47,40 @@ export interface FixedPopoverPlacement {
 
 export const POPOVER_BOUNDARY_SELECTOR = '[data-popover-boundary="true"]';
 
+/** Keep in sync with `.anchored-popover[data-state='closed']` in index.css. */
+export const ANCHORED_POPOVER_EXIT_DURATION_MS = 110;
+
+export const PopoverPresenceState = {
+  Open: 'open',
+  Closed: 'closed',
+} as const;
+export type PopoverPresenceState =
+  typeof PopoverPresenceState[keyof typeof PopoverPresenceState];
+
+export const PopoverOriginAlign = {
+  Left: 'left',
+  Center: 'center',
+  Right: 'right',
+} as const;
+export type PopoverOriginAlign =
+  typeof PopoverOriginAlign[keyof typeof PopoverOriginAlign];
+
+export function isSameFixedPopoverPlacement(
+  a: FixedPopoverPlacement | null,
+  b: FixedPopoverPlacement | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.left === b.left
+    && a.width === b.width
+    && a.direction === b.direction
+    && a.top === b.top
+    && a.bottom === b.bottom
+    && a.maxHeight === b.maxHeight
+  );
+}
+
 const CLIPPING_OVERFLOW_VALUES = new Set(['auto', 'scroll', 'hidden', 'clip']);
 const POPOVER_EDGE_MARGIN = 8;
 

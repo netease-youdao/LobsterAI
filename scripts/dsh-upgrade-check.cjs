@@ -126,7 +126,7 @@ function checkRuntimePackages() {
     }
   }
   for (const [pkg, markers] of Object.entries({
-    'dsh-llm-retry': ['ctx.bail("lobsterai/gateway-retry-policy", policy, failure)'],
+    'dsh-llm-retry': ['llm/retry-started'],
     'dsh-app-boot': ['/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)', 'writeFileSync(tmp, JSON.stringify(manifest, void 0, 2)'],
     'dsh-config-editor': ['/^lobsterai-base-[0-9a-f]{16}$/.test(context.name)'],
     'dsh-atomic-write': ['await publishCredentialLock(lockPath)', 'canProbeCredentialOwner(lockPath)', 'flush: !!lobsterProfile'],
@@ -241,6 +241,11 @@ function checkDumpConfig(env) {
   const walk = (entries) => {
     for (const entry of entries) {
       if (!entry || typeof entry !== 'object') continue;
+      // Even a second registration under another ID would run per-turn Git
+      // snapshots without the retired cancellation and sparse checkout fixes.
+      if (entry.name === '@deepseek-ai/dsh-workspace-changes' && entry.disabled !== true) {
+        fail('Automatic workspace snapshots must stay disabled. LobsterAI reads Git changes on demand.');
+      }
       if (typeof entry.id === 'string') byId.set(entry.id, entry);
       if (Array.isArray(entry.config)) walk(entry.config);
     }
@@ -285,6 +290,10 @@ function checkDumpConfig(env) {
   const editProgress = lobsterPreset.config?.plugins?.find(plugin => plugin.id === 'lobster-edit-progress');
   if (editProgress?.name !== '@lobsterai/dsh-bundle/plugins/edit-progress.mjs' || editProgress.disabled === true) {
     fail('Expected edit progress protection in the active LobsterAI agent preset');
+  }
+  const todo = lobsterPreset.config?.plugins?.find(plugin => plugin.id === 'tool-todo');
+  if (todo?.name !== '@deepseek-ai/dsh-tool-todo' || todo.disabled === true || todo.config?.reminder?.enabled !== true) {
+    fail('Expected native todo reminders in the active LobsterAI agent preset');
   }
 
   for (const [id, pkg] of [

@@ -1,4 +1,8 @@
 import { HOME_SHOWCASE_EXPLORE_MORE_ID, HomeShowcaseCategoryId } from '../homeShowcase/constants';
+import type { ModelPresetId } from '../modelPresets/constants';
+import type { TerminalShell } from '../terminal/constants';
+import type { ArtifactSurfaceEvent, ResumeArtifactEditor } from './artifactSurface';
+import type { RightSidebarFallbackActionEvent, RightSidebarLayoutState } from './rightSidebarSlots';
 import type { TranscriptView } from './transcriptView';
 import type { WorkbenchCommand, WorkbenchCommandFiles, WorkbenchCommandResult, WorkbenchCommandTarget } from './workbenchCommands';
 
@@ -22,6 +26,8 @@ export const WorkbenchIpc = {
   PreviewSubmitted: 'dshHost:workbench:previewSubmitted',
   PreviewDrop: 'dshHost:workbench:previewDrop',
   PreviewAttachment: 'dshHost:workbench:previewAttachment',
+  HomeShells: 'dshHost:workbench:homeShells',
+  PrepareHomeTool: 'dshHost:workbench:prepareHomeTool',
   OpenPreviewTab: 'dshHost:workbench:openPreviewTab',
   EmbeddedReady: 'dshHost:workbench:embeddedReady',
   EmbeddedDraft: 'dshHost:workbench:embeddedDraft',
@@ -43,6 +49,14 @@ export const WorkbenchIpc = {
   Ready: 'dshHost:workbench:ready',
   Reply: 'dshHost:workbench:reply',
 } as const;
+
+export const PreviewCoverAction = {
+  Capture: 'capture',
+  Hide: 'hide',
+  StageResize: 'stage-resize',
+  Show: 'show',
+} as const;
+export type PreviewCoverAction = typeof PreviewCoverAction[keyof typeof PreviewCoverAction];
 
 export const PreviewAction = {
   Artifacts: 'artifacts', FocusInput: 'focusInput', ConversationSearch: 'conversationSearch',
@@ -129,6 +143,7 @@ export interface PreviewCatalog {
   collapsed: boolean;
   nativeInput: boolean;
   mac: boolean;
+  unifiedRightbar?: boolean;
   shortcuts?: PreviewShortcut[];
 }
 
@@ -153,6 +168,15 @@ export interface WorkbenchPreferences {
 export const WorkbenchPlacement = { Beside: 'beside', Float: 'float', Hide: 'hide' } as const;
 export type WorkbenchPlacement = typeof WorkbenchPlacement[keyof typeof WorkbenchPlacement];
 
+export interface HomeToolTarget {
+  cwd: string;
+  agentId: string;
+  agentPreset?: string;
+  modelOverride?: string;
+  modelPresetId?: ModelPresetId;
+  thinkingLevel?: string;
+}
+
 export interface WorkbenchTab {
   id: string;
   title: string;
@@ -170,6 +194,7 @@ export interface WorkbenchResult {
   useOriginal?: boolean;
   tabs?: WorkbenchTab[];
   tabMissing?: boolean;
+  unifiedRightbar?: boolean;
 }
 
 export const PluginToolMode = { Auto: 'auto', Always: 'always', Hidden: 'hidden' } as const;
@@ -275,6 +300,8 @@ export interface WorkbenchApi {
   preferences(): Promise<WorkbenchPreferences | null>;
   updatePreferences(input: WorkbenchPreferences): Promise<WorkbenchPreferences | null>;
   preview(request: PreviewRequest): Promise<WorkbenchResult>;
+  homeShells(target: HomeToolTarget): Promise<TerminalShell[]>;
+  prepareHomeTool(target: HomeToolTarget, tabId?: string): Promise<string | null>;
   openPreviewTab(viewId: string, tabId: string, placement?: WorkbenchPlacement): Promise<boolean>;
   warmPreview(): Promise<boolean>;
   releaseIdlePreview(): Promise<boolean>;
@@ -285,7 +312,7 @@ export interface WorkbenchApi {
   syncPreviewTurnMeta(viewId: string, state: PreviewTurnFooterState): void;
   listPreviewCommands(target: WorkbenchCommandTarget): Promise<WorkbenchCommand[] | null>;
   runPreviewCommand(target: WorkbenchCommandTarget, line: string, files?: WorkbenchCommandFiles): Promise<WorkbenchCommandResult>;
-  coverPreview(viewId: string, covered: boolean): Promise<string | null>;
+  coverPreview(viewId: string, covered: boolean | PreviewCoverAction): Promise<string | null>;
   onPreviewStarted(listener: (viewId: string, sessionId: string) => void): () => void;
   onPreviewAction(listener: (id: string, action: PreviewAction) => void): () => void;
   onPreviewInteraction(listener: (id: string, value: PreviewInteraction | { tabs: WorkbenchTab[] } | { documentPath: string | null } | { droppedFiles: PreviewDroppedFile[] } | { attachmentHint: string }) => void): () => void;
@@ -298,6 +325,17 @@ export interface WorkbenchApi {
   detach(viewId: string): Promise<boolean>;
   commands(viewId: string): Promise<string[] | null>;
   onClosed(listener: (viewId: string) => void): () => void;
+  replyArtifactTab?(viewId: string, token: string, requestId: string, ok: boolean): void;
+  resumeArtifactEditor?(update: ResumeArtifactEditor): Promise<boolean>;
+  syncArtifactTab?(viewId: string, update: import('./artifactSurface').ArtifactSurfaceSync): void;
+  toggleRightSidebar?(viewId: string): void;
+  openRightSidebarWord?(viewId: string, filePath: string): Promise<boolean>;
+  openRightSidebarFile?(viewId: string, filePath: string): Promise<boolean>;
+  openRightSidebarFiles?(viewId: string): Promise<boolean>;
+  openRightSidebarAgentBrowser?(viewId: string): Promise<boolean>;
+  onRightSidebarLayout?(listener: (viewId: string, layout: RightSidebarLayoutState) => void): () => void;
+  onRightSidebarFallbackAction?(listener: (action: RightSidebarFallbackActionEvent) => void): () => void;
+  onArtifactSurfaceAction?(listener: (coworkSessionId: string, event: ArtifactSurfaceEvent) => void): () => void;
 }
 
 export interface WorkbenchNavigation {

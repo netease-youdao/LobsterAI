@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 
 import {
   choosePopoverPlacement,
+  isSameFixedPopoverPlacement,
   type PopoverEdgeRect,
   resolveFixedPopoverPlacement,
 } from './popoverPlacement';
@@ -174,5 +175,24 @@ describe('resolveFixedPopoverPlacement', () => {
     expect(placement.width).toBe(216);
     expect(placement.left).toBe(12);
     expect(placement.left + placement.width).toBe(228);
+  });
+});
+
+describe('isSameFixedPopoverPlacement', () => {
+  test('compares placement geometry by value', () => {
+    const base = {
+      left: 120,
+      width: 268,
+      direction: 'up' as const,
+      bottom: 84,
+      maxHeight: 420,
+    };
+
+    expect(isSameFixedPopoverPlacement(null, null)).toBe(true);
+    expect(isSameFixedPopoverPlacement(base, null)).toBe(false);
+    expect(isSameFixedPopoverPlacement(base, { ...base })).toBe(true);
+    expect(isSameFixedPopoverPlacement(base, { ...base, left: 121 })).toBe(false);
+    expect(isSameFixedPopoverPlacement(base, { ...base, bottom: 85 })).toBe(false);
+    expect(isSameFixedPopoverPlacement(base, { ...base, direction: 'down', top: 84, bottom: undefined })).toBe(false);
   });
 });

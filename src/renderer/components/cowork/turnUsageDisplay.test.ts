@@ -10,6 +10,7 @@ import {
 import {
   buildTurnModelTokenRows,
   buildTurnUsageTokenRows,
+  formatPartialTurnUsage,
   formatTurnCacheHitRate,
   formatTurnCredits,
   formatTurnTokens,
@@ -22,6 +23,7 @@ import {
   isEmptyZeroCompletionFailedTurnUsage,
   shortenTraceId,
   TurnUsageChipState,
+  turnUsageRecoveryTargets,
   TurnUsageTokenRowKey,
 } from './turnUsageDisplay';
 
@@ -44,6 +46,21 @@ const usage = (overrides: Partial<CoworkTurnUsage> = {}): CoworkTurnUsage => ({
 });
 
 describe('turn usage formatting', () => {
+  test('recovers a partial leading turn once and distinguishes missing rows from pending media', () => {
+    const partial = usage({ status: CoworkTurnUsageStatus.Partial, requestCount: 1000, observedCompletedRequests: 1260 });
+    const turn = (id: string, turnUsage: CoworkTurnUsage) => ({
+      id, userMessage: null, assistantItems: [], inheritedTurnUsage: { userMessageId: id, turnUsage },
+    });
+    const targets = turnUsageRecoveryTargets([
+      turn('leading', partial), turn('leading', partial), turn('fresh', { ...partial, updatedAt: 99_000 }),
+      turn('settled', usage()), turn('interrupted', usage({ status: CoworkTurnUsageStatus.Pending })),
+    ], 100_000);
+    expect(targets).toEqual(['interrupted', 'leading']);
+    const t = (key: string) => key === 'coworkTurnUsageIncomplete' ? '{received} / {expected}' : key;
+    expect(formatPartialTurnUsage(partial, t)).toBe('1,000 / 1,260');
+    expect(formatPartialTurnUsage({ ...partial, mediaPending: true }, t)).toBe('coworkTurnUsagePartial');
+  });
+
   test('formats credits with at most two decimals and never shows spent credits as zero', () => {
     expect(formatTurnCredits(12.5)).toBe('12.5');
     expect(formatTurnCredits(12.345)).toBe('12.35');
