@@ -1,6 +1,5 @@
 import '@xterm/xterm/css/xterm.css';
 
-import { InformationCircleIcon } from '@heroicons/react/24/outline';
 import {
   TerminalError, TerminalFrameType as Frame, TerminalInputType as Input, TerminalState, type TerminalTab,
 } from '@shared/terminal/constants';
@@ -171,31 +170,29 @@ export default function TerminalScreen({ sessionId, id, onUpdate, scroll, onCrea
   const failed = state.info?.state === TerminalState.Failed || state.error === TerminalError.Unavailable;
   const readonly = state.info?.state === TerminalState.Running && !state.writable;
   const reconnect = () => setAttempt(value => value + 1);
+  const status = exited || failed ? (
+    <>
+      <span>{exited ? t('terminalExited').replace('{code}', String(state.info?.exitCode ?? '–'))
+        : t(state.error ? 'terminalUnavailable' : 'terminalFailed')}</span>
+      <button type="button" className="text-primary hover:underline" onClick={() => onCreate()}>{t('terminalNew')}</button>
+    </>
+  ) : state.error || readonly ? (
+    <>
+      <span>{t(readonly ? 'terminalReadOnly' : 'terminalDisconnected')}</span>
+      <button type="button" className="text-primary hover:underline" onClick={reconnect}>
+        {t(readonly ? 'terminalTakeOver' : 'terminalReconnect')}
+      </button>
+    </>
+  ) : !state.info ? t('terminalConnecting') : null;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground" data-user-terminal>
+      {status && (
+        <div role="status" className="flex flex-wrap items-center gap-2 border-b border-border/60 px-3 py-1 text-xs text-secondary">
+          {status}
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-hidden pb-1 pl-3 pr-1 pt-3" onKeyDown={event => event.stopPropagation()}>
         <div ref={container} className="h-full w-full bg-background text-foreground" />
-      </div>
-      <div role="status" className="flex min-h-7 items-center gap-2 border-t border-border/60 px-3 py-1 text-xs text-secondary">
-        {exited || failed ? (
-          <>
-            <span className="min-w-0 flex-1">{exited ? t('terminalExited').replace('{code}', String(state.info?.exitCode ?? '–'))
-              : t(state.error ? 'terminalUnavailable' : 'terminalFailed')}</span>
-            <button type="button" className="text-primary hover:underline" onClick={() => onCreate()}>{t('terminalNew')}</button>
-          </>
-        ) : state.error || readonly ? (
-          <>
-            <span className="min-w-0 flex-1">{t(readonly ? 'terminalReadOnly' : 'terminalDisconnected')}</span>
-            <button type="button" className="text-primary hover:underline" onClick={reconnect}>
-              {t(readonly ? 'terminalTakeOver' : 'terminalReconnect')}
-            </button>
-          </>
-        ) : state.info ? (
-          <>
-            <InformationCircleIcon className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate" title={t('terminalPermissions')}>{t('terminalPermissions')}</span>
-          </>
-        ) : t('terminalConnecting')}
       </div>
     </div>
   );

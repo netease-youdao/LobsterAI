@@ -182,6 +182,7 @@ const PermissionModeSelector: React.FC<PermissionModeSelectorProps> = ({
           open ? 'bg-surface-raised text-foreground' : ''
         }`}
         aria-label={`${i18nService.t('coworkPermissionModeLabel')}: ${i18nService.t(currentOption.labelKey)}`}
+        aria-haspopup="menu"
         aria-expanded={open}
         title={`${i18nService.t('coworkPermissionModeLabel')}: ${i18nService.t(currentOption.labelKey)}`}
       >

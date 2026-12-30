@@ -42,10 +42,22 @@ interface BundledPathArgOptions {
 }
 
 /** Arguments after the executable that are neither switches nor deep links. */
-function positionalArgs(argv: string[]): string[] {
-  return argv
-    .slice(1) // the executable
-    .filter(arg => arg.length > 0 && !arg.startsWith('-') && !arg.includes('://'));
+function positionalArgs(argv: string[], defaultApp = false): string[] {
+  const paths: string[] = [];
+  let beforeApp = defaultApp;
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i];
+    // Electron's default app consumes each preload before its app entry.
+    // The module is still in process.argv and usually exists on disk.
+    if (beforeApp && (arg === '-r' || arg === '--require')) {
+      i++;
+      continue;
+    }
+    if (!arg || arg.startsWith('-')) continue;
+    beforeApp = false;
+    if (!arg.includes('://')) paths.push(arg);
+  }
+  return paths;
 }
 
 /**
@@ -77,7 +89,7 @@ export function findBundledPathArg(argv: string[], options: BundledPathArgOption
  */
 export function collectOpenWithArgv(argv: string[], options: OpenWithArgvOptions): OpenWithArgvEntry[] {
   const { appPath } = options;
-  return positionalArgs(argv)
+  return positionalArgs(argv, Boolean(appPath))
     .map(arg => ({ arg, path: path.win32.resolve(options.cwd, arg) }))
     // path.win32.relative compares case-insensitively, as Windows paths are.
     .filter(entry => !appPath || path.win32.relative(appPath, entry.path) !== '')

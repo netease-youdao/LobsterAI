@@ -1,3 +1,4 @@
+import { CoworkSessionSource } from '../../shared/cowork/constants';
 import { type AvailableModelPreset, type ModelPresetId, ModelPresetIpc, modelPresetModelId, modelPresetPreferenceKey, parseModelPresetId, parseModelPresetPreference } from '../../shared/modelPresets/constants';
 import { type ModelThinkingLevel, OpenClawProviderId, parseModelThinkingConfig, parseModelThinkingLevel } from '../../shared/providers';
 import { isManualContextWindowSession, selectableContextWindows } from '../../shared/providers/modelContextWindow';
@@ -199,5 +200,11 @@ export function registerModelPresetIpc(dependencies: {
     if (typeof sessionId !== 'string' || !presetId) throw new Error(t('modelPresetInvalidSession'));
     return choose(sessionId, presetId, false, false, thinkingLevel);
   }));
-  return { choose, clearLegacyPreference };
+  // Home tools can bind a desktop task before its first user turn.
+  const prepareFirstTurn = (session: import('../coworkStore').CoworkSession | null, requiresImage: boolean) => {
+    if (session?.source !== CoworkSessionSource.Desktop || !session.claudeSessionId
+      || !session.modelPresetId || session.modelOverride || session.totalMessages !== 0) return;
+    return choose(session.id, session.modelPresetId, requiresImage, true, session.thinkingLevel || undefined);
+  };
+  return { choose, prepareFirstTurn, clearLegacyPreference };
 }

@@ -223,10 +223,10 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               title={layout.activeViewLabel}
-              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors ${
+              className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-xs font-medium transition-colors ${
                 menuOpen || !isChatActive
-                  ? 'border-border bg-surface-raised text-foreground shadow-subtle'
-                  : 'border-border/70 bg-surface-raised/80 text-secondary hover:text-foreground'
+                  ? 'bg-surface-raised text-foreground'
+                  : 'bg-surface-raised/80 text-foreground hover:bg-surface-raised'
               }`}
             >
               <span className="max-w-[96px] truncate">{layout.activeViewLabel}</span>
@@ -236,17 +236,17 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
             <div
               role="tablist"
               aria-label={switcherLabel}
-              className="inline-flex h-7 shrink-0 items-center rounded-lg border border-border/70 bg-surface-raised/80 p-0.5"
+              className="inline-flex h-7 shrink-0 items-center gap-0.5"
             >
               <button
                 type="button"
                 role="tab"
                 aria-selected={isChatActive}
                 onClick={() => handleSelectView(BuiltinSessionViewId.Chat)}
-                className={`inline-flex h-6 items-center justify-center rounded-md px-2 text-xs font-medium transition-colors ${
+                className={`inline-flex h-7 items-center justify-center rounded-lg px-2.5 text-xs font-medium transition-colors ${
                   isChatActive
-                    ? 'bg-background text-foreground shadow-subtle'
-                    : 'text-secondary hover:text-foreground'
+                    ? 'bg-surface-raised text-foreground'
+                    : 'text-secondary hover:bg-surface-raised hover:text-foreground'
                 }`}
               >
                 {layout.chatLabel}
@@ -259,35 +259,32 @@ export const SessionHeaderExtensionBar: React.FC<SessionHeaderExtensionBarProps>
                   aria-selected={view.active}
                   title={view.label}
                   onClick={() => handleSelectView(view.id)}
-                  className={`inline-flex h-6 items-center justify-center rounded-md px-2 text-xs font-medium transition-colors ${
+                  className={`inline-flex h-7 items-center justify-center rounded-lg px-2.5 text-xs font-medium transition-colors ${
                     view.active
-                      ? 'bg-background text-foreground shadow-subtle'
-                      : 'text-secondary hover:text-foreground'
+                      ? 'bg-surface-raised text-foreground'
+                      : 'text-secondary hover:bg-surface-raised hover:text-foreground'
                   }`}
                 >
                   <span className="max-w-[116px] truncate">{view.label}</span>
                 </button>
               ))}
               {layout.showOverflowTrigger && (
-                <>
-                  <span className="mx-0.5 h-3.5 w-px shrink-0 bg-border/80" aria-hidden="true" />
-                  <button
-                    ref={triggerRef}
-                    type="button"
-                    onClick={() => setMenuOpen((prev) => !prev)}
-                    aria-label={switcherLabel}
-                    aria-haspopup="menu"
-                    aria-expanded={menuOpen}
-                    title={t('coworkSessionExtensionViewsSection')}
-                    className={`inline-flex h-6 w-6 items-center justify-center rounded-md text-xs transition-colors ${
-                      menuOpen
-                        ? 'bg-background text-foreground shadow-subtle'
-                        : 'text-secondary hover:text-foreground'
-                    }`}
-                  >
-                    <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                  </button>
-                </>
+                <button
+                  ref={triggerRef}
+                  type="button"
+                  onClick={() => setMenuOpen((prev) => !prev)}
+                  aria-label={switcherLabel}
+                  aria-haspopup="menu"
+                  aria-expanded={menuOpen}
+                  title={t('coworkSessionExtensionViewsSection')}
+                  className={`inline-flex h-7 w-7 items-center justify-center rounded-lg text-xs transition-colors ${
+                    menuOpen
+                      ? 'bg-surface-raised text-foreground'
+                      : 'text-secondary hover:bg-surface-raised hover:text-foreground'
+                  }`}
+                >
+                  <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                </button>
               )}
             </div>
           )}

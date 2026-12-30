@@ -89,6 +89,10 @@ async function verifyLifecycle({ desktop, profile, model, step, capture }) {
     }
   };
   await step('A2 · 本地安装带附件指令的插件', async () => {
+    // CoworkPromptInput only attaches the command picker in a dev renderer.
+    // A production preview can still install the plugin and list it over IPC.
+    await until(async () => await input().getAttribute('aria-autocomplete') === 'list',
+      'plugin command input (start the renderer with npm run dev, vite preview disables commands)', 10_000);
     const spec = fixture(profile, model, '1.0.0');
     const info = await manage('installPlugin', { spec, registry: model.url });
     assert.equal(info.version, '1.0.0');

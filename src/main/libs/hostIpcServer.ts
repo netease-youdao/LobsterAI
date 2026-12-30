@@ -411,11 +411,11 @@ export function fetchOverHostIpc(
 
       const status = res.statusCode ?? 200;
       const isNullBodyStatus = status === 101 || status === 204 || status === 205 || status === 304;
+      let closed = false;
       const body = isNullBodyStatus
         ? null
         : new ReadableStream<Uint8Array>({
             start(controller) {
-              let closed = false;
               const finish = () => {
                 if (closed) return;
                 closed = true;
@@ -440,6 +440,9 @@ export function fetchOverHostIpc(
               });
             },
             cancel() {
+              // Node can still deliver queued data or end after the reader cancels.
+              if (closed) return;
+              closed = true;
               res.destroy();
             },
           });

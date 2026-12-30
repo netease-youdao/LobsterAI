@@ -164,12 +164,15 @@ async function verifyAccounts({ desktop, profile, model, step, capture }, relaun
   let original;
   let assertSheetRevoked;
   let editor;
+  let guideClosed;
   let saved;
   await step('A8 · 账号 A 打开历史、保留草稿并保存独立 Word 文件', async () => {
     original = await create(titleA, 'A');
     await input().fill(draft);
     await button(original, '打开预览面板').click();
-    await button(page, '新建文档').click();
+    const guide = await require('./artifact-ui.cjs').guide(page, original);
+    guideClosed = () => guide.isClosed();
+    await button(guide, '新建文档').first().click();
     editor = await until(() => desktop.pages().find(p => p.url().includes('/word-panel.html')), 'Word editor');
     const area = editor.locator('.docx-pages');
     await area.click({ position: { x: 90, y: 64 } });
@@ -202,7 +205,7 @@ async function verifyAccounts({ desktop, profile, model, step, capture }, relaun
       release.resolve();
     }
     assert.equal(await late, false);
-    await until(() => original.isClosed() && editor.isClosed(), 'release previous preview and editor');
+    await until(() => original.isClosed() && editor.isClosed() && guideClosed(), 'release previous preview and editor');
     await until(async () => (await input().inputValue()) === '', 'empty composer');
     await checkHidden(page, titleA);
     const oldSheet = await assertSheetRevoked();

@@ -5,10 +5,12 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
 import { DSH_ECOSYSTEM_PARTITION, DSH_QUESTION_REQUEST_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { isUnifiedRightSidebarEnabled, UNIFIED_RIGHTBAR_ARGUMENT } from '../../../shared/dshEngine/rightSidebarSlots';
 import { BETTER_SIDEBAR_FILES, BETTER_SIDEBAR_PREFIX, SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
 import {
   PREVIEW_ARGUMENT,
   PreviewAction,
+  PreviewCoverAction,
   PreviewTurnCommandKind,
   WorkbenchIpc,
   type WorkbenchRequest,
@@ -385,11 +387,46 @@ describe('DSH view lifecycle', () => {
     expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 390, y: 0, width: 810, height: 608 });
     expect(await f.bench.cover('old', true)).toBeNull();
     expect(f.wc.capturePage).not.toHaveBeenCalled();
-    f.wc.capturePage.mockResolvedValue({ isEmpty: () => false, toDataURL: () => 'frame' });
+    const order: string[] = [];
+    f.wc.capturePage.mockResolvedValue({
+      isEmpty: () => false,
+      toDataURL: () => {
+        order.push('encode');
+        return 'frame';
+      },
+    });
+    f.view.setVisible.mockImplementation((visible: boolean) => {
+      order.push(`visible:${visible}`);
+    });
     expect(await f.bench.cover(target.viewId, true)).toBe('frame');
+    expect(order).toEqual(['encode', 'visible:false']);
     expect(f.view.setVisible).toHaveBeenLastCalledWith(false);
     await f.bench.cover(target.viewId, false);
     expect(f.view.setVisible).toHaveBeenLastCalledWith(true);
+
+    // Two-step handshake: Capture keeps the native view visible until Hide commits.
+    order.length = 0;
+    expect(await f.bench.cover(target.viewId, PreviewCoverAction.Capture)).toBe('frame');
+    expect(order).toEqual(['encode']);
+    await f.bench.cover(target.viewId, PreviewCoverAction.Hide);
+    expect(order).toEqual(['encode', 'visible:false']);
+    // Duplicate or stale Hide after Show is ignored.
+    order.length = 0;
+    await f.bench.cover(target.viewId, PreviewCoverAction.Hide);
+    expect(order).toEqual([]);
+    await f.bench.cover(target.viewId, PreviewCoverAction.Show);
+    expect(order).toEqual(['visible:true']);
+    await f.bench.cover(target.viewId, PreviewCoverAction.Hide);
+    expect(order).toEqual(['visible:true']);
+
+    // Show cancels an in-flight Capture so a subsequent Hide cannot hide the live view.
+    order.length = 0;
+    const inflightCapture = f.bench.cover(target.viewId, PreviewCoverAction.Capture);
+    await f.bench.cover(target.viewId, PreviewCoverAction.Show);
+    expect(await inflightCapture).toBeNull();
+    await f.bench.cover(target.viewId, PreviewCoverAction.Hide);
+    expect(order).toEqual(['visible:true']);
+
     const slow = f.bench.cover(target.viewId, true);
     await f.bench.cover(target.viewId, false);
     expect(await slow).toBeNull();
@@ -399,6 +436,70 @@ describe('DSH view lifecycle', () => {
     expect(await closing).toBeNull();
     expect(f.bench.commandSession(target.viewId)).toBeNull();
     expect(f.view.setVisible).toHaveBeenLastCalledWith(false);
+    f.bench.dispose();
+  });
+
+  async function startSidebarResize() {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const opening = f.bench.open(f.owner as unknown as BrowserWindow, url, { ...target, top: 0 }, 'a',
+      () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: id => id === 'a' });
+    f.ready();
+    f.reply();
+    expect((await opening).ok).toBe(true);
+    f.view.setVisible.mockClear();
+    f.view.setBounds.mockClear();
+    const cover = (action: PreviewCoverAction) => f.bench.cover(target.viewId, action);
+    await cover(PreviewCoverAction.StageResize);
+    expect(f.view.setBounds).not.toHaveBeenCalled();
+    f.wc.capturePage.mockResolvedValueOnce({ isEmpty: () => false, toDataURL: () => 'still' });
+    expect(await cover(PreviewCoverAction.Capture)).toBe('still');
+    await cover(PreviewCoverAction.StageResize);
+    f.bench.resize(target.viewId, 0, 0, 128);
+    return { ...f, cover };
+  }
+
+  test('reflows a history view behind its still and restores the latest bounds without reloading', async () => {
+    const f = await startSidebarResize();
+    expect(f.bench.isPreviewVisible()).toBe(false);
+    expect(f.bench.getPreviewBounds()).toBeNull();
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 1199, y: 0, width: 1200, height: 608 });
+    expect(f.wc.send).toHaveBeenLastCalledWith(WorkbenchIpc.PreviewSidebar, true, false);
+    const paint = Promise.withResolvers<void>();
+    f.wc.capturePage.mockReturnValueOnce(paint.promise);
+    const showing = f.cover(PreviewCoverAction.Show);
+    expect(f.view.setVisible).not.toHaveBeenCalled();
+    f.bench.resize(target.viewId, 0, 0, 160);
+    paint.resolve();
+    await showing;
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 1200, height: 560 });
+    expect(f.bench.isPreviewVisible()).toBe(true);
+    expect(f.view.setVisible).not.toHaveBeenCalledWith(false);
+    expect(f.wc.loadURL).toHaveBeenCalledOnce();
+    f.bench.dispose();
+  });
+
+  test('a late sidebar repaint cannot reveal a dismissed history view', async () => {
+    const f = await startSidebarResize();
+    const paint = Promise.withResolvers<void>();
+    f.wc.capturePage.mockReturnValueOnce(paint.promise);
+    const showing = f.cover(PreviewCoverAction.Show);
+    f.bench.hide(target.viewId);
+    paint.resolve();
+    await showing;
+    expect(f.view.setVisible).not.toHaveBeenCalledWith(true);
+    expect(f.bench.isPreviewVisible()).toBe(false);
+    f.bench.dispose();
+  });
+
+  test('a stalled compositor cannot leave the history view offscreen', async () => {
+    const f = await startSidebarResize();
+    f.wc.capturePage.mockReturnValueOnce(new Promise(() => {}));
+    const showing = f.cover(PreviewCoverAction.Show);
+    await vi.advanceTimersByTimeAsync(500);
+    await showing;
+    expect(f.bench.isPreviewVisible()).toBe(true);
+    expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 0, y: 0, width: 1200, height: 608 });
     f.bench.dispose();
   });
 
@@ -440,6 +541,27 @@ describe('DSH view lifecycle', () => {
     expect(f.owner.webContents.send).not.toHaveBeenCalledWith(
       WorkbenchIpc.PreviewInteraction, target.viewId, expect.objectContaining({ documentPath: expect.any(String) }),
     );
+    f.bench.dispose();
+  });
+
+  test('reattaches history below the retained sidebar views after a visit to Home', async () => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const open = () => f.bench.open(owner, url, target, 'a', () => true, { preview, canOpen: id => id === 'a' });
+    const first = open();
+    f.ready();
+    f.reply();
+    expect((await first).ok).toBe(true);
+    f.bench.hide(target.viewId);
+    expect(f.owner.contentView.removeChildView).toHaveBeenCalledExactlyOnceWith(f.view);
+
+    const restored = open();
+    f.reply();
+    expect((await restored).ok).toBe(true);
+    expect(f.wc.loadURL).toHaveBeenCalledOnce();
+    expect(f.owner.contentView.addChildView).toHaveBeenCalledTimes(2);
+    expect(f.owner.contentView.addChildView).toHaveBeenLastCalledWith(f.view, 0);
     f.bench.dispose();
   });
 
@@ -506,6 +628,8 @@ describe('DSH view lifecycle', () => {
     expect(still.setBounds).toHaveBeenCalledExactlyOnceWith(f.view.getBounds());
     expect(f.view.setVisible).toHaveBeenLastCalledWith(false);
     expect(f.wc.send).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(f.owner.contentView.removeChildView).not.toHaveBeenCalled();
     f.reply();
     expect((await f.next).ok).toBe(true);
     expect(f.owner.contentView.removeChildView).toHaveBeenCalledExactlyOnceWith(still);
@@ -529,12 +653,12 @@ describe('DSH view lifecycle', () => {
     },
   );
 
-  test.each([true, false])('returns to the desktop transcript on resize or slow history (resize %s)', async resize => {
+  test.each([true, false])('releases the still on resize or slow history (resize %s)', async resize => {
     const f = await stageHistorySwitch();
     f.capture.resolve({ isEmpty: () => false });
     await vi.advanceTimersByTimeAsync(1);
     if (resize) f.view.emit('bounds-changed');
-    else await vi.advanceTimersByTimeAsync(300);
+    else await vi.advanceTimersByTimeAsync(800);
     expect(f.view.listenerCount('bounds-changed')).toBe(0);
     expect(f.owner.contentView.removeChildView).toHaveBeenCalledExactlyOnceWith(f.owner.contentView.addChildView.mock.lastCall?.[0]);
     f.reply();
@@ -573,7 +697,9 @@ describe('DSH view lifecycle', () => {
     expect(f.view.setBounds).toHaveBeenLastCalledWith({ x: 390, y: 0, width: 810, height: 800 });
     expect(createView.mock.calls[0][0].webPreferences).toMatchObject({
       session: { name: expect.stringMatching(/^lobster-preview-/), options: { cache: false } },
-      additionalArguments: [PREVIEW_ARGUMENT],
+      additionalArguments: isUnifiedRightSidebarEnabled()
+        ? [PREVIEW_ARGUMENT, UNIFIED_RIGHTBAR_ARGUMENT]
+        : [PREVIEW_ARGUMENT],
       contextIsolation: true, sandbox: true,
     });
     expect(f.wc.session.webRequest.onBeforeRequest).toHaveBeenCalledOnce();
@@ -660,7 +786,7 @@ describe('DSH view lifecycle', () => {
     expect(f.wc.loadURL).toHaveBeenCalledOnce();
     f.bench.hide(target.viewId);
     expect(f.wc.close).not.toHaveBeenCalled();
-    expect(f.owner.webContents.listenerCount('did-start-loading')).toBe(0);
+    expect(f.owner.webContents.listenerCount('did-start-navigation')).toBe(0);
     f.bench.dispose();
   });
 
@@ -677,6 +803,21 @@ describe('DSH view lifecycle', () => {
     f.bench.dispose();
   });
 
+  test('restoring webviews or changing a fragment keeps a pending task switch alive', async () => {
+    const f = fixture();
+    const result = f.open();
+    f.ready();
+    f.owner.webContents.emit('did-start-loading');
+    f.owner.webContents.emit('did-start-navigation', { isMainFrame: false, isSameDocument: false });
+    f.owner.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: true });
+    f.reply();
+    expect(await result).toMatchObject({ ok: true });
+    expect(f.bench.mountedSession(target.viewId)).toBe('original');
+    f.owner.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
+    expect(f.bench.mountedSession(target.viewId)).toBeNull();
+    f.bench.dispose();
+  });
+
   test('cancels on timeout, host shutdown, account change or owner reload', async () => {
     for (const action of ['timeout', 'shutdown', 'account', 'reload']) {
       const f = fixture();
@@ -685,7 +826,7 @@ describe('DSH view lifecycle', () => {
       if (action === 'timeout') await vi.advanceTimersByTimeAsync(15_000);
       if (action === 'shutdown') f.bench.dispose();
       if (action === 'account') { f.state.valid = false; f.reply(); }
-      if (action === 'reload') f.owner.webContents.emit('did-start-loading');
+      if (action === 'reload') f.owner.webContents.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false });
       expect(await result).toEqual({ ok: false });
       expect(f.bench.mountedSession(target.viewId)).toBeNull();
       expect(f.bench.detach(target.viewId)).toBe(false);
@@ -989,6 +1130,43 @@ describe('DSH view lifecycle', () => {
     // Hiding re-enables background throttling while keeping the warmed view alive.
     f.bench.hide(target.viewId);
     expect(f.wc.setBackgroundThrottling).toHaveBeenLastCalledWith(true);
+    f.bench.dispose();
+  });
+
+  test('queues turn metadata during a pending switch and flushes it before revealing the view', async () => {
+    const f = fixture();
+    const preview = { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true };
+    const opened = f.bench.open(f.owner as unknown as BrowserWindow, url, { ...target, viewId: 'pending-a', top: 0 }, 'a',
+      () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: id => id === 'a' });
+    f.ready();
+    const order: string[] = [];
+    const origSend = f.wc.send.getMockImplementation();
+    f.wc.send.mockImplementation((channel: string, payload: unknown) => {
+      if (channel === WorkbenchIpc.PreviewTurnMeta) order.push('turnMeta');
+      return origSend?.(channel, payload);
+    });
+    f.view.setVisible.mockImplementation((visible: boolean) => {
+      order.push(`visible:${visible}`);
+    });
+    const footerState = {
+      sessionId: 'local-a', speechMessageId: null, speechStatus: 'idle', isLoggedIn: true, turns: [],
+    };
+    f.bench.sendTurnMeta('pending-a', footerState);
+    // Must not deliver turn metadata to an unconfirmed view before Reply.
+    expect(order).toEqual([]);
+    f.reply();
+    expect((await opened).ok).toBe(true);
+    expect(order).toEqual(['turnMeta', 'visible:true']);
+    expect(f.wc.send).toHaveBeenCalledWith(WorkbenchIpc.PreviewTurnMeta, footerState);
+
+    // Queued metadata on a superseded switch is discarded instead of leaking.
+    order.length = 0;
+    const superseded = f.bench.open(f.owner as unknown as BrowserWindow, url, { ...target, viewId: 'pending-b', top: 0 }, 'b',
+      () => f.state.valid, { preview, left: 260, bottom: 128, canOpen: id => id === 'b' });
+    f.bench.sendTurnMeta('pending-b', { ...footerState, sessionId: 'local-b' });
+    f.bench.hide('pending-b');
+    expect((await superseded).ok).toBe(false);
+    expect(order).not.toContain('turnMeta');
     f.bench.dispose();
   });
 });

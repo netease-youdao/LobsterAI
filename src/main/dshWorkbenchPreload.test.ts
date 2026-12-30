@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest';
 
+import { RightSidebarSlotIpc } from '../shared/dshEngine/rightSidebarSlots';
 import { PREVIEW_ARGUMENT, WorkbenchIpc } from '../shared/dshEngine/workbench';
 
 const ipc = vi.hoisted(() => ({ on: vi.fn(), send: vi.fn(), getPathForFile: vi.fn(() => '/tmp/notes.txt') }));
@@ -15,9 +16,10 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-test('the preview owns Office activation but only trusted clicks in the active session reach main', async () => {
+test('only trusted clicks on local links, file cards and Office buttons in the active session reach main', async () => {
   class Target {
-    constructor(readonly title: string, readonly disabled = false, readonly href?: string) {}
+    constructor(readonly title: string, readonly disabled = false, readonly href?: string, readonly card = false) {}
+    hasAttribute(name: string) { return name === 'data-lob-document' && this.card; }
     closest(selector: string) {
       if (this.href) return selector === '[data-chat-flow] a[href^="file:" i]' && /^file:/i.test(this.href) ? this : null;
       return selector === '[data-chat-flow] button[title]' ? this : null;
@@ -53,16 +55,24 @@ test('the preview owns Office activation but only trusted clicks in the active s
   activate(anchor, false);
   activate(new Target('', false, 'https://example.org/web.pptx'), true, false);
   activate(new Target('', false, 'file://server/share/deck.pptx'), true, false);
-  activate(new Target('', false, 'file:///work/notes.md'), true, false);
+  const video = new Target('', false, 'file:///work/My%20Files/film.mp4');
+  const card = new Target('shots/ui.png', false, undefined, true);
+  activate(video, false);
+  activate(card, false);
+  activate(new Target('', false, 'file:///work/run.sh'), true, false);
   activate(new Target('notes.docx', true), true);
   activate(new Target('notes.md'), true, false);
   expect(ipc.send).not.toHaveBeenCalled();
+  activate(video, true);
+  activate(card, true);
   activate(slide, true);
   activate(anchor, true);
   navigate({}, null);
   activate(slide, true);
   activate(anchor, true);
   expect(ipc.send.mock.calls).toEqual([
+    [WorkbenchIpc.PreviewDocument, 'active', '/work/My Files/film.mp4'],
+    [WorkbenchIpc.PreviewDocument, 'active', 'shots/ui.png'],
     [WorkbenchIpc.PreviewDocument, 'active', slide.title],
     [WorkbenchIpc.PreviewDocument, 'active', '/work/My Files/老人与海.pptx'],
   ]);
@@ -144,4 +154,59 @@ test('the preview queues only the latest selection until the authentic main page
   }, origin);
   send({}, null);
   expect(postMessage).toHaveBeenLastCalledWith({ type: WorkbenchIpc.Navigate, request: null }, origin);
+});
+
+test('the preview preload validates and forwards narrow right-sidebar slot channels', async () => {
+  const listen = vi.fn();
+  const postMessage = vi.fn();
+  const origin = 'http://127.0.0.1:4555';
+  const context = { location: new URL(origin), addEventListener: listen, postMessage };
+  vi.stubGlobal('window', context);
+  vi.stubGlobal('process', Object.create(process, {
+    isMainFrame: { value: true },
+    argv: { value: [PREVIEW_ARGUMENT] },
+  }));
+  await import('./dshWorkbenchPreload');
+  const receive = listen.mock.calls.find(([type]) => type === 'message')?.[1];
+  const openSlot = ipc.on.mock.calls.find(([channel]) => channel === RightSidebarSlotIpc.OpenSlot)?.[1];
+  openSlot({}, { sessionId: 's1', slotToken: '123e4567-e89b-12d3-a456-426614174000' });
+  expect(postMessage).toHaveBeenCalledWith({
+    type: RightSidebarSlotIpc.OpenSlot,
+    payload: { sessionId: 's1', slotToken: '123e4567-e89b-12d3-a456-426614174000' },
+  }, origin);
+
+  // Forged / invalid payloads are dropped at the preload boundary.
+  receive({
+    source: context,
+    origin,
+    data: {
+      type: RightSidebarSlotIpc.ReportSlotBounds,
+      payload: {
+        sessionId: 's1', slotToken: 'not-a-uuid', tabId: 't1', occurrenceId: 'o1',
+        bounds: { x: 0, y: 0, width: 100, height: 100 }, visible: true, isFloating: false,
+      },
+    },
+  });
+  receive({
+    source: context,
+    origin,
+    data: {
+      type: RightSidebarSlotIpc.ReportLayout,
+      payload: { sessionId: 's1', expanded: true, fullscreen: false, rightbarWidth: -5 },
+    },
+  });
+  expect(ipc.send).not.toHaveBeenCalled();
+
+  // Valid payloads reach main cleanly.
+  receive({
+    source: context,
+    origin,
+    data: {
+      type: RightSidebarSlotIpc.ReportLayout,
+      payload: { sessionId: 's1', expanded: true, fullscreen: false, rightbarWidth: 460 },
+    },
+  });
+  expect(ipc.send).toHaveBeenCalledExactlyOnceWith(RightSidebarSlotIpc.ReportLayout, 's1', {
+    expanded: true, fullscreen: false, rightbarWidth: 460,
+  });
 });

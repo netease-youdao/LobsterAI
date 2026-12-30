@@ -53,13 +53,21 @@ describe('preview agent catalog', () => {
   });
 
   test('keeps sidebar data in LobsterAI and only grants access to the selected task and adopted drafts', () => {
-    const { catalog, initialSessionId, canOpen, bind } = fixture();
-    expect(catalog).toEqual({ language: 'zh', transcriptView: TranscriptView.Standard, dark: false, nativeInput: false, collapsed: false, mac: process.platform === 'darwin' });
+    const { catalog, initialSessionId, canOpen, bind, boundSessionIds, state } = fixture();
+    expect(catalog).toEqual({
+      language: 'zh', transcriptView: TranscriptView.Standard, dark: false,
+      nativeInput: false, collapsed: false, mac: process.platform === 'darwin', unifiedRightbar: true,
+    });
     expect(initialSessionId).toBe('native-first');
     expect(canOpen('native-first')).toBe(true);
     expect(canOpen('native-new')).toBe(false);
+    expect(boundSessionIds()).toEqual(['native-first']);
     expect(bind('new')).toBe('native-new');
     expect(canOpen('native-new')).toBe(true);
+    expect(boundSessionIds()).toEqual(['native-first', 'native-new']);
+    state.allowed = false;
+    expect(boundSessionIds()).toEqual([]);
+    state.allowed = true;
     for (const id of ['private', 'excluded', 'internal', 'legacy', 'moved', 'unbound', 'disabled', 'hidden']) {
       expect(bind(id)).toBe('');
       expect(canOpen('native-' + id)).toBe(false);

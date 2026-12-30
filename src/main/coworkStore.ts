@@ -74,6 +74,7 @@ import {
   type DshPermissionPreset,
   parseDshPermissionPreset,
 } from '../shared/dshEngine/hostConstants';
+import { workbenchOfficeFormat } from '../shared/dshEngine/workbench';
 import { workbenchDocumentLinks } from '../shared/dshEngine/workbenchDocuments';
 import type {
   KitReference,
@@ -1748,18 +1749,22 @@ export class CoworkStore {
   }
 
   hasDocumentMention(sessionId: string, file: string): boolean {
-    const direct = this.getOne<{ id: string }>(`
-      SELECT id FROM cowork_messages
-      WHERE session_id = ? AND type IN ('assistant', 'user') AND (instr(content, ?) OR instr(content, ?))
-      LIMIT 1
-    `, [sessionId, file, encodeURI(file)]);
-    if (direct) return true;
+    // Legacy Office path buttons can originate from plain text. Other
+    // preview types must be actual link destinations, never substrings.
+    if (workbenchOfficeFormat(file)) {
+      const direct = this.getOne<{ id: string }>(`
+        SELECT id FROM cowork_messages
+        WHERE session_id = ? AND type IN ('assistant', 'user') AND (instr(content, ?) OR instr(content, ?))
+        LIMIT 1
+      `, [sessionId, file, encodeURI(file)]);
+      if (direct) return true;
+    }
 
     // A stored link can escape just the spaces while Chromium also escapes
     // the non-ASCII filename. Compare decoded destinations, not basenames.
     const rows = this.db.prepare<[string], { content: string }>(`
       SELECT content FROM cowork_messages
-      WHERE session_id = ? AND type IN ('assistant', 'user') AND instr(content, '%') AND instr(content, '](')
+      WHERE session_id = ? AND type IN ('assistant', 'user') AND instr(content, '](')
       ORDER BY COALESCE(sequence, created_at) DESC, created_at DESC
     `).iterate(sessionId);
     for (const { content } of rows) {

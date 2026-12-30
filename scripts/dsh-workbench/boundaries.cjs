@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const artifactUI = require('./artifact-ui.cjs');
 const { randomUUID } = require('node:crypto');
 const sqlite = require('better-sqlite3');
 const { until } = require('./desktop.cjs');
@@ -14,12 +15,12 @@ const draft = '停用期间的草稿';
 
 async function checkArtifactPlugins(page, client, contextEnabled, capture) {
   await button(client, '打开预览面板').click();
-  await waitForArtifact(page, client);
-  const entries = page.getByRole('group', { name: '插件', exact: true });
+  const guide = await waitForArtifact(page, client);
+  const entries = guide.getByRole('group', { name: '插件', exact: true });
   await entries.getByRole('button', { name: /游戏工坊.*游戏墙/ }).waitFor();
   assert.equal(await button(entries, '上下文').count(), contextEnabled ? 1 : 0);
   await capture(client, contextEnabled ? 'artifact-enabled' : 'artifact-disabled');
-  await button(page, '收起预览面板').click();
+  await artifactUI.collapse(page, client);
   await button(client, '打开预览面板').waitFor();
 }
 

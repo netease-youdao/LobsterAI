@@ -46,7 +46,8 @@ async function verifySoak(ctx) {
     await step('A9 · 同窗连续办公 ' + n, async () => {
       const canvas = await measureCanvas(desktop, true);
       const docs = await measureDocuments(desktop, true, 'WB-' + n + '-文档-');
-      if (await button(page, '收起预览面板').isVisible()) await button(page, '收起预览面板').click();
+      const collapse = desktop.native().locator('[data-sidebar-right-open]:visible [data-sidebar-right-toggle]').first();
+      if (await collapse.isVisible()) await collapse.click();
       await button(await waitMounted(desktop, title), '打开预览面板').waitFor();
       const measuredAt = performance.now();
       const closed = await sample(desktop);

@@ -33,6 +33,7 @@ import {
   activateArtifactNewTab,
   activateArtifactPreviewTab,
   addLinkedFileArtifact,
+  adoptHomeTabs,
   type ArtifactPreviewTab,
   ArtifactSpecialTab,
   closeArtifactPreviewTab,
@@ -1248,6 +1249,17 @@ export function useHomeArtifactPanel({
     contentRowRef,
     promptInputAreaRef,
     artifactTabsScrollRef,
+    adoptForSession: (sessionId: string) => {
+      if (!isPanelOpen || !mountedRef.current) return;
+      dispatch(adoptHomeTabs({
+        sessionId, browsers: browserTabsRef.current, special: activeSpecialPreviewTab,
+        filesOpen: isFileListPreviewTabOpen, guideOpen: isNewTabPreviewTabOpen,
+      }));
+      updateBrowserTabs(() => EMPTY_SESSION_BROWSER_TABS_STATE);
+      setActiveSpecialPreviewTab(ArtifactSpecialTab.NewTab);
+      setIsFileListPreviewTabOpen(false);
+      setIsNewTabPreviewTabOpen(false);
+    },
     homeArtifacts,
     artifactTabsWithArtifacts,
     activeArtifactPreviewTab,

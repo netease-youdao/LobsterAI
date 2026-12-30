@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
+import { CoworkSessionSource } from '../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
 import { ModelPresetId, ModelPresetIpc, modelPresetModelId } from '../../shared/modelPresets/constants';
 import { ApiFormat, ModelThinkingLevel, OpenClawProviderId, OpenClawThinkingLevel } from '../../shared/providers';
@@ -58,6 +59,26 @@ function fixture() {
 }
 
 describe('model preset selection access', () => {
+  test('resolves a blank tool task preset only for the first send, including image requirements', async () => {
+    const f = fixture();
+    const session = f.getSession();
+    session.modelPresetId = ModelPresetId.Balanced;
+    session.totalMessages = 0;
+    session.thinkingLevel = ModelThinkingLevel.High;
+    expect(f.prepareFirstTurn(session, true)).toBeUndefined();
+    session.source = CoworkSessionSource.Desktop;
+    session.claudeSessionId = DSH_SESSION_ID_PREFIX + 'draft';
+    expect(f.prepareFirstTurn({ ...session, modelOverride: modelRef }, true)).toBeUndefined();
+    expect(f.prepareFirstTurn({ ...session, totalMessages: 1 }, true)).toBeUndefined();
+    expect(f.resolve).not.toHaveBeenCalled();
+    await f.prepareFirstTurn(session, true);
+    expect(f.resolve).toHaveBeenCalledWith(session.id, ModelPresetId.Balanced, true);
+    expect(f.updateSession).toHaveBeenCalledWith(session.id, expect.objectContaining({
+      modelOverride: modelRef, modelPresetId: ModelPresetId.Balanced, thinkingLevel: ModelThinkingLevel.High,
+    }), { touchUpdatedAt: false });
+    expect(f.patchSession).not.toHaveBeenCalled();
+  });
+
   test('denies selection before reading a session or starting preparation', () => {
     const f = fixture(); f.revoke();
     expect(() => f.choose('session', ModelPresetId.Balanced, false)).toThrow('access denied');

@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const artifactUI = require('./artifact-ui.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { zipSync, unzipSync } = require('fflate');
@@ -17,7 +18,7 @@ const external = 'WB-disk-version';
 const note = type => '保留的草稿-' + type;
 const viewFor = (desktop, type) => type === 'word'
   ? until(() => desktop.pages().find(p => p.url().includes('/word-panel.html')), 'Word editor')
-  : desktop.page;
+  : artifactUI.surface(desktop.page, '[data-artifact-tab-body]');
 
 function changeOnDisk(file, part) {
   const archive = unzipSync(fs.readFileSync(file));
@@ -38,19 +39,19 @@ async function verifyOfficeConflicts({ desktop, profile, model, step, capture })
   await button(client, '打开预览面板').click();
   for (const [type, label, part] of testCases) {
     await step('A5 · ' + type + ' 遇到外部改动保留恢复副本', async () => {
-      if (type !== 'excel') await button(page, '添加标签页').first().click();
-      await newFile(page, label);
+      if (type !== 'excel') await button(client, '新标签页').first().click();
+      await newFile(await artifactUI.guide(page, client), label);
       const file = path.join(profile.cwd, names[type]);
       const editor = await viewFor(desktop, type);
       if (type === 'word') {
         await editor.locator('.docx-pages').first().click({ position: { x: 90, y: 64 }, timeout: 20_000 });
         await editor.keyboard.insertText(note(type));
       } else if (type === 'ppt') {
-        await page.getByRole('listbox', { name: '幻灯片列表' }).waitFor({ timeout: 20_000 });
-        await setTitle(page, note(type));
+        await editor.getByRole('listbox', { name: '幻灯片列表' }).waitFor({ timeout: 20_000 });
+        await setTitle(editor, note(type));
       } else {
-        await page.getByRole('tab', { name: 'Sheet1' }).waitFor({ timeout: 20_000 });
-        await fillCell(page, note(type));
+        await editor.getByRole('tab', { name: 'Sheet1' }).waitFor({ timeout: 20_000 });
+        await fillCell(editor, note(type));
       }
       const changed = changeOnDisk(file, part);
       await editor.keyboard.press('ControlOrMeta+s');
@@ -77,26 +78,14 @@ async function verifyOfficeConflicts({ desktop, profile, model, step, capture })
 
 async function reopen(desktop, type) {
   const { page } = desktop;
-  const tab = button(page, names[type]).first();
-  if (await tab.isVisible()) {
-    await tab.click();
-    return;
-  }
-  const add = button(page, '添加标签页').first();
-  const files = button(page, '文件').first();
-  if (!await add.isVisible() && !await files.isVisible()) {
-    const client = await waitMounted(desktop, title);
-    await button(client, '打开预览面板').click();
-    await add.or(files).first().waitFor();
-  }
-  if (await tab.isVisible()) {
-    await tab.click();
-    return;
-  }
-  if (!await files.isVisible()) await add.click();
-  await files.click();
-  const tree = page.getByRole('tree', { name: '文件', exact: true });
-  await tree.getByRole('treeitem', { name: names[type] }).dblclick();
+  const client = await waitMounted(desktop, title);
+  const tab = artifactUI.title(client, names[type]).first();
+  if (await tab.isVisible()) return tab.click();
+  const guide = await artifactUI.showGuide(page, client);
+  await button(guide, '文件').first().click();
+  const host = await artifactUI.surface(page, '[data-artifact-tab-body]');
+  const tree = host.getByRole('tree', { name: '文件', exact: true });
+  await tree.getByRole('treeitem', { name: names[type] }).first().click();
   await tab.waitFor();
 }
 
@@ -112,8 +101,8 @@ async function verifyRestoredOffice({ desktop, profile, model, step, capture }) 
       await reopen(desktop, type);
       const editor = await viewFor(desktop, type);
       await editor.getByText(/发现上次未保存的恢复副本/).first().waitFor({ timeout: 20_000 });
-      if (type === 'excel') await page.getByRole('tab', { name: 'Sheet1' }).waitFor();
-      if (type === 'ppt') await page.getByRole('listbox', { name: '幻灯片列表' }).waitFor();
+      if (type === 'excel') await editor.getByRole('tab', { name: 'Sheet1' }).waitFor();
+      if (type === 'ppt') await editor.getByRole('listbox', { name: '幻灯片列表' }).waitFor();
       if (type === 'word') await editor.locator('.docx-pages').first().waitFor();
       await capture(editor, 'recover-' + type);
       const keep = button(editor, '保留我的编辑').first();

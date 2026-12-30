@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { referenceClient, setEmergencyDisabled, until } = require('./desktop.cjs');
+const artifactUI = require('./artifact-ui.cjs');
 const { waitForArtifact, waitForPluginPanel } = require('./panels.cjs');
 
 const title = 'WB-01 本地验收';
@@ -356,9 +357,8 @@ async function verifyPlugins(ctx) {
     const task = active();
     const draft = '继续修改游戏的操作提示';
     await input().fill(draft);
-    await textButton(client, '打开预览面板').click();
-    await waitForArtifact(page, client);
-    await page.getByRole('button', { name: /游戏工坊.*游戏墙/ }).click();
+    const guide = await artifactUI.showGuide(page, client);
+    await guide.getByRole('button', { name: /游戏工坊.*游戏墙/ }).click();
     await waitForPluginPanel(page, client);
     const game = textButton(client, '打开《星空小站》');
     await game.waitFor();
@@ -372,9 +372,8 @@ async function verifyPlugins(ctx) {
     await gameFrame.locator('canvas').first().click();
     await gameFrame.locator('canvas').first().press('ArrowRight');
     await capture(client, 'artifact-replay');
-    await textButton(client, '打开预览面板').click();
-    await waitForArtifact(page, client);
-    await textButton(page, '收起预览面板').click();
+    await artifactUI.showGuide(page, client);
+    await artifactUI.collapse(page, client);
     await textButton(client, '打开预览面板').waitFor();
     assert.equal(await input().inputValue(), draft);
     assert.deepEqual(active(), task);

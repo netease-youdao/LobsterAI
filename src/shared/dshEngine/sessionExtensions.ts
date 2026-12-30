@@ -56,6 +56,11 @@ export function isValidSessionExtensionId(value: unknown): value is string {
 export const BETTER_SIDEBAR_PREFIX = 'dsh-better-sidebar:';
 export const BETTER_SIDEBAR_FILES = BETTER_SIDEBAR_PREFIX + 'files';
 
+// The product sidebar grants Better Sidebar read-only file access only.
+export function isPreviewSidebarTab(id: string): boolean {
+  return !id.startsWith(BETTER_SIDEBAR_PREFIX) || id === BETTER_SIDEBAR_FILES;
+}
+
 // Scoped packages and DSH plugins can qualify a pane id with their namespace.
 // A colon is never accepted in conversation ids or as a generic URL scheme.
 const QUALIFIED_PANE_ID = /^(?:@[a-z0-9][\w.-]*\/|dsh-)[a-z0-9][\w.-]*:[a-z0-9][\w-]*$/i;

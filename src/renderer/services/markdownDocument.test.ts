@@ -29,6 +29,21 @@ function setup(filePath = '/tmp/document.md') {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('Markdown autosave and recovery', () => {
+  test('a pending close prevents autosave and blur writes until the decision', async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    await f.document.refresh();
+    f.document.setContent('retained');
+    f.document.setClosePending(true);
+    await f.document.flush();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(f.drafts.size).toBe(1);
+    expect(f.api.save).not.toHaveBeenCalled();
+    f.document.setClosePending(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(f.disk().content).toBe('retained');
+  });
+
   test('backs up immediately, debounces typing, and saves an empty document', async () => {
     vi.useFakeTimers();
     const f = setup();

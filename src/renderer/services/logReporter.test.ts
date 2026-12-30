@@ -29,6 +29,7 @@ vi.mock('./installationId', () => ({
 
 import { configService } from './config';
 import {
+  bindDesktopReporter,
   buildLogUrl,
   LogReporterAction,
   LogReporterActionPrefix,
@@ -42,6 +43,20 @@ import {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+test('an embedded editor only reports via its current desktop owner', async () => {
+  vi.stubGlobal('window', { artifactSurfaceGuest: {} });
+  const event = { action: LogReporterAction.ArtifactPreviewAction };
+  const report = vi.fn(async () => true);
+  const prior = bindDesktopReporter(vi.fn());
+  const release = bindDesktopReporter(report);
+  prior();
+  await expect(reportYdAnalyzer(event)).resolves.toBe(true);
+  expect(report).toHaveBeenCalledWith(event, {});
+  release();
+  await expect(reportYdAnalyzer(event)).resolves.toBe(false);
+  expect(report).toHaveBeenCalledOnce();
 });
 
 test('builds a Youdao Analyzer URL with common action parameters', () => {

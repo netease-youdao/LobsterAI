@@ -551,6 +551,19 @@ export class AgentBrowserHost {
     this.syncAttachment();
   }
 
+  /** Capture a JPEG snapshot of the currently visible browser view for overlay occlusion cover. */
+  async captureActiveViewSnapshot(): Promise<string | null> {
+    const view = this.credentialLoginView ?? this.getSelectedPage()?.view;
+    if (!view || !view.webContents || view.webContents.isDestroyed() || !this.desiredVisible) return null;
+    try {
+      const image = await view.webContents.capturePage(undefined, { stayHidden: true });
+      if (!image || image.isEmpty()) return null;
+      return `data:image/jpeg;base64,${image.toJPEG(80).toString('base64')}`;
+    } catch {
+      return null;
+    }
+  }
+
   private get selectedXTab(): XLoginSession | undefined {
     return this.xLogin?.connected && this.xLogin.pageId === this.selectedPageId ? this.xLogin : undefined;
   }

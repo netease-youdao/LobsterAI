@@ -2,8 +2,10 @@
 // header extension strip.
 
 import {
+  BETTER_SIDEBAR_FILES,
   BuiltinSessionViewId,
   type DshSessionExtensionSettings,
+  isPreviewSidebarTab,
   isValidSessionExtensionId,
   MAX_PINNED_SESSION_VIEWS,
   type SessionExtensionCatalogSnapshot,
@@ -109,6 +111,18 @@ function resolveViewLabel(
     return t('coworkSessionViewStats');
   }
   return pickLocalized(item.localizedLabel, language) || item.label || item.id;
+}
+
+// Home has no mounted transcript yet. Use the DSH sidebar slot catalog,
+// excluding conversation views and unconfirmed plugin manifests.
+export function homeSidebarTabs(
+  catalog: SessionExtensionCatalogSnapshot, language: SessionExtensionLocale, t: (key: string) => string,
+) {
+  return catalog.items.filter(item => item.kind === SessionExtensionKind.RightSidebarTab
+    && item.verifiedAtRuntime && isPreviewSidebarTab(item.id)).map(item => {
+    const title = resolveViewLabel(item, language, t);
+    return { id: item.id, title: item.id === BETTER_SIDEBAR_FILES ? t('workbenchBetterSidebar').replace('{title}', title) : title };
+  });
 }
 
 function resolvePluginDisplayName(

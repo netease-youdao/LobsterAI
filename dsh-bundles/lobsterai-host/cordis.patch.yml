@@ -243,6 +243,8 @@
             name: '@deepseek-ai/dsh-tool-todo'
             config:
               allowParallelInProgress: true
+              reminder:
+                enabled: true
           - id: tool-web
             name: '@deepseek-ai/dsh-tool-web'
             config:
@@ -294,6 +296,9 @@
 
     - id: lobster-product-shell
       name: './plugins/product-shell/host.mjs'
+
+    - id: lobster-right-sidebar
+      name: './plugins/right-sidebar/host.mjs'
 
     - id: client-ui-stats
       name: '@deepseek-ai/dsh-experimental-client-ui-stats'

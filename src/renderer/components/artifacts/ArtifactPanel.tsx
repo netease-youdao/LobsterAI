@@ -143,6 +143,7 @@ import {
   type ArtifactFileShareRequest as HtmlSharePendingRequest,
   ArtifactFileShareRequestSource as HtmlSharePendingSource,
 } from './artifactFileSharePolicy';
+import { ArtifactPanelShell } from './ArtifactPanelShell';
 import { ArtifactPreviewGlobeIcon } from './ArtifactPreviewIdentity';
 import ArtifactRenderer from './ArtifactRenderer';
 import {
@@ -757,7 +758,16 @@ export interface LocalServiceDeploymentRequest {
   projectCandidates?: ShareDeploymentProjectCandidate[];
 }
 
-interface ArtifactPanelProps {
+export interface ArtifactTabBodyProps {
+  retainedEditor?: React.ReactNode;
+  projection?: {
+    preview?: import('@shared/artifactPreview/tabs').ArtifactPreviewTab;
+    annotationBatches?: CoworkBrowserAnnotationBatch[];
+    onView: (view: ArtifactContentView) => void;
+    onSelect: (id: string) => void;
+    onAnnotation: (batch: CoworkBrowserAnnotationBatch | null, removedBatchId?: string) => void;
+    onShare?: (artifact: Artifact) => void;
+  };
   sessionId: string;
   artifacts: Artifact[];
   workingDirectory?: string;
@@ -859,7 +869,9 @@ export interface BrowserAnnotationPayload {
 const EMPTY_BROWSER_ANNOTATION_BATCHES: CoworkBrowserAnnotationBatch[] = [];
 const EMPTY_BROWSER_TABS: BrowserPreviewTab[] = [];
 
-const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
+export const ArtifactTabBody: React.FC<ArtifactTabBodyProps> = ({
+  projection,
+  retainedEditor,
   sessionId,
   artifacts,
   workingDirectory = '',
@@ -896,16 +908,18 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
   const dispatch = useDispatch();
   const artifactFileShare = useOptionalArtifactFileShare();
   const panelWidth = useSelector(selectPanelWidth);
-  const activePreviewTab = useSelector((state: RootState) =>
+  const localPreviewTab = useSelector((state: RootState) =>
     selectActivePreviewTab(state, sessionId),
   );
+  const activePreviewTab = projection ? projection.preview : localPreviewTab;
   const authState = useSelector((state: RootState) => state.auth);
-  const browserAnnotationBatches = useSelector(
+  const localAnnotationBatches = useSelector(
     (state: RootState) => (
       state.cowork.draftBrowserAnnotationBatches[sessionId]
       || EMPTY_BROWSER_ANNOTATION_BATCHES
     ),
   );
+  const browserAnnotationBatches = projection?.annotationBatches ?? localAnnotationBatches;
   // Annotations that survive send-time normalization (comment or element edit).
   const annotationSendCount = useMemo(() => browserAnnotationBatches.reduce(
     (total, batch) => total + batch.annotations.filter(
@@ -1025,7 +1039,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
   const isBrowserTabActive = !selectedArtifact && activeSpecialTab === ArtifactSpecialTab.Browser;
   const artifactToolbarPublishTarget = resolveArtifactPreviewToolbarPublishTarget(
     selectedArtifact,
-    Boolean(artifactFileShare),
+    Boolean(projection?.onShare || artifactFileShare),
   );
   const selectedArtifactId = selectedArtifact?.id ?? null;
   const activeTab = activePreviewTab?.contentView ?? ArtifactContentView.Preview;
@@ -1210,6 +1224,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
 
   const handleBrowserAnnotationBatchChange = useCallback(
     (batch: CoworkBrowserAnnotationBatch | null, removedBatchId?: string) => {
+      if (projection) return projection.onAnnotation(batch, removedBatchId);
       if (batch) {
         dispatch(upsertDraftBrowserAnnotationBatch({ draftKey: sessionId, batch }));
       } else if (removedBatchId) {
@@ -1219,7 +1234,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
         }));
       }
     },
-    [dispatch, sessionId],
+    [dispatch, projection, sessionId],
   );
 
   const rememberLocalServiceProjectDirectory = useCallback((
@@ -1790,6 +1805,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
         onOpenHtmlFileInBrowser(artifact);
         return;
       }
+      if (projection) return projection.onSelect(id);
       onOpenFileListTab?.();
       dispatch(openArtifactPreviewTab({ sessionId, artifactId: id }));
     },
@@ -1799,6 +1815,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       onOpenFileListTab,
       onOpenHtmlFileInBrowser,
       openLocalServiceArtifact,
+      projection,
       sessionId,
     ],
   );
@@ -1829,6 +1846,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       if (id === selectedArtifactId || shouldCloseDrawerOnFileSelect) {
         closeFileListDrawer();
       }
+      if (projection) return projection.onSelect(id);
       dispatch(openArtifactPreviewTab({ sessionId, artifactId: id }));
     },
     [
@@ -1837,6 +1855,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       dispatch,
       onOpenHtmlFileInBrowser,
       openLocalServiceArtifact,
+      projection,
       selectedArtifactId,
       sessionId,
       shouldCloseDrawerOnFileSelect,
@@ -1869,6 +1888,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
       reportSelectedArtifactAction('content_view_change', {
         targetContentView: contentView,
       });
+      if (projection) return projection.onView(contentView);
       dispatch(
         setPreviewTabContentView({
           sessionId,
@@ -1877,16 +1897,17 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
         }),
       );
     },
-    [activePreviewTab, dispatch, reportSelectedArtifactAction, sessionId],
+    [activePreviewTab, dispatch, projection, reportSelectedArtifactAction, sessionId],
   );
 
   const handleShareSelectedArtifact = useCallback(() => {
+    if (projection?.onShare && artifactToolbarPublishTarget) return projection.onShare(artifactToolbarPublishTarget.artifact);
     if (!artifactFileShare || !artifactToolbarPublishTarget) return;
     void artifactFileShare.openShare(artifactToolbarPublishTarget.artifact, {
       source: ArtifactPreviewActionSource.ArtifactPanel,
       entryPoint: ArtifactPublishEntryPoint.ArtifactToolbar,
     });
-  }, [artifactFileShare, artifactToolbarPublishTarget]);
+  }, [artifactFileShare, artifactToolbarPublishTarget, projection]);
 
   const handleCopy = useCallback(async () => {
     if (!selectedArtifact) return;
@@ -5311,39 +5332,15 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
 
   return (
     <>
-      {/* Drag handle */}
-      {!isPanelExpanded && (
-        <div
-          key="artifact-panel-resize-handle"
-          role="separator"
-          aria-orientation="vertical"
-          className="group relative z-[35] h-full w-1 shrink-0 touch-none cursor-col-resize select-none"
-          onPointerDown={handleResizeStart}
-        >
-          <span aria-hidden="true" className="absolute inset-y-0 -right-[3px] left-0" />
-          <div
-            className={`pointer-events-none absolute inset-y-0 -right-px w-[2px] transition-colors duration-150 ${
-              panelIsResizing
-                ? 'bg-foreground/25 dark:bg-foreground/30'
-                : 'bg-transparent group-hover:bg-foreground/15 dark:group-hover:bg-foreground/20'
-            }`}
-          />
-        </div>
-      )}
-      {/* The key preserves the preview subtree when the preceding drag handle is removed. */}
-      <aside
-        key="artifact-panel-content"
-        style={isPanelExpanded
-          ? { width: '100%', maxWidth: 'none' }
-          : { width: constrainedPanelWidth, maxWidth: constrainedMaxPanelWidth }}
-        className={`${selectedArtifact && isWorkspaceDiffArtifact(selectedArtifact) ? 'bg-white dark:bg-[#181818]' : 'bg-background'} flex flex-col h-full overflow-hidden relative ${
-          isPanelExpanded ? 'min-w-0 flex-1' : 'shrink border-l border-border'
-        }`}
+      <ArtifactPanelShell
+        projected={Boolean(projection)}
+        diff={Boolean(selectedArtifact && isWorkspaceDiffArtifact(selectedArtifact))}
+        isPanelExpanded={isPanelExpanded}
+        constrainedPanelWidth={constrainedPanelWidth}
+        constrainedMaxPanelWidth={constrainedMaxPanelWidth}
+        panelIsResizing={panelIsResizing}
+        handleResizeStart={handleResizeStart}
       >
-        {!isPanelExpanded && panelIsResizing && (
-          <div className="absolute inset-0 z-30 cursor-col-resize bg-transparent" />
-        )}
-
         {browserTabs.length > 0 && (
           <div
             className={
@@ -5479,12 +5476,14 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
             <div className="flex-1 min-h-0 overflow-hidden">
               <OfficePreviewActionsContext.Provider value={officePreviewActionsContextValue}>
                 <ArtifactCodeControlsContext.Provider value={artifactCodeControlsContextValue}>
-                  <ArtifactRenderer
-                    artifact={selectedArtifact}
-                    sessionArtifacts={artifacts}
-                    selectedTextContext={selectedTextContext}
-                    sourceView={isCodeViewActive}
-                  />
+                  {retainedEditor ?? (
+                    <ArtifactRenderer
+                      artifact={selectedArtifact}
+                      sessionArtifacts={artifacts}
+                      selectedTextContext={selectedTextContext}
+                      sourceView={isCodeViewActive}
+                    />
+                  )}
                 </ArtifactCodeControlsContext.Provider>
               </OfficePreviewActionsContext.Provider>
             </div>
@@ -5540,7 +5539,7 @@ const ArtifactPanel: React.FC<ArtifactPanelProps> = ({
             )}
           </div>
         )}
-      </aside>
+      </ArtifactPanelShell>
       {htmlShareDialog &&
         createPortal(
           <div className="fixed inset-0 z-[10000] flex items-center justify-center bg-black/35 px-4">
@@ -7005,6 +7004,7 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
   const navigationVersionRef = useRef(1);
   const annotationRevisionRef = useRef(0);
   const annotationBatchRef = useRef(annotationBatch);
+  const receivedBatchRef = useRef(annotationBatch);
   const pendingCaptureRef = useRef(new Map<string, {
     resolve: (capture: CoworkBrowserAnnotation['capture']) => void;
     reject: (error: Error) => void;
@@ -7085,11 +7085,16 @@ const BrowserTabContent: React.FC<BrowserTabContentProps> = ({
   }, []);
 
   useEffect(() => {
+    // Starting a projected annotation updates the local ref before the
+    // desktop store can reply. Only a change to a previously received batch
+    // is an external removal. Preserve the pending batch for guest events.
+    if (receivedBatchRef.current === annotationBatch) return;
     const removedBatch = resolveRemovedActiveBrowserAnnotationBatch(
-      annotationBatchRef.current,
+      receivedBatchRef.current,
       annotationBatch,
       isAnnotating,
     );
+    receivedBatchRef.current = annotationBatch;
     annotationBatchRef.current = annotationBatch;
     if (!removedBatch) return;
 
@@ -8683,4 +8688,4 @@ const CloseIcon = () => (
   </svg>
 );
 
-export default ArtifactPanel;
+export default ArtifactTabBody;

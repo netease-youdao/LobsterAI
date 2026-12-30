@@ -1,16 +1,19 @@
-import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 import { AgentId } from '../../../shared/agent/constants';
+import { isPreviewSidebarTab } from '../../../shared/dshEngine/sessionExtensions';
+import type { HomeToolTarget } from '../../../shared/dshEngine/workbench';
 import {
   PRODUCT_COMMANDS, WORKBENCH_COMMAND_NAME, type WorkbenchCommand, type WorkbenchCommandFiles, workbenchCommandName,
   type WorkbenchCommandResult, WorkbenchCommandScope, type WorkbenchCommandTarget,
 } from '../../../shared/dshEngine/workbenchCommands';
 import type { CoworkStore } from '../../coworkStore';
 import { t } from '../../i18n';
+import { checkCoworkWorkingDirectory } from '../coworkWorkingDirectory';
 import type { DshBootstrap } from './dshBootstrap';
-import { canUsePreviewDraft } from './previewActions';
+import { bindPreviewDraft, canUsePreviewDraft, sameWorkspace } from './previewActions';
 import { type CommandStages, prepareCommandFiles } from './previewCommandFiles';
+import { discoverShells } from './userTerminal';
 
 interface Access {
   store: CoworkStore;
@@ -44,12 +47,6 @@ export function commandCatalog(raw: unknown, home = false): WorkbenchCommand[] {
   return [...items.values()];
 }
 
-async function sameWorkspace(actual: string, expected: string) {
-  if (path.resolve(actual) === path.resolve(expected)) return true;
-  const [left, right] = await Promise.all([realpath(actual), realpath(expected)]);
-  return left === right;
-}
-
 interface Blank {
   key: string;
   current: () => boolean;
@@ -62,7 +59,7 @@ export class PreviewCommands {
   private blank?: Blank;
   private readonly pending = new Set<string>();
 
-  private async resolve(target: WorkbenchCommandTarget, access: Access) {
+  private async resolve(target: WorkbenchCommandTarget, access: Access, agentId: string = AgentId.Main) {
     const { store, bootstrap, current } = access;
     const { hostManager, previewWorkbench, localDshBindingStore } = bootstrap;
     if (!current() || !target) return;
@@ -79,8 +76,8 @@ export class PreviewCommands {
     const { cwd, agentPreset } = target;
     if (typeof cwd !== 'string' || !path.isAbsolute(cwd) || cwd.includes('\0')
       || (agentPreset !== undefined && (typeof agentPreset !== 'string' || agentPreset.length > 256))
-      || !store.getVisibleAgent(AgentId.Main, store.remoteCreationOwner())?.enabled) return;
-    const key = JSON.stringify([cwd, agentPreset]);
+      || !store.getVisibleAgent(agentId, store.remoteCreationOwner())?.enabled) return;
+    const key = JSON.stringify([cwd, agentPreset, agentId]);
     if (!this.blank || this.blank.key !== key || !this.blank.current()) {
       const id = hostManager.getClient().createSession({ cwd, agentPreset }).then(value => value.sessionId);
       this.blank = { key, current, id };
@@ -88,9 +85,50 @@ export class PreviewCommands {
     const blank = this.blank;
     const id = await blank.id.catch((): undefined => undefined);
     const valid = () => !!id && this.blank === blank && blank.current() && canUsePreviewDraft(id, access)
-      && !!store.getVisibleAgent(AgentId.Main, store.remoteCreationOwner())?.enabled;
+      && !!store.getVisibleAgent(agentId, store.remoteCreationOwner())?.enabled;
     if (id && valid()) return { id, valid, cwd };
     if (this.blank === blank) this.blank = undefined;
+  }
+
+  private async homeDraft(target: HomeToolTarget, access: Access) {
+    if (!target || typeof target.agentId !== 'string' || !target.agentId || target.agentId.length > 256
+      || typeof target.cwd !== 'string' || !path.isAbsolute(target.cwd) || target.cwd.includes('\0')
+      || !checkCoworkWorkingDirectory(target.cwd).ok
+      || (target.modelOverride !== undefined && (typeof target.modelOverride !== 'string' || target.modelOverride.length > 1024))) return;
+    const { cwd, agentPreset } = target;
+    const draft = await this.resolve({ scope: WorkbenchCommandScope.Home, cwd, agentPreset }, access, target.agentId);
+    if (draft?.valid() && !this.pending.has(draft.id)) return draft;
+  }
+
+  async homeShells(target: HomeToolTarget, access: Access) {
+    const draft = await this.homeDraft(target, access);
+    if (!draft) return [];
+    const shells = await discoverShells({ client: access.bootstrap.hostManager.getClient(), agentId: draft.id });
+    return draft.valid() ? shells : [];
+  }
+
+  // Only an explicit launch binds the draft. Browsing cards and choosing a
+  // shell must leave history untouched, and no model message is submitted.
+  async prepareHomeTool(target: HomeToolTarget, tabId: string | undefined, access: Access, changed: (id: string) => void) {
+    const available = () => tabId === undefined || (typeof tabId === 'string' && isPreviewSidebarTab(tabId)
+      && access.bootstrap.sessionExtensionRegistry.hasKnownRightSidebarTab(tabId));
+    if (!available()) return null;
+    const draft = await this.homeDraft(target, access);
+    if (!draft || this.pending.has(draft.id)) return null;
+    const blank = this.blank;
+    this.pending.add(draft.id);
+    try {
+      const current = () => draft.valid() && available();
+      const check = () => { if (!current()) throw new Error(t('workbenchUnavailable')); };
+      check();
+      const { hostManager, runtimeAdapter } = access.bootstrap;
+      await hostManager.setPermissionPreset(runtimeAdapter.getEffectivePermissionPreset(), draft.id, check);
+      check();
+      return await bindPreviewDraft({ ...access, current, changed }, draft.id, t('trayNewTask'), target);
+    } finally {
+      this.pending.delete(draft.id);
+      if (this.blank === blank) this.blank = undefined;
+    }
   }
 
   async list(target: WorkbenchCommandTarget, access: Access): Promise<WorkbenchCommand[] | null> {

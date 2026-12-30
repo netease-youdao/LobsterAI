@@ -56,10 +56,12 @@ async function verifyUserTerminal(client, agentId) {
     second.input({ type: Input.Write, data: 'exit 7\r' });
     await wait(() => terminal.info.state === TerminalState.Exited, 'exit');
     assert.equal(terminal.info.exitCode, 7);
-    assert.equal(await terminal.needsConfirmation(), false);
   } finally {
     await terminal.close();
   }
+  // A user can close a tab before the new shell finishes loading its profile.
+  const starting = await startTerminal(owner, shells[0].path);
+  await starting.close();
   assert.equal((await client.call('terminal/list', { sessionId: agentId })).length, 0);
 }
 module.exports = { verifyUserTerminal };

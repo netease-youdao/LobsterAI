@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm';
 import { expect, test, vi } from 'vitest';
 
 import { dsh } from '../package.json';
+import { DshDurableEventType } from '../src/main/libs/agentEngine/dshExternalEventTranslator';
 import { WorkbenchIpc } from '../src/shared/dshEngine/workbench';
 
 const require = createRequire(import.meta.url);
@@ -329,6 +330,90 @@ test('a short preview fills once after layout without disturbing native reader p
   window.lobsterWorkbenchPreview = false;
   page('auto');
   expect(loadOlder).toHaveBeenLastCalledWith({ deferConsumption: true });
+});
+
+test('AppFrame treats the left sidebar as unoccupied only inside the workbench preview', () => {
+  const code = patched('42-workbench-sidebar', 'dsh-client-ui-layout/lib/client.js', `
+    const sidebarOccupied={getSnapshot:()=>ctx.slots.entries(\`sidebar\`).length>0,subscribe:listener=>ctx.slots.subscribe(\`sidebar\`,listener)};
+    sidebarOccupied
+  `);
+  const subscribe = vi.fn(() => () => {});
+  let entries: unknown[] = [{ name: 'sidebar' }];
+  const ctx = {
+    slots: {
+      entries: (key: string) => (key === 'sidebar' ? entries : []),
+      subscribe,
+    },
+  };
+  const win: { lobsterWorkbenchPreview?: unknown } = {};
+  const occupied = runInNewContext(code, { ctx, window: win }) as {
+    getSnapshot: () => boolean;
+    subscribe: (listener: () => void) => () => void;
+  };
+  expect(occupied.getSnapshot()).toBe(true);
+  entries = [];
+  expect(occupied.getSnapshot()).toBe(false);
+  entries = [{ name: 'sidebar' }, { name: 'sidebar', priority: -100 }];
+  expect(occupied.getSnapshot()).toBe(true);
+  win.lobsterWorkbenchPreview = { canOpen: () => true };
+  expect(occupied.getSnapshot()).toBe(false);
+  const listener = () => {};
+  occupied.subscribe(listener);
+  expect(subscribe).toHaveBeenCalledExactlyOnceWith('sidebar', listener);
+});
+
+test('todo projections settle live and replayed turns without mutating tool history or carrying reminders forward', async () => {
+  const code = patched('43-turn-todos', 'dsh-tool-todo/lib/index.js', `
+    async function installTodoReminder(ctx, config) {
+      return {
+        key: "todoReminder",
+\t\tstateVersion: 1,
+        apply: (state, event) => {
+          if (event.type === "todo/write") { return { unfinishedTodos: event.data.todos, assistantMessagesSinceAnchor: 0 }; }
+          return state;
+        }
+      };
+    }
+    const dock = ({
+      key: "todos",
+      apply: (state, event) => {
+        if (event.type === "todo/write") return event.data.todos;
+        if (event.type === "turn/start") return null;
+        return state;
+      },
+      stateVersion: 2
+\t});
+    ({dock, installTodoReminder})
+  `);
+  const { dock, installTodoReminder } = runInNewContext(code);
+  const status = { Active: 'in_progress', Pending: 'pending', Completed: 'completed' } as const;
+  const items = [status.Completed, status.Active, status.Active, status.Pending].map(
+    (value, index) => Object.freeze({ content: String(index), status: value }),
+  );
+  const written = dock.apply(null, { type: 'todo/write', data: { todos: items } });
+  const end = (kind: string) => ({ type: DshDurableEventType.TurnEnd, data: { reason: { kind } } });
+  const start = { type: DshDurableEventType.TurnStart };
+  const success = end('completed');
+  const done = items.slice(0, 1);
+  expect(dock.stateVersion).toBe(3);
+  expect(written).toBe(items);
+  expect(dock.apply(written, success)).toBeNull();
+  expect(dock.apply([items[3]], success)).toBeNull();
+  expect(dock.apply(done, success)).toBe(done);
+  expect(dock.apply(null, success)).toBeNull();
+  expect(dock.apply(done, start)).toBeNull();
+  const interruptions = ['aborted', 'error', 'interrupted', 'blocked', 'max-tokens', 'forked'].map(end);
+  for (const event of interruptions) {
+    expect(dock.apply(written, event)).toEqual([
+      items[0], { ...items[1], status: status.Pending }, { ...items[2], status: status.Pending }, items[3],
+    ]);
+  }
+  const reminder = await installTodoReminder();
+  expect(reminder.stateVersion).toBe(2);
+  const stale = { unfinishedTodos: items, assistantMessagesSinceAnchor: 64 };
+  for (const boundary of [start, success, ...interruptions]) {
+    expect(reminder.apply(stale, boundary)).toEqual({ unfinishedTodos: null, assistantMessagesSinceAnchor: 0 });
+  }
 });
 
 // The published client owns docking in 0.4.0. Verify the shipped behaviour

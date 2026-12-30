@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
-import { DshOpsAction } from '../../../shared/dshEngine/hostConstants';
 import {
   TerminalError, type TerminalFrame, TerminalFrameType as Frame, type TerminalInput, TerminalInputType as Input,
   type TerminalShell, TerminalState, type TerminalTab,
 } from '../../../shared/terminal/constants';
-import type { DshTypertClient } from './dshTypertClient';
+import { DshRemoteError, type DshTypertClient } from './dshTypertClient';
 
 export const TerminalRpc = {
   Shells: 'terminal/shells',
@@ -16,7 +16,13 @@ export const TerminalRpc = {
   Rename: 'terminal/rename',
 } as const;
 
-type Client = Pick<DshTypertClient, 'call' | 'callOps' | 'openStream' | 'isConnected' | 'waitUntilConnected'>;
+export const TerminalGatewayError = {
+  Internal: 'gateway/internal',
+  Closed: 'gateway/closed',
+  SessionNotFound: 'session/not-found',
+} as const;
+
+type Client = Pick<DshTypertClient, 'call' | 'openStream' | 'isConnected' | 'waitUntilConnected'>;
 export interface TerminalOwner {
   client: Client;
   agentId: string;
@@ -40,12 +46,14 @@ const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const MAX_INPUT_BYTES = 64 * 1024;
 const MAX_PENDING_FRAMES = 2048;
 const USER_ORIGIN = 'user';
+const CLOSE_RETRY_DELAYS_MS = [1_000, 2_000] as const;
 const timeout = () => AbortSignal.timeout(15_000);
 
 export function terminalError(reason: unknown): TerminalError {
   const code = (reason as { code?: string })?.code;
   if (code === TerminalError.Limit) return TerminalError.Limit;
-  if (code === TerminalError.Unavailable || code === 'session/not-found' || code === 'gateway/closed') return TerminalError.Unavailable;
+  if (code === TerminalError.Unavailable || code === TerminalGatewayError.SessionNotFound
+    || code === TerminalGatewayError.Closed) return TerminalError.Unavailable;
   return TerminalError.Failed;
 }
 
@@ -54,7 +62,7 @@ function tab(info: HostInfo, id: string): TerminalTab {
   return { id, title: info.title, state: info.state, exitCode: info.exitCode };
 }
 
-export async function discoverShells({ client, agentId }: TerminalOwner): Promise<TerminalShell[]> {
+export async function discoverShells({ client, agentId }: Pick<TerminalOwner, 'client' | 'agentId'>): Promise<TerminalShell[]> {
   const shells = await client.call<TerminalShell[]>(TerminalRpc.Shells, { agentId }, timeout());
   return shells.map(({ name, path }) => ({ name, path }));
 }
@@ -119,20 +127,23 @@ export class UserTerminal {
     this.info.title = title.trim();
   }
 
-  async needsConfirmation(): Promise<boolean> {
-    if (this.info.state === TerminalState.Exited) return false;
-    const { client, agentId } = this.owner;
-    const result = await client.callOps<{ idle: boolean }>(DshOpsAction.InspectUserTerminal,
-      { sessionId: agentId, id: this.info.id }, AbortSignal.timeout(2000)).catch((): null => null);
-    return result?.idle !== true;
-  }
-
   async close(): Promise<void> {
-    const { client, agentId } = this.owner;
-    try {
-      await client.call(TerminalRpc.Close, { agentId, id: this.info.id }, timeout());
-    } catch (error) {
-      if (terminalError(error) !== TerminalError.Unavailable) throw error;
+    const { client, agentId, current } = this.owner;
+    const signal = timeout();
+    const target = { agentId, id: this.info.id };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await client.call(TerminalRpc.Close, target, signal);
+        break;
+      } catch (error) {
+        if (terminalError(error) === TerminalError.Unavailable) break;
+        // A shell starting its profile can spawn children during DSH's first
+        // cleanup pass. Close is idempotent and the same id can no longer attach.
+        if (attempt >= CLOSE_RETRY_DELAYS_MS.length || !(error instanceof DshRemoteError)
+          || error.code !== TerminalGatewayError.Internal || !current() || !client.isConnected()) throw error;
+        await delay(CLOSE_RETRY_DELAYS_MS[attempt], undefined, { signal });
+        if (!current() || !client.isConnected()) throw error;
+      }
     }
     this.dispose();
   }

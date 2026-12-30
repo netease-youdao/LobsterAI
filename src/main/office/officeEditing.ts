@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-import { app, type BrowserWindow } from 'electron';
+import { app, type BrowserWindow, type WebContents } from 'electron';
 
 import { OfficeEditorId, type OfficeEditorSpec } from '../../shared/office/core/officeEditor';
 import type { OfficeAgentToolResult, OfficePackageInfo, OfficePackageLimits } from '../../shared/office/core/officeFile';
@@ -41,6 +41,9 @@ const failure = (text: string): OfficeAgentToolResult => ({ content: [{ type: 't
 export class OfficeEditing {
   private readonly agents = new Map<OfficeEditorId, OfficeAgentBridge>();
   private readonly unsafeEdits: (() => boolean)[] = [];
+  private readonly formatUnsafeEdits = new Map<OfficeEditorId, () => boolean>();
+  private readonly formatUnsafeListeners = new Map<OfficeEditorId, Set<(unsafe: boolean) => void>>();
+  private extraTrustedContents: () => readonly WebContents[] = () => [];
   private wordPanel?: WordPanelHost;
   private capture?: LibraryFileAccessPolicy['capture'];
   private readonly invalidateOwners: (() => void)[] = [];
@@ -58,15 +61,20 @@ export class OfficeEditing {
     const userDataPath = app.getPath('userData');
     for (const format of this.formats) {
       const { spec } = format;
-      const getContents = spec.id === OfficeEditorId.Word ? () => wordPanel.contents : () => getMainWindow()?.webContents ?? null;
+      const isWord = spec.id === OfficeEditorId.Word;
+      const getContents = isWord ? () => wordPanel.contents : () => getMainWindow()?.webContents ?? null;
+      const getExtraContents = isWord ? undefined : () => this.extraTrustedContents();
       const store = new OfficeFileStore({
         extension: spec.extension,
         maxFileBytes: format.limits.maxFileBytes,
         inspect: format.inspect,
         logTag: format.fileLogTag,
       }, path.join(userDataPath, `${spec.id}-drafts`), capture);
+      let resolveOwnerForPath: ((filePath: string) => WebContents | null) | undefined;
       const agent = new OfficeAgentBridge({
         getContents,
+        getExtraContents,
+        resolveTarget: args => (typeof args.path === 'string' ? resolveOwnerForPath?.(args.path) ?? null : null),
         tools: spec.agent.tools.map(tool => tool.name),
         acknowledgedReadTool: spec.id === OfficeEditorId.Slides ? SlidesAgentTool.Read : undefined,
         requestChannel: spec.channels.AgentRequest,
@@ -75,13 +83,23 @@ export class OfficeEditing {
         logTag: format.agentLogTag,
       });
       const handlers = registerOfficeFileHandlers({
-        channels: spec.channels, store, agent, getContents, editorName: spec.editorName, logTag: format.fileLogTag,
+        channels: spec.channels, store, agent, getContents, getExtraContents, editorName: spec.editorName, logTag: format.fileLogTag,
+        onUnsafeEditsChanged: unsafe => {
+          const listeners = this.formatUnsafeListeners.get(spec.id);
+          if (listeners) for (const listener of listeners) listener(unsafe);
+        },
       });
+      resolveOwnerForPath = handlers.ownerForPath;
       format.registerExtraHandlers?.({ allowed: handlers.allowed, userDataPath });
       this.agents.set(spec.id, agent);
       this.invalidateOwners.push(handlers.accountChanged);
       this.unsafeEdits.push(handlers.hasUnsafeEdits);
+      this.formatUnsafeEdits.set(spec.id, handlers.hasUnsafeEdits);
     }
+  }
+
+  setExtraTrustedContentsProvider(provider: () => readonly WebContents[]): void {
+    this.extraTrustedContents = provider;
   }
 
   accountChanged(): void {
@@ -91,6 +109,28 @@ export class OfficeEditing {
   /** Whether any editor holds edits that are not safely on disk yet. */
   hasUnsafeEdits(): boolean {
     return this.unsafeEdits.some(hasUnsafeEdits => hasUnsafeEdits());
+  }
+
+  hasFormatUnsafeEdits(id: OfficeEditorId): boolean {
+    return this.formatUnsafeEdits.get(id)?.() ?? false;
+  }
+
+  onFormatUnsafeEditsChanged(id: OfficeEditorId, listener: (unsafe: boolean) => void): () => void {
+    let set = this.formatUnsafeListeners.get(id);
+    if (!set) {
+      set = new Set();
+      this.formatUnsafeListeners.set(id, set);
+    }
+    set.add(listener);
+    return () => { set?.delete(listener); };
+  }
+
+  hasWordUnsafeEdits(): boolean {
+    return this.hasFormatUnsafeEdits(OfficeEditorId.Word);
+  }
+
+  onWordUnsafeEditsChanged(listener: (unsafe: boolean) => void): () => void {
+    return this.onFormatUnsafeEditsChanged(OfficeEditorId.Word, listener);
   }
 
   /** Runs an agent tool against the document open in the editor. */

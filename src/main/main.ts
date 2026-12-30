@@ -402,6 +402,7 @@ import {
   isAllowedDshEmbedWebviewUrl,
   registerDshHostHandlers,
 } from './ipcHandlers/dshHost/handlers';
+import { registerRightSidebarSlotHandlers, type RightSidebarSlotController } from './ipcHandlers/dshHost/rightSidebarSlotHandlers';
 import { registerWorkbenchHandlers } from './ipcHandlers/dshHost/workbenchHandlers';
 import { registerEnterpriseAccountHandlers } from './ipcHandlers/enterpriseAccount';
 import { registerImageCreationHandlers } from './ipcHandlers/imageCreation';
@@ -2430,6 +2431,7 @@ let imCommandModelBridge: {
 } | null = null;
 
 let dshBootstrap: DshBootstrap | null = null;
+let rightSidebarSlots: RightSidebarSlotController | null = null;
 let processMemoryMonitor: ProcessMemoryMonitor | null = null;
 let coworkEngineRouter: CoworkEngineRouter | null = null;
 let agentBrowserHost: AgentBrowserHost | null = null;
@@ -2990,6 +2992,7 @@ const getDshBootstrap = (): DshBootstrap => {
       }
     });
     wireCoworkSideChatEvents(dshBootstrap.sideChatManager, canViewCoworkSession);
+    rightSidebarSlots?.attachBootstrap(dshBootstrap);
   }
   return dshBootstrap;
 };
@@ -3034,6 +3037,7 @@ const getAgentBrowserHost = (): AgentBrowserHost => {
       getBrowserConfig: () => getStore().get<AppConfigSettings>('app_config')?.browserWebAccess,
       useSystemProxy: () => getUseSystemProxyFromConfig(getStore().get<AppConfigSettings>('app_config')),
       emitState: event => {
+        rightSidebarSlots?.publishAgentBrowserState(event.state);
         for (const window of BrowserWindow.getAllWindows()) {
           if (!window.isDestroyed()) {
             window.webContents.send(BrowserIpc.HostState, event);
@@ -6542,6 +6546,7 @@ if (!gotTheLock) {
   };
   const getRemoteAccountEpoch = (): string => `${ownershipBootId}:${ownershipAccountEpoch}:${authAccountGeneration}`;
   const releaseTerminals = registerTerminalHandlers({
+    isArtifactSurface: contents => rightSidebarSlots?.getTrustedSurfaceContents().includes(contents) ?? false,
     getWindow: () => mainWindow,
     getBootstrap: getDshBootstrap,
     epoch: getRemoteAccountEpoch,
@@ -6879,6 +6884,7 @@ if (!gotTheLock) {
             for (const window of BrowserWindow.getAllWindows()) artifactFileWatcher.releaseOwner(window.webContents);
             officeEditing.accountChanged();
             wordPanel.accountChanged();
+            rightSidebarSlots?.accountChanged();
           },
           () => remoteSessionCommands?.accountChanged(before, next),
           () => remoteBridge?.accountChanged(),
@@ -7004,6 +7010,7 @@ if (!gotTheLock) {
     fetchWithAuth,
     hasAuthTokens: () => Boolean(getAuthTokens()?.accessToken),
     getSessionKey: getAuthSessionKey,
+    getEnterpriseId: () => getPersistedEnterpriseAccountContext(getStore())?.enterpriseId,
     isTurnActive: (sessionId, messageId) => Boolean(coworkEngineRouter?.isSessionActive(sessionId))
       && getCoworkStore().getLatestUserMessage(sessionId)?.id === messageId,
     isTraceOwnedByCurrentAccount,
@@ -7048,6 +7055,7 @@ if (!gotTheLock) {
     fetchWithAuth,
     hasAuthTokens: () => Boolean(getAuthTokens()?.accessToken),
     getSessionKey: getAuthSessionKey,
+    getEnterpriseId: () => getPersistedEnterpriseAccountContext(getStore())?.enterpriseId,
     isTurnActive: (sideChatId, messageId) => Boolean(dshBootstrap?.sideChatManager.isSideChatActive(sideChatId))
       && dshBootstrap?.sideChatStore.getLatestUserMessage(sideChatId)?.id === messageId,
     isTraceOwnedByCurrentAccount,
@@ -8991,12 +8999,15 @@ if (!gotTheLock) {
     get: key => getStore().get(key), set: (key, value) => getStore().set(key, value),
     changed: version => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(ImageEditingIpc.Changed, version);
+      for (const editor of rightSidebarSlots?.getImageEditors(version.sessionId) ?? []) {
+        editor.send(ImageEditingIpc.Changed, version);
+      }
     },
     publish: version => emitMediaTaskMessage(version.sessionId, `[${version.title}](${pathToFileURL(version.filePath)})`, {
       toolResultDetails: { assets: [{ type: 'image', filePath: version.filePath, localPath: version.filePath, filename: version.title }] },
     }),
   });
-  registerImageEditingHandlers(() => mainWindow, imageEditing);
+  registerImageEditingHandlers(() => mainWindow, imageEditing, sessionId => rightSidebarSlots?.getImageEditors(sessionId) ?? []);
   const persistGeneratedImages = (sessionId: string, assets: RemoteGeneratedMediaAsset[], edit?: ImageEditRequest, taskId = '') => mediaDownloads.run(
     `${sessionId}:image:${edit?.id ?? ''}:${taskId}:${JSON.stringify(assets.map(asset => mediaSourceKey(asset.url)))}`, async () => {
       const result = await persistGeneratedImagesImpl(sessionId, assets, edit);
@@ -11962,13 +11973,16 @@ if (!gotTheLock) {
           `Prompt length ${options.prompt.length}.`,
           `Image attachments ${options.imageAttachments?.length ?? 0}.`,
         );
-        const continueWorkingDirectory = getCoworkStore().getSession(options.sessionId)?.cwd?.trim();
+        const continueSession = getCoworkStore().getSession(options.sessionId);
+        const continueWorkingDirectory = continueSession?.cwd?.trim();
         if (continueWorkingDirectory) {
           const workingDirectoryCheck = checkTaskWorkingDirectory(continueWorkingDirectory);
           if (workingDirectoryCheck.ok === false) {
             return getWorkingDirectoryUnavailableResponse(workingDirectoryCheck);
           }
         }
+        const preset = modelPresetSelection.prepareFirstTurn(continueSession, Boolean(options.imageAttachments?.length));
+        if (preset) await preset;
         const modelRunGate = await ensureServerModelReadyForRun(
           resolveCoworkRunModelRef({ sessionId: options.sessionId }),
         );
@@ -16059,7 +16073,11 @@ if (!gotTheLock) {
     getServerApiBaseUrl,
   });
 
-  registerMarkdownEditingHandlers(() => mainWindow, captureLibraryFileAccess);
+  registerMarkdownEditingHandlers(
+    () => mainWindow,
+    captureLibraryFileAccess,
+    () => rightSidebarSlots?.getTrustedSurfaceContents() ?? [],
+  );
   registerArtifactWorkspaceHandlers({
     getSessionCwd: sessionId => canViewCoworkSession(sessionId) ? getCoworkStore().getSession(sessionId, 0)?.cwd : undefined,
     capture: captureLibraryFileAccess,
@@ -16070,6 +16088,27 @@ if (!gotTheLock) {
     pageUrl: isDev ? new URL('word-panel.html', DEV_SERVER_URL).href : pathToFileURL(path.join(__dirname, '../dist/word-panel.html')).href,
   });
   officeEditing.register(() => mainWindow, wordPanel, captureLibraryFileAccess);
+  rightSidebarSlots = registerRightSidebarSlotHandlers({
+    getWindow: () => mainWindow,
+    getBootstrap: () => dshBootstrap,
+    getCoworkStore: () => (accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() ? getCoworkStore() : null),
+    getWordPanel: () => wordPanel,
+    getOfficeEditing: () => officeEditing,
+    getAgentBrowser: () => getAgentBrowserHost(),
+    captureFileAccess: captureLibraryFileAccess,
+    canView: id => accountRuntimeReady && remoteCredentialsAllowed && !isAuthGateBlocked() && canViewCoworkSession(id),
+    getAppearance: () => {
+      const theme = getInitialTheme();
+      const lang = getLanguage();
+      return { language: lang === 'en' ? 'en' : 'zh', theme, dark: theme === 'dark' };
+    },
+    browserPreload: BROWSER_ANNOTATION_PRELOAD_PATH,
+    artifactSurfacePreload: path.join(__dirname, 'preload.js'),
+    artifactSurfacePageUrl: isDev
+      ? new URL('artifact-surface.html', DEV_SERVER_URL).href
+      : pathToFileURL(path.join(__dirname, '../dist/artifact-surface.html')).href,
+  });
+  if (dshBootstrap) rightSidebarSlots.attachBootstrap(dshBootstrap);
   const pdfClient = getDshPdfPluginClient();
   pdfPanelBridge = registerPdfHandlers({
     getWindow: () => mainWindow,
