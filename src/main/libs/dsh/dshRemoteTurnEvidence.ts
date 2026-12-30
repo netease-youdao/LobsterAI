@@ -6,7 +6,7 @@ import { CoworkSessionStatusValue } from '../../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshStepContextSource } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
-import type { RemoteStore } from '../../remote/remoteStore';
+import { LocalDispatchOrigin, LocalDispatchPhase, type RemoteStore } from '../../remote/remoteStore';
 import type { CoworkSessionRecoverySnapshot } from '../agentEngine/types';
 import { isIdleChildCandidate } from './dshDesktopChildRecovery';
 import { recoverDesktopSteers, type SteerEvidence } from './dshRecoveredSteers';
@@ -318,9 +318,15 @@ export class DshRemoteTurnEvidence {
     }
     // A pre-receipt CUA cancellation could clear the program environment and
     // leave the already delivered *next* turn unresolved without a stop intent.
-    const canRecoverReset = () => store && cowork.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Completed
-      && store.run(sessionId)?.status === RemoteRunStatus.Reconciling && store.isPriorDesktopDispatch(sessionId, binding.remoteRunId)
-      && store.get(`runCommand:${sessionId}`) === null && !store.get(`inputFence:${sessionId}`);
+    const canRecoverReset = () => {
+      if (!store || cowork.getSession(sessionId, 0)?.status !== CoworkSessionStatusValue.Completed
+        || store.run(sessionId)?.status !== RemoteRunStatus.Reconciling || binding.localSteerIds?.length
+        || store.get(`runCommand:${sessionId}`) !== null || store.get(`inputFence:${sessionId}`)
+        || store.pendingDecisionStatus(sessionId, binding.remoteRunId)) return false;
+      // The host verifies the completed turn and reset even when the desktop has not restarted.
+      const dispatch = store.getDispatchSummary(sessionId, binding.remoteRunId);
+      return dispatch?.origin === LocalDispatchOrigin.Local && dispatch.phase === LocalDispatchPhase.Dispatching;
+    };
     if (beforeApply && evidence.status === DshRemoteTurnStatus.Unknown && evidence.accepted === true
       && evidence.hasActiveRun === false && evidence.unknownReason === DshRemoteTurnUnknownReason.ForeignInput
       && evidence.foreignSourceKinds?.length === 1 && evidence.foreignSourceKinds[0] === DshStepContextSource.PtcMode
