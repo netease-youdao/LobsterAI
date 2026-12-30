@@ -1,6 +1,5 @@
 package com.youdao.lobsterai
 
-import android.content.Intent
 import androidx.compose.runtime.MutableState
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -14,8 +13,7 @@ class FollowupProjectionPresentationTest {
     @get:org.junit.Rule val consent = ComposerAcceptedInstallationRule()
     @Test fun oldReplyUpdatesAndOutOfOrderProjectionKeepQuestionVisible() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext,
-            MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val activity = foregroundUiTestActivity()
         instrumentation.waitForIdleSync()
         val store = field("languageStore").get(activity) as AppLanguageStore
         var originalLanguage: AppLanguagePreference? = null

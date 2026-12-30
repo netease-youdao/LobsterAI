@@ -1,6 +1,5 @@
 package com.youdao.lobsterai
 
-import android.content.Intent
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.runtime.MutableState
@@ -17,8 +16,7 @@ class RemoteSyncFailurePresentationTest {
 
     @Test fun projectionWaitAndEmptyStartupFailureMatchIOS() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val activity = instrumentation.startActivitySync(Intent(instrumentation.targetContext,
-            MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val activity = foregroundUiTestActivity()
         instrumentation.waitForIdleSync()
         val language = field("languageStore").get(activity) as AppLanguageStore
         val originalLanguage = language.preference
@@ -49,7 +47,7 @@ class RemoteSyncFailurePresentationTest {
                 setOf("input_schema_v2", "model_selection_v1"), modelSelection = true, sessionControl = true))
         val input = RemoteInputCapabilities(setOf(2), setOf("input_schema_v2", "model_selection_v1"),
             true, true, true, false, true, 32768, 0, emptyList(), sendSupported = true, sendAvailable = true)
-        val notice = "任务状态暂未更新，请稍后查看。"
+        val notice = "电脑正在同步历史消息，草稿已保留。"
         try {
             instrumentation.runOnMainSync {
                 language.select(AppLanguagePreference.SIMPLIFIED_CHINESE)
@@ -105,7 +103,8 @@ class RemoteSyncFailurePresentationTest {
                     set(activity, "remoteProjectionWaitReason", reason)
                     set(activity, "remoteProjectionWaitingSessionId", session.id)
                 }
-                await { !containsText(text) && containsText("已加载的内容") && !containsText(notice) }
+                await { !containsText(text) && containsText("已加载的内容") && !containsText(notice) &&
+                    !containsText("任务状态暂未更新，请稍后查看。") }
                 captureVariants("recovery-${reason.name.lowercase()}")
                 instrumentation.runOnMainSync {
                     assertEquals(session, state(activity, "selectedSession"))

@@ -1,6 +1,5 @@
 package com.youdao.lobsterai
 
-import android.content.Intent
 import android.os.SystemClock
 import androidx.compose.runtime.MutableState
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -17,8 +16,7 @@ class RemoteSessionReadLifecycleTest {
 
     @Test fun foregroundWindowFocusAndCompleteContentAreRequiredBeforeAcknowledging() {
         val inst = InstrumentationRegistry.getInstrumentation()
-        val activity = inst.startActivitySync(Intent(inst.targetContext, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val activity = foregroundUiTestActivity()
         val client = RemoteDevicesClient(inst.targetContext)
         val scope = "read-lifecycle-${UUID.randomUUID()}"
         val session = RemoteSessionSummary("pending:$scope", "fixture", "Computer", "Read lifecycle", "", "", "succeeded", runId = "r",

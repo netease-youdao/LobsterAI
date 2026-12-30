@@ -1,6 +1,5 @@
 package com.youdao.lobsterai
 
-import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.SystemClock
@@ -32,8 +31,7 @@ class RemoteHistoricalStatusAppearanceTest {
 
     @Test fun historicalCardsKeepThemeLargeTextAndClickBehavior() {
         val inst = InstrumentationRegistry.getInstrumentation()
-        val activity = inst.startActivitySync(Intent(inst.targetContext, MainActivity::class.java)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        val activity = foregroundUiTestActivity()
         inst.waitForIdleSync()
         try {
             for ((variant, dark, scale) in listOf(Triple("light", false, 1f), Triple("dark", true, 1f), Triple("large", true, 2f))) {

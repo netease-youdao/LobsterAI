@@ -151,11 +151,12 @@ class AgentSettingsParityUiTest {
         val activity = foregroundUiTestActivity()
         val closed = AtomicInteger()
         val isModel = section == RemoteAgentSettingsSection.MODEL
+        val pricing = ModelPickerPricingState(AppConfiguration.capture(), null, { true }, { PricingRecord(JSONObject()) })
         try {
             inst.runOnMainSync { activity.setContent { LobsterTheme {
                 AgentSettingsScreen(AgentSettingsRequest("fixture", "d", "main", "Lobster", null, null),
                     AppLanguage.SIMPLIFIED_CHINESE, { closed.incrementAndGet() }, client, handlesRootBack = false) { editor ->
-                    activity.ModelPickerSheet(editor.models, editor.key, editor.thinking, null, null, agentSettings = true,
+                    activity.ModelPickerSheet(editor.models, editor.key, editor.thinking, null, null, agentSettings = true, pricingState = pricing,
                         onDismiss = editor.cancel, onCommit = editor.save, allowsInheritedOverride = editor.inherited)
                 }
             } } }
@@ -409,7 +410,7 @@ class AgentSettingsParityUiTest {
             click("助手身份")
             waitText("如需修改，请在与这个 Agent 的对话中告诉它你的要求。")
             screenshot("agent-settings-android-landscape.png")
-            assertTrue(inst.targetContext.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+            assertEquals(Configuration.ORIENTATION_LANDSCAPE, activity.resources.configuration.orientation)
             inst.runOnMainSync { activity.onBackPressedDispatcher.onBackPressed() }
             click("助手身份")
             waitText("如需修改，请在与这个 Agent 的对话中告诉它你的要求。")

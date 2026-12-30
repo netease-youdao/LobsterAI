@@ -84,8 +84,19 @@ class RemoteConversationStatusPresentationTest {
                 set(activity, "selectedSession", session.copy(runId = "run1", runStatus = status,
                     runPresence = RemoteRunPresence.PRESENT))
             }
+            // Cancelled turns with an answer keep one reply footer, without a separate status card.
+            fun stoppedReplyVisible(): Boolean {
+                fun copyButtons(node: AccessibilityNodeInfo?): Int {
+                    if (node == null) return 0
+                    val count = if (node.contentDescription?.toString() == "复制回复") 1 else 0
+                    return count + (0 until node.childCount).sumOf { copyButtons(node.getChild(it)) }
+                }
+                return containsText("已有任务内容") && !containsText("本次任务已停止") &&
+                    !containsText("已提交，等待电脑接收") &&
+                    copyButtons(instrumentation.uiAutomation.rootInActiveWindow) == 1
+            }
             show("cancelled")
-            await { containsText("本次任务已停止") }
+            await { stoppedReplyVisible() }
             assertFalse(containsText("可继续发送消息"))
             captureVariants("body-stopped")
             show("waiting_approval")
@@ -124,7 +135,7 @@ class RemoteConversationStatusPresentationTest {
                 field("remoteReadBaselineGeneration").set(activity, client.readRouteGeneration)
                 set(activity, "remoteMessagesLoading", false)
             }
-            await { containsText("本次任务已停止") && containsText("当前会话暂不可控制") }
+            await { stoppedReplyVisible() && containsText("当前会话暂不可控制") }
 
         } finally {
             instrumentation.runOnMainSync {
