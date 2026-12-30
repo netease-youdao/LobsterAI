@@ -1,6 +1,6 @@
 window.__ModuleLoader__.load({
   id: '@lobsterai/dsh-workbench',
-  factory: () => {
+  factory: require => {
     // Mirrored by src/shared/dshEngine/workbench.ts and sessionExtensions.ts.
     // This bundle runs uncompiled in DSH.
     const channel = {
@@ -145,8 +145,74 @@ window.__ModuleLoader__.load({
       };
     }
 
+    // Only the two registered result providers below accept projections from
+    // their own session stores. No paths, render data or actions come from IPC.
+    function registerResultPanel(ctx) {
+      const { createElement: h, useEffect, useMemo, useState, useSyncExternalStore } = require('react');
+      const labels = {
+        zh: { loading: '正在加载…', missing: '插件结果暂时不可用，请检查插件或重新打开。', empty: '当前没有待处理的内容，可以返回对话。' },
+        en: { loading: 'Loading…', missing: 'Result unavailable. Check the plugin or reopen this panel.', empty: 'Nothing pending. You can return to the conversation.' },
+      };
+      const viewKey = 'deep-view-views';
+      const slots = { view: 'conversation.chat.turnTail', design: 'tool.call.toolview' };
+      const providers = { view: 'deep-view', design: '@zseven-w/dsh-openpencil' };
+      function result(chat, target) {
+        if (target.source === 'view') {
+          for (const turn of chat?.timeline?.turns?.values() ?? []) {
+            const call = turn.data.get(viewKey)?.views?.find(item => item.callId === target.callId);
+            if (call) return call;
+          }
+        } else if (target.source === 'design') {
+          for (const node of chat?.nodes?.values() ?? []) {
+            const block = node.kind === 'tool-call' && node.data.root;
+            if (block?.kind === 'tool-result' && !block.isError && block.callId === target.callId) return block;
+          }
+        }
+      }
+      function ResultPanel({ target, sessionId, useChat, useConversation }) {
+        const { source, callId, seq } = target;
+        const slot = slots[source];
+        const chat = useChat(snapshot => snapshot);
+        const value = result(chat, target);
+        const [loading, setLoading] = useState(true);
+        const entry = useSyncExternalStore(
+          notify => ctx.slots.subscribe(slot, notify),
+          () => ctx.slots.entriesOfSlot(slot).find(item => item.module === providers[source]
+            && (source === 'view' ? item.options.id === viewKey : item.options.key === value?.name)),
+        );
+        useEffect(() => {
+          let current = true;
+          const session = ctx.sessions.binding(sessionId)?.session;
+          // A result selected in older history may precede the first page.
+          const load = !value && seq && session?.getSnapshot().hasMore
+            ? session.loadThrough(seq) : Promise.resolve();
+          void load.catch(() => {}).finally(() => { if (current) setLoading(false); });
+          return () => { current = false; };
+        }, [sessionId, seq, value]);
+        // Turn tails accept an observable list. Narrow it to the one successful
+        // call that owns the card, even if a turn contains several widgets.
+        const turn = useMemo(() => {
+          const data = { views: [value] };
+          const only = { getSnapshot: () => data, subscribe: () => () => {} };
+          return { data: { source: key => key === viewKey ? only : undefined } };
+        }, [value]);
+        const text = labels[ctx.locale.getLocale().active] ?? labels.en;
+        const props = source === 'view'
+          ? { turn, sessionId, useConversation, t: entry?.options.locale && ctx.locale?.bind(entry.options.locale) }
+          : { sessionId, callId, toolName: value?.name, phase: 'result', block: value };
+        return h('div', { style: { margin: '0 auto', maxWidth: 840, padding: '24px', width: '100%' } },
+          h('div', { 'data-lobster-result': source }, entry?.component && value
+            ? h(entry.component, { key: callId, ...props })
+            : h('p', { role: 'status' }, loading ? text.loading : text.missing)),
+          h('p', { role: 'status', 'data-lobster-result-empty': '' }, text.empty));
+      }
+      ctx.slots.inject('lobster.plugin.content', () =>
+        ctx.slots.register({ name: 'lobster.plugin.content' }, ResultPanel));
+    }
+
     function apply(ctx) {
       const preview = window.lobsterWorkbenchPreview;
+      if (preview?.pluginPanel) ctx.inject(['locale'], registerResultPanel);
       const post = data => window.postMessage(data, window.location.origin);
       const mounted = () => ctx.sidebarRight.mounted.getSnapshot();
       let generation = 0;
@@ -277,7 +343,7 @@ window.__ModuleLoader__.load({
           if (preview && tabMatched && tabId === 'dsh-better-sidebar:files') {
             trackFiles(sessionId, ctx.sidebarRight.active()?.id);
           }
-          if (preview && tabMatched && request.placement === 'beside' && window.innerWidth < 760) {
+          if (tabMatched && (preview?.pluginPanel || (preview && request.placement === 'beside' && window.innerWidth < 760))) {
             ctx.sidebarRight.enterFullscreen?.();
           }
           if (preview && tabMatched && request.placement === 'float') {

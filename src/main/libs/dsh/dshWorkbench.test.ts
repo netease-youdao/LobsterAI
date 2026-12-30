@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { ASK_USER_QUESTION_TOOL_NAME } from '../../../shared/cowork/constants';
 import { DSH_ECOSYSTEM_PARTITION, DSH_QUESTION_REQUEST_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { PLUGIN_PANEL_ARGUMENT, PluginPanelSource } from '../../../shared/dshEngine/pluginPanel';
 import { isUnifiedRightSidebarEnabled, UNIFIED_RIGHTBAR_ARGUMENT } from '../../../shared/dshEngine/rightSidebarSlots';
 import { BETTER_SIDEBAR_FILES, BETTER_SIDEBAR_PREFIX, SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
+import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import {
   PREVIEW_ARGUMENT,
   PreviewAction,
@@ -984,6 +986,16 @@ describe('DSH view lifecycle', () => {
     expect(f.bench.commandSession('two')).toBe('two');
   });
 
+  test('catalog discovery loads plugin registrations without mounting a conversation', () => {
+    const f = fixture();
+    expect(f.bench.warm(f.owner as unknown as BrowserWindow, url, () => true, WebUiSource.Catalog)).toBe(true);
+    const args = createView.mock.calls[0][0].webPreferences.additionalArguments;
+    expect(args).toContain(PLUGIN_PANEL_ARGUMENT);
+    expect(args).not.toContain(UNIFIED_RIGHTBAR_ARGUMENT);
+    expect(f.owner.contentView.addChildView).not.toHaveBeenCalled();
+    f.bench.dispose();
+  });
+
   test('repeated warm requests reuse a preview but rebuilding after idle release gets a fresh cacheless partition', () => {
     const f = fixture();
     const owner = f.owner as unknown as BrowserWindow;
@@ -1027,6 +1039,36 @@ describe('DSH view lifecycle', () => {
     expect(second.check).toBe(first.check);
     expect(second.request).toBe(first.request);
     expect(second.download).toBe(first.download);
+  });
+
+  test('an explicit plugin exit honors an unsaved editor and cleans up a detached Electron view', async () => {
+    const f = fixture();
+    const owner = f.owner as unknown as BrowserWindow;
+    const pending = f.bench.open(owner, url, target, 'session', () => f.state.valid, {
+      preview: { nativeInput: false, language: 'zh', dark: false, collapsed: false, mac: true,
+        panel: { source: PluginPanelSource.Design, callId: 'design' } },
+      pluginOnly: true, canOpen: () => true,
+    });
+    f.ready();
+    f.reply();
+    expect((await pending).ok).toBe(true);
+    const args = createView.mock.calls[0][0].webPreferences.additionalArguments;
+    expect(args).toContain(PLUGIN_PANEL_ARGUMENT);
+    expect(args).not.toContain(UNIFIED_RIGHTBAR_ARGUMENT);
+    expect(await f.bench.closePlugin(owner, 'unrelated')).toBe(false);
+    expect(f.wc.close).not.toHaveBeenCalled();
+    const blocked = f.bench.closePlugin(owner, target.viewId);
+    expect(f.wc.close).toHaveBeenCalledWith({ waitForBeforeUnload: true });
+    f.wc.emit('will-prevent-unload', {});
+    expect(await blocked).toBe(false);
+    expect(f.bench.commandSession(target.viewId)).toBe('session');
+    const accepted = f.bench.closePlugin(owner, target.viewId);
+    Object.assign(f.view, { webContents: undefined });
+    f.wc.emit('destroyed');
+    expect(await accepted).toBe(true);
+    expect(f.bench.hasLiveClient).toBe(false);
+    expect(f.bench.getMountedViewId()).toBeNull();
+    expect(f.owner.contentView.removeChildView).toHaveBeenCalledWith(f.view);
   });
 
   test('Home releases only an idle, current preview belonging to this window', () => {

@@ -13,7 +13,7 @@ const marker = '[data-artifact-new-tab]';
 const doc = '[data-artifact-tab-body]';
 const suffix = '/artifact-surface.html';
 
-async function fixtures({ app, page }, cwd) {
+async function fixtures({ app }, cwd) {
   const files = {
     '摘录.txt': 'WorkbenchPlain42',
     '例子.js': 'const workbenchCode42 = 42;',
@@ -25,7 +25,7 @@ async function fixtures({ app, page }, cwd) {
   };
   for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(cwd, name), text);
   fs.copyFileSync(path.join(__dirname, '../../build/icons/png/256x256.png'), path.join(cwd, '图片.png'));
-  // Use Chromium to make local fixtures. No downloads or external encoders.
+  // Generate the local PDF with Chromium.
   const pdf = await app.evaluate(async ({ BrowserWindow }) => {
     const win = new BrowserWindow({ show: false, webPreferences: { sandbox: true, focusOnNavigation: false } });
     try {
@@ -34,32 +34,9 @@ async function fixtures({ app, page }, cwd) {
     } finally { win.destroy(); }
   });
   fs.writeFileSync(path.join(cwd, '阅读.pdf'), Buffer.from(pdf, 'base64'));
-  const webm = await page.evaluate(async () => {
-    const canvas = document.createElement('canvas');
-    canvas.width = 160;
-    canvas.height = 90;
-    const context = canvas.getContext('2d');
-    const stream = canvas.captureStream(12);
-    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' });
-    const chunks = [];
-    const recorded = new Promise((resolve, reject) => {
-      recorder.onerror = reject;
-      recorder.ondataavailable = e => chunks.push(e.data);
-      recorder.onstop = resolve;
-    });
-    recorder.start();
-    for (let i = 0; i < 14; i++) {
-      context.fillStyle = i % 2 ? '#126644' : '#197445';
-      context.fillRect(0, 0, 160, 90);
-      await new Promise(resolve => setTimeout(resolve, 90));
-    }
-    recorder.stop();
-    await recorded;
-    stream.getTracks().forEach(track => track.stop());
-    return Array.from(new Uint8Array(await new Blob(chunks).arrayBuffer()));
-  });
-  assert(webm.length > 100);
-  fs.writeFileSync(path.join(cwd, '视频.webm'), Buffer.from(webm));
+  // An occluded Electron window can produce a header-only MediaRecorder blob.
+  // Use a fixed 15-frame VP8 clip so this case tests the actual preview player.
+  fs.copyFileSync(path.join(__dirname, 'fixtures/preview-vp8.webm'), path.join(cwd, '视频.webm'));
 }
 
 async function verifyFormats({ desktop, model, step: verify, profile, capture }) {
@@ -166,7 +143,9 @@ async function verifyFormats({ desktop, model, step: verify, profile, capture })
     await video.waitFor({ timeout: 8000 });
     assert.match(await video.getAttribute('src'), /^localfile:\/\/local\//);
     await video.evaluate(el => { el.muted = true; return el.play(); });
-    await until(() => video.evaluate(el => el.currentTime > 0.1 && el.videoWidth === 160), 'decoded frames', 5000);
+    await until(() => video.evaluate(el => el.currentTime > 0.1 && el.videoWidth === 160
+      && el.videoHeight === 90 && el.getVideoPlaybackQuality().totalVideoFrames > 0), 'decoded frames', 5000);
+    assert.match(await video.evaluate(el => el.currentSrc), /^localfile:\/\/local\//);
     assert(await video.evaluate(el => { el.pause(); return el.paused; }));
   });
   await step('U3 · 图片标记、撤销和重做', async () => {

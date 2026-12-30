@@ -3,7 +3,11 @@ import { describe, expect, test, vi } from 'vitest';
 import { DshPluginHealth } from '../../../shared/dshEngine/hostConstants';
 import {
   BuiltinSessionViewId,
+  DSH_CONTEXT_PLUGIN,
   DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY,
+  DshContextViewId,
+  RETIRED_STATS_VIEW_ID,
+  SESSION_CONTEXT_TAB,
   SessionExtensionKind,
   UNATTRIBUTED_HEADER_ACTIONS_ID,
 } from '../../../shared/dshEngine/sessionExtensions';
@@ -23,7 +27,7 @@ function createMemoryKv(): SessionExtensionKvPort {
 }
 
 const contextPlugin: RegistryPluginInput = {
-  name: 'dsh-context',
+  name: DSH_CONTEXT_PLUGIN,
   managed: false,
   enabled: true,
   version: '0.87.2',
@@ -41,7 +45,7 @@ const contextPlugin: RegistryPluginInput = {
 };
 
 describe('SessionExtensionRegistry', () => {
-  test('seeds built-in trajectory and stats views and ignores disabled, failed, or managed plugins', () => {
+  test('seeds only built-in trajectory and ignores disabled, failed, or managed plugins', () => {
     const onChanged = vi.fn();
     const registry = new SessionExtensionRegistry({ onChanged });
     const snapshot = registry.syncPlugins({
@@ -57,7 +61,6 @@ describe('SessionExtensionRegistry', () => {
     expect(snapshot.runtimeCalibrated).toBe(false);
     expect(snapshot.items.map((item) => item.id)).toEqual([
       BuiltinSessionViewId.Trajectory,
-      BuiltinSessionViewId.Stats,
       'context',
       'ghost-view',
       'dsh-context/pane',
@@ -72,6 +75,67 @@ describe('SessionExtensionRegistry', () => {
       plugins: [contextPlugin],
     });
     expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  test('ignores old stats and late context registrations after disabling, failure or uninstall', () => {
+    const registry = new SessionExtensionRegistry();
+    const installed = { ...contextPlugin, activeRowCount: 1, modules: [DSH_CONTEXT_PLUGIN] };
+    const sync = (...plugins: RegistryPluginInput[]) =>
+      registry.syncPlugins({ runtimeVersion: '0.4.0-rc.2', safeMode: false, plugins });
+    const report = {
+      views: [
+        { id: RETIRED_STATS_VIEW_ID, label: 'Stats', order: 40 },
+        { id: DshContextViewId.Context, label: 'Context', order: 20 },
+        { id: DshContextViewId.Fleet, label: 'Fleet', order: 30 },
+      ],
+      tabs: [{ id: SESSION_CONTEXT_TAB, title: 'Context', kind: SESSION_CONTEXT_TAB }],
+      hasTabsInfo: true,
+    };
+    const ids = () => registry.getSnapshot().items.map(item => item.id);
+    expect(sync().needsSessionViewDiscovery).toBeUndefined();
+    expect(sync(installed).needsSessionViewDiscovery).toBe(true);
+    registry.updateRuntimeCatalog(report);
+    expect(registry.getSnapshot().needsSessionViewDiscovery).toBeUndefined();
+    expect(ids()).toEqual([BuiltinSessionViewId.Trajectory, DshContextViewId.Context, DshContextViewId.Fleet, SESSION_CONTEXT_TAB]);
+    registry.updateRuntimeCatalog({ ...report, views: report.views.slice(-1), tabs: [] });
+    expect(ids()).toEqual([BuiltinSessionViewId.Trajectory, DshContextViewId.Fleet]);
+    registry.updateRuntimeCatalog({ ...report, views: [] });
+    expect(ids()).toEqual([BuiltinSessionViewId.Trajectory, SESSION_CONTEXT_TAB]);
+    for (const plugins of [
+      [{ ...installed, enabled: false }],
+      [{ ...installed, health: DshPluginHealth.Failed }],
+      [{ ...installed, activeRowCount: 0, health: DshPluginHealth.Starting }],
+      [],
+    ]) {
+      expect(sync(...plugins).needsSessionViewDiscovery).toBeUndefined();
+      registry.updateRuntimeCatalog(report);
+      expect(ids()).toEqual([BuiltinSessionViewId.Trajectory]);
+      expect(registry.hasKnownRightSidebarTab(SESSION_CONTEXT_TAB)).toBe(false);
+    }
+  });
+
+  test('requires dsh-context ownership when the client reports slot modules', () => {
+    const registry = new SessionExtensionRegistry();
+    const other = 'other-plugin';
+    registry.syncPlugins({
+      runtimeVersion: '0.4.0-rc.2', safeMode: false,
+      plugins: [DSH_CONTEXT_PLUGIN, other].map(name => ({
+        name, modules: [name], enabled: true, managed: false, activeRowCount: 1,
+      })),
+    });
+    const report = (module: string) => registry.updateRuntimeCatalog({
+      views: [{ id: DshContextViewId.Context, label: 'Context', order: 20 }],
+      tabs: [{ id: SESSION_CONTEXT_TAB, kind: SESSION_CONTEXT_TAB, title: 'Context' }],
+      hasTabsInfo: true,
+      pluginSlots: [
+        { module, kind: SessionExtensionKind.ConversationView, id: DshContextViewId.Context },
+        { module, kind: SessionExtensionKind.RightSidebarTab, id: SESSION_CONTEXT_TAB },
+      ],
+    })?.items.filter(item => !item.builtin);
+    expect(report(other)).toEqual([]);
+    expect(report(DSH_CONTEXT_PLUGIN)?.map(item => [item.id, item.pluginName])).toEqual([
+      [DshContextViewId.Context, DSH_CONTEXT_PLUGIN], [SESSION_CONTEXT_TAB, DSH_CONTEXT_PLUGIN],
+    ]);
   });
 
   test('calibrates with runtime snapshots, removes static false positives, preserves attribution, and persists display cache', () => {
@@ -160,7 +224,6 @@ describe('SessionExtensionRegistry', () => {
     });
     expect(snap.items.map((item) => item.id)).toEqual([
       BuiltinSessionViewId.Trajectory,
-      BuiltinSessionViewId.Stats,
     ]);
     expect(registry.updateRuntimeCatalog({ views: [{ id: 'x', label: 'X', order: 1 }], tabs: [], headerActionCount: 0, hasTabsInfo: true })).toBeNull();
   });
@@ -193,7 +256,7 @@ describe('SessionExtensionRegistry', () => {
     });
     expect(provisional.provisional).toBe(true);
     expect(provisional.runtimeCalibrated).toBe(true);
-    expect(provisional.items.map((item) => item.id)).toContain('fleet');
+    expect(provisional.items.map((item) => item.id)).not.toContain(DshContextViewId.Fleet);
 
     // Starting plugin with activeRowCount: 0 keeps cached calibration and promotes to authoritative.
     const starting = cold.syncPlugins({
@@ -212,7 +275,7 @@ describe('SessionExtensionRegistry', () => {
       provisional: true,
       plugins: [],
     });
-    expect(ignored.items.map((item) => item.id)).toContain('fleet');
+    expect(ignored.items.map((item) => item.id)).not.toContain(DshContextViewId.Fleet);
     expect(onChanged).toHaveBeenCalledTimes(2);
 
     // Settled partial plugin with changed activeRowCount strictly invalidates the cached runtime catalog.

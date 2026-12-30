@@ -2744,6 +2744,10 @@ interface IElectronAPI {
   };
   terminal: import('../../shared/terminal/constants').TerminalBridge;
   dshHost: {
+    nativeChat: boolean;
+    selectDesktopSession: (key: string, localId: string) => void;
+    leaveDesktopSession: (key: string) => void;
+    cast?: import('../../shared/computerUse/constants').NativeCastApi;
     workbench: import('../../shared/dshEngine/workbench').WorkbenchApi;
     getSessionRecovery: (sessionId: string) => Promise<import('../../shared/dshEngine/hostConstants').DshSessionRecovery | null>;
     onConnectionChanged: (listener: () => void) => () => void;
@@ -2874,7 +2878,7 @@ interface IElectronAPI {
     }) => Promise<DshHostPluginUpdateOutcome>;
     onPluginUpdateState: (listener: (progress: DshHostPluginUpdateProgress) => void) => () => void;
     onPluginsChanged: (listener: (change: { reason?: string }) => void) => () => void;
-    listSessionExtensions: () => Promise<{
+    listSessionExtensions: (options?: { discoverSidebarTabs?: boolean }) => Promise<{
       ok: boolean;
       catalog: import('../../shared/dshEngine/sessionExtensions').SessionExtensionCatalogSnapshot;
     }>;

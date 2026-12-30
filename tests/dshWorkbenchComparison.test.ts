@@ -13,15 +13,15 @@ test('CI shards preserve all groups, order, and both original comparisons', () =
   const first = names('1');
   const second = names('2');
   expect(names()).toEqual([
-    'plugins', 'lifecycle', 'sessions', 'conversation-original', 'conversation', 'history-pages',
+    'plugins', 'native-chat', 'lifecycle', 'sessions', 'conversation-original', 'conversation', 'history-pages',
     'daily', 'stability', 'business', 'plan', 'byok', 'accounts', 'recovery', 'companion',
     'boundaries', 'word', 'office-original', 'office', 'office-recovery', 'documents', 'delivery',
     'media', 'appearance', 'panels-original', 'panels', 'rollback', 'performance-empty',
   ]);
   expect(names('all')).toEqual(names());
-  expect(names('smoke')).toEqual(['sessions', 'recovery', 'boundaries', 'office-recovery']);
+  expect(names('smoke')).toEqual(['native-chat', 'sessions', 'recovery', 'boundaries', 'office-recovery']);
   expect([...first, ...second]).toEqual(names());
-  expect(first).toHaveLength(13);
+  expect(first).toHaveLength(14);
   expect(second).toHaveLength(14);
   expect(first).toContain('conversation-original');
   expect(first.indexOf('conversation')).toBeGreaterThan(first.indexOf('conversation-original'));
@@ -32,7 +32,8 @@ test('CI shards preserve all groups, order, and both original comparisons', () =
 
 test('local full runs still include installed plugins, CUA, soak and both performance groups', () => {
   const groups = planGroups({ pluginSource: 'fixtures', counter: true });
-  expect(groups).toHaveLength(31);
+  expect(groups).toHaveLength(32);
+  expect(groups[1]).toEqual({ name: 'native-chat', suite: 'native-chat', plugins: true });
   expect(groups[0]).toEqual({ name: 'views', suite: 'views', plugins: true });
   expect(groups.slice(-6).map(({ name }: { name: string }) => name)).toEqual([
     'panels-plugins', 'rollback', 'cua', 'soak', 'performance-empty', 'performance-installed',

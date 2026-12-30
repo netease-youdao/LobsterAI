@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
+import { PluginPanelSource } from '../../../shared/dshEngine/pluginPanel';
 import { TranscriptView } from '../../../shared/dshEngine/transcriptView';
 import type { CoworkStore } from '../../coworkStore';
 import type { DshBootstrap } from './dshBootstrap';
@@ -8,6 +9,18 @@ import { buildPreviewCatalog, validPreviewRequest } from './previewCatalog';
 const request = {
   viewId: '8b873570-427f-4f02-8dc7-123456789abc', top: 0, left: 260, bottom: 128, nativeInput: false, language: 'zh', dark: false, currentSessionId: 'first',
 };
+
+test('panel navigation is session-bound and never accepts content, paths or an editor lease', () => {
+  const panel = { source: PluginPanelSource.View, callId: 'call', seq: 9 };
+  expect(validPreviewRequest({ ...request, panel })).toBe(true);
+  for (const malformed of [null, {}, { source: 'unknown' }, { ...panel, callId: '' }, { ...panel, seq: -1 },
+    { ...panel, path: '/private' }, { ...panel, token: 'auth' }, { ...panel, source: PluginPanelSource.Game }]) {
+    expect(validPreviewRequest({ ...request, panel: malformed })).toBe(false);
+  }
+  expect(validPreviewRequest({ ...request, panel, currentSessionId: undefined })).toBe(false);
+  expect(validPreviewRequest({ ...request, panel, staged: true })).toBe(false);
+  expect(validPreviewRequest({ ...request, panel, nativeInput: true })).toBe(false);
+});
 
 function fixture(transcriptView?: TranscriptView) {
   const state = { allowed: true, excluded: false, forward: true, reverse: true, agent: 'research', enabled: true };

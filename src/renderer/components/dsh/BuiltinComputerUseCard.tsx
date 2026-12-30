@@ -6,6 +6,7 @@ import { i18nService } from '@/services/i18n';
 
 import { type BuiltinComputerUse, CUA_PANEL_ID } from '../../../shared/computerUse/constants';
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
+import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { OpenClawEnginePhase } from '../../../shared/openclawEngine/constants';
 import { buildDshEmbeddedPluginUrl } from './pluginViewModel';
 import { useDshEmbedUrl } from './useDshEmbedUrl';
@@ -38,6 +39,11 @@ export function useComputerUse() {
     });
     return unsubscribe;
   }, [refresh]);
+  useEffect(() => {
+    // A reconnect may not emit a new engine phase. Recover a failed read,
+    // never replay an enable/disable action or a permission change.
+    if (failed) return dshHostService.onConnectionChanged(() => void refresh());
+  }, [failed, refresh]);
   return { available: !!state || failed, state, busy, failed, refresh };
 }
 
@@ -47,7 +53,7 @@ function Permissions() {
       panelId: CUA_PANEL_ID,
       theme: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
       language: i18nService.getLanguage() === 'en' ? 'en' : 'zh',
-    }));
+    }), WebUiSource.Permissions, CUA_PANEL_ID);
   return (
     <div className="h-[min(55vh,580px)] border-t border-border bg-background" data-cua-permissions>
       {loadError ? (

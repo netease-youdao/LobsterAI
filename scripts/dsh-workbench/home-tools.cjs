@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { surface } = require('./artifact-ui.cjs');
+const { checkHomeTools, showGuide, surface } = require('./artifact-ui.cjs');
 const { createProfile, launch, until } = require('./desktop.cjs');
 const { startModel } = require('./model.cjs');
 const { button } = require('./sessions.cjs');
@@ -13,6 +13,14 @@ const capture = async (page, name) => {
   const dir = process.env.WORKBENCH_ARTIFACT_OUTPUT;
   if (dir) await page.screenshot({ path: path.join(dir, 'home-tools-' + name + '.png'), scale: 'css' });
 };
+
+async function focusTerminal(view) {
+  const terminal = view.locator('[data-user-terminal]:visible');
+  await terminal.locator('textarea').waitFor({ state: 'attached', timeout: 16000 });
+  await until(async () => !await terminal.locator(':scope > [role="status"]').count()
+    && (await terminal.innerText()).trim().length > 0, 'writable home terminal', 12000);
+  await terminal.locator('.xterm-screen').click();
+}
 
 async function run() {
   const model = await startModel();
@@ -26,10 +34,8 @@ async function run() {
     const home = page.locator('[data-home-artifact-panel-toggle]');
     const guide = page.locator('[data-artifact-new-tab]');
     const tasks = () => rows('select id, title, status, cwd, claude_session_id from cowork_sessions');
-    const context = button(guide.getByRole('group', { name: '插件', exact: true }), '上下文');
     await home.click();
-    await button(guide, '新建终端').waitFor();
-    if (plugin) await context.waitFor({ timeout: 25000 });
+    await checkHomeTools(page);
     await capture(page, 'guide');
     await button(guide, '选择 Shell').click();
     const shell = guide.getByRole('group', { name: '选择 Shell' }).locator('button[title]').first();
@@ -44,15 +50,11 @@ async function run() {
       await shell.click();
     }
     const view = projected ? await surface(page, '[data-user-terminal]') : page;
-    const terminal = view.locator('[data-user-terminal]');
-    await terminal.locator('textarea').first().waitFor({ state: 'attached', timeout: 16000 });
-    await until(async () => !await terminal.locator(':scope > [role="status"]').count()
-      && (await terminal.innerText()).trim().length > 0, 'writable home terminal', 12000);
+    await focusTerminal(view);
     const task = tasks()[0];
     assert.equal(tasks().length, 1);
     assert(task.claude_session_id);
     assert.equal(fs.realpathSync(task.cwd), fs.realpathSync(profile.cwd));
-    await terminal.locator('.xterm-screen').first().click();
     await view.keyboard.type('echo ready42 > home-shell.txt');
     await view.keyboard.press('Enter');
     const file = path.join(profile.cwd, 'home-shell.txt');
@@ -75,41 +77,59 @@ async function run() {
     console.log('First turn reused the terminal session', tasks()[0].title);
 
     if (plugin) {
-      await button(page.getByRole('tree'), '新建任务').last().click();
-      await home.waitFor();
-      if (!await guide.isVisible()) await home.click();
-      await context.click();
       const client = await until(() => desktop.native(), 'DSH client');
+      const sessionGuide = await showGuide(page, projected ? client : page);
+      const plugins = sessionGuide.getByRole('group', { name: '插件', exact: true });
+      await button(plugins, '上下文').click({ timeout: 20000 });
       await client.getByText('系统提示词', { exact: true }).first().waitFor({ timeout: 20000 });
       await capture(client, 'plugin');
       assert.equal(model.calls.length, 1);
-      assert.equal(tasks().length, 2);
-      console.log('Opened the actual dsh-context plugin on a fresh task without a prompt');
+      assert.deepEqual(tasks().map(t => [t.id, t.claude_session_id]), [[task.id, task.claude_session_id]]);
+      console.log('Opened dsh-context in the existing terminal session without a prompt');
     }
     const previous = tasks().map(item => item.id);
     await button(page.getByRole('tree'), '新建任务').last().click();
     await home.waitFor();
+    if (!await guide.isVisible()) await home.click();
+    await checkHomeTools(page);
+    assert.equal(tasks().length, 1);
     await desktop.input().focus();
     await page.keyboard.press('Control+Backquote');
     // Inactive native views can keep their old xterm DOM. Verify the new
     // task's terminal by its own id, then check the selected tab in its dock.
     const next = await until(() => tasks().find(item => !previous.includes(item.id)), 'shortcut task');
+    const list = () => page.evaluate(id => window.electron.terminal.list(id), next.id);
     const tab = await until(async () => {
-      const terminals = await page.evaluate(id => window.electron.terminal.list(id), next.id);
+      const terminals = await list();
       if (!terminals.ok || !terminals.value.length) return;
       assert.equal(terminals.value.length, 1);
       return terminals.value[0];
     }, 'new task terminal', 18000);
     if (projected) {
       const client = await until(() => desktop.native(), 'shortcut DSH client');
-      await client.locator('[data-sidebar-right-open] [aria-selected=true]').filter({ hasText: tab.title }).first()
+      // A hidden session can keep an open dock with the same shell title.
+      const session = await until(() => tasks().find(item => item.id === next.id)?.claude_session_id,
+        'shortcut DSH session');
+      const id = session.replace(/^dsh:/, '');
+      const dock = client.locator(`[data-sidebar-right-session="${id}"][data-sidebar-right-open]:visible`);
+      await dock.getByRole('tab', { selected: true }).getByText(tab.title, { exact: true })
         .waitFor({ timeout: 15000 });
-    } else {
-      await page.locator('[data-user-terminal] textarea').first().waitFor({ state: 'attached', timeout: 16000 });
+      const visible = () => desktop.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().some(win =>
+        win.contentView.children.some(v => v.getVisible() && v.webContents?.getURL().includes('/artifact-surface.html'))));
+      await until(visible, 'visible shortcut terminal surface', 16000);
     }
+    // Check that keystrokes reach this exact PTY, even if an older xterm is still mounted.
+    const shortcut = projected ? await surface(page, '[data-user-terminal]') : page;
+    await focusTerminal(shortcut);
+    await shortcut.keyboard.type('exit 7');
+    await shortcut.keyboard.press('Enter');
+    await until(async () => {
+      const result = await list();
+      return result.ok && result.value.length === 1 && result.value[0].id === tab.id && result.value[0].exitCode === 7;
+    }, 'shortcut terminal received input in the new task', 8000);
     assert.equal(tasks().length, previous.length + 1);
     assert.equal(model.calls.length, 1);
-    console.log('Home keyboard shortcut opened a single terminal before the first turn');
+    console.log('Home keyboard shortcut opened one terminal in the new task and received exit code 7');
     assert.deepEqual(desktop.errors, []);
   } catch (error) {
     for (const [index, view] of (desktop?.pages() || []).entries()) {

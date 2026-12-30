@@ -48,7 +48,7 @@ async function readyCanvas(editor) {
   return canvas;
 }
 
-async function editCanvas(client, file) {
+async function editCanvas(client, file, onDirty) {
   const editor = client.getByRole('dialog', { name: /OpenPencil/ });
   const canvas = await readyCanvas(editor);
   const save = textButton(editor, '保存');
@@ -59,6 +59,7 @@ async function editCanvas(client, file) {
   await client.keyboard.type(saved);
   await client.keyboard.press('Enter');
   await until(() => save.isEnabled(), 'layer rename', 4000);
+  if (onDirty) await onDirty();
   await client.keyboard.press('ControlOrMeta+z');
   await until(() => save.isDisabled(), 'undo', 4000);
   await client.keyboard.press('ControlOrMeta+Shift+z');
@@ -427,4 +428,4 @@ async function verifyRestart({ desktop, profile, model, step, capture }) {
   });
 }
 
-module.exports = { activeGuest, verifyPlugins, verifyRestart, openFromHistory, readyCanvas, title };
+module.exports = { activeGuest, design, editCanvas, verifyPlugins, verifyRestart, openFromHistory, readyCanvas, title };

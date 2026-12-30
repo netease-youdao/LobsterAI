@@ -125,32 +125,6 @@ export const DshSessionExtensionsModal: React.FC<DshSessionExtensionsModalProps>
           </div>
         </div>
 
-        {/* Built-in Stats view */}
-        <div className={`flex items-start justify-between gap-4 px-4 py-3.5 ${settings.enabled ? '' : 'opacity-60'}`}>
-          <div className="min-w-0">
-            <div className={`${SETTINGS_ITEM_TITLE_TEXT} font-medium text-foreground`}>
-              {t('dshSessionExtensionsStatsLabel')}
-            </div>
-            <p className={`mt-0.5 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
-              {t('dshSessionExtensionsStatsDesc')}
-            </p>
-          </div>
-          <div className="shrink-0 pt-0.5">
-            <SettingsSwitch
-              checked={settings.builtinViews.stats}
-              disabled={!settings.enabled}
-              label={t('dshSessionExtensionsStatsLabel')}
-              onClick={() => updateSettings({
-                ...settings,
-                builtinViews: {
-                  ...settings.builtinViews,
-                  stats: !settings.builtinViews.stats,
-                },
-              })}
-            />
-          </div>
-        </div>
-
         <div className={`px-4 py-2.5 ${SETTINGS_META_TEXT} text-secondary`}>
           {t('dshSessionExtensionsPinHint')}
         </div>

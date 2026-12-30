@@ -2,7 +2,6 @@ import path from 'node:path';
 
 import { describe, expect, test, vi } from 'vitest';
 
-import { BETTER_SIDEBAR_PREFIX } from '../../../shared/dshEngine/sessionExtensions';
 import { WorkbenchCommandScope } from '../../../shared/dshEngine/workbenchCommands';
 import { ModelPresetId } from '../../../shared/modelPresets/constants';
 import type { CoworkStore } from '../../coworkStore';
@@ -38,16 +37,18 @@ function fixture() {
       getConfig: () => ({}), updateSession: vi.fn(),
       getVisibleAgent: () => ({ enabled: true }), remoteCreationOwner: () => null,
       getSessionIdByClaudeSessionId: () => null, createSession,
+      getVisibleSidebarSession: (id: string) => id === 'local' ? { agentId: 'main' } : undefined,
     } as unknown as CoworkStore,
     bootstrap: {
-      sessionExtensionRegistry: { hasKnownRightSidebarTab: (id: string) => id === 'context' || id.startsWith(BETTER_SIDEBAR_PREFIX) },
       runtimeAdapter: {
         registerDshSessionMapping,
+        resolveExistingDshSessionId: () => 'native',
         isInternalDshSession: () => false, isLocallyActiveTurn: () => state.busy,
         getEffectivePermissionPreset: () => 'read-only',
       },
       localDshBindingStore: {
         upsertBinding,
+        getByCoworkSessionId: () => ({ dshSessionId: 'native' }),
         getByDshSessionId: (id: string) => id === 'native' || state.bound ? { coworkSessionId: 'local' } : undefined,
         isExcludedSession: () => false, isHistoryStillReferenced: () => false,
       },
@@ -59,6 +60,38 @@ function fixture() {
     upsertBinding, registerDshSessionMapping };
 }
 
+describe('desktop commands', () => {
+  const desktop = { scope: WorkbenchCommandScope.Desktop, sessionId: 'local' } as const;
+  test('executes on the foreground binding with no mounted WebUI or new session', async () => {
+    const { access, state, commands, client } = fixture();
+    state.mounted = false;
+    const active = { ...access, desktop: (id: string) => id === desktop.sessionId };
+    expect(await commands.list(desktop, active)).toEqual([expect.objectContaining({ name: descriptor.name })]);
+    expect(await commands.run(desktop, line, active)).toEqual({ ok: true, text: 'ok' });
+    expect(client.executeCommand).toHaveBeenCalledExactlyOnceWith({ agentId: 'native', line }, expect.any(AbortSignal));
+    expect(client.createSession).not.toHaveBeenCalled();
+    expect(client.promptSession).not.toHaveBeenCalled();
+  });
+
+  test('fails closed when the selection changes, the command is removed or the agent is busy', async () => {
+    const { access, state, commands, client } = fixture();
+    let foreground = true;
+    const active = { ...access, desktop: () => foreground };
+    expect(await commands.list(desktop, access)).toBeNull();
+    expect(await commands.list({ ...desktop, sessionId: 'other' }, active)).toBeNull();
+    client.listCommands.mockImplementationOnce(async () => { foreground = false; return [descriptor]; });
+    expect((await commands.run(desktop, line, active)).ok).toBe(false);
+    foreground = true;
+    client.listCommands.mockResolvedValueOnce([]);
+    expect((await commands.run(desktop, line, active)).ok).toBe(false);
+    expect((await commands.run(desktop, '/not-installed', active)).ok).toBe(false);
+    state.busy = true;
+    expect((await commands.run(desktop, line, active)).ok).toBe(false);
+    expect(client.executeCommand).not.toHaveBeenCalled();
+    expect(client.promptSession).not.toHaveBeenCalled();
+  });
+});
+
 describe('home sidebar tools', () => {
   const task = { cwd: process.cwd(), agentId: 'research', agentPreset: 'code', modelOverride: 'provider/model' };
 
@@ -68,7 +101,9 @@ describe('home sidebar tools', () => {
     const changed = vi.fn();
     expect(await commands.homeShells(task, access)).toEqual([{ name: 'shell', path: '/bin/shell' }]);
     expect(createSession).not.toHaveBeenCalled();
-    const launches = await Promise.all([undefined, 'context'].map(id => commands.prepareHomeTool(task, id, access, changed)));
+    const launches = await Promise.all([
+      commands.prepareHomeTool(task, access, changed), commands.prepareHomeTool(task, access, changed),
+    ]);
     expect(launches.filter(Boolean)).toEqual(['new-local']);
     expect(client.createSession).toHaveBeenCalledOnce();
     expect(client.createSession).toHaveBeenCalledWith({ cwd: task.cwd, agentPreset: task.agentPreset });
@@ -81,33 +116,30 @@ describe('home sidebar tools', () => {
     expect(client.executeCommand).not.toHaveBeenCalled();
   });
 
-  test('a native sidebar tab remembers a pending model preset without contacting the model', async () => {
+  test('a terminal remembers a pending model preset without contacting the model', async () => {
     const { access, client, commands, state } = fixture();
     state.cwd = task.cwd;
     const pending = { ...task, modelOverride: '', modelPresetId: ModelPresetId.Balanced };
-    expect(await commands.prepareHomeTool(pending, 'context', access, vi.fn())).toBe('new-local');
+    expect(await commands.prepareHomeTool(pending, access, vi.fn())).toBe('new-local');
     expect(access.store.updateSession).toHaveBeenCalledWith('new-local', expect.objectContaining({
       modelPresetId: ModelPresetId.Balanced,
     }));
     expect(client.promptSession).not.toHaveBeenCalled();
   });
 
-  test('rejects unknown tabs, restricted panes, invalid directories and stale account or workspace', async () => {
+  test('rejects invalid directories and stale account or workspace', async () => {
     const { access, client, commands, state, createSession } = fixture();
     const changed = vi.fn();
-    for (const id of ['gone', BETTER_SIDEBAR_PREFIX + 'git']) {
-      expect(await commands.prepareHomeTool(task, id, access, changed)).toBeNull();
-    }
-    expect(await commands.prepareHomeTool({ ...task, cwd: '..' }, undefined, access, changed)).toBeNull();
+    expect(await commands.prepareHomeTool({ ...task, cwd: '..' }, access, changed)).toBeNull();
     expect(client.createSession).not.toHaveBeenCalled();
     state.cwd = path.dirname(task.cwd);
-    await expect(commands.prepareHomeTool(task, 'context', access, changed)).rejects.toThrow();
+    await expect(commands.prepareHomeTool(task, access, changed)).rejects.toThrow();
     state.cwd = task.cwd;
     client.getSessionProjections.mockImplementationOnce(async () => {
       state.current = false;
       return { values: { workingDirectory: task.cwd, sessionListMetadata: { blank: true } } };
     });
-    await expect(commands.prepareHomeTool(task, 'context', access, changed)).rejects.toThrow();
+    await expect(commands.prepareHomeTool(task, access, changed)).rejects.toThrow();
     expect(createSession).not.toHaveBeenCalled();
     expect(changed).not.toHaveBeenCalled();
   });

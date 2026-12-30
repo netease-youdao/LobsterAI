@@ -422,6 +422,8 @@ export type DshPluginUpdateOutcomeKind =
   typeof DshPluginUpdateOutcomeKind[keyof typeof DshPluginUpdateOutcomeKind];
 
 export const DshHostIpc = {
+  SelectDesktopSession: 'dshHost:selectDesktopSession',
+  LeaveDesktopSession: 'dshHost:leaveDesktopSession',
   GetStatus: 'dshHost:getStatus',
   GetSessionRecovery: 'dshHost:getSessionRecovery',
   ConnectionChanged: 'dshHost:connectionChanged',

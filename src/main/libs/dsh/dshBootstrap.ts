@@ -49,6 +49,7 @@ import {
   type SessionExtensionCatalogSnapshot,
   SessionExtensionIpc,
 } from '../../../shared/dshEngine/sessionExtensions';
+import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
@@ -58,7 +59,7 @@ import {
 import { OpenClawRepairStage } from '../../../shared/openclawEngine/repair';
 import { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkForkSessionOptions, CoworkSession, CoworkStore } from '../../coworkStore';
-import { t } from '../../i18n';
+import { getLanguage, t } from '../../i18n';
 import {
   type DshChannelInstanceConfig,
   DshChannelsBridge,
@@ -136,6 +137,7 @@ import {
 } from '../loopbackSelfTest';
 import { appendPythonRuntimeToEnv } from '../pythonRuntime';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { isWebuiChatEnabled } from './chatSurface';
 import { officialCuaEnabled, prepareCuaExperiment } from './cuaExperiment';
 import { CuaPresentation } from './cuaPresentation';
 import { CuaSettings } from './cuaSettings';
@@ -639,6 +641,7 @@ export class DshBootstrap {
   readonly workbench: DshWorkbench;
   // Never replace a detached or embedded plugin window when previewing the shell.
   readonly previewWorkbench: DshWorkbench;
+  readonly nativePresentation?: CuaPresentation;
   private catalogClient?: DshWorkbench;
   private catalogTimeout?: ReturnType<typeof setTimeout>;
   readonly sessionExtensionRegistry: SessionExtensionRegistry;
@@ -671,7 +674,7 @@ export class DshBootstrap {
     });
     const trial = officialCuaEnabled(app.isPackaged, app.getAppPath())
       ? prepareCuaExperiment(app.getAppPath(), bundled.hostBundleDir) : undefined;
-    const presentation = trial?.native ? new CuaPresentation(
+    const presentation = trial?.native && process.env.LOBSTERAI_DSH_CAST !== '0' ? new CuaPresentation(
       trial.native, sharedTexture, () => app.getGPUFeatureStatus().gpu_compositing?.startsWith('enabled') === true,
       undefined, process.platform === 'win32' ? probeWindowsAdapter : undefined,
     ) : undefined;
@@ -684,8 +687,10 @@ export class DshBootstrap {
       undefined,
       editorLinks,
     );
+    this.nativePresentation = isWebuiChatEnabled() ? undefined : presentation;
     this.previewWorkbench = new DshWorkbench('LobsterAI',
-      payload => this.sessionExtensionRegistry.updateRuntimeCatalog(payload), presentation, editorLinks, bundled.runtimeDir);
+      payload => this.sessionExtensionRegistry.updateRuntimeCatalog(payload),
+      this.nativePresentation ? undefined : presentation, editorLinks, bundled.runtimeDir);
     this.runtimeDir = bundled.runtimeDir;
     this.hostBundleDir = bundled.hostBundleDir;
     this.channelsBundleDir = bundled.channelsBundleDir;
@@ -697,6 +702,7 @@ export class DshBootstrap {
 
     this.kvStorage = createSqliteKvStoragePort(options.db);
     this.sessionExtensionRegistry = new SessionExtensionRegistry({
+      sidebarScope: () => ({ account: options.cuaAccount?.() ?? '', locale: getLanguage() }),
       onSlotsChanged: () => this.broadcastScheduledTaskEvent(DshHostIpc.PluginsChanged, {}),
       kvStorage: this.kvStorage,
       onChanged: (snapshot) => {
@@ -964,6 +970,7 @@ export class DshBootstrap {
     if (typeof options.coworkStore.createSession === 'function') {
       const createSessionFn = options.coworkStore.createSession;
       const externalStorePort: DshExternalSyncCoworkStorePort = {
+        assertSessionAccess: id => options.coworkStore.remote?.assertActor(id, options.coworkStore.remoteCreationOwner?.() ?? null),
         getSession: (sessionId, messageLimit) => {
           const s = options.coworkStore.getSession(sessionId, messageLimit);
           if (!s) return null;
@@ -1349,7 +1356,7 @@ export class DshBootstrap {
     this.catalogClient = client;
     // Allow asynchronous registrations, but bound lifetime even if loading fails.
     this.catalogTimeout = setTimeout(() => this.closeCatalogClient(), 20_000);
-    return client.warm(owner, url, current);
+    return client.warm(owner, url, current, WebUiSource.Catalog);
   }
 
   private closeCatalogClient(): void {

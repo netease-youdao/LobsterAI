@@ -25,6 +25,9 @@ export const DshExternalRetry = 'retry' as const;
 export type DshExternalMessagePartKind =
   typeof DshExternalMessagePartKind[keyof typeof DshExternalMessagePartKind];
 
+export const DshSessionOrigin = { Side: 'side', Subagent: 'subagent' } as const;
+export type DshSessionOrigin = typeof DshSessionOrigin[keyof typeof DshSessionOrigin];
+
 export const DshDurableEventType = {
   UserMessage: 'user/message',
   AssistantMessage: 'assistant/message',
@@ -79,6 +82,7 @@ export interface DshExternalSessionSummaryLike {
   blank?: boolean;
   parentSessionId?: string;
   origin?: string;
+  isSeeded?: boolean;
   cwd?: string;
   projections?: {
     asOfSeq?: number;
@@ -604,7 +608,14 @@ export function isEligibleExternalDshSummary(
   summary: DshExternalSessionSummaryLike | null | undefined,
 ): boolean {
   if (!summary || typeof summary.sessionId !== 'string' || !summary.sessionId.trim()) return false;
-  if (summary.origin === 'subagent') return false;
+  if (summary.origin === DshSessionOrigin.Subagent) return false;
   if (typeof summary.parentSessionId === 'string' && summary.parentSessionId.trim()) return false;
   return true;
+}
+
+// A plugin can create a private conversation directly on the Host. Native
+// side chats have a parent and forks can carry a seed even without a parent.
+export function isStandalonePluginSession(summary: DshExternalSessionSummaryLike | undefined): boolean {
+  return summary?.origin === DshSessionOrigin.Side && isEligibleExternalDshSummary(summary)
+    && summary.isSeeded === false && !summary.projections?.values?.forkLineage;
 }

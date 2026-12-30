@@ -70,6 +70,7 @@ import {
 } from '../../services/artifactWorkspace';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
+import { dshHostService } from '../../services/dshHost';
 import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
@@ -191,6 +192,7 @@ import {
 } from '../artifacts/browserPreviewTabs';
 import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery';
+import { singleImagesForLayout } from '../artifacts/inlineVideoLayout';
 import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import { DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
 import { isEngineBlockingError } from '../dsh/engineRecoveryViewModel';
@@ -204,7 +206,7 @@ import {
 import { useWorkbenchDocument } from '../dsh/useWorkbenchDocument';
 import { useWorkbenchQuestions } from '../dsh/useWorkbenchQuestions';
 import { useMountedWorkbench, useWorkbenchSwitching } from '../dsh/WorkbenchCommandContext';
-import { useWorkbenchOffice } from '../dsh/workbenchPreference';
+import { useWorkbenchOffice, useWorkbenchPreference } from '../dsh/workbenchPreference';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -2601,12 +2603,15 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
   const desktopView = workbenchEligible && !readOnlyHistory && !currentSession?.imPlatform
     && !currentSession?.scheduledTaskId && (!currentSession?.source || currentSession.source === CoworkSessionSource.Desktop)
     ? transcriptView : undefined;
-  const canOpenWorkbench = workbenchEligible && !pendingPermissions.some(item => item.sessionId === currentSession?.id)
-    && Boolean(extractDshSessionId(currentSession?.claudeSessionId));
+  const { enabled: pluginAccess } = useWorkbenchPreference();
+  const canOpenWorkbench = workbenchEligible && (!dshHostService.nativeChat || (pluginAccess && !!desktopView))
+    && !pendingPermissions.some(item => item.sessionId === currentSession?.id)
+    && Boolean(dshHostService.nativeChat ? dshSessionId : extractDshSessionId(currentSession?.claudeSessionId));
   const sessionExtensions = useSessionExtensions({
     sessionId,
     dshSessionId,
     canOpenWorkbench,
+    guideOpen: isPanelOpen && !isAwaitingRunStart && !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.NewTab,
     isConversationSearchOpen: false,
     isExportingImage: isExportingImage || Boolean(exportImageProgress),
   });
@@ -2948,8 +2953,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     select: setSessionActiveSpecialPreviewTab,
     showNewTab: setSessionNewTabPreviewTabOpen,
   });
-  usePendingHomeTool(homeTool, sessionId, terminals.launcher, mountedWorkbench,
-    !workbenchPanelAllowed && canOpenWorkbench ? sessionExtensions.openWorkbench : undefined);
+  usePendingHomeTool(homeTool, sessionId, terminals.launcher,
+    !!mountedWorkbench || ((dshHostService.nativeChat || !workbenchPanelAllowed) && canOpenWorkbench));
   const activateTerminal = terminals.activateCurrent;
 
   const handleFallbackAfterSideChatClose = useCallback(() => {
@@ -4832,7 +4837,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           },
         });
         if (controller.signal.aborted || artifactsToAdd.length === 0) return;
-        await preloadInlineImages(artifactsToAdd);
+        await preloadInlineImages(singleImagesForLayout(turns, artifactsToAdd));
         if (controller.signal.aborted) return;
         for (const artifact of artifactsToAdd) {
           dispatch(addArtifact({ sessionId, artifact }));
@@ -7619,9 +7624,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       usage={contextUsage}
                       isPerformancePinned={isLiveTelemetryVisible}
                       onTogglePerformancePin={handleToggleLiveTelemetryVisible}
-                      onOpenStats={sessionExtensions.layout.canOpenStatsView
-                        ? () => sessionExtensions.selectView(CoworkSessionViewMode.Stats)
-                        : undefined}
                       onOpenWorkingDirectory={sessionWorkingDirectory
                         ? () => { void openWorkspaceDirectoryInSystem(sessionWorkingDirectory); }
                         : undefined}
@@ -8479,9 +8481,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 isStreaming={isStreaming}
                 showTelemetry={isLiveTelemetryVisible}
                 onToggleTelemetryVisible={handleToggleLiveTelemetryVisible}
-                onOpenStats={sessionExtensions.layout.canOpenStatsView
-                  ? () => sessionExtensions.selectView(CoworkSessionViewMode.Stats)
-                  : undefined}
               />
             )}
             workingDirectory={currentSession?.cwd ?? ''}
@@ -8606,6 +8605,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   onOpenSubagents={handleNewTabOpenSubagents}
                   onOpenWorkspaceChanges={handleNewTabOpenWorkspaceChanges}
                   terminal={terminals.launcher}
+                  plugins={sessionExtensions.sidebarTabs && {
+                    tabs: sessionExtensions.sidebarTabs,
+                    open: async tabId => {
+                      setIsArtifactPanelExpanded(false);
+                      return sessionExtensions.openWorkbench(tabId);
+                    },
+                  }}
                   onCreateSideChat={!remoteManaged ? () => void sideChats.openNewSideChat({ fromNewTab: true }) : undefined}
                   onOpenSideChat={(sideChatId) => sideChats.openExistingSideChat(sideChatId, { fromNewTab: true })}
                   onRenameSideChat={!remoteManaged ? sideChats.renameSideChat : undefined}

@@ -7,10 +7,13 @@ import {
   DSH_SESSION_EXTENSION_SETTINGS_STORAGE_KEY,
   type DshSessionExtensionSettings,
   EMPTY_SESSION_EXTENSION_CATALOG,
+  isDshContextView,
   isValidSessionExtensionId,
   isValidSidebarTabId,
   type LocalizedLabelMap,
   MAX_PINNED_SESSION_VIEWS,
+  RETIRED_STATS_VIEW_ID,
+  SESSION_CONTEXT_TAB,
   type SessionExtensionCatalogSnapshot,
   type SessionExtensionItem,
   SessionExtensionKind,
@@ -74,7 +77,6 @@ function areSettingsEqual(
   return (
     a.enabled === b.enabled
     && a.builtinViews.trajectory === b.builtinViews.trajectory
-    && a.builtinViews.stats === b.builtinViews.stats
     && a.alwaysShowWorkbench === b.alwaysShowWorkbench
     && a.pinnedViewIds.length === b.pinnedViewIds.length
     && a.pinnedViewIds.every((id, index) => id === b.pinnedViewIds[index])
@@ -87,6 +89,7 @@ function catalogContentKey(snapshot: SessionExtensionCatalogSnapshot): string {
     pluginsFingerprint: snapshot.pluginsFingerprint,
     hasWorkbenchFeatures: snapshot.hasWorkbenchFeatures,
     runtimeCalibrated: snapshot.runtimeCalibrated,
+    needsSessionViewDiscovery: snapshot.needsSessionViewDiscovery,
     provisional: Boolean(snapshot.provisional),
     items: snapshot.items,
   });
@@ -150,7 +153,13 @@ function sanitizeCachedCatalogSnapshot(value: unknown): SessionExtensionCatalogS
   const items: SessionExtensionItem[] = [];
   for (const entry of value.items) {
     const sanitized = sanitizeSessionExtensionItem(entry);
-    if (sanitized) items.push(sanitized);
+    if (!sanitized) continue;
+    // Renderer storage has no current plugin inventory. Wait for the Host's
+    // fingerprint-checked catalog before exposing dsh-context after a restart.
+    if (sanitized.kind === SessionExtensionKind.ConversationView
+      && (sanitized.id === RETIRED_STATS_VIEW_ID || isDshContextView(sanitized.id))) continue;
+    if (sanitized.kind === SessionExtensionKind.RightSidebarTab && sanitized.id === SESSION_CONTEXT_TAB) continue;
+    items.push(sanitized);
   }
   return {
     version: typeof value.version === 'number' && Number.isFinite(value.version) ? value.version : 0,
@@ -245,7 +254,7 @@ export function sanitizePinnedViewIds(
   const result: string[] = [];
   const seen = new Set<string>();
   for (const item of value) {
-    if (!isValidSessionExtensionId(item) || item === BuiltinSessionViewId.Chat || seen.has(item)) continue;
+    if (!isValidSessionExtensionId(item) || item === BuiltinSessionViewId.Chat || item === RETIRED_STATS_VIEW_ID || seen.has(item)) continue;
     seen.add(item);
     result.push(item);
     if (result.length >= maxPinned) break;
@@ -268,8 +277,7 @@ export function sanitizeDshSessionExtensionSettings(value: unknown): DshSessionE
   return {
     enabled: record.enabled !== false,
     builtinViews: {
-      trajectory: rawBuiltin?.trajectory === true,
-      stats: rawBuiltin?.stats === true,
+      trajectory: rawBuiltin?.trajectory !== false,
     },
     pinnedViewIds: sanitizePinnedViewIds(record.pinnedViewIds),
     alwaysShowWorkbench: record.alwaysShowWorkbench === true,
@@ -277,7 +285,7 @@ export function sanitizeDshSessionExtensionSettings(value: unknown): DshSessionE
 }
 
 export function hasActiveSessionExtensionOverrides(settings: DshSessionExtensionSettings): boolean {
-  return settings.builtinViews.trajectory || settings.builtinViews.stats;
+  return settings.enabled && settings.builtinViews.trajectory;
 }
 
 export function dispatchDshSessionExtensionSettingsChanged(settings: DshSessionExtensionSettings): void {
@@ -305,13 +313,8 @@ export async function loadDshSessionExtensionSettings(options?: {
       : Boolean(configService.getConfig().developerModeEnabled);
     if (legacyEnabled) {
       const migrated: DshSessionExtensionSettings = {
-        enabled: true,
-        builtinViews: {
-          trajectory: true,
-          stats: true,
-        },
-        pinnedViewIds: [BuiltinSessionViewId.Trajectory, BuiltinSessionViewId.Stats],
-        alwaysShowWorkbench: false,
+        ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
+        pinnedViewIds: [BuiltinSessionViewId.Trajectory],
       };
       await window.electron?.store?.set?.(DSH_SESSION_EXTENSION_SETTINGS_STORAGE_KEY, migrated);
       dispatchDshSessionExtensionSettingsChanged(migrated);

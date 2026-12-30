@@ -81,6 +81,7 @@ import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import CreditsResetCampaignFloat from '../CreditsResetCampaignFloat';
 import { DailyCheckInHeaderEntry } from '../DailyCheckInActivity';
 import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
+import { NativeCastPanel } from '../dsh/NativeCastPanel';
 import { WorkbenchCommandProvider } from '../dsh/WorkbenchCommandContext';
 import HomeCreditsBadge from '../HomeCreditsBadge';
 import HomeShowcaseHub from '../homeShowcase/HomeShowcaseHub';
@@ -291,7 +292,7 @@ const CoworkView: React.FC<CoworkViewProps> = ({
   });
 
   const homeTools = useHomeArtifactTools(
-    isHomeView && !activeDelegatedRun && !sessionNavigationTargetId, isHomeView && homePanel.isPanelOpen,
+    isHomeView && !activeDelegatedRun && !sessionNavigationTargetId,
     {
       cwd: currentAgentWorkingDirectory, agentId: currentAgentId,
       agentPreset: selectedDshAgentPreset === DEFAULT_DSH_AGENT_PRESET_ID ? undefined : selectedDshAgentPreset,
@@ -1477,7 +1478,6 @@ const CoworkView: React.FC<CoworkViewProps> = ({
                             sessionId={homePanel.sessionId}
                             toolPinScope={authOwnerAccountKey}
                             terminal={homeTools.terminal}
-                            plugins={homeTools.plugins}
                             workingDirectory={currentAgentWorkingDirectory}
                             artifacts={homePanel.homeArtifacts}
                             subagents={EMPTY_SUBAGENTS}
@@ -1507,6 +1507,9 @@ const CoworkView: React.FC<CoworkViewProps> = ({
           </div>
           <ImageStudioHost sessionId={homePanel.sessionId} />
         </ArtifactFileShareProvider>
+      )}
+      {dshHostService.nativeChat && currentSession && !activeDelegatedRun && !sessionNavigationTargetId && (
+        <NativeCastPanel key={`${authAccountGeneration}:${currentSession.id}`} sessionId={currentSession.id} />
       )}
       {/* Let the product keep ownership of template drafts and non-default Agent homes. */}
       {renderWorkbench && !activeDelegatedRun && !sessionNavigationTargetId && !modelAccessPrompt

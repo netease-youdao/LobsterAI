@@ -1,7 +1,7 @@
 import path from 'node:path';
 
 import { AgentId } from '../../../shared/agent/constants';
-import { isPreviewSidebarTab } from '../../../shared/dshEngine/sessionExtensions';
+import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import type { HomeToolTarget } from '../../../shared/dshEngine/workbench';
 import {
   PRODUCT_COMMANDS, WORKBENCH_COMMAND_NAME, type WorkbenchCommand, type WorkbenchCommandFiles, workbenchCommandName,
@@ -12,6 +12,7 @@ import { t } from '../../i18n';
 import { checkCoworkWorkingDirectory } from '../coworkWorkingDirectory';
 import type { DshBootstrap } from './dshBootstrap';
 import { bindPreviewDraft, canUsePreviewDraft, sameWorkspace } from './previewActions';
+import { visibleDshSession } from './previewCatalog';
 import { type CommandStages, prepareCommandFiles } from './previewCommandFiles';
 import { discoverShells } from './userTerminal';
 
@@ -20,6 +21,7 @@ interface Access {
   bootstrap: DshBootstrap;
   current: () => boolean;
   commandStages?: () => CommandStages;
+  desktop?: (sessionId: string) => boolean;
 }
 
 // These built-ins depend on client-specific dialogs, downloads or Cowork state.
@@ -63,6 +65,19 @@ export class PreviewCommands {
     const { store, bootstrap, current } = access;
     const { hostManager, previewWorkbench, localDshBindingStore } = bootstrap;
     if (!current() || !target) return;
+    if (target.scope === WorkbenchCommandScope.Desktop) {
+      const { sessionId } = target;
+      if (typeof sessionId !== 'string' || !access.desktop?.(sessionId)) return;
+      const resolve = visibleDshSession(store, bootstrap, access.desktop,
+        source => !source || source === CoworkSessionSource.Desktop);
+      const binding = resolve(sessionId);
+      if (!binding) return;
+      const valid = () => {
+        const next = current() && resolve(sessionId);
+        return !!next && next.id === binding.id && next.agentId === binding.agentId;
+      };
+      return { id: binding.id, valid, sessionId };
+    }
     if (target.scope === WorkbenchCommandScope.Session) {
       const { sessionId, viewId } = target;
       if (typeof sessionId !== 'string' || typeof viewId !== 'string') return;
@@ -107,18 +122,14 @@ export class PreviewCommands {
     return draft.valid() ? shells : [];
   }
 
-  // Only an explicit launch binds the draft. Browsing cards and choosing a
-  // shell must leave history untouched, and no model message is submitted.
-  async prepareHomeTool(target: HomeToolTarget, tabId: string | undefined, access: Access, changed: (id: string) => void) {
-    const available = () => tabId === undefined || (typeof tabId === 'string' && isPreviewSidebarTab(tabId)
-      && access.bootstrap.sessionExtensionRegistry.hasKnownRightSidebarTab(tabId));
-    if (!available()) return null;
+  // Only an explicit terminal launch binds the draft without a first message.
+  async prepareHomeTool(target: HomeToolTarget, access: Access, changed: (id: string) => void) {
     const draft = await this.homeDraft(target, access);
     if (!draft || this.pending.has(draft.id)) return null;
     const blank = this.blank;
     this.pending.add(draft.id);
     try {
-      const current = () => draft.valid() && available();
+      const current = draft.valid;
       const check = () => { if (!current()) throw new Error(t('workbenchUnavailable')); };
       check();
       const { hostManager, runtimeAdapter } = access.bootstrap;

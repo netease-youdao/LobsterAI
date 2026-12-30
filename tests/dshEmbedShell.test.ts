@@ -6,7 +6,7 @@ import * as vm from 'vm';
 import { buildDshSessionViewHash, buildDshSessionViewTargetKey } from '../src/renderer/components/cowork/sessionObservability';
 import { buildDshEmbeddedPluginHash, getAdvancedPluginPanels } from '../src/renderer/components/dsh/pluginViewModel';
 import { DshPluginPanelKind } from '../src/shared/dshEngine/hostConstants';
-import { BuiltinSessionViewId } from '../src/shared/dshEngine/sessionExtensions';
+import { BuiltinSessionViewId, DshContextViewId } from '../src/shared/dshEngine/sessionExtensions';
 import { WorkbenchIpc } from '../src/shared/dshEngine/workbench';
 
 const EMBED_SHELL_CLIENT_PATH = path.resolve(
@@ -524,7 +524,8 @@ describe('lobster-embed-shell client.js', () => {
 });
 
 const sessionId = 'sess-1';
-const { Chat, Stats, Trajectory } = BuiltinSessionViewId;
+const { Chat, Trajectory } = BuiltinSessionViewId;
+const { Context, Fleet } = DshContextViewId;
 const customView = 'CustomView';
 const Phase = { Pending: 'pending', Ready: 'ready', Settling: 'settling', Active: 'active' } as const;
 const sessionHash = (view: string, id = sessionId) =>
@@ -559,7 +560,7 @@ function createSessionHarness(view: string = Trajectory) {
   const registerViews = (...ids: string[]) => shell.setSlotEntries(
     'conversation.view', ids.map((id) => ({ options: { id } })),
   );
-  registerViews(Chat, Stats, Trajectory);
+  registerViews(Chat, Trajectory, Context, Fleet);
   Object.assign(shell.services, {
     sessions: {
       list: { getSnapshot: () => catalog, subscribe },
@@ -638,7 +639,7 @@ describe('session view navigation', () => {
     expect(h.openSession).toHaveBeenCalledTimes(3);
     expect(h.dataset.lobsterEmbedReady).toBe('false');
     expect(vi.getTimerCount()).toBe(0);
-    h.setHash(sessionHash(Stats));
+    h.setHash(sessionHash(Context));
     expect(h.openSession).toHaveBeenCalledTimes(4);
     h.setHash(sessionHash(Trajectory, 'other'));
     vi.advanceTimersByTime(2000);
@@ -708,9 +709,9 @@ describe('session view navigation', () => {
     const h = createSessionHarness(customView);
     h.apply();
     vi.advanceTimersByTime(3500);
-    h.setHash(sessionHash(Stats));
+    h.setHash(sessionHash(Context));
     vi.advanceTimersByTime(5500);
-    expect(h.dataset.lobsterEmbedTarget).toBe(buildDshSessionViewTargetKey(sessionId, Stats));
+    expect(h.dataset.lobsterEmbedTarget).toBe(buildDshSessionViewTargetKey(sessionId, Context));
     expect(h.dataset.lobsterEmbedReady).toBe('true');
     h.setHash(sessionHash(customView));
     vi.advanceTimersByTime(4100);
@@ -739,8 +740,8 @@ describe('session view navigation', () => {
     h.notifySettings();
     await vi.advanceTimersByTimeAsync(2000);
     expect(h.setEnabled).toHaveBeenCalledExactlyOnceWith(true);
-    h.setHash(sessionHash(Stats));
-    expect(h.store.view).toBe(Stats);
+    h.setHash(sessionHash(Context));
+    expect(h.store.view).toBe(Context);
     expect(h.dataset.lobsterEmbedReady).toBe('true');
     h.settings.enabled = true;
     h.setHash(sessionHash(Trajectory));

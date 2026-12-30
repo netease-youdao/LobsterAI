@@ -114,7 +114,22 @@ test('single-row list skips unrelated projections and still checks remote access
   await expect(list({ lobsterSessionId: 'live' }, AbortSignal.abort())).rejects.toThrow();
 });
 
-test('defers grammar initialization only in a workbench and tokenizes real code on demand', () => {
+test('a trajectory guest requests only its binding, other clients use the regular list', async () => {
+  const source = patched('44-trajectory-list', 'dsh-api-session-controller/lib/client.js',
+    '(async function refresh() { return await this.remote.session.list({}); })');
+  const list = vi.fn();
+  const remote = { session: { list } };
+  const sessionId = 'session-trajectory';
+  for (const window of [undefined, {}, { lobsterWorkbenchPreview: true }, { lobsterTrajectorySessionId: sessionId }]) {
+    const refresh = runInNewContext(source, { window });
+    await refresh.call({ remote });
+    expect(list).toHaveBeenLastCalledWith(window?.lobsterTrajectorySessionId ? { lobsterSessionId: sessionId } : {});
+  }
+});
+
+const clients = [{ lobsterWorkbenchPreview: true }, { lobsterTrajectorySessionId: 'session-trajectory' }, {}];
+
+test('defers grammar initialization in a workbench or trajectory and tokenizes real code on demand', () => {
   const source = patched('35-workbench-highlighting', 'dsh-client-ui-primitives/lib/client.js', [
     'const BOOT_GRAMMAR_WARMUPS = [{code:"sample"}];',
     'let singleton;',
@@ -127,12 +142,13 @@ test('defers grammar initialization only in a workbench and tokenizes real code 
     'if(typeof requestIdleCallback===`function`)requestIdleCallback(()=>{highlighter()});else setTimeout(()=>{highlighter()},0).unref?.();',
     'code => highlighter().codeToTokens(code, {})',
   ].join('\n'));
-  for (const preview of [true, false]) {
+  for (const window of clients) {
+    const preview = window.lobsterWorkbenchPreview || window.lobsterTrajectorySessionId;
     const tokenize = vi.fn();
     const createHighlighter = vi.fn(() => ({ codeToTokens: tokenize }));
     const requestIdleCallback = vi.fn((run: () => void) => run());
     const highlight = runInNewContext(source, {
-      window: { lobsterWorkbenchPreview: preview }, requestIdleCallback, createHighlighter,
+      window, requestIdleCallback, createHighlighter,
     });
     expect(createHighlighter).toHaveBeenCalledTimes(preview ? 0 : 1);
     expect(requestIdleCallback).toHaveBeenCalledTimes(preview ? 0 : 1);
@@ -145,7 +161,7 @@ test('defers grammar initialization only in a workbench and tokenizes real code 
   }
 });
 
-test('the preview waits for the host selection and still handles archives and explicit navigation', () => {
+test('trajectory and preview wait for the host selection and still handle archives and explicit navigation', () => {
   const source = patched('36-workbench-navigation', 'dsh-client-ui-workspace/lib/client.js', [
     'const workspace = { clearArchivedCurrent, openSession,',
     '  watchNavigation(){let initial=`waiting`;const reconcile=()=>{',
@@ -154,12 +170,13 @@ test('the preview waits for the host selection and still handles archives and ex
     '  };return reconcile}',
     '};workspace',
   ].join('\n'));
-  for (const preview of [true, false]) {
+  for (const window of clients) {
+    const preview = window.lobsterWorkbenchPreview || window.lobsterTrajectorySessionId;
     const clearArchivedCurrent = vi.fn(() => false);
     const restoreSelection = vi.fn();
     const openSession = vi.fn();
     const workspace = runInNewContext(source, {
-      window: { lobsterWorkbenchPreview: preview }, clearArchivedCurrent, restoreSelection, openSession,
+      window, clearArchivedCurrent, restoreSelection, openSession,
     });
     const reconcile = workspace.watchNavigation();
     reconcile();
