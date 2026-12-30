@@ -258,6 +258,19 @@ function approval(patch: Record<string, any> = {}): any {
     remoteAllowed: true, requiresLocalAction: false, status: 'pending', resolvedAt: null,
     resolution: { phase: 'idle', source: null, confirmedDecision: null, confirmedAt: null }, ...patch };
 }
+it('publishes the original approval only after enabling control and retires just its local blocker', () => {
+  const { remote, runtime } = fixture();
+  const state = approval({ deferProjection: true, remoteAllowed: false, requiresLocalAction: true });
+  runtime.emit('permissionState', 'local', state);
+  expect(remote.run('local')?.status).toBe('waiting_local');
+  expect(remote.get('approval:local:approval')).toBeNull();
+  runtime.emit('permissionState', 'local', { ...state, deferProjection: undefined, remoteAllowed: true,
+    requiresLocalAction: false, approvalVersion: '2' });
+  expect(remote.get('localApprovalBlocker:local:approval')).toBeNull();
+  expect(remote.run('local')?.status).toBe('waiting_approval');
+  expect(remote.get('approval:local:approval')).toMatchObject({ approvalVersion: '2', summary: state.summary, remoteAllowed: true });
+});
+
 it('projects trustworthy stages and keeps an entire run blocked until all approvals resolve and the engine resumes', () => {
   const { remote, runtime } = fixture();
   runtime.emit('permissionState', 'local', approval());

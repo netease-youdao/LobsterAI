@@ -1004,6 +1004,8 @@ export class RemoteStore {
       if (previous && (BigInt(previous.approvalVersion) >= BigInt(approval.approvalVersion))) return;
       if (previous && previous.status !== 'pending' && approval.status === 'pending') return;
       this.prioritizeDecision(sessionId);
+      // Promote a sync-only blocker atomically, without unblocking other requests.
+      if (!previous) this.remove(`localApprovalBlocker:${sessionId}:${approval.approvalId}`);
       this.put(key, approval);
       const controlChanged = !previous || ['status', 'remoteAllowed', 'requiresLocalAction'].some(field => previous[field] !== approval[field])
         || previous.resolution?.phase !== approval.resolution?.phase;

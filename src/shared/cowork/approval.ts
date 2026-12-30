@@ -23,6 +23,8 @@ export interface ApprovalState {
   title: string;
   summary: string;
   expiresAt: string | null;
+  /** Desktop-only marker. Publish a local blocker until the first verified remote offer. */
+  deferProjection?: true;
   remoteAllowed: boolean;
   requiresLocalAction: boolean;
   status: 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled' | 'superseded';
@@ -63,5 +65,7 @@ export const RemoteApprovalBytes = {
 } as const;
 export interface RemoteInteractionConfiguration extends DualApprovalConfiguration {
   questionsEnabled: boolean;
+  /** Register a redacted, desktop-only decision while cloud sync remains available. */
+  syncOnlyApprovals?: boolean;
   extendedApprovals?: boolean;
 }

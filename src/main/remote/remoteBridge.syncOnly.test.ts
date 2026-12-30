@@ -105,7 +105,10 @@ describe('RemoteBridge sync-only mode and dual-switch invariants', () => {
       capabilities: [RemoteCapability.SameAccountAccess, RemoteCapability.DualApproval],
       limits: { maxApprovalSummaryBytes: 24576, maxApprovalBytes: 32768 },
     });
-    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({ enabled: false }));
+    expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({
+      enabled: false, projectionSupported: false, syncOnlyApprovals: true,
+    }));
+    expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);
     await bridge.configure({ remoteControlEnabled: true });
     expect(configure).toHaveBeenLastCalledWith(expect.objectContaining({
       enabled: true, projectionSupported: true, extendedApprovals: true,
@@ -114,7 +117,9 @@ describe('RemoteBridge sync-only mode and dual-switch invariants', () => {
     // A question capability from the previous poll must not outlive the off switch.
     bridge.questionsSupported = true;
     await bridge.configure({ remoteControlEnabled: false });
-    expect(configure).toHaveBeenLastCalledWith({ enabled: false, projectionSupported: true, questionsEnabled: false });
+    expect(configure).toHaveBeenLastCalledWith({
+      enabled: false, projectionSupported: true, questionsEnabled: false, syncOnlyApprovals: true, extendedApprovals: true,
+    });
     bridge.deps.supportsDualApproval = () => false;
     await bridge.configure({ remoteControlEnabled: true });
     expect(bridge.advertisedCapabilities()).not.toContain(RemoteCapability.DualApproval);

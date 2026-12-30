@@ -2118,11 +2118,16 @@ export class RemoteBridge {
   }
   private configureRuntimeInteractions(): void {
     const limits = this.capabilitySnapshot?.limits;
-    const extendedApprovals = this.dualApprovalSupported
+    const syncOnlyApprovals = !this.dualApprovalSupported && this.capabilitiesKnown && this.sameAccountAccess
+      && this.capabilitySnapshot?.capabilities?.includes(RemoteCapability.DualApproval) === true
+      && !this.disablingLocally && !this.revocationOnly() && this.settings().enabled && !this.isRemoteControlActive()
+      && this.deps.supportsDualApproval?.() === true && (this.deps.supportsCommand?.(RemoteCommandKind.ApprovalResponse) ?? true);
+    const extendedApprovals = (this.dualApprovalSupported || syncOnlyApprovals)
       && Number.isSafeInteger(limits?.maxApprovalSummaryBytes) && limits.maxApprovalSummaryBytes >= RemoteApprovalBytes.Summary
       && Number.isSafeInteger(limits?.maxApprovalBytes) && limits.maxApprovalBytes >= RemoteApprovalBytes.Record;
     this.deps.configureDualApproval?.({ enabled: this.dualApprovalSupported, projectionSupported: this.declaredDualApproval,
-      questionsEnabled: this.questionsSupported && this.isRemoteControlActive(), ...(extendedApprovals ? { extendedApprovals } : {}) });
+      questionsEnabled: this.questionsSupported && this.isRemoteControlActive(),
+      ...(syncOnlyApprovals ? { syncOnlyApprovals } : {}), ...(extendedApprovals ? { extendedApprovals } : {}) });
   }
   private applyProjectionCapabilities(): void {
     if (!this.capabilitiesKnown || !this.owner || !this.registration) return;
