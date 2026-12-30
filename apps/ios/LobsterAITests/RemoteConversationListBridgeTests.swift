@@ -32,9 +32,24 @@ private final class ControlledCollectionList: UICollectionView {
 
 final class RemoteConversationListBridgeTests: XCTestCase {
     private func settle(_ duration: TimeInterval = 0.5) {
-        let done = expectation(description: "main queue settled")
-        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { done.fulfill() }
-        wait(for: [done], timeout: duration + 2)
+        // Start the observation window after queued configuration has run.
+        let done = expectation(description: "main queue drained")
+        DispatchQueue.main.async { done.fulfill() }
+        wait(for: [done], timeout: 2)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: duration))
+    }
+
+    private func assertScrolls(_ list: UIScrollView, to target: CGFloat,
+                               file: StaticString = #filePath, line: UInt = #line) {
+        // Coalesced layout and CADisplayLink ticks can start late on a busy simulator.
+        // Observe the actual offset, keeping the same overall time budget and tolerance.
+        let reached = XCTKeyPathExpectation(keyPath: \.contentOffset, observedObject: list,
+            options: [.initial, .new], filter: { _, change in
+                guard let offset = change.newValue else { return false }
+                return abs(offset.y - target) <= 0.5
+            })
+        wait(for: [reached], timeout: 2.5)
+        XCTAssertEqual(list.contentOffset.y, target, accuracy: 0.5, file: file, line: line)
     }
 
     private func configuration(_ request: Int = 0, force: Int = 0, loading: Bool = false, token: String = "test",
@@ -102,11 +117,9 @@ final class RemoteConversationListBridgeTests: XCTestCase {
             settle()
             XCTAssertEqual(list.contentOffset.y, position, accuracy: 0.5)
             coordinator.configure(configuration(token: "new-message-revision"))
-            settle()
-            XCTAssertEqual(list.contentOffset.y, 1200, accuracy: 0.5)
+            assertScrolls(list, to: 1200)
             list.contentSize.height = 1900
-            settle()
-            XCTAssertEqual(list.contentOffset.y, 1300, accuracy: 0.5)
+            assertScrolls(list, to: 1300)
         }
     }
 
@@ -138,8 +151,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         settle()
         XCTAssertEqual(list.contentOffset.y, 100, accuracy: 0.5)
         coordinator.configure(configuration(1, force: 1, token: "new-message"))
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 1200, accuracy: 0.5)
+        assertScrolls(list, to: 1200)
     }
 
     func testExplicitReturnAndNewConversationResumeAfterExpansion() {
@@ -152,8 +164,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
             settle()
             coordinator.configure(configuration(force ? 0 : 1, force: force ? 1 : 0,
                 token: force ? "test" : "new-message"))
-            settle()
-            XCTAssertEqual(list.contentOffset.y, 1000, accuracy: 0.5)
+            assertScrolls(list, to: 1000)
         }
     }
 
@@ -172,8 +183,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
             XCTAssertEqual(list.contentOffset.y, 0, accuracy: 0.5)
         }
         coordinator.configure(configuration(4, token: "new-message"))
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 1300, accuracy: 0.5)
+        assertScrolls(list, to: 1300)
     }
 
     func testCollapseWhileReadingHistoryDoesNotTakeScrollOwnership() {
@@ -203,8 +213,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         settle()
         XCTAssertEqual(list.contentOffset.y, 0, accuracy: 0.5)
         coordinator.configure(configuration(1, token: "new-message"))
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 1100, accuracy: 0.5)
+        assertScrolls(list, to: 1100)
     }
 
     func testManualScrollAfterExpansionKeepsOwnershipOnNewMessage() {
@@ -225,8 +234,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         list.contentOffset.y = 1300
         list.simulatedDragging = false
         list.contentSize.height = 2000
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 1400, accuracy: 0.5)
+        assertScrolls(list, to: 1400)
     }
 
     func testCollapseRestoresExistingBottomFollow() {
@@ -238,8 +246,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         settle()
         coordinator.resumeAfterCollapse()
         list.contentSize.height = 900
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 300, accuracy: 0.5)
+        assertScrolls(list, to: 300)
     }
 
     func testConversationLocalInteractionRoutesToItsOwnCoordinator() {
@@ -282,14 +289,11 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         settle()
         XCTAssertEqual(list.contentOffset.y, 430, accuracy: 0.5)
         list.bounds.size.height = 350 // Keyboard/composer appears.
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 680, accuracy: 0.5)
+        assertScrolls(list, to: 680)
         list.bounds.size.height = 600
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 430, accuracy: 0.5)
+        assertScrolls(list, to: 430)
         list.contentSize.height = 300
-        settle()
-        XCTAssertEqual(list.contentOffset.y, -20, accuracy: 0.5)
+        assertScrolls(list, to: -20)
     }
 
     func testStreamingGrowthMovesThroughIntermediateOffsetsAndRetargets() {
@@ -301,8 +305,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         XCTAssertGreaterThan(list.contentOffset.y, 400)
         XCTAssertLessThan(list.contentOffset.y, 800)
         list.contentSize.height = 1600
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 1000, accuracy: 0.5)
+        assertScrolls(list, to: 1000)
     }
 
     func testReduceMotionSkipsAndStopsAnimatedFollow() {
@@ -331,8 +334,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
             settle(0.02) // Faster than the layout coalescing interval.
         }
         XCTAssertGreaterThan(list.contentOffset.y, 440)
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 520, accuracy: 0.5)
+        assertScrolls(list, to: 520)
     }
 
     func testUserScrollAndDisposalStopInFlightAnimation() {
@@ -369,11 +371,9 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         settle()
         XCTAssertEqual(list.contentOffset.y, 100, accuracy: 0.5)
         coordinator.configure(configuration(1, force: 1))
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 600, accuracy: 0.5)
+        assertScrolls(list, to: 600)
         list.contentSize.height = 1300
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 700, accuracy: 0.5)
+        assertScrolls(list, to: 700)
     }
 
     func testHistoryControlFinishesAndDetachesAfterLastPage() {
@@ -455,8 +455,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         coordinator.configure(configuration(1, force: 1))
         settle()
         list.simulatedDecelerating = false
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 800, accuracy: 0.5)
+        assertScrolls(list, to: 800)
     }
 
     func testSmallManualScrollBelowButtonThresholdMustNotSnapToBottom() {
@@ -488,8 +487,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         list.contentOffset.y = 400 // Actual bottom resumes automatic follow.
         list.simulatedDragging = false
         list.contentSize.height = 1100
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 500, accuracy: 0.5)
+        assertScrolls(list, to: 500)
     }
 
     func testDisposalBeforeInstallationDoesNotReattachRefreshControl() {
@@ -566,8 +564,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         list.simulatedDragging = false
         let pan = ControlledConversationPan()
         coordinator.perform(NSSelectorFromString("conversationPanChanged:"), with: pan)
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 800, accuracy: 0.5)
+        assertScrolls(list, to: 800)
         coordinator.cancel()
         list.contentSize.height = 1800
         coordinator.perform(NSSelectorFromString("conversationPanChanged:"), with: pan)
@@ -626,8 +623,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         settle()
         XCTAssertEqual(list.contentOffset.y, 400, accuracy: 0.5)
         list.contentSize.height = 1400
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 800, accuracy: 0.5)
+        assertScrolls(list, to: 800)
         coordinator.cancel()
         XCTAssertNil(list.refreshControl)
         list.contentSize.height = 1800
@@ -668,8 +664,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
             readingHistoryChanged: { _ in }))
         coordinator.perform(NSSelectorFromString("loadHistory"))
         list.contentSize.height = 1400
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 800, accuracy: 0.5)
+        assertScrolls(list, to: 800)
         XCTAssertFalse(list.refreshControl?.isRefreshing ?? false)
     }
 
@@ -687,8 +682,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         settle(0.06)
         XCTAssertGreaterThan(list.contentOffset.y, 100)
         XCTAssertLessThan(list.contentOffset.y, 1000)
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 1000, accuracy: 0.5)
+        assertScrolls(list, to: 1000)
 
         reduced = true
         list.simulatedDragging = true
@@ -743,8 +737,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         coordinator.configure(configuration(force: 1, reading: { readingStates.append($0) }))
         XCTAssertGreaterThan(list.bottomScrollCalls, callsBeforeTap)
         list.simulatedDecelerating = false
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 800, accuracy: 0.5)
+        assertScrolls(list, to: 800)
         XCTAssertEqual(readingStates, [true])
     }
 
@@ -785,8 +778,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         settle(0.1)
         XCTAssertGreaterThan(list.contentOffset.y, 1200)
         XCTAssertLessThan(list.contentOffset.y, 1600)
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 1600, accuracy: 0.5)
+        assertScrolls(list, to: 1600)
     }
 
     func testUserScrollDuringInitialSettlingImmediatelyTakesOwnership() {
@@ -868,11 +860,23 @@ final class RemoteConversationListBridgeTests: XCTestCase {
             return nil
         }
 
+        func listWindow() -> UIWindow {
+            let frame = CGRect(x: 0, y: 0, width: 393, height: 700)
+            guard Bundle.main.bundleURL.pathExtension == "app",
+                  let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive }) else {
+                return UIWindow(frame: frame)
+            }
+            let window = UIWindow(windowScene: scene)
+            window.frame = frame
+            return window
+        }
+
         for useDefaultAnchor in [true, false] {
             // Part A: Long conversation must open directly anchored at the bottom and stay
             // flush as the last row grows asynchronously (simulating Markdown WKWebView measurement).
             let longModel = Model(count: 30, tailHeight: 90)
-            let longWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 700))
+            let longWindow = listWindow()
             let longHost = UIHostingController(rootView: HostedList(model: longModel, useDefaultAnchor: useDefaultAnchor))
             longWindow.rootViewController = longHost
             longWindow.makeKeyAndVisible()
@@ -889,8 +893,17 @@ final class RemoteConversationListBridgeTests: XCTestCase {
             XCTAssertEqual(longScroll.contentOffset.y, initialBottom, accuracy: 2.0,
                            "Long conversation should start directly at bottom without flashing top (defaultAnchor=\(useDefaultAnchor))")
 
+            // Observe the actual SwiftUI tail measurement before checking its position.
+            // Assert the anchor immediately after layout, without waiting for it to scroll.
+            let initialHeight = longScroll.contentSize.height
+            let measured = XCTKeyPathExpectation(keyPath: \.contentSize, observedObject: longScroll,
+                options: [.new], filter: { _, change in
+                    guard let size = change.newValue else { return false }
+                    return size.height > initialHeight + 150
+                })
             longModel.tailHeight = 360
-            settle(0.08)
+            wait(for: [measured], timeout: 2)
+            longHost.view.layoutIfNeeded()
             let grownBottom = max(-longScroll.adjustedContentInset.top,
                                   longScroll.contentSize.height - longScroll.bounds.height + longScroll.adjustedContentInset.bottom)
             XCTAssertGreaterThan(grownBottom, initialBottom + 150, "Tail growth should increase content height (defaultAnchor=\(useDefaultAnchor))")
@@ -899,7 +912,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
 
             // Part B: Short conversation must stay top-aligned (not pushed to the bottom).
             let shortModel = Model(count: 2, tailHeight: 60)
-            let shortWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 700))
+            let shortWindow = listWindow()
             let shortHost = UIHostingController(rootView: HostedList(model: shortModel, useDefaultAnchor: useDefaultAnchor))
             shortWindow.rootViewController = shortHost
             shortWindow.makeKeyAndVisible()
@@ -988,8 +1001,7 @@ final class RemoteConversationListBridgeTests: XCTestCase {
         settle(0.08)
         XCTAssertGreaterThan(list.contentOffset.y, 1200)
         XCTAssertLessThan(list.contentOffset.y, 1800)
-        settle()
-        XCTAssertEqual(list.contentOffset.y, 1800, accuracy: 0.5)
+        assertScrolls(list, to: 1800)
     }
 
     func testKeyboardDismissPolicyOnlyResignsEditableInputs() {

@@ -1313,16 +1313,75 @@ final class RemoteAPIClientTests: XCTestCase {
         wait(for: [done], timeout: 5)
     }
 
-    // Unhosted WebKit views can be suspended before the first navigation
-    // finishes in a simulator test process without an application window.
+    // A hosted test needs an active scene to keep WebKit in the foreground.
+    // The standalone XCTest runner has no UIApplication or connected scenes.
     @MainActor
-    private func showHTMLReader(_ web: WKWebView) -> UIWindow {
-        let window = UIWindow(frame: web.frame)
-        let controller = UIViewController()
-        controller.view = web
-        window.rootViewController = controller
-        window.isHidden = false
-        return window
+    private final class HTMLReader: NSObject, WKNavigationDelegate {
+        let origin: RemoteHTMLPreviewOrigin
+        let web: WKWebView
+        let window: UIWindow
+        private var loading: XCTestExpectation?
+        private(set) var finished: WKNavigation?
+
+        init(entry: URL) {
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .nonPersistent()
+            let origin = RemoteHTMLPreviewOrigin(entry: entry)
+            origin.register(in: config)
+            self.origin = origin
+            let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            self.web = web
+            if Bundle.main.bundleURL.pathExtension == "app",
+               let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) {
+                window = UIWindow(windowScene: scene)
+            } else {
+                window = UIWindow(frame: web.frame)
+            }
+            super.init()
+            let controller = UIViewController()
+            controller.view = web
+            window.rootViewController = controller
+            window.makeKeyAndVisible()
+            window.layoutIfNeeded()
+            XCTAssertTrue(web.window === window)
+            web.navigationDelegate = self
+        }
+
+        func load(_ expectation: XCTestExpectation) throws -> WKNavigation {
+            loading = expectation
+            return try XCTUnwrap(web.load(URLRequest(url: origin.entryURL, cachePolicy: .reloadIgnoringLocalCacheData)))
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            finished = navigation
+            loading?.fulfill()
+            loading = nil
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            fail(error.localizedDescription)
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            fail(error.localizedDescription)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            fail("WebKit content process terminated")
+        }
+
+        private func fail(_ reason: String) {
+            XCTFail(reason)
+            loading?.fulfill()
+            loading = nil
+        }
+
+        func close() {
+            web.navigationDelegate = nil
+            web.stopLoading()
+            window.isHidden = true
+        }
     }
 
     @MainActor
@@ -1416,20 +1475,13 @@ final class RemoteAPIClientTests: XCTestCase {
         XCTAssertEqual(paths.map { ($0 as NSString).lastPathComponent }, ["artifact", "preview-bundle", "preview-bundle", "content"])
         XCTAssertTrue(paths.dropFirst().allSatisfy { $0.contains("/versions/2/") })
 
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        let origin = RemoteHTMLPreviewOrigin(entry: entry)
-        origin.register(in: config)
-        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
-        let window = showHTMLReader(web)
-        defer { window.isHidden = true }
+        let reader = HTMLReader(entry: entry)
+        defer { reader.close() }
+        let web = reader.web
         let loaded = expectation(description: "WebKit finished local HTML")
-        let observer = web.observe(\.isLoading, options: [.new]) { _, change in
-            if change.newValue == false { loaded.fulfill() }
-        }
-        web.load(URLRequest(url: origin.entryURL))
+        let navigation = try reader.load(loaded)
         wait(for: [loaded], timeout: 15)
-        observer.invalidate()
+        XCTAssertTrue(reader.finished === navigation)
         let interaction = expectation(description: "relative CSS and JS, CSP and DOM interaction")
         web.callAsyncJavaScript("""
             // WebKit can deliver the CSP event after the page finishes loading.
@@ -1477,6 +1529,10 @@ final class RemoteAPIClientTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        // All three archives replace index.html under the same root. Reuse one
+        // reader to avoid repeated WebContent launches, checking each fresh DOM.
+        var reader: HTMLReader?
+        defer { reader?.close() }
         for (base, local) in [("./assets/", true), ("https://invalid.invalid/", false), ("//invalid.invalid/", false)] {
             let html = Data("<base href='\(base)'><link rel='stylesheet' href='theme.css'><p>Preview</p>".utf8)
             let zip = try makePreviewZip(in: root, files: [
@@ -1485,25 +1541,19 @@ final class RemoteAPIClientTests: XCTestCase {
             ])
             let entry = try RemoteHTMLPreview.unpack(zip, entryName: "index.html", size: Int64(html.count),
                                                      sha256: RemoteCommandCodec.hash(html))
-            let config = WKWebViewConfiguration()
-            config.websiteDataStore = .nonPersistent()
-            let origin = RemoteHTMLPreviewOrigin(entry: entry)
-            origin.register(in: config)
-            let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
-            let window = showHTMLReader(web)
-            defer { window.isHidden = true }
+            if reader == nil { reader = HTMLReader(entry: entry) }
+            let current = try XCTUnwrap(reader)
             let loaded = expectation(description: "WebKit resolved the base URL")
-            let observer = web.observe(\.isLoading, options: [.new]) { _, change in
-                if change.newValue == false { loaded.fulfill() }
-            }
-            web.load(URLRequest(url: origin.entryURL))
+            let navigation = try current.load(loaded)
             await fulfillment(of: [loaded], timeout: 15)
-            observer.invalidate()
-            guard !web.isLoading else { return }
+            XCTAssertTrue(current.finished === navigation)
             let checked = expectation(description: "only local stylesheets resolve")
-            web.evaluateJavaScript("[document.baseURI, getComputedStyle(document.querySelector('p')).color]") { value, error in
+            current.web.evaluateJavaScript("""
+                [document.querySelector('base').getAttribute('href'), document.baseURI,
+                 getComputedStyle(document.querySelector('p')).color]
+                """) { value, error in
                 XCTAssertNil(error)
-                XCTAssertEqual(value as? [String], [local ? "lobster-preview://artifact/assets/" : origin.entryURL.absoluteString,
+                XCTAssertEqual(value as? [String], [base, local ? "lobster-preview://artifact/assets/" : current.origin.entryURL.absoluteString,
                                                     local ? "rgb(12, 34, 56)" : "rgb(65, 43, 21)"])
                 checked.fulfill()
             }
