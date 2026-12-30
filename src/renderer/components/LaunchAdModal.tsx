@@ -25,6 +25,7 @@ import {
   isHtmlSidebarBanner,
 } from './sidebarAdBannerState';
 import { logSidebarExperienceDiagnostic } from './sidebarExperienceDiagnostics';
+import { useClientAdAnalytics } from './useClientAdAnalytics';
 import { useClientBanners } from './useSidebarAdBanners';
 
 const DIALOG_SELECTOR = '[data-app-modal], [role="dialog"], [aria-modal="true"]';
@@ -59,6 +60,7 @@ const LaunchAdModal: React.FC<LaunchAdModalProps> = ({ enabled, onOpenChange, on
   const { banners, loading } = useClientBanners(ClientBannerPlacement.DesktopLaunchModal);
   const [banner, setBanner] = useState<ClientBanner | null>(null);
   const [closing, setClosing] = useState(false);
+  const { ref, reportClick } = useClientAdAnalytics(banner, ClientBannerPlacement.DesktopLaunchModal, closing);
   const [decided, setDecided] = useState(launchAdDecided);
   const [pendingTimedOut, setPendingTimedOut] = useState(false);
   const closeTimerRef = useRef<number | null>(null);
@@ -140,9 +142,10 @@ const LaunchAdModal: React.FC<LaunchAdModalProps> = ({ enabled, onOpenChange, on
 
   const openLink = useCallback(() => {
     if (!banner || closing || !hasClientBannerLink(banner)) return;
+    reportClick();
     void openClientBannerLink(banner);
     close();
-  }, [banner, close, closing]);
+  }, [banner, close, closing, reportClick]);
 
   if (!banner) return null;
 
@@ -170,6 +173,7 @@ const LaunchAdModal: React.FC<LaunchAdModalProps> = ({ enabled, onOpenChange, on
         style={{ width: resolveLaunchAdWidth(banner) }}
       >
         <div
+          ref={ref}
           role={clickable ? 'button' : undefined}
           tabIndex={clickable ? 0 : undefined}
           onClick={clickable ? openLink : undefined}

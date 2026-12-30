@@ -1298,6 +1298,23 @@ HTTPS 连接与接收分别设为 3 秒超时，不显示网络 UI，不做后�
 
 每次发送读取主进程当前登录态、渠道和 `usageAnalyticsEnabled`；关闭“帮助改进 LobsterAI”后，所有这些独立事件停止发送。上报不等待网络返回，失败不阻断原功能。业务参数不包含 prompt、选区/翻译/回答正文、截图内容、音频、文件名、完整路径、URL、应用标识、会话 ID 或服务请求 ID；沿用现有公共用户/安装标识，不新增用户标识。
 
+#### 2.4.51 广告位曝光与点击
+
+各端通过已有 rlog 上报 `_npid=wisdom`、`_ncat=actions`，沿用各端的采集授权、环境及身份字段。
+
+| 平台 | `action` | `placement` |
+|---|---|---|
+| 桌面端 | `lobsterai_ad_action` | `desktop_sidebar`、`desktop_launch_modal` |
+| Android | `lobsterai_android_ad_action` | `mobile_home_banner`、`mobile_launch_modal` |
+| iOS | `lobsterai_ios_ad_action` | `mobile_home_banner`、`mobile_launch_modal`、`ios_cold_launch` |
+| HarmonyOS | `lobsterai_harmony_ad_action` | `mobile_home_banner`、`mobile_launch_modal` |
+
+- `ad_id` 取后台广告 ID，`ad_revision` 取更新时间的 UTC 毫秒值。独立的 iOS 冷启动广告使用提供方的素材 ID，无后台版本。公开版默认没有冷启动广告提供方。
+- `creative_type` 区分 `image`、`html` 和 `card`。业务字段不含文案、图片地址或跳转链接。
+- `operation=impression` 在素材就绪并可见时上报，连续展示只算一次。轮播切换回来重新计一次。仅拉取配置、预加载、同版本刷新不计曝光。
+- `operation=click` 按实际点击上报。`entry` 区分广告主体 `creative`、主按钮 `primary` 和次按钮 `secondary`。关闭、跳过及无跳转的次按钮不计点击。点击不代表跳转或支付成功。
+- 先按统计周期、环境、平台、广告位和广告筛选，分别对两种 `operation` 计算 PV 和 UV。PV 按 `eventId` 去重，安装 UV 按非空 `uuid` 去重，登录账号 UV 单独按非空 `user_id` 去重。跨端汇总账号 UV 时对合并后的明细重新去重。曝光 PV 大于零时，点击率为点击 PV 除以曝光 PV。
+
 ### 2.5 请求流程
 
 ```text
