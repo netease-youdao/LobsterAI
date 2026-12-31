@@ -38,9 +38,12 @@ import type { RootState } from '../../../store';
 import { resolveEnterpriseAdminIdentities } from '../administrativeIdentities';
 import { logEnterpriseAccountDiagnostic } from '../diagnostics';
 import { resolveEnterpriseMenuFlyoutPosition } from '../enterpriseMenuPosition';
+import { useAccountIdentities } from '../useAccountIdentities';
+import { AccountSwitchEntry, type SwitchChoice } from './AccountSwitchEntry';
 
 interface EnterpriseAccountMenuProps {
   context: EnterpriseAccountContext;
+  onSwitch: (choice: SwitchChoice) => void;
   onClose: () => void;
 }
 
@@ -70,6 +73,7 @@ const formatCredits = (credits: number): string => (
 
 export const EnterpriseAccountMenu = ({
   context,
+  onSwitch,
   onClose,
 }: EnterpriseAccountMenuProps) => {
   const user = useSelector((state: RootState) => state.auth.user);
@@ -81,7 +85,8 @@ export const EnterpriseAccountMenu = ({
     userNickname: user?.nickname,
     userPhone: user?.phone,
   });
-  const [identities, setIdentities] = useState<EnterpriseAccountIdentity[]>([]);
+  const identityData = useAccountIdentities();
+  const { identities } = identityData;
   const [showEnterpriseFlyout, setShowEnterpriseFlyout] = useState(false);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
@@ -93,73 +98,10 @@ export const EnterpriseAccountMenu = ({
   const enterpriseFlyoutRef = useRef<HTMLDivElement>(null);
   const enterpriseFlyoutCloseTimerRef = useRef<number | null>(null);
   const enterpriseFlyoutPositionFrameRef = useRef<number | null>(null);
-  const enterpriseIdentityScope = [
-    user?.id,
-    user?.userId,
-    user?.yid,
-    context.enterpriseId,
-    context.enterpriseName,
-    context.permissions.manageEnterprise,
-    context.role,
-  ].join('|');
-  const previousEnterpriseIdentityScopeRef = useRef(enterpriseIdentityScope);
   const adminIdentities = useMemo(
     () => resolveEnterpriseAdminIdentities(context, identities),
     [context, identities],
   );
-
-  useLayoutEffect(() => {
-    if (previousEnterpriseIdentityScopeRef.current === enterpriseIdentityScope) return;
-    previousEnterpriseIdentityScopeRef.current = enterpriseIdentityScope;
-    setIdentities([]);
-  }, [enterpriseIdentityScope]);
-
-  useEffect(() => {
-    let active = true;
-    const contextSnapshot = {
-      enterpriseId: context.enterpriseId,
-      enterpriseName: context.enterpriseName,
-      permissions: {
-        manageEnterprise: context.permissions.manageEnterprise,
-      },
-      role: context.role,
-    } as const;
-    logEnterpriseAccountDiagnostic(
-      'debug',
-      `requesting enterprise identities for account menu (enterprise=${context.enterpriseId}, role=${context.role})`,
-    );
-    void window.electron.enterpriseAccount.getIdentities().then(result => {
-      if (!active) return;
-      if (result.success) {
-        const administratorCount = resolveEnterpriseAdminIdentities(
-          contextSnapshot,
-          result.identities,
-        ).length;
-        logEnterpriseAccountDiagnostic(
-          'debug',
-          `loaded enterprise identities for account menu (total=${result.identities.length}, administrators=${administratorCount})`,
-        );
-        setIdentities(result.identities);
-      } else {
-        logEnterpriseAccountDiagnostic(
-          'warn',
-          'enterprise identity list request returned an error',
-          result.error,
-        );
-      }
-    }).catch(error => {
-      logEnterpriseAccountDiagnostic('warn', 'enterprise identity list request failed', error);
-    });
-    return () => {
-      active = false;
-    };
-  }, [
-    context.enterpriseId,
-    context.enterpriseName,
-    context.permissions.manageEnterprise,
-    context.role,
-    enterpriseIdentityScope,
-  ]);
 
   const clearEnterpriseFlyoutCloseTimer = useCallback(() => {
     if (enterpriseFlyoutCloseTimerRef.current === null) return;
@@ -358,7 +300,7 @@ export const EnterpriseAccountMenu = ({
 
   return (
     <>
-      <div className="absolute bottom-full left-[-0.5rem] z-50 mb-1 max-h-[calc(100vh-3rem)] w-[15.5rem] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl border border-border bg-surface shadow-popover popover-enter">
+      <div data-account-menu className="absolute bottom-full left-[-0.5rem] z-50 mb-1 max-h-[calc(100vh-3rem)] w-[15.5rem] max-w-[calc(100vw-1rem)] overflow-y-auto rounded-xl border border-border bg-surface shadow-popover popover-enter">
         <div className="border-b border-border px-4 py-3">
           <div className="truncate text-sm font-medium text-foreground">
             {accountName}
@@ -453,6 +395,7 @@ export const EnterpriseAccountMenu = ({
         </div>
 
         <div className="py-1">
+          <AccountSwitchEntry data={identityData} onSelect={onSwitch} onClose={onClose} />
           <MenuAction
             icon={<ArrowRightStartOnRectangleIcon className={actionIconClassName} />}
             label={i18nService.t('authLogout')}

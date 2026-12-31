@@ -19,7 +19,7 @@ import {
 } from '@shared/providers';
 import type { ModelRuntimeProfile } from '@shared/providers/modelRuntimeProfiles';
 
-import type { EnterpriseAccountContext } from '../../shared/enterpriseAccount/types';
+import type { AccountSwitchRequest, EnterpriseAccountContext } from '../../shared/enterpriseAccount/types';
 import { parseModelPresetId, parseModelPresetPreference } from '../../shared/modelPresets/constants';
 import { parseContextWindowOptions } from '../../shared/providers/modelContextWindow';
 import {
@@ -423,6 +423,7 @@ class AuthService {
   private quotaRefreshSequence = 0;
   private lastRefreshTime = 0;
   private loginAttemptSequence = 0;
+  private switchLoginAttempt: number | null = null;
   private lastResolvedLoginUrl: { lookupUrl: string; value: string } | null = null;
   private unsubBrowserLoginCompletion: (() => void) | null = null;
   private enterpriseQuotaBoundaryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -632,9 +633,10 @@ class AuthService {
   /**
    * Initiate login (opens system browser).
    */
-  async login(): Promise<AuthLoginResult> {
+  async login(options?: { switchAccount: boolean }): Promise<AuthLoginResult> {
     const replacesAttempt = browserLoginSession.getSnapshot() !== null || browserLoginSession.isCancelled();
     const attemptId = ++this.loginAttemptSequence;
+    this.switchLoginAttempt = options?.switchAccount ? attemptId : null;
     writeAuthRendererLog('info', `login attempt ${attemptId} started`);
     browserLoginSession.start();
 
@@ -651,7 +653,8 @@ class AuthService {
         writeAuthRendererLog('info', `login attempt ${attemptId} handed off to the system browser`);
         if (isLatestAttempt && browserLoginSession.getSnapshot()?.status === BrowserLoginStatus.Opening) {
           browserLoginSession.handOff(result.redirectUrl ?? null);
-          this.clearBrowserLoginSessionOnLogin();
+          // During a switch the previous identity stays signed in until the callback succeeds.
+          if (!options?.switchAccount) this.clearBrowserLoginSessionOnLogin();
         }
       } else {
         writeAuthRendererLog(
@@ -670,10 +673,21 @@ class AuthService {
     }
   }
 
+  cancelPendingSwitchLogin(): void {
+    if (this.switchLoginAttempt === this.loginAttemptSequence
+        && browserLoginSession.getSnapshot()?.status !== BrowserLoginStatus.Verifying) {
+      void this.cancelLogin();
+    }
+  }
+
   async cancelLogin(): Promise<void> {
+    const switching = this.switchLoginAttempt === this.loginAttemptSequence;
+    this.switchLoginAttempt = null;
     this.loginAttemptSequence += 1;
-    this.cancelAuthRecovery();
-    store.dispatch(invalidateAuthAccountContext());
+    if (!switching) {
+      this.cancelAuthRecovery();
+      store.dispatch(invalidateAuthAccountContext());
+    }
     this.unsubBrowserLoginCompletion?.();
     this.unsubBrowserLoginCompletion = null;
     browserLoginSession.cancel();
@@ -755,16 +769,23 @@ class AuthService {
     return null;
   }
 
-  /**
-   * Handle OAuth callback with auth code.
-   */
-  async handleCallback(code: string): Promise<boolean> {
+  async exchangeSwitchTicket(code: string, enterpriseId: number | null): Promise<boolean> {
+    this.loginAttemptSequence += 1;
+    this.switchLoginAttempt = null;
+    browserLoginSession.clear();
+    return this.handleCallback(code, { browser: false, enterpriseId });
+  }
+
+  async handleCallback(code: string, target?: AccountSwitchRequest): Promise<boolean> {
     if (browserLoginSession.isCancelled()) return false;
     const attemptId = this.loginAttemptSequence;
     browserLoginSession.verify();
     writeAuthRendererLog('info', 'received login callback; starting token exchange');
     try {
-      const result = await window.electron.auth.exchange(code);
+      const switchTarget = target ?? (this.switchLoginAttempt === attemptId ? { browser: true } as const : undefined);
+      const result = switchTarget
+        ? await window.electron.auth.exchange(code, switchTarget)
+        : await window.electron.auth.exchange(code);
       if (attemptId !== this.loginAttemptSequence || browserLoginSession.isCancelled()) return false;
       if (result.success && result.user) {
         writeAuthRendererLog('info', 'login callback exchange succeeded');
@@ -779,7 +800,19 @@ class AuthService {
           result.purchaseOffer,
           result.enterpriseContext,
         );
+        this.switchLoginAttempt = null;
         browserLoginSession.clear();
+        if (switchTarget) {
+          writeAuthRendererLog('info', 'account switch applied');
+          try {
+            const name = result.enterpriseContext?.enterpriseName ?? i18nService.t('accountSwitchPersonal');
+            window.dispatchEvent(new CustomEvent('app:showToast', {
+              detail: i18nService.t('accountSwitchSuccess').replace('{name}', () => name),
+            }));
+          } catch {
+            writeAuthRendererLog('warn', 'account switch notification unavailable');
+          }
+        }
         await this.loadServerModels();
         void this.refreshQuota({ refreshProfileSummary: true });
         return true;
@@ -789,7 +822,8 @@ class AuthService {
       writeAuthRendererLog('warn', 'login callback exchange failed', e);
     }
     if (attemptId === this.loginAttemptSequence && !browserLoginSession.isCancelled()) {
-      browserLoginSession.verificationFailed();
+      if (target) browserLoginSession.clear();
+      else browserLoginSession.verificationFailed();
     }
     return false;
   }

@@ -1,3 +1,4 @@
+import type { DesktopStopTarget } from '../cowork/desktopStop';
 import type { ClientFeaturePolicy } from './clientFeatures';
 import type {
   EnterpriseMemberRole,
@@ -61,7 +62,19 @@ export interface EnterpriseAccountContextResult {
   error?: string;
 }
 
+export interface AccountSwitchSession {
+  sessionId: string;
+  target: DesktopStopTarget;
+}
+
+export type AccountSwitchRequest = { browser: true } | { browser: false; enterpriseId: number | null };
+
+export type AccountSwitchTicket =
+  | { success: true; code: string }
+  | { success: false; unavailable?: boolean };
+
 export interface EnterpriseAccountIdentity {
+  memberName?: string;
   enterpriseId: number;
   enterpriseName: string;
   role: EnterpriseMemberRole;

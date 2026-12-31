@@ -1,4 +1,6 @@
-import { ArrowPathIcon, ChevronRightIcon, GiftIcon, QuestionMarkCircleIcon } from '@heroicons/react/24/outline';
+import {
+  ArrowPathIcon, BuildingOffice2Icon, ChevronRightIcon, GiftIcon, QuestionMarkCircleIcon,
+} from '@heroicons/react/24/outline';
 import React, {
   useCallback,
   useEffect,
@@ -17,8 +19,12 @@ import promoSubscriptionIconUrl from '../assets/icons/promo-subscription.svg';
 import rechargeIconUrl from '../assets/icons/recharge.svg';
 import soccerBallIconUrl from '../assets/icons/soccer-ball.svg';
 import usageOverviewIconUrl from '../assets/icons/usage-overview.svg';
+import { AccountSwitchDialog } from '../features/enterpriseAccount/components/AccountSwitchDialog';
+import { AccountSwitchEntry, type SwitchChoice } from '../features/enterpriseAccount/components/AccountSwitchEntry';
 import { EnterpriseAccountMenu } from '../features/enterpriseAccount/components/EnterpriseAccountMenu';
-import { selectEnterpriseAccountContext } from '../features/enterpriseAccount/selectors';
+import { selectEnterpriseAccountContext, selectIsEnterpriseAccount } from '../features/enterpriseAccount/selectors';
+import { withTeamIntro } from '../features/enterpriseAccount/switchMenu';
+import { useAccountIdentities } from '../features/enterpriseAccount/useAccountIdentities';
 import {
   type AccountMenuMoreLink,
   accountMenuMoreStore,
@@ -27,6 +33,7 @@ import {
 import { authService } from '../services/auth';
 import { BrowserLoginStatus } from '../services/browserLoginSession';
 import {
+  getEnterpriseIntroUrl,
   getPortalCreditsDetailUrl,
   getPortalCreditsResetActivityUrl,
   getPortalInvitationUrl,
@@ -334,6 +341,7 @@ const PennyActivityIcon: React.FC = () => (
 );
 
 interface UserMenuProps {
+  onSwitch: (choice: SwitchChoice) => void;
   dailyCheckInSnapshot: DailyCheckInSnapshot | null;
   onClose: () => void;
   onOpenFinalReward: (campaignCode: string) => void;
@@ -342,6 +350,7 @@ interface UserMenuProps {
 }
 
 const UserMenu: React.FC<UserMenuProps> = ({
+  onSwitch,
   dailyCheckInSnapshot,
   onClose,
   onOpenFinalReward,
@@ -687,10 +696,15 @@ const UserMenu: React.FC<UserMenuProps> = ({
       ? i18nService.t('authPromoSubscriptionAction')
       : null;
   const finalRewards = getFinalRewards(profileSummary?.creditsResetCampaign);
-  const moreMenuNodes = getAccountMenuMoreNodes(moreMenuState, isEn);
+  const identityData = useAccountIdentities();
+  const enterprise = useSelector(selectIsEnterpriseAccount);
+  const moreNodes = getAccountMenuMoreNodes(moreMenuState, isEn);
+  const moreMenuNodes = !enterprise && !identityData.loading && !identityData.failed && !identityData.identities.length
+    ? withTeamIntro(moreNodes, getEnterpriseIntroUrl(), i18nService.t('accountSwitchTeamEdition'))
+    : moreNodes;
 
   return (
-    <div className="absolute bottom-full left-[-0.5rem] z-50 mb-1 max-h-[calc(100vh-4rem)] w-[14.5rem] overflow-x-hidden overflow-y-auto rounded-xl border border-border bg-surface shadow-popover popover-enter">
+    <div data-account-menu className="absolute bottom-full left-[-0.5rem] z-50 mb-1 max-h-[calc(100vh-4rem)] w-[14.5rem] overflow-x-hidden overflow-y-auto rounded-xl border border-border bg-surface shadow-popover popover-enter">
       {/* Account info */}
       <div className="border-b border-border px-4 py-3">
         <div className="truncate text-sm font-medium text-foreground">
@@ -796,7 +810,7 @@ const UserMenu: React.FC<UserMenuProps> = ({
           title={i18nService.t('authMoreMenu')}
           emptyText={i18nService.t('authMoreMenuEmpty')}
           nodes={moreMenuNodes}
-          loading={moreMenuLoading}
+          loading={moreMenuLoading || identityData.loading}
           onOpenLink={handleMoreLink}
         />
       </div>
@@ -805,6 +819,7 @@ const UserMenu: React.FC<UserMenuProps> = ({
 
       {/* Session actions */}
       <div className="py-1">
+        <AccountSwitchEntry data={identityData} onSelect={onSwitch} onClose={onClose} />
         <AccountMenuAction
           icon={<PortalMenuIcon src={logoutIconUrl} darkInvert />}
           label={i18nService.t('authLogout')}
@@ -873,6 +888,13 @@ const LoginButton: React.FC<LoginButtonProps> = ({
   const mountedRef = useRef(true);
   const authAccountScope = getDailyCheckInAuthScopeKey(ownerAccountKey, accountGeneration);
   const authAccountScopeRef = useRef(authAccountScope);
+  const [switchChoice, setSwitchChoice] = useState<SwitchChoice | null>(null);
+  const beginSwitch = (choice: SwitchChoice) => {
+    setShowMenu(false);
+    setSwitchChoice(choice);
+  };
+  const closeSwitch = useCallback(() => setSwitchChoice(null), []);
+  useLayoutEffect(() => { setSwitchChoice(null); }, [authAccountScope, isLoggedIn]);
   const finalRewards = useMemo(
     () => getFinalRewards(profileSummary?.creditsResetCampaign),
     [profileSummary?.creditsResetCampaign],
@@ -1188,12 +1210,18 @@ const LoginButton: React.FC<LoginButtonProps> = ({
       >
         {isLoggedIn || connectionState ? (
           <>
-            {user?.avatarUrl ? (
+            {enterpriseAccountContext ? (
+              <span className="grid h-5 w-5 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
+                <BuildingOffice2Icon className="h-3.5 w-3.5" aria-hidden />
+              </span>
+            ) : user?.avatarUrl ? (
               <img src={user.avatarUrl} alt="" className="h-5 w-5 shrink-0 rounded-full" />
             ) : (
               <UserAvatarIcon className="h-5 w-5 shrink-0" />
             )}
-            <span className="truncate max-w-[120px]">{i18nService.t('myAccount')}</span>
+            <span className="max-w-[120px] truncate" title={enterpriseAccountContext?.enterpriseName}>
+              {enterpriseAccountContext?.enterpriseName ?? i18nService.t('myAccount')}
+            </span>
             {connectionState === AccountConnectionState.Restoring && (
               <ArrowPathIcon className="h-3.5 w-3.5 shrink-0 animate-spin text-secondary" />
             )}
@@ -1242,12 +1270,14 @@ const LoginButton: React.FC<LoginButtonProps> = ({
         enterpriseAccountContext
           ? (
             <EnterpriseAccountMenu
+              onSwitch={beginSwitch}
               context={enterpriseAccountContext}
               onClose={() => setShowMenu(false)}
             />
           )
           : (
             <UserMenu
+              onSwitch={beginSwitch}
               dailyCheckInSnapshot={menuDailyCheckInSnapshot}
               onClose={() => setShowMenu(false)}
               onOpenFinalReward={setSelectedFinalRewardCode}
@@ -1255,6 +1285,9 @@ const LoginButton: React.FC<LoginButtonProps> = ({
               startupCreditEntry={menuStartupCreditEntry}
             />
           )
+      )}
+      {isLoggedIn && switchChoice && (
+        <AccountSwitchDialog target={switchChoice} onClose={closeSwitch} />
       )}
       <CreditsFinalRewardModal
         open={finalRewardOpen}

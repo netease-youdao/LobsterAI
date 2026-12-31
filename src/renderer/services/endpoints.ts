@@ -162,6 +162,8 @@ export const getPortalCreditsResetActivityUrl = (campaignCode?: string) => (
   `${getPortalBase()}/profile?activity=credits_reset${campaignCode ? `&campaignCode=${encodeURIComponent(campaignCode)}` : ''}`
 );
 
+export const getEnterpriseIntroUrl = () => `${getPortalBase()}/enterprise`;
+
 export const getEnterpriseMemberProfileUrl = (enterpriseId: number) => (
   `${getPortalBase()}/enterprise/profile/${encodeURIComponent(String(enterpriseId))}`
 );

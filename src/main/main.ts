@@ -187,6 +187,7 @@ import {
   EnterpriseQuotaMessageMetadataKey,
 } from '../shared/enterpriseAccount/constants';
 import { resolveEnterpriseQuotaError } from '../shared/enterpriseAccount/quotaError';
+import type { AccountSwitchRequest } from '../shared/enterpriseAccount/types';
 import { ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC } from '../shared/featureFlags';
 import {
   HtmlShareAccessMode,
@@ -315,6 +316,7 @@ import { type CoworkForkContextMessage, type CoworkMessage, type CoworkSession, 
 import { DesktopCompanionManager } from './desktopCompanion/desktopCompanionManager';
 import { CompanionLanguageClient } from './desktopCompanion/languageToolClient';
 import { CompanionQuickAnswerService } from './desktopCompanion/quickAnswerService';
+import { matchesSwitchTarget, readSwitchSessions, requestAccountSwitch } from './enterpriseAccount/accountSwitch';
 import {
   buildEnterpriseAccountRequestHeaders,
   clearEnterpriseAccountContext,
@@ -7526,6 +7528,22 @@ if (!gotTheLock) {
 
   registerEnterpriseAccountHandlers({
     getContext: refreshEnterpriseAccountContext,
+    getSwitchSessions: () => {
+      if (!canAccessCoworkIpcStore()) return null;
+      const ids = dshBootstrap?.runtimeAdapter.desktopRestartTargets() ?? coworkEngineRouter?.getActiveSessionIds() ?? [];
+      if (!ids.length) return dshBootstrap?.scheduler.hasRunningTasks() ? null : [];
+      return readSwitchSessions(ids, getCoworkStore(), getCurrentRemoteOwner());
+    },
+    prepareSwitch: async enterpriseId => {
+      const sessionKey = getAuthSessionKey();
+      if (!sessionKey) return { success: false };
+      return requestAccountSwitch(enterpriseId, {
+        getServerBaseUrl: getServerApiBaseUrl,
+        // NotMember here refers to the destination, not the signed-in team.
+        fetchWithAuth: (url, options) => authSessionManager.fetchWithAuth(url, options),
+        isRequestCurrent: () => getAuthSessionKey() === sessionKey && getAuthTokens() !== null,
+      });
+    },
     getIdentities: () => {
       const generation = authAccountGeneration;
       return fetchEnterpriseAccountIdentities({
@@ -9376,7 +9394,7 @@ if (!gotTheLock) {
     }
   };
 
-  ipcMain.handle(AuthIpcChannel.Exchange, (_event, { code }: { code: string }) => authLoginAttempt.runExchange(async (loginAttempt) => {
+  ipcMain.handle(AuthIpcChannel.Exchange, (_event, { code, switchTarget }: { code: string; switchTarget?: AccountSwitchRequest }) => authLoginAttempt.runExchange(async (loginAttempt) => {
     const startingTokens = getAuthTokens();
     const startingScopePending = getStore().get<boolean>(remoteScopePendingKey) === true;
     const startingUser = getAuthUser();
@@ -9428,6 +9446,11 @@ if (!gotTheLock) {
         return { success: false, error: t('authAccountChanged') };
       }
 
+      if (switchTarget && (hasActiveGatewayWorkloads() || dshBootstrap?.runtimeAdapter.desktopRestartTargets().length
+        || !matchesSwitchTarget(switchTarget, startingUser, body.data))) {
+        console.warn('[EnterpriseAccount] Switch refused before replacing the active session');
+        return { success: false, error: t('authAccountChanged') };
+      }
       const previousAccountScope = getCurrentMediaAccountScope();
       activeAuthExchangeIntent = null;
       authAccountGeneration += 1;
@@ -9445,6 +9468,8 @@ if (!gotTheLock) {
       getStore().transactionWithChanges(() => {
         getStore().set(remoteScopePendingKey, true);
         clearEnterpriseAccountContext(getStore());
+        // Personal and team identities share a user ID. Never merge their quotas or model lists.
+        if (switchTarget) clearStartupAuthCache(getStore());
         saveAuthTokens(exchanged.accessToken, exchanged.refreshToken);
         getStore().set(LogReporterStoreKey.AuthUser, exchanged.user);
       });
@@ -9486,6 +9511,12 @@ if (!gotTheLock) {
       ) {
         return { success: false, error: t('authAccountChanged') };
       }
+      if (switchTarget) {
+        saveStartupAuthCachePatch(getStore(), extractAuthCacheUserId(exchanged.user), {
+          ...getAuthQuotaGateState(),
+          quota: quota as unknown as Record<string, unknown>,
+        });
+      }
       // No quota-gate config sync here even when the entitlement changed: the
       // server model metadata was just cleared, so a sync now renders a config
       // without the plan catalog or the model-compat plugin and restarts the
@@ -9518,6 +9549,7 @@ if (!gotTheLock) {
         skillManager?.team?.reset();
         teamMcp?.reset();
         getStore().transactionWithChanges(() => {
+          if (switchTarget) clearStartupAuthCache(getStore());
           if (startingTokens) {
             saveAuthTokens(startingTokens.accessToken, startingTokens.refreshToken);
           } else {
@@ -9555,7 +9587,7 @@ if (!gotTheLock) {
         activeAuthExchangeIntent = null;
       }
     }
-  }));
+  }, { directSwitch: switchTarget?.browser === false }));
 
   ipcMain.handle(AuthIpcChannel.GetCachedSnapshot, () => {
     try {

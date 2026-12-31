@@ -184,6 +184,7 @@ import {
   type EnterpriseQuotaRequestType,
 } from '../shared/enterpriseAccount/constants';
 import type { TeamSkillRequest } from '../shared/enterpriseAccount/skillPolicy';
+import type { AccountSwitchRequest } from '../shared/enterpriseAccount/types';
 import { type FeedbackInput,FeedbackIpc } from '../shared/feedback/constants';
 import {
   type HtmlShareAccessMode,
@@ -573,6 +574,8 @@ const desktopApi = {
   },
   enterpriseAccount: {
     getContext: () => ipcRenderer.invoke(EnterpriseAccountIpcChannel.GetContext),
+    getSwitchSessions: () => ipcRenderer.invoke(EnterpriseAccountIpcChannel.GetSwitchSessions),
+    prepareSwitch: (id: number | null) => ipcRenderer.invoke(EnterpriseAccountIpcChannel.PrepareSwitch, id),
     getIdentities: () => ipcRenderer.invoke(EnterpriseAccountIpcChannel.GetIdentities),
     requestQuotaIncrease: (enterpriseId: number, requestType: EnterpriseQuotaRequestType) => (
       ipcRenderer.invoke(EnterpriseAccountIpcChannel.RequestQuotaIncrease, enterpriseId, requestType)
@@ -2015,7 +2018,9 @@ const desktopApi = {
     getAccessState: (): Promise<AuthAccessState> => ipcRenderer.invoke(AuthIpcChannel.GetAccessState),
     login: (loginUrl?: string) => ipcRenderer.invoke(AuthIpcChannel.Login, { loginUrl }),
     cancelLogin: () => ipcRenderer.invoke(AuthIpcChannel.CancelLogin),
-    exchange: (code: string) => ipcRenderer.invoke(AuthIpcChannel.Exchange, { code }),
+    exchange: (code: string, switchTarget?: AccountSwitchRequest) => (
+      ipcRenderer.invoke(AuthIpcChannel.Exchange, { code, switchTarget })
+    ),
     getUser: () => ipcRenderer.invoke(AuthIpcChannel.GetUser),
     getCachedSnapshot: () => ipcRenderer.invoke(AuthIpcChannel.GetCachedSnapshot),
     getQuota: () => ipcRenderer.invoke(AuthIpcChannel.GetQuota),

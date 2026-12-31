@@ -39,7 +39,10 @@ export class AuthLoginAttempt {
     await this.exchange?.settled;
   }
 
-  async runExchange<T>(operation: (context: LoginExchangeContext) => Promise<T>): Promise<T> {
+  async runExchange<T>(
+    operation: (context: LoginExchangeContext) => Promise<T>,
+    options?: { directSwitch: boolean },
+  ): Promise<T> {
     const generation = this.generation;
     const previous = this.exchange;
     let finish = () => {};
@@ -50,7 +53,9 @@ export class AuthLoginAttempt {
     this.exchange = exchange;
     previous?.controller.abort();
     const isCurrent = () => this.exchange === exchange
-      && !exchange.controller.signal.aborted && this.isCurrent(generation);
+      && !exchange.controller.signal.aborted && this.generation === generation
+      // A switch ticket is independent of a cancelled browser login. Never reopen its callback.
+      && (!this.cancelled || options?.directSwitch === true);
     try {
       await previous?.settled;
       if (!isCurrent()) throw new Error('Login was cancelled or replaced');

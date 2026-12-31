@@ -303,6 +303,37 @@ describe('browser login cancellation and callback ordering', () => {
     return { apiFetch, login, exchange, cancelLogin };
   };
 
+  test('switch login keeps the signed-in account intact when cancelled', async () => {
+    const mocks = setup();
+    store.dispatch(setLoggedIn({
+      user: { yid: '7', nickname: 'A', avatarUrl: null }, ownerAccountKey: 'personal:7', quota: null,
+    }));
+    const before = store.getState().auth;
+    await authService.login({ switchAccount: true });
+    expect(browserLoginSession.getSnapshot()?.status).toBe(BrowserLoginStatus.Waiting);
+    await authService.cancelLogin();
+    await expect(authService.handleCallback('late-switch')).resolves.toBe(false);
+    expect(mocks.exchange).not.toHaveBeenCalled();
+    expect(store.getState().auth).toBe(before);
+  });
+
+  test('rejected switches leave the previous renderer session untouched', async () => {
+    const { exchange } = setup();
+    store.dispatch(setLoggedIn({
+      user: { yid: '7', nickname: 'A', avatarUrl: null }, ownerAccountKey: 'personal:7', quota: null,
+    }));
+    const before = store.getState().auth;
+    await expect(authService.exchangeSwitchTicket('direct-code', 8)).resolves.toBe(false);
+    expect(exchange).toHaveBeenCalledWith('direct-code', { browser: false, enterpriseId: 8 });
+    expect(browserLoginSession.getSnapshot()).toBeNull();
+    await authService.login({ switchAccount: true });
+    await expect(authService.handleCallback('web-code')).resolves.toBe(false);
+    expect(exchange).toHaveBeenCalledWith('web-code', { browser: true });
+    expect(browserLoginSession.getSnapshot()?.status).toBe(BrowserLoginStatus.Failed);
+    await authService.cancelLogin();
+    expect(store.getState().auth).toBe(before);
+  });
+
   test('cancel while resolving the URL prevents a delayed browser launch', async () => {
     const mocks = setup();
     let resolveLookup: (value: unknown) => void = () => {};

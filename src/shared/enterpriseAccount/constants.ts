@@ -52,6 +52,8 @@ export type EnterpriseApiErrorCode =
 
 export const EnterpriseAccountIpcChannel = {
   GetContext: 'enterpriseAccount:getContext',
+  GetSwitchSessions: 'enterpriseAccount:getSwitchSessions',
+  PrepareSwitch: 'enterpriseAccount:prepareSwitch',
   GetIdentities: 'enterpriseAccount:getIdentities',
   RequestQuotaIncrease: 'enterpriseAccount:requestQuotaIncrease',
   ContextInvalidated: 'enterpriseAccount:contextInvalidated',

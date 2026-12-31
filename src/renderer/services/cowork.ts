@@ -25,7 +25,7 @@ import {
   desktopSubmissionMessageId,
   getPersistedCoworkSessionId,
 } from '../../shared/cowork/constants';
-import { DesktopStopTiming } from '../../shared/cowork/desktopStop';
+import { type DesktopStopTarget, DesktopStopTiming } from '../../shared/cowork/desktopStop';
 import {
   type CoworkGoalActionRequest,
   CoworkGoalErrorCode,
@@ -2047,7 +2047,13 @@ class CoworkService {
     return this.queuedFollowUpCoordinator.submitSelected(sessionId, steerId, interruptTurnId);
   }
 
-  private async stopSessionRuntime(sessionId: string, displayed?: CoworkSession, requestId?: number): Promise<boolean> {
+  async stopSessionForSwitch(sessionId: string, target: DesktopStopTarget): Promise<boolean> {
+    return this.stopSessionRuntime(sessionId, undefined, undefined, target);
+  }
+
+  private async stopSessionRuntime(
+    sessionId: string, displayed?: CoworkSession, requestId?: number, confirmedTarget?: DesktopStopTarget,
+  ): Promise<boolean> {
     const cowork = window.electron?.cowork;
     if (!cowork) return false;
 
@@ -2055,7 +2061,7 @@ class CoworkService {
     const existing = state.stopRequests[sessionId];
     if (requestId !== undefined ? existing?.id !== requestId : existing && !existing.failed) return false;
     const session = displayed ?? state.currentSession;
-    const target = displayedStopTarget(session?.id === sessionId ? session : undefined);
+    const target = confirmedTarget ?? displayedStopTarget(session?.id === sessionId ? session : undefined);
     const id = requestId ?? this.queuedFollowUpCoordinator.handleStopRequested(sessionId, target.runId);
     if (id === undefined) return false;
     const stopContext = `sessionId=${sessionId} runId=${target.runId ?? 'unknown'} request=${id}`;

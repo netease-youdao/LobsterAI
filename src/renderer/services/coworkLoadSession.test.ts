@@ -66,6 +66,17 @@ const makeSession = (
   updatedAt: 1,
 });
 
+test('account switch stops the confirmed background run without targeting the foreground conversation', async () => {
+  const stopSession = vi.fn().mockResolvedValue({ success: false, stale: true });
+  vi.stubGlobal('window', { electron: { cowork: { stopSession } } });
+  const current = makeSession(makeMessages(1), 0, 1);
+  store.dispatch(setCurrentSession(current));
+  await expect(coworkService.stopSessionForSwitch('other', { runId: 'confirmed' })).resolves.toBe(false);
+  expect(stopSession).toHaveBeenCalledWith('other', { runId: 'confirmed' });
+  expect(store.getState().cowork.currentSession?.id).toBe(current.id);
+  expect(store.getState().cowork.stopRequests.other).toBeUndefined();
+});
+
 beforeEach(() => {
   sessionViewportStore.clear();
   setPendingConversationSearch('', '');

@@ -15,6 +15,18 @@ describe('AuthLoginAttempt', () => {
     await expect(attempt.runExchange(async () => true)).resolves.toBe(true);
   });
 
+  test('a switch ticket cannot re-enable a cancelled browser callback or survive a new cancellation', async () => {
+    const attempt = new AuthLoginAttempt();
+    attempt.cancel();
+    await expect(attempt.runExchange(async context => context.isCurrent(), { directSwitch: true })).resolves.toBe(true);
+    expect(attempt.acceptsCallback()).toBe(false);
+    await expect(attempt.runExchange(async context => {
+      attempt.cancel();
+      return context.isCurrent();
+    }, { directSwitch: true })).resolves.toBe(false);
+    await expect(attempt.runExchange(async () => true)).rejects.toThrow('cancelled');
+  });
+
   test('retry waits for a cancelled exchange to roll back before snapshotting credentials', async () => {
     const attempt = new AuthLoginAttempt();
     attempt.begin();

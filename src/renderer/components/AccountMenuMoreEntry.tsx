@@ -50,7 +50,7 @@ const ExternalLinkIcon: React.FC = () => (
  * descendants (through portals) of their parent flyout, so moving into a child
  * flyout does not fire mouseleave on the parent.
  */
-function useAnchoredFlyout(contentKey: string) {
+export function useAnchoredFlyout(contentKey: string, alignMenuBottom = false) {
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -87,15 +87,17 @@ function useAnchoredFlyout(contentKey: string) {
     const trigger = triggerRef.current;
     const flyout = flyoutRef.current;
     if (!trigger || !flyout) return;
+    const menu = alignMenuBottom ? trigger.closest('[data-account-menu]')?.getBoundingClientRect() : null;
+    const bounds = flyout.getBoundingClientRect();
     const next = resolveEnterpriseMenuFlyoutPosition(
-      trigger.getBoundingClientRect(),
-      flyout.getBoundingClientRect(),
+      menu ? { left: menu.left, right: menu.right, top: menu.bottom - bounds.height } : trigger.getBoundingClientRect(),
+      bounds,
       { width: window.innerWidth, height: window.innerHeight },
     );
     setPosition(previous => (
       previous && previous.left === next.left && previous.top === next.top ? previous : next
     ));
-  }, []);
+  }, [alignMenuBottom]);
 
   // Content can change size while open (spinner -> links), so re-anchor on every change.
   useLayoutEffect(() => {
@@ -104,13 +106,17 @@ function useAnchoredFlyout(contentKey: string) {
 
   useEffect(() => {
     if (!open) return;
+    const onScroll = (event: Event) => {
+      if (alignMenuBottom && event.target instanceof Node && flyoutRef.current?.contains(event.target)) return;
+      updatePosition();
+    };
     window.addEventListener('resize', updatePosition);
-    window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       window.removeEventListener('resize', updatePosition);
-      window.removeEventListener('scroll', updatePosition, true);
+      window.removeEventListener('scroll', onScroll, true);
     };
-  }, [open, updatePosition]);
+  }, [alignMenuBottom, open, updatePosition]);
 
   useEffect(() => clearCloseTimer, [clearCloseTimer]);
 
@@ -130,10 +136,11 @@ function useAnchoredFlyout(contentKey: string) {
 
 type AnchoredFlyout = ReturnType<typeof useAnchoredFlyout>;
 
-const FlyoutPanel: React.FC<{ flyout: AnchoredFlyout; label: string; children: ReactNode }> = ({
+export const FlyoutPanel: React.FC<{ flyout: AnchoredFlyout; label: string; children: ReactNode; sizeClassName?: string }> = ({
   flyout,
   label,
   children,
+  sizeClassName = 'w-max min-w-[9rem] max-w-[min(16rem,calc(100vw-1rem))]',
 }) => createPortal(
   <div
     ref={flyout.flyoutRef}
@@ -152,7 +159,7 @@ const FlyoutPanel: React.FC<{ flyout: AnchoredFlyout; label: string; children: R
       flyout.triggerRef.current?.focus();
     }}
     // Sized to the longest label (as Claude's submenu is), so the trailing icons sit close to the text.
-    className="fixed z-[60] w-max min-w-[9rem] max-w-[min(16rem,calc(100vw-1rem))] rounded-xl border border-border bg-surface p-1.5 shadow-popover popover-enter"
+    className={`fixed z-[60] ${sizeClassName} rounded-xl border border-border bg-surface p-1.5 shadow-popover popover-enter`}
     style={{
       left: flyout.position?.left ?? 0,
       top: flyout.position?.top ?? 0,

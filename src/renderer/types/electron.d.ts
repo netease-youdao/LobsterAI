@@ -166,6 +166,9 @@ import type {
 import type { DesktopCompanionBridge } from '../../shared/desktopCompanion/constants';
 import type { EnterpriseQuotaRequestType } from '../../shared/enterpriseAccount/constants';
 import type {
+  AccountSwitchRequest,
+  AccountSwitchSession,
+  AccountSwitchTicket,
   EnterpriseAccountContext,
   EnterpriseAccountContextResult,
   EnterpriseAccountIdentitiesResult,
@@ -2429,6 +2432,7 @@ interface IElectronAPI {
     cancelLogin: () => Promise<{ success: boolean }>;
     exchange: (
       code: string,
+      switchTarget?: AccountSwitchRequest,
     ) => Promise<{
       success: boolean;
       user?: import('../store/slices/authSlice').UserProfile;
@@ -2626,6 +2630,8 @@ interface IElectronAPI {
   };
   enterpriseAccount: {
     getContext: () => Promise<EnterpriseAccountContextResult>;
+    getSwitchSessions: () => Promise<AccountSwitchSession[] | null>;
+    prepareSwitch: (enterpriseId: number | null) => Promise<AccountSwitchTicket>;
     getIdentities: () => Promise<EnterpriseAccountIdentitiesResult>;
     requestQuotaIncrease: (
       enterpriseId: number,

@@ -244,7 +244,8 @@ export function normalizeEnterpriseAccountIdentities(
     const enterpriseName = readString(item.enterpriseName);
     const role = readRole(item.role);
     if (enterpriseId === null || !enterpriseName || role === null) return [];
-    return [{ enterpriseId, enterpriseName, role }];
+    const memberName = readString(item.memberName);
+    return [{ enterpriseId, enterpriseName, role, ...(memberName ? { memberName } : {}) }];
   });
 }
 
@@ -415,6 +416,9 @@ export async function fetchEnterpriseAccountIdentities(
         identities: [],
         error: message || `HTTP ${response.status}`,
       };
+    }
+    if (!isRecord(body.data) || !Array.isArray(body.data.enterprises)) {
+      return { success: false, identities: [] };
     }
     const identities = normalizeEnterpriseAccountIdentities(body.data);
     console.debug(`[EnterpriseAccount] refreshed ${identities.length} enterprise identities`);
