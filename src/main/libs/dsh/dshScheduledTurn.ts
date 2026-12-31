@@ -18,6 +18,8 @@ import { type AutomationOwnershipPort, automationSessionOptions, canUseAutomatio
 import type { LobsterSchedulerRunResult } from '../../scheduledTask/lobsterScheduler';
 import { ScheduledConversationBusy } from '../../scheduledTask/scheduledConversationBusy';
 import type { DshRuntimeAdapter } from '../agentEngine/dshRuntimeAdapter';
+import type { CoworkStartOptions } from '../agentEngine/types';
+import { normalizeCoworkSystemPrompt } from '../coworkSystemPrompt';
 
 type ScheduledRuntime = Pick<DshRuntimeAdapter, 'on' | 'off' | 'startSession' | 'stopSession'>;
 
@@ -30,6 +32,7 @@ export interface ExecuteDshScheduledTaskDeps {
   coworkStore: AutomationOwnershipPort & Partial<Pick<CoworkStore, 'prepareScheduledTaskSession' | 'getScheduledRunSummary'>>;
   reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
+  getSystemPrompt?: () => string | undefined;
   channelsBridge?: {
     sendProactiveMessage(params: {
       platform: string;
@@ -45,7 +48,7 @@ export interface ExecuteDshScheduledTaskDeps {
 }
 
 export interface RunScheduledTurnOptions {
-  turnOptions?: ReturnType<typeof prepareAutomationTurn> & { imDeliveryInstruction?: string };
+  turnOptions?: ReturnType<typeof prepareAutomationTurn> & Pick<CoworkStartOptions, 'imDeliveryInstruction' | 'systemPrompt' | 'workspaceRoot'>;
   timeoutSeconds?: number;
   timeoutMs?: number;
   requestId?: string;
@@ -316,10 +319,19 @@ export async function executeDshScheduledTask(
     sessionId, blockedBeforeDispatch: true, error: t('scheduledPreviousRunUnconfirmed'),
     deliveryStatus: RunDeliveryStatus.NotRequested,
   });
+  const rawSystemPrompt = deps.getSystemPrompt?.();
+  const systemPrompt = rawSystemPrompt !== undefined
+    ? (normalizeCoworkSystemPrompt(rawSystemPrompt, rawSystemPrompt) ?? '')
+    : undefined;
   let sessionId: string;
   try {
     sessionId = store.prepareScheduledTaskSession({
-      taskId: task.id, agentId, title: `[${t('cronSessionPrefix')}] ${task.name}`, cwd, modelOverride,
+      taskId: task.id,
+      agentId,
+      title: `[${t('cronSessionPrefix')}] ${task.name}`,
+      cwd,
+      modelOverride,
+      ...(systemPrompt !== undefined ? { systemPrompt } : {}),
     });
   } catch (error) {
     if (!(error instanceof ScheduledConversationBusy)) throw error;
@@ -348,8 +360,16 @@ export async function executeDshScheduledTask(
       agentId,
       promptText,
       signal,
-      { timeoutSeconds, requestId: runId, turnOptions: imDeliveryInstruction
-        ? { ...turnOptions, imDeliveryInstruction } : turnOptions },
+      {
+        timeoutSeconds,
+        requestId: runId,
+        turnOptions: {
+          ...turnOptions,
+          ...(imDeliveryInstruction ? { imDeliveryInstruction } : {}),
+          ...(cwd ? { workspaceRoot: cwd } : {}),
+          ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+        },
+      },
     );
   } catch (error) {
     if (signal.aborted) {

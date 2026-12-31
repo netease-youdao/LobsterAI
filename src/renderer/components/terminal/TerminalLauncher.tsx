@@ -5,6 +5,8 @@ import { useEffect, useRef, useState } from 'react';
 import { i18nService } from '@/services/i18n';
 import { preferredShell, terminalService } from '@/services/terminal';
 
+import { preloadTerminalScreen } from './useTerminalTabs';
+
 export interface TerminalLauncherProps {
   sessionId: string;
   create: (shellPath?: string) => void;
@@ -44,6 +46,10 @@ export default function TerminalLauncher({ sessionId, create, busy, loadShells }
       document.removeEventListener('keydown', escape);
     };
   }, [open, retry, sessionId, loadShells]);
+
+  useEffect(() => {
+    void preloadTerminalScreen().catch(() => undefined);
+  }, []);
 
   const launch = (path?: string) => { setOpen(false); create(path); };
   const selected = shells?.find(item => item.path === preferredShell()) ?? shells?.[0];

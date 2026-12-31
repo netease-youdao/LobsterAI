@@ -43,6 +43,7 @@ import type {
   CoworkPermissionRequest,
   CoworkSession,
 } from '../../types/cowork';
+import { CoworkSessionStatusValue } from '../../types/cowork';
 import { toOpenClawModelRef } from '../../utils/openclawModelRef';
 import {
   resolveAgentModelSelection,
@@ -65,6 +66,7 @@ import { formatSideChatApprovalPreview } from '../cowork/sideChatHelpers';
 import { useCoworkVoiceInput } from '../cowork/voiceInput/useCoworkVoiceInput';
 import VoiceInputButton from '../cowork/voiceInput/VoiceInputButton';
 import VoiceInputRecordingStatus from '../cowork/voiceInput/VoiceInputRecordingStatus';
+import { useTranscriptView } from '../dsh/useTranscriptView';
 import PromptAddIcon from '../icons/PromptAddIcon';
 import SideChatIcon from '../icons/SideChatIcon';
 import ModelSelector, {
@@ -234,6 +236,7 @@ const SideChatPanelContent: React.FC<SideChatPanelContentProps> = ({
   const agents = useSelector((state: RootState) => state.agent.agents);
   const isLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   const asrQuota = useSelector((state: RootState) => state.asrQuota);
+  const transcriptView = useTranscriptView();
 
   const parentAgentId = parentSession?.agentId || 'main';
   const parentAgent = agents.find((agent) => agent.id === parentAgentId);
@@ -601,9 +604,15 @@ const SideChatPanelContent: React.FC<SideChatPanelContentProps> = ({
             messages={messages}
             scrollContainerRef={scrollContainerRef}
             isStreaming={isRunning}
+            sessionStatus={sideChat?.status === CoworkSideChatStatus.Error
+              ? CoworkSessionStatusValue.Error
+              : isRunning
+                ? CoworkSessionStatusValue.Running
+                : CoworkSessionStatusValue.Completed}
             readOnly
             enableMessageSpeech
             compactMeta
+            transcriptView={transcriptView}
             resolveLocalFilePath={resolveLocalFilePath}
             onLocateSelectedText={onLocateSelectedText}
           />

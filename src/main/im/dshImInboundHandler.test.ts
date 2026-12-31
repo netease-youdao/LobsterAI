@@ -994,7 +994,7 @@ describe('DshImInboundHandler', () => {
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    const options = { requestId: expect.any(String), imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
+    const options = { requestId: expect.any(String), imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('schedule_create'), imSessionTitle: '[POPO] group:8054099' };
     expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
     expect(handler.resolveActiveImScheduleDelivery(session.id)).toBeUndefined();
     expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
@@ -2287,7 +2287,7 @@ describe('DshImInboundHandler', () => {
       expect.any(String),
       expect.objectContaining({
         imPlatform: RetainedImPlatform.Feishu,
-        imDeliveryInstruction: expect.stringContaining('lobster_schedule'),
+        imDeliveryInstruction: expect.stringContaining('schedule_create'),
       }),
     );
     runtime.emit('complete', feishuSession.id);

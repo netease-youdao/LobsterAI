@@ -407,12 +407,13 @@ describe('instructions, summaries, and subagent guard', () => {
       chatId: 'oc_1',
       text: 'hi',
     });
-    expect(feishuInstr).toContain(DshScheduleTool.Legacy);
+    expect(feishuInstr).toContain(DshScheduleTool.Create);
     expect(feishuInstr).toContain(DshScheduleTool.View);
     expect(feishuInstr).toContain(`${DshScheduleTool.Edit} with action="${ScheduleEditAction.UpdatePrompt}", id, prompt, and expectedUpdatedAt`);
     expect(feishuInstr).toContain('deliveryTarget="desktop"');
     expect(feishuInstr).toContain('Do not write or run a script');
     expect(feishuInstr).not.toContain('popoGroup');
+    expect(feishuInstr).not.toContain('lobster_schedule');
 
     const popoInstr = imScheduleInstruction({
       platform: RetainedImPlatform.Popo,
@@ -420,10 +421,12 @@ describe('instructions, summaries, and subagent guard', () => {
       chatType: 'group',
       text: 'hi',
     });
-    expect(popoInstr).toContain(DshScheduleTool.Legacy);
+    expect(popoInstr).toContain(DshScheduleTool.Create);
     expect(popoInstr).toContain(DshScheduleTool.View);
+    expect(popoInstr).toContain(DshScheduleTool.Edit);
     expect(popoInstr).toContain(ScheduleEditAction.UpdatePrompt);
     expect(popoInstr).toContain('popoGroup="current"');
+    expect(popoInstr).not.toContain('lobster_schedule');
   });
 
   test('generates execution delivery instructions for all announce IM channels and omits for none/webhook', () => {
@@ -484,21 +487,19 @@ describe('instructions, summaries, and subagent guard', () => {
     const helperPath = '../../../dsh-bundles/lobsterai-host/plugins/host-tools-helpers.mjs';
     const { assertScheduleToolAllowedForCaller } = await import(helperPath);
 
-    expect(() => assertScheduleToolAllowedForCaller(undefined, () => 0)).not.toThrow();
     expect(() => assertScheduleToolAllowedForCaller(undefined, () => 0, DshScheduleTool.View)).toThrow();
-    const readOnly = (tool: DshScheduleTool, action?: LobsterScheduleAction) =>
-      assertScheduleToolAllowedForCaller({}, () => 0, tool, { action }, DshPermissionPreset.ReadOnly);
+    const readOnly = (tool: DshScheduleTool) =>
+      assertScheduleToolAllowedForCaller({}, () => 0, tool, DshPermissionPreset.ReadOnly);
     expect(() => readOnly(DshScheduleTool.List)).not.toThrow();
     expect(() => readOnly(DshScheduleTool.View)).not.toThrow();
-    expect(() => readOnly(DshScheduleTool.Legacy, LobsterScheduleAction.List)).not.toThrow();
-    expect(() => readOnly(DshScheduleTool.Edit, LobsterScheduleAction.List)).toThrow();
+    expect(() => readOnly(DshScheduleTool.Edit)).toThrow();
     expect(() => readOnly(DshScheduleTool.Create)).toThrow();
-    expect(() => readOnly(DshScheduleTool.Legacy, LobsterScheduleAction.Update)).toThrow();
-    expect(() => assertScheduleToolAllowedForCaller({ session: { header: {} } }, () => 0)).not.toThrow();
-    expect(() => assertScheduleToolAllowedForCaller({ session: { header: {} } }, () => 1)).toThrow(/subagent/i);
+    expect(() => assertScheduleToolAllowedForCaller({ session: { header: {} } }, () => 0, DshScheduleTool.Create)).not.toThrow();
+    expect(() => assertScheduleToolAllowedForCaller({ session: { header: {} } }, () => 1, DshScheduleTool.List)).toThrow(/subagent/i);
     expect(() => assertScheduleToolAllowedForCaller(
       { session: { header: { origin: 'subagent' } } },
       () => 0,
+      DshScheduleTool.List,
     )).toThrow(/subagent/i);
   });
 });

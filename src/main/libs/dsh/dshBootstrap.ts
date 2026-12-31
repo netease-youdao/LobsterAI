@@ -272,6 +272,7 @@ export interface DshBootstrapOptions {
   };
   reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
+  getSystemPrompt?: () => string | undefined;
   getMemoryEnabled?: () => boolean;
   waitForMcpConnections?: (signal: AbortSignal) => Promise<void>;
   resolveModelSelection?: (
@@ -644,6 +645,7 @@ export class DshBootstrap {
   readonly nativePresentation?: CuaPresentation;
   private catalogClient?: DshWorkbench;
   private catalogTimeout?: ReturnType<typeof setTimeout>;
+  private catalogSettleTimeout?: ReturnType<typeof setTimeout>;
   readonly sessionExtensionRegistry: SessionExtensionRegistry;
   private lastImInstances: DshChannelInstanceConfig[] | null = null;
   private startPromise: Promise<DshCompatEngineStatus> | null = null;
@@ -948,6 +950,13 @@ export class DshBootstrap {
         }
       },
       attachmentStageService: options.attachmentStageService,
+      hasScheduledTask: (taskId, coworkSessionId) => {
+        try {
+          return this.scheduler.withSessionAccess(coworkSessionId, () => Boolean(this.scheduler.getTask(taskId)));
+        } catch {
+          return false;
+        }
+      },
     });
     if (options.attachmentStageService) {
       const stageService = options.attachmentStageService;
@@ -1354,6 +1363,14 @@ export class DshBootstrap {
     const client = new DshWorkbench('LobsterAI', payload => {
       if (this.catalogClient !== client || !current()) return;
       this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+      // Release the hidden discovery client shortly after slot registration settles
+      // instead of holding an idle Chromium renderer for the full 20s timeout.
+      if (!this.sessionExtensionRegistry.needsPluginCatalog) {
+        clearTimeout(this.catalogSettleTimeout);
+        this.catalogSettleTimeout = setTimeout(() => {
+          if (this.catalogClient === client) this.closeCatalogClient();
+        }, 800);
+      }
     }, undefined, undefined, this.runtimeDir);
     this.catalogClient = client;
     // Allow asynchronous registrations, but bound lifetime even if loading fails.
@@ -1363,6 +1380,9 @@ export class DshBootstrap {
 
   private closeCatalogClient(): void {
     clearTimeout(this.catalogTimeout);
+    clearTimeout(this.catalogSettleTimeout);
+    this.catalogTimeout = undefined;
+    this.catalogSettleTimeout = undefined;
     this.catalogClient?.dispose();
     this.catalogClient = undefined;
   }
@@ -2308,6 +2328,7 @@ export class DshBootstrap {
         reconcileSession: this.options.reconcileSession,
         coworkStore: this.options.coworkStore,
         getDefaultCwd: this.options.getDefaultCwd,
+        getSystemPrompt: this.options.getSystemPrompt,
         channelsBridge: this.channelsBridge,
         channelsBundleDir: this.channelsBundleDir,
       },

@@ -2730,6 +2730,7 @@ const getDshBootstrap = (): DshBootstrap => {
         evictLocalSessions: ids => storeInstance.evictLocalSessions(ids),
       },
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
+      getSystemPrompt: () => getCoworkStore().getConfig().systemPrompt,
       getMemoryEnabled: () => storeInstance.getConfig().memoryEnabled !== false,
       attachmentStageService: getAttachmentStageService(),
       resolveModelSelection: async (sessionId, override, thinkingLevelOverride, persistPresetBinding, clearStoredModel) => {

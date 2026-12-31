@@ -285,7 +285,8 @@ export function DshWorkbenchOverlay({ sessionId, history, panel, initialTabId, c
         </section>
       )}
       {(busy || !result?.ok) && <div role="status" className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-sm text-secondary">
-        {t(busy ? 'dshWorkbenchLoading' : 'dshWorkbenchFailed')}
+        {busy && <span className="size-5 animate-spin rounded-full border-2 border-muted border-t-action" aria-hidden="true" />}
+        <span>{t(busy ? 'dshWorkbenchLoading' : 'dshWorkbenchFailed')}</span>
         {!busy && <div className="flex flex-wrap justify-center gap-2">
           <button type="button" className={control} onClick={() => void navigate()}>
             {t('dshPluginsEmbeddedRetry')}

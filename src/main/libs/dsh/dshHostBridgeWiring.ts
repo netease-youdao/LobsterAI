@@ -1,7 +1,7 @@
 // Wires Electron Main's local callback bridge inside `DshHostManager` to:
 // 1. Built-in `LobsterMemoryService` tools (`lobster_memory_search`,
 //    `lobster_memory_get`, `lobster_memory_save`) and `LobsterScheduler`
-//    (DSH schedule tools and the legacy `lobster_schedule`)
+//    (DSH `schedule_*` tools)
 // 2. Pluggable native host tool providers (Office, In-App Browser, Credentials,
 //    Media Generation, Decision)
 // 3. `tools/pre-execute` approval policy evaluation combining `commandSafety.ts`,
@@ -65,7 +65,6 @@ export const BUILTIN_MEMORY_TOOL_NAMES = {
   Save: 'lobster_memory_save',
 } as const;
 
-export const BUILTIN_SCHEDULE_TOOL_NAME = DshScheduleTool.Legacy;
 export { LobsterScheduleAction };
 
 export type LobsterSchedulerBridgePort = Pick<
@@ -142,10 +141,10 @@ export function evaluateDshToolApproval(
     return { kind: 'ask', reason: t('dshPluginConfirmOperation') };
   }
 
-  if (request.remoteRequestId && isRemoteScheduleDenied(toolName, request.args)) {
+  if (request.remoteRequestId && isRemoteScheduleDenied(toolName)) {
     return { kind: 'deny', reason: t('remoteScheduleReadOnly') };
   }
-  if (request.permissionPreset === DshPermissionPreset.ReadOnly && isScheduleWrite(toolName, request.args)) {
+  if (request.permissionPreset === DshPermissionPreset.ReadOnly && isScheduleWrite(toolName)) {
     return { kind: 'deny', reason: t('scheduleReadOnly') };
   }
 
@@ -437,9 +436,19 @@ function parseScheduleFromArgs(
   throw new Error('scheduleKind 必须是 "cron"、"every" 或 "at"');
 }
 
+// Ignore blank placeholder strings populated by providers for unused timing fields.
+export function hasScheduleTimingArgs(args: Record<string, unknown>): boolean {
+  return (
+    (typeof args.scheduleKind === 'string' && args.scheduleKind.trim().length > 0)
+    || (typeof args.cronExpr === 'string' && args.cronExpr.trim().length > 0)
+    || (typeof args.tz === 'string' && args.tz.trim().length > 0)
+    || args.everyMinutes !== undefined
+    || (typeof args.at === 'string' && args.at.trim().length > 0)
+  );
+}
+
 /**
- * Execute the built-in `lobster_schedule` host tool directly against
- * LobsterAI's SQLite-backed `LobsterScheduler`.
+ * Execute scheduled task operations against LobsterAI's SQLite-backed `LobsterScheduler`.
  */
 export function executeLobsterScheduleTool(
   scheduler: LobsterSchedulerBridgePort,
@@ -535,14 +544,7 @@ export function executeLobsterScheduleTool(
       if (typeof args.enabled === 'boolean') {
         patch.enabled = args.enabled;
       }
-      const hasScheduleChange = (
-        typeof args.scheduleKind === 'string'
-        || typeof args.cronExpr === 'string'
-        || typeof args.tz === 'string'
-        || args.everyMinutes !== undefined
-        || typeof args.at === 'string'
-      );
-      if (hasScheduleChange) {
+      if (hasScheduleTimingArgs(args)) {
         const schedule = parseScheduleFromArgs(args, existing.schedule);
         patch.schedule = schedule.kind === existing.schedule.kind ? { ...existing.schedule, ...schedule } : schedule;
       }
@@ -725,10 +727,10 @@ export function wireDshHostBridge(options: {
   for (const tool of Object.values(DshScheduleTool)) {
     registerBuiltin(tool, (req) => {
       if (!scheduler) throw new Error(t('scheduleUnavailable'));
-      if (req.remoteRequestId && (isRemoteScheduleDenied(tool, req.args) || !req.coworkSessionId || !scheduler.withSessionAccess)) {
+      if (req.remoteRequestId && (isRemoteScheduleDenied(tool) || !req.coworkSessionId || !scheduler.withSessionAccess)) {
         throw new Error(t('remoteScheduleReadOnly'));
       }
-      const runLegacy = (args: Record<string, unknown>) => executeLobsterScheduleTool(
+      const runScheduler = (args: Record<string, unknown>) => executeLobsterScheduleTool(
         scheduler,
         args,
         req.agentId,
@@ -736,8 +738,7 @@ export function wireDshHostBridge(options: {
         group => req.coworkSessionId ? options.resolvePopoScheduleGroup?.(req.coworkSessionId, group) : undefined,
         () => req.coworkSessionId ? options.resolveActiveImScheduleDelivery?.(req.coworkSessionId) : undefined,
       );
-      const execute = () => executeDshScheduleTool(tool, req.args, scheduler, runLegacy, {
-        remote: Boolean(req.remoteRequestId),
+      const execute = () => executeDshScheduleTool(tool, req.args, scheduler, runScheduler, {
         sessionTaskId: tool === DshScheduleTool.List && req.coworkSessionId && !req.remoteRequestId
           ? options.resolveSessionScheduleId?.(req.coworkSessionId) : undefined,
       });

@@ -1131,12 +1131,19 @@ test('desktop resolves a mobile winner, handles in-flight sync and aborts on acc
 });
 
 test('reuses the conversation after task edits and reads the selected run beyond the chat page', () => {
-  const options = { taskId: 'job', agentId: 'main', title: 'Daily', cwd: '/one', modelOverride: 'a/one' };
+  const options = {
+    taskId: 'job', agentId: 'main', title: 'Daily', cwd: '/one', modelOverride: 'a/one', systemPrompt: 'Initial prompt',
+  };
   const id = store.prepareScheduledTaskSession(options);
+  expect(store.getSession(id, 0)?.systemPrompt).toBe('Initial prompt');
   store.updateSession(id, { title: 'My report' });
-  const sameId = store.prepareScheduledTaskSession({ ...options, cwd: '/two', modelOverride: undefined });
+  const sameId = store.prepareScheduledTaskSession({
+    ...options, cwd: '/two', modelOverride: undefined, systemPrompt: 'Updated prompt',
+  });
   expect(sameId).toBe(id);
-  expect(store.getSession(id, 0)).toMatchObject({ title: 'My report', cwd: '/two', modelOverride: '' });
+  expect(store.getSession(id, 0)).toMatchObject({
+    title: 'My report', cwd: '/two', modelOverride: '', systemPrompt: 'Updated prompt',
+  });
   const message = (seq: number, type: string, content: string, requestId?: string) =>
     insertMessage('msg-' + seq, id, type, content, requestId ? JSON.stringify({ requestId }) : null, seq, seq);
   message(1, 'user', 'prompt one', 'run-1');

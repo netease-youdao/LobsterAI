@@ -20,12 +20,14 @@ import {
   type CoworkCollaborationMode as CoworkCollaborationModeType,
   type CoworkImageAttachment,
   type CoworkMessage,
+  CoworkSessionStatusValue,
   SubagentSessionStatus,
   type SubagentSessionSummary,
 } from '../../types/cowork';
 import type { MediaAttachmentRef } from '../../types/mediaGeneration';
 import { getAgentDisplayNameById } from '../../utils/agentDisplay';
 import { getSubagentDisplayName } from '../../utils/subagentDisplay';
+import { useTranscriptView } from '../dsh/useTranscriptView';
 import ComposeIcon from '../icons/ComposeIcon';
 import LoadingIcon from '../icons/LoadingIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -68,6 +70,7 @@ const DelegatedRunDetailView: React.FC<DelegatedRunDetailViewProps> = ({
   const [isPromoting, setIsPromoting] = useState(false);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const previousMessageCountRef = useRef(0);
+  const transcriptView = useTranscriptView();
 
   const isMac = window.electron?.platform === 'darwin';
   const isWindows = window.electron?.platform === 'win32';
@@ -319,7 +322,13 @@ const DelegatedRunDetailView: React.FC<DelegatedRunDetailViewProps> = ({
               scrollContainerRef={scrollContainerRef}
               messages={effectiveMessages}
               isStreaming={isRunning}
+              sessionStatus={isRunning
+                ? CoworkSessionStatusValue.Running
+                : isError
+                  ? CoworkSessionStatusValue.Error
+                  : CoworkSessionStatusValue.Completed}
               readOnly
+              transcriptView={transcriptView}
               className="py-4"
             />
           )}

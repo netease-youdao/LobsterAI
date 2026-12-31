@@ -31,7 +31,6 @@ export const DshScheduleTool = {
   View: 'schedule_view',
   Create: 'schedule_create',
   Edit: 'schedule_edit',
-  Legacy: 'lobster_schedule',
 } as const;
 export type DshScheduleTool = typeof DshScheduleTool[keyof typeof DshScheduleTool];
 export const LobsterScheduleAction = {

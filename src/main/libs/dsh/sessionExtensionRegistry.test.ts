@@ -338,4 +338,35 @@ describe('SessionExtensionRegistry', () => {
     provisionalReg.updateRuntimeCatalog({ views: [{ id: 'tmp', label: 'Tmp', order: 1 }], tabs: [], headerActionCount: 0, hasTabsInfo: false });
     expect(kv.get(DSH_SESSION_EXTENSION_RUNTIME_CACHE_KV_KEY)).toBe(rawBefore);
   });
+
+  test('requests runtime slot discovery for any active third-party client plugin until calibrated', () => {
+    const registry = new SessionExtensionRegistry();
+    const sidebarPlugin = {
+      name: 'third-party-sidebar-plugin',
+      managed: false,
+      enabled: true,
+      version: '1.0.0',
+      modules: ['third-party-sidebar-plugin'],
+      activeRowCount: 1,
+      health: DshPluginHealth.Ready,
+    };
+
+    const uncalibrated = registry.syncPlugins({
+      runtimeVersion: '0.4.0-rc.2',
+      safeMode: false,
+      plugins: [sidebarPlugin],
+    });
+    expect(uncalibrated.needsSessionViewDiscovery).toBe(true);
+
+    registry.updateRuntimeCatalog({
+      views: [],
+      tabs: [{ id: 'third-party-sidebar-plugin', title: 'Sidebar Tool', kind: 'sidebar-tool' }],
+      hasTabsInfo: true,
+      pluginSlots: [],
+      headerActionCount: 0,
+    });
+    const calibrated = registry.getSnapshot();
+    expect(calibrated.needsSessionViewDiscovery).toBeUndefined();
+    expect(calibrated.items.some(item => item.id === 'third-party-sidebar-plugin')).toBe(true);
+  });
 });

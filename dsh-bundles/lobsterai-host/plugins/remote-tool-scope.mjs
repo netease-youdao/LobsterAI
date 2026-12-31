@@ -1,4 +1,4 @@
-import { isScheduleTool, SCHEDULE_TOOL_NAME, SCHEDULE_TOOL_NAMES } from './host-tools-helpers.mjs';
+import { isScheduleTool, SCHEDULE_TOOL_NAMES } from './host-tools-helpers.mjs';
 
 // Session discovery and native subagent controllers remain local-only.
 // Unified `subagent` is permitted in remote sessions ONLY when authorized
@@ -35,10 +35,8 @@ export function remoteToolDenied(bound, toolName, args, browserInApp) {
   if (computerUseDenied(bound, toolName)) return true;
   if (!Array.isArray(bound?.remoteAllowedAgentIds)) return false;
   if (isScheduleTool(toolName)) {
-    // Remote callers can see summaries only. No args means schema disclosure.
-    if (toolName !== SCHEDULE_TOOL_NAME && toolName !== SCHEDULE_TOOL_NAMES.List) return true;
-    if (args === undefined || (toolName === SCHEDULE_TOOL_NAMES.List && args?.action === undefined)) return false;
-    return args?.action !== 'list';
+    // Remote callers can see summaries only via schedule_list.
+    return toolName !== SCHEDULE_TOOL_NAMES.List;
   }
   return localOnly.has(toolName)
     || (toolName === 'subagent' && isRemoteSubagentDenied(bound, args))

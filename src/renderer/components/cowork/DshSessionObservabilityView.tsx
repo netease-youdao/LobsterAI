@@ -135,8 +135,13 @@ const SessionViewGuest: React.FC<DshSessionViewHostProps> = ({
   }, [contextPlugin, prewarm, isWebviewReady, webviewNode, loadError, visible]);
 
   useLayoutEffect(() => {
-    if (!visible || !isWebviewReady || !webviewNode?.executeJavaScript || loadError) {
+    if (!isWebviewReady || !webviewNode?.executeJavaScript || loadError) {
       setResult(null);
+      return undefined;
+    }
+    if (!visible) {
+      // Keep the last verified ready state for this mounted guest so returning
+      // within retention renders immediately without flashing the loading overlay.
       return undefined;
     }
     const source = guest.kind !== SessionGuestKind.Extension && initialWebviewUrl

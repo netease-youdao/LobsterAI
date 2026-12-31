@@ -58,17 +58,18 @@ describe('DSH host bundle side-chat helpers', () => {
   });
 
   test('every schedule tool is recognized for delegation and blocked in a side conversation', async () => {
-    const { isScheduleTool, SCHEDULE_TOOL_NAME, SCHEDULE_TOOL_NAMES } = await import(
+    const { isScheduleTool, SCHEDULE_TOOL_NAMES } = await import(
       pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/host-tools-helpers.mjs')).href
     );
     const { evaluateSideChatToolGuard, resolveCapabilityForToolName } = await import(TOOL_DISCLOSURE_HELPERS_URL);
-    expect({ ...SCHEDULE_TOOL_NAMES, Legacy: SCHEDULE_TOOL_NAME }).toEqual(DshScheduleTool);
+    expect(SCHEDULE_TOOL_NAMES).toEqual(DshScheduleTool);
     for (const name of Object.values(DshScheduleTool)) {
       expect(isScheduleTool(name)).toBe(true);
       expect(resolveCapabilityForToolName(name)).toBeNull();
       expect(evaluateSideChatToolGuard(name, true)?.info.code).toBe('SIDE_CHAT_TOOL_BLOCKED');
       expect(evaluateSideChatToolGuard(name, false)).toBeUndefined();
     }
+    expect(isScheduleTool('lobster_schedule')).toBe(false);
     expect(isScheduleTool('mcp__example__schedule_list')).toBe(false);
   });
 

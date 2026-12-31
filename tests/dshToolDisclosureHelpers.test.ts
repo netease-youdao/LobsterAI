@@ -59,7 +59,8 @@ describe('tool-disclosure-helpers', () => {
 
     // DSH built-ins, general host tools, and user-installed custom MCP servers must NOT be gated.
     expect(h.resolveCapabilityForToolName('bash')).toBeNull();
-    expect(h.resolveCapabilityForToolName('lobster_schedule')).toBeNull();
+    expect(h.resolveCapabilityForToolName('schedule_list')).toBeNull();
+    expect(h.resolveCapabilityForToolName('schedule_edit')).toBeNull();
     expect(h.resolveCapabilityForToolName('lobster_enable_tools')).toBeNull();
     expect(h.resolveCapabilityForToolName('mcp__github__list_issues')).toBeNull();
     expect(h.resolveCapabilityForToolName('mcp__my-custom-db__query')).toBeNull();
@@ -88,7 +89,8 @@ describe('tool-disclosure-helpers', () => {
     const mounted = [
       'read',
       'bash',
-      'lobster_schedule',
+      'schedule_list',
+      'schedule_edit',
       'mcp__custom-crm__search',
       'mcp__lobster-word__word_write',
       'mcp__lobster-word__word_read',

@@ -1,4 +1,3 @@
-export const SCHEDULE_TOOL_NAME = 'lobster_schedule';
 export const SCHEDULE_TOOL_NAMES = Object.freeze({
   List: 'schedule_list',
   View: 'schedule_view',
@@ -6,7 +5,7 @@ export const SCHEDULE_TOOL_NAMES = Object.freeze({
   Edit: 'schedule_edit',
 });
 
-const scheduleTools = new Set([SCHEDULE_TOOL_NAME, ...Object.values(SCHEDULE_TOOL_NAMES)]);
+const scheduleTools = new Set(Object.values(SCHEDULE_TOOL_NAMES));
 
 export function isScheduleTool(name) {
   return scheduleTools.has(name);
@@ -34,13 +33,11 @@ export const SCHEDULE_DELIVERY_TARGET_ENUM = Object.freeze(['current_chat', 'des
  * Reject scheduled task management calls originating from a delegated subagent,
  * mirroring DSH's `@deepseek-ai/dsh-tool-schedule` delegation depth guard.
  */
-export function assertScheduleToolAllowedForCaller(agent, delegationDepthOf, name = SCHEDULE_TOOL_NAME, args, preset) {
-  if (!agent && name !== SCHEDULE_TOOL_NAME) throw new Error('Scheduled tasks require a calling agent.');
-  if (preset === 'read-only' && name !== SCHEDULE_TOOL_NAMES.List && name !== SCHEDULE_TOOL_NAMES.View
-    && !(name === SCHEDULE_TOOL_NAME && args?.action === 'list')) {
+export function assertScheduleToolAllowedForCaller(agent, delegationDepthOf, name, preset) {
+  if (!agent) throw new Error('Scheduled tasks require a calling agent.');
+  if (preset === 'read-only' && name !== SCHEDULE_TOOL_NAMES.List && name !== SCHEDULE_TOOL_NAMES.View) {
     throw new Error('Scheduled tasks cannot be changed in read-only mode.');
   }
-  if (!agent) return;
   const depth = typeof delegationDepthOf === 'function' ? delegationDepthOf(agent) : 0;
   if (depth > 0 || agent.session?.header?.origin === 'subagent') {
     throw new Error('A delegated subagent cannot use scheduled tasks.');
