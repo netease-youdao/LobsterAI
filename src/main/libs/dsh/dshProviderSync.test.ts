@@ -732,6 +732,60 @@ describe('buildDshProvidersPayload', () => {
   });
 });
 
+describe('TrustedRouter beside OpenRouter', () => {
+  test('keeps separate routes, endpoints, and keys, and sends the app title only to TrustedRouter', () => {
+    const { providers } = buildDshProvidersPayload({
+      providers: {
+        [ProviderName.OpenRouter]: {
+          enabled: true,
+          apiKey: 'or-key',
+          apiFormat: 'openai',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          models: [{ id: 'openai/gpt-5.5' }],
+        },
+        [ProviderName.TrustedRouter]: {
+          enabled: true,
+          apiKey: 'tr-key',
+          apiFormat: 'openai',
+          models: [{ id: 'z-ai/glm-5.3-flash', supportsImage: true, supportsThinking: true }],
+        },
+      },
+    });
+
+    expect(providers).toHaveLength(2);
+    const openRouter = providers.find((p) => p.id === ProviderName.OpenRouter)!;
+    expect(openRouter.apiKey).toBe('or-key');
+    expect(openRouter.headers).toBeUndefined();
+    expect(openRouter.models.map((m) => m.id)).toEqual(['openai/gpt-5.5']);
+
+    const trustedRouter = providers.find((p) => p.id === ProviderName.TrustedRouter)!;
+    expect(trustedRouter.apiKey).toBe('tr-key');
+    expect(trustedRouter.baseURL).toBe('https://api.trustedrouter.com/v1');
+    expect(trustedRouter.api).toBe(OpenClawApi.OpenAICompletions);
+    expect(trustedRouter.headers).toEqual({ 'X-Title': 'LobsterAI' });
+    expect(trustedRouter.models).toMatchObject([
+      { id: 'z-ai/glm-5.3-flash', input: ['text', 'image'], reasoning: true },
+    ]);
+  });
+
+  test('uses the unversioned base URL for the Anthropic format', () => {
+    const { providers } = buildDshProvidersPayload({
+      providers: {
+        [ProviderName.TrustedRouter]: {
+          enabled: true,
+          apiKey: 'tr-key',
+          apiFormat: 'anthropic',
+          baseUrl: 'https://api.trustedrouter.com',
+          models: [{ id: 'anthropic/claude-sonnet-5.5' }],
+        },
+      },
+    });
+    expect(providers[0].api).toBe(OpenClawApi.AnthropicMessages);
+    expect(providers[0].baseURL).toBe('https://api.trustedrouter.com');
+    expect(providers[0].headers).toEqual({ 'X-Title': 'LobsterAI' });
+  });
+});
+
 describe('clampModelMaxTokens & reasoning helpers', () => {
   test('clamps maxTokens to contextWindow and leaves undefined untouched', () => {
     expect(clampModelMaxTokens(32768, 8192)).toBe(8192);

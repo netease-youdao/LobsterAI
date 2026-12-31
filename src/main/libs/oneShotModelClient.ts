@@ -1,6 +1,6 @@
 import { LOBSTER_HOST_IPC_HOSTNAME } from '../../shared/dshEngine/hostConstants';
 import { type ModelPresetId, parseModelPresetModelId } from '../../shared/modelPresets/constants';
-import { ApiFormat, OpenClawApi, ProviderName } from '../../shared/providers';
+import { ApiFormat, OpenClawApi, ProviderName, ProviderRegistry } from '../../shared/providers';
 import { resolveRawApiConfig } from './claudeSettings';
 import { buildAnthropicMessagesUrl } from './coworkModelApi';
 import type { ResolvedPresetModel } from './modelPresets';
@@ -242,7 +242,11 @@ export function buildOneShotHttpRequest(target: OneShotTarget, request: OneShotR
 } {
   const json = (headers: Record<string, string>, body: Record<string, unknown>): RequestInit => ({
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
+    headers: {
+      'Content-Type': 'application/json',
+      ...ProviderRegistry.getDefaultHeaders(target.providerName),
+      ...headers,
+    },
     body: JSON.stringify(body),
   });
 

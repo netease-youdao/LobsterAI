@@ -143,6 +143,38 @@ describe('resolveProviderDiscoveryAvailability', () => {
   });
 });
 
+describe('TrustedRouter discovery', () => {
+  const official = 'https://api.trustedrouter.com/v1';
+  const relay = 'https://relay.example.com/v1';
+  const requestFor = (baseUrl: string) => buildProviderDiscoveryRequest({
+    provider: ProviderName.TrustedRouter,
+    config: makeConfig({ baseUrl, apiKey: 'tr-key' }),
+    authState: defaultAuthState,
+  }).request;
+
+  test('lists models before a key is entered and never sends a saved key to the public listing', () => {
+    expect(resolveProviderDiscoveryAvailability(
+      ProviderName.TrustedRouter,
+      makeConfig({ baseUrl: official }),
+      defaultAuthState,
+    )).toEqual({ available: true });
+    expect(requestFor(official)).toEqual({
+      provider: ProviderName.TrustedRouter,
+      baseUrl: official,
+      apiProtocol: ProviderDiscoveryProtocol.OpenAICompletions,
+    });
+  });
+
+  test('treats a changed base URL like any other provider', () => {
+    expect(resolveProviderDiscoveryAvailability(
+      ProviderName.TrustedRouter,
+      makeConfig({ baseUrl: relay }),
+      defaultAuthState,
+    )).toEqual({ available: false, reasonKey: 'fetchModelsRequiresApiKey' });
+    expect(requestFor(relay).apiKey).toBe('tr-key');
+  });
+});
+
 describe('buildProviderDiscoveryRequest', () => {
   test('resolves coding plan URL and protocol override for built-in providers', () => {
     const { request, effectiveApiFormat } = buildProviderDiscoveryRequest({

@@ -3983,6 +3983,7 @@ const Settings: React.FC<SettingsProps> = ({
           url: anthropicUrl,
           method: 'POST',
           headers: {
+            ...ProviderRegistry.getDefaultHeaders(testingProvider),
             'x-api-key': effectiveApiKey,
             'anthropic-version': '2023-06-01',
             'Content-Type': 'application/json',
@@ -4002,6 +4003,7 @@ const Settings: React.FC<SettingsProps> = ({
           ? buildOpenAIResponsesUrl(normalizedBaseUrl)
           : buildOpenAICompatibleChatCompletionsUrl(normalizedBaseUrl, testingProvider);
         const headers: Record<string, string> = {
+          ...ProviderRegistry.getDefaultHeaders(testingProvider),
           'Content-Type': 'application/json',
         };
         if (effectiveApiKey) {

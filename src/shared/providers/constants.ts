@@ -38,6 +38,7 @@ export const ProviderName = {
   StepFun: 'stepfun',
   Volcengine: 'volcengine',
   OpenRouter: 'openrouter',
+  TrustedRouter: 'trustedrouter',
   Nvidia: 'nvidia',
   OpenCode: 'opencode',
   OpenCodeGo: 'opencode-go',
@@ -73,6 +74,7 @@ export const OpenClawProviderId = {
   StepFun: 'stepfun',
   Xiaomi: 'xiaomi',
   OpenRouter: 'openrouter',
+  TrustedRouter: 'trustedrouter',
   Nvidia: 'nvidia',
   OpenCode: 'opencode',
   OpenCodeGo: 'opencode-go',
@@ -186,6 +188,13 @@ interface ProviderDefInput {
    * wire protocol / endpoint (e.g. OpenCode Zen / Go) with no single base URL.
    */
   readonly catalogRouted?: boolean;
+  /**
+   * Model listing that needs no API key. While the configured base URL is on the
+   * same origin, live discovery reads this URL and never sends the saved key to it.
+   */
+  readonly publicModelListUrl?: string;
+  /** Fixed, non-user-specific headers sent with every model request to this provider. */
+  readonly defaultHeaders?: Readonly<Record<string, string>>;
   /** Whether this provider supports codingPlan mode */
   readonly codingPlanSupported: boolean;
   /**
@@ -671,6 +680,32 @@ const PROVIDER_DEFINITIONS = [
     ],
   },
   {
+    id: ProviderName.TrustedRouter,
+    label: 'TrustedRouter',
+    website: 'https://trustedrouter.com?utm_source=lobsterai',
+    apiKeyUrl: 'https://trustedrouter.com/console/api-keys?utm_source=lobsterai',
+    openClawProviderId: OpenClawProviderId.TrustedRouter,
+    defaultBaseUrl: 'https://api.trustedrouter.com/v1',
+    defaultApiFormat: ApiFormat.OpenAI,
+    // The full listing also has image, audio, video and embedding models.
+    publicModelListUrl: 'https://api.trustedrouter.com/v1/models?output_modalities=text',
+    defaultHeaders: { 'X-Title': 'LobsterAI' },
+    codingPlanSupported: false,
+    switchableBaseUrls: {
+      anthropic: 'https://api.trustedrouter.com',
+      openai: 'https://api.trustedrouter.com/v1',
+    },
+    region: 'global',
+    enPriority: 0,
+    defaultModels: [
+      { id: 'anthropic/claude-sonnet-5.5', name: 'Claude Sonnet 5.5', supportsImage: true, supportsThinking: true, contextWindow: 1_000_000 },
+      { id: 'openai/gpt-6.2-sol', name: 'GPT-6.2 Sol', supportsImage: true, supportsThinking: true, contextWindow: 1_050_000 },
+      { id: 'google/gemini-4-neon', name: 'Gemini 4 Neon', supportsImage: true, supportsThinking: true, contextWindow: 1_048_576 },
+      { id: 'moonshotai/kimi-k3.1-pro', name: 'Kimi K3.1 Pro', supportsImage: true, supportsThinking: true, contextWindow: 1_048_576 },
+      { id: 'z-ai/glm-5.3-flash', name: 'GLM-5.3-Flash', supportsImage: true, supportsThinking: true, contextWindow: 1_048_576 },
+    ],
+  },
+  {
     id: ProviderName.Nvidia,
     label: 'NVIDIA',
     website: 'https://build.nvidia.com',
@@ -757,6 +792,13 @@ export interface ProviderDef {
    * wire protocol / endpoint (e.g. OpenCode Zen / Go) with no single base URL.
    */
   readonly catalogRouted?: boolean;
+  /**
+   * Model listing that needs no API key. While the configured base URL is on the
+   * same origin, live discovery reads this URL and never sends the saved key to it.
+   */
+  readonly publicModelListUrl?: string;
+  /** Fixed, non-user-specific headers sent with every model request to this provider. */
+  readonly defaultHeaders?: Readonly<Record<string, string>>;
   /** Whether this provider supports codingPlan mode */
   readonly codingPlanSupported: boolean;
   /** Coding Plan dedicated endpoints */
@@ -862,7 +904,8 @@ class ProviderRegistryImpl {
       idx.set(def.id, def);
       // Skip multi-provider catalog-routed gateways so their unprefixed model IDs
       // (e.g. `claude-sonnet-4-6`, `deepseek-v4-pro`) never pollute cross-provider fallbacks.
-      if (def.catalogRouted) {
+      // The same goes for a router with a public listing: its limits describe its own routes.
+      if (def.catalogRouted || def.publicModelListUrl) {
         continue;
       }
       for (const model of getKnownProviderModels(def)) {
@@ -943,6 +986,25 @@ class ProviderRegistryImpl {
   /** Whether this provider delegates per-model protocol and endpoint routing to its `pi-ai` catalog. */
   isCatalogRouted(id: string): boolean {
     return this.idIndex.get(id)?.catalogRouted === true;
+  }
+
+  /**
+   * Keyless model listing for `id`, or undefined when it has none or `baseUrl`
+   * points at another origin (e.g. a relay that may need the key).
+   */
+  getPublicModelListUrl(id: string, baseUrl: string): string | undefined {
+    const listUrl = this.idIndex.get(id)?.publicModelListUrl;
+    if (!listUrl) return undefined;
+    try {
+      return new URL(baseUrl.trim()).origin === new URL(listUrl).origin ? listUrl : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Fixed request headers for a provider; empty for every provider that declares none. */
+  getDefaultHeaders(id: string): Readonly<Record<string, string>> {
+    return this.idIndex.get(id)?.defaultHeaders ?? {};
   }
 
   /** Providers filtered by region, preserving definition order. */

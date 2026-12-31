@@ -17,9 +17,9 @@ describe('ProviderName constants', () => {
 });
 
 describe('ProviderRegistry', () => {
-  test('providerIds returns 21 providers (no custom)', () => {
+  test('providerIds returns 22 providers (no custom)', () => {
     const ids = ProviderRegistry.providerIds;
-    expect(ids.length).toBe(21);
+    expect(ids.length).toBe(22);
     expect(ids).not.toContain(ProviderName.Custom);
     expect(ids).not.toContain(ProviderName.LobsteraiServer);
   });
@@ -270,14 +270,15 @@ describe('ProviderRegistry', () => {
     expect(china).not.toContain(ProviderName.OpenAI);
   });
 
-  test('idsByRegion global returns 9 providers', () => {
+  test('idsByRegion global returns 10 providers', () => {
     const global = ProviderRegistry.idsByRegion('global');
-    expect(global.length).toBe(9);
+    expect(global.length).toBe(10);
     expect(global).toContain(ProviderName.OpenAI);
     expect(global).toContain(ProviderName.Gemini);
     expect(global).toContain(ProviderName.Xai);
     expect(global).toContain(ProviderName.Anthropic);
     expect(global).toContain(ProviderName.OpenRouter);
+    expect(global).toContain(ProviderName.TrustedRouter);
     expect(global).toContain(ProviderName.Nvidia);
     expect(global).toContain(ProviderName.OpenCode);
     expect(global).toContain(ProviderName.OpenCodeGo);
@@ -307,6 +308,7 @@ describe('ProviderRegistry', () => {
       ProviderName.Xai,
       ProviderName.Copilot,
       ProviderName.OpenRouter,
+      ProviderName.TrustedRouter,
       ProviderName.Nvidia,
       ProviderName.OpenCode,
       ProviderName.OpenCodeGo,
@@ -343,6 +345,30 @@ describe('ProviderRegistry', () => {
         expect(def.defaultBaseUrl.length).toBeGreaterThan(0);
       }
     }
+  });
+
+  test('trustedrouter keeps its own engine provider id, endpoints, and keyless model listing', () => {
+    // Sharing another gateway's id would merge both providers' models under one base URL and key.
+    const ids = ProviderRegistry.providerIds.map(id => ProviderRegistry.getOpenClawProviderId(id));
+    expect(ids.filter(id => id === 'trustedrouter')).toHaveLength(1);
+    expect(ProviderRegistry.getOpenClawProviderId(ProviderName.TrustedRouter)).toBe('trustedrouter');
+
+    expect(ProviderRegistry.getSwitchableBaseUrl(ProviderName.TrustedRouter, 'openai')).toBe('https://api.trustedrouter.com/v1');
+    expect(ProviderRegistry.getSwitchableBaseUrl(ProviderName.TrustedRouter, 'anthropic')).toBe('https://api.trustedrouter.com');
+
+    const listUrl = 'https://api.trustedrouter.com/v1/models?output_modalities=text';
+    expect(ProviderRegistry.getPublicModelListUrl(ProviderName.TrustedRouter, 'https://api.trustedrouter.com/v1')).toBe(listUrl);
+    expect(ProviderRegistry.getPublicModelListUrl(ProviderName.TrustedRouter, 'https://relay.example.com/v1')).toBeUndefined();
+    expect(ProviderRegistry.getPublicModelListUrl(ProviderName.TrustedRouter, '')).toBeUndefined();
+    expect(ProviderRegistry.getPublicModelListUrl(ProviderName.OpenRouter, 'https://api.trustedrouter.com/v1')).toBeUndefined();
+
+    expect(ProviderRegistry.getDefaultHeaders(ProviderName.TrustedRouter)).toEqual({ 'X-Title': 'LobsterAI' });
+    expect(ProviderRegistry.getDefaultHeaders(ProviderName.OpenRouter)).toEqual({});
+    expect(ProviderRegistry.getDefaultHeaders('custom_0')).toEqual({});
+
+    // Its limits apply to its own models only, never to another provider's fallback lookup.
+    expect(ProviderRegistry.resolveModelContextWindow(ProviderName.TrustedRouter, 'google/gemini-4-neon')).toBe(1_048_576);
+    expect(ProviderRegistry.resolveModelContextWindow('custom_0', 'google/gemini-4-neon')).toBeUndefined();
   });
 
   test('exposes catalogProvider/catalogRouted metadata without polluting cross-provider fallback indexes', () => {
