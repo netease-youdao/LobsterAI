@@ -310,6 +310,7 @@ describe('browser login cancellation and callback ordering', () => {
     }));
     const before = store.getState().auth;
     await authService.login({ switchAccount: true });
+    expect(mocks.login).toHaveBeenCalledWith('https://lobsterai.youdao.com/portal#/login?loginIntent=enterprise');
     expect(browserLoginSession.getSnapshot()?.status).toBe(BrowserLoginStatus.Waiting);
     await authService.cancelLogin();
     await expect(authService.handleCallback('late-switch')).resolves.toBe(false);

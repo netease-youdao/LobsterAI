@@ -10,6 +10,7 @@ import {
   AuthSessionStatus,
   AuthSubscriptionStatus,
 } from '@shared/auth/constants';
+import { appendLoginParams } from '@shared/auth/loginUrl';
 import { EnterpriseAccountMode } from '@shared/enterpriseAccount/constants';
 import {
   type ModelThinkingConfig,
@@ -646,7 +647,9 @@ class AuthService {
       if (attemptId !== this.loginAttemptSequence) {
         return { success: false, reason: AuthLoginFailureReason.Cancelled };
       }
-      const result = await window.electron.auth.login(loginUrl);
+      const result = await window.electron.auth.login(options?.switchAccount
+        ? appendLoginParams(loginUrl, { loginIntent: EnterpriseAccountMode.Enterprise })
+        : loginUrl);
       // A newer click owns the session; this result only matters to its caller.
       const isLatestAttempt = attemptId === this.loginAttemptSequence;
       if (result.success) {

@@ -99,29 +99,6 @@ const closeServer = (server: http.Server): Promise<void> =>
     server.close(() => resolve());
   });
 
-export function appendLoginParams(baseUrl: string, params: Record<string, string>): string {
-  const parsed = new URL(baseUrl);
-
-  if (parsed.hash) {
-    const hash = parsed.hash.slice(1);
-    const queryStart = hash.indexOf('?');
-    const hashPath = queryStart >= 0 ? hash.slice(0, queryStart) : hash;
-    const hashQuery = queryStart >= 0 ? hash.slice(queryStart + 1) : '';
-    const hashParams = new URLSearchParams(hashQuery);
-    Object.entries(params).forEach(([key, value]) => {
-      hashParams.set(key, value);
-    });
-    const nextQuery = hashParams.toString();
-    parsed.hash = nextQuery ? `${hashPath}?${nextQuery}` : hashPath;
-    return parsed.toString();
-  }
-
-  Object.entries(params).forEach(([key, value]) => {
-    parsed.searchParams.set(key, value);
-  });
-  return parsed.toString();
-}
-
 export function appendCallbackReturnTo(redirectUri: string, returnTo: string): string {
   const parsed = new URL(redirectUri);
   parsed.searchParams.set('return_to', returnTo);
@@ -179,6 +156,10 @@ async function createAuthLocalCallback(
   };
 
   server.on('request', (req, res) => {
+    if (closed) {
+      sendHtml(res, 410, false, '登录请求已结束，请返回 LobsterAI。');
+      return;
+    }
     if (req.method !== 'GET') {
       sendHtml(res, 405, false, '登录回调请求方法不支持，请返回 LobsterAI 后重试。');
       return;
@@ -195,17 +176,17 @@ async function createAuthLocalCallback(
     const returnedState = reqUrl.searchParams.get('state')?.trim();
     const returnTo = resolveSafeReturnTo(reqUrl.searchParams.get('return_to'));
 
+    // An unrelated or incomplete request must not consume the pending browser
+    // login. Keep the original deadline and accept only the matching callback.
     if (!code) {
       console.warn('[AuthLocalCallback] callback was rejected because the auth code was missing');
       sendHtml(res, 400, false, '登录回调缺少授权码，请返回 LobsterAI 后重试。');
-      void callback.close();
       return;
     }
 
     if (returnedState !== state) {
       console.warn('[AuthLocalCallback] callback was rejected because the state did not match');
       sendHtml(res, 400, false, '登录状态校验失败，请返回 LobsterAI 后重试。');
-      void callback.close();
       return;
     }
 

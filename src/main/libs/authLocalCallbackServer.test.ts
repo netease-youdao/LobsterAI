@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'vitest';
 
+import { appendLoginParams } from '../../shared/auth/loginUrl';
 import {
   appendCallbackReturnTo,
-  appendLoginParams,
   startAuthLocalCallback,
   stopAuthLocalCallback,
 } from './authLocalCallbackServer';
@@ -181,18 +181,26 @@ describe('startAuthLocalCallback', () => {
     expect(body).not.toContain('example.com');
   });
 
-  test('rejects callback when state does not match', async () => {
+  test('rejects invalid callbacks without consuming the pending login', async () => {
     const codes: string[] = [];
     const callback = await startAuthLocalCallback({
       onCode: code => codes.push(code),
     });
 
-    const response = await fetch(`${callback.redirectUri}?code=abc123&state=wrong-state`);
-    const body = await response.text();
-
-    expect(response.status).toBe(400);
-    expect(body).toContain('登录失败');
-    expect(codes).toEqual([]);
+    try {
+      for (const query of ['code=abc123&state=wrong-state', 'state=' + callback.state]) {
+        const response = await fetch(callback.redirectUri + '?' + query);
+        expect(response.status).toBe(400);
+        expect(await response.text()).toContain('登录失败');
+      }
+      expect(codes).toEqual([]);
+      const valid = await fetch(callback.redirectUri + '?code=valid&state=' + callback.state);
+      expect(valid.status).toBe(200);
+      await valid.text();
+      expect(codes).toEqual(['valid']);
+    } finally {
+      await callback.close();
+    }
   });
 
   test('returns 404 for non-callback paths', async () => {

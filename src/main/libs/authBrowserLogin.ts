@@ -2,9 +2,9 @@ import {
   AuthLoginFailureReason,
   type AuthLoginResult,
 } from '../../shared/auth/constants';
+import { appendLoginParams } from '../../shared/auth/loginUrl';
 import {
   appendCallbackReturnTo,
-  appendLoginParams,
   type AuthLocalCallback,
 } from './authLocalCallbackServer';
 
