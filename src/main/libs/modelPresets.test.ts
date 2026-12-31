@@ -7,7 +7,7 @@ import { ApiFormat, ModelThinkingLevel, OpenClawProviderId, OpenClawThinkingLeve
 import type { CoworkSession } from '../coworkStore';
 import type { CoworkModelConfigurationWriter } from './agentEngine/types';
 import { getServerModelMetadata } from './claudeSettings';
-import { createModelPresetClient, registerModelPresetIpc,type ResolvedPresetModel } from './modelPresets';
+import { createModelPresetClient, registerModelPresetIpc, resolveAgentSyncPreset, type ResolvedPresetModel } from './modelPresets';
 
 vi.mock('./claudeSettings', () => ({ getServerModelMetadata: vi.fn(), resolveRawApiConfig: vi.fn() }));
 vi.mock('./sessionModelChange', () => ({ recordSessionModelChange: (_store: unknown, _before: unknown, after: unknown) => after }));
@@ -167,6 +167,43 @@ test('preset resolution does not join or delete an old account request after ree
 const response = () => Response.json({ code: 0, data: { modelId: 'resolved-model', apiFormat: ApiFormat.OpenAI } });
 const clientFor = (fetchWithAuth: typeof fetch, isAccountCurrent = () => () => true) => createModelPresetClient({
   fetchWithAuth, serverBaseUrl: () => 'https://server.example', headers: () => ({ 'X-Test-Capability': 'models' }), isAccountCurrent,
+});
+
+describe('agent sync preset binding', () => {
+  const preset = ModelPresetId.Balanced;
+  const alias = { modelId: modelPresetModelId(preset) };
+  const model = { modelId: 'resolved-model' };
+  const extra = { modelId: 'other-model' };
+  const models = [alias, model, extra];
+
+  test('skips logged-out, missing and unavailable presets without calling the server', async () => {
+    const resolve = vi.fn();
+    for (const catalog of [null, [], [model], [alias], [{ ...alias, accessible: false }, model]]) {
+      await expect(resolveAgentSyncPreset({ resolve }, preset, catalog, true)).resolves.toBeNull();
+    }
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  test('reuses the same team binding across refreshes but not after a permission change', async () => {
+    const resolve = vi.fn().mockResolvedValue(model);
+    for (const catalog of [models, [...models].reverse(), [alias, model], [alias, model, { ...extra, accessible: false }], models]) {
+      await expect(resolveAgentSyncPreset({ resolve }, preset, catalog, true)).resolves.toBe(model.modelId);
+    }
+    const ids = resolve.mock.calls.map(([id]) => id);
+    expect(ids[0]).not.toBe(ids[2]);
+    expect(ids).toEqual([ids[0], ids[0], ids[2], ids[2], ids[0]]);
+    await resolveAgentSyncPreset({ resolve }, preset, models, false);
+    expect(resolve).toHaveBeenLastCalledWith('dsh-sync:balanced', preset, false);
+  });
+
+  test('never installs an inaccessible or virtual alias and propagates network errors', async () => {
+    const resolve = vi.fn().mockResolvedValueOnce(extra).mockResolvedValueOnce(alias)
+      .mockRejectedValueOnce(new Error('offline'));
+    const sync = () => resolveAgentSyncPreset({ resolve }, preset, [alias, model], true);
+    await expect(sync()).resolves.toBeNull();
+    await expect(sync()).resolves.toBeNull();
+    await expect(sync()).rejects.toThrow('offline');
+  });
 });
 
 describe('model preset resolve transport', () => {

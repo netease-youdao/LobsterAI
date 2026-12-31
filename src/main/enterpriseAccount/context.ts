@@ -308,6 +308,15 @@ export async function fetchEnterpriseAccountContext(
   deps: EnterpriseAccountContextApiDeps,
 ): Promise<EnterpriseAccountContextResult> {
   const origin = deps.getServerBaseUrl();
+  const stale = () => deps.isRequestCurrent?.() === false || origin !== deps.getServerBaseUrl();
+  const discarded = () => {
+    console.debug('[EnterpriseAccount] discarded context response after auth state changed');
+    return {
+      success: false,
+      context: getPersistedEnterpriseAccountContext(deps.store, deps.getServerBaseUrl()),
+      error: 'Authentication state changed during enterprise context refresh',
+    };
+  };
   const url = `${origin}/api/enterprise/context?includeSkills=true&includeMcp=true&includeClientFeatures=true`;
   const requestTimeoutMs = resolveRequestTimeoutMs(deps.requestTimeoutMs);
   const controller = new AbortController();
@@ -323,14 +332,7 @@ export async function fetchEnterpriseAccountContext(
     const code = readInteger(body.code);
     const message = readString(body.message);
 
-    if (deps.isRequestCurrent?.() === false || origin !== deps.getServerBaseUrl()) {
-      console.debug('[EnterpriseAccount] discarded context response after auth state changed');
-      return {
-        success: false,
-        context: getPersistedEnterpriseAccountContext(deps.store, deps.getServerBaseUrl()),
-        error: 'Authentication state changed during enterprise context refresh',
-      };
-    }
+    if (stale()) return discarded();
 
     if (!response.ok || code !== 0) {
       if (
@@ -373,6 +375,7 @@ export async function fetchEnterpriseAccountContext(
     }
     return { success: true, context };
   } catch (error) {
+    if (stale()) return discarded();
     const timedOut = controller.signal.aborted;
     console.warn(
       timedOut

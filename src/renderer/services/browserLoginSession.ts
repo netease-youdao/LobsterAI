@@ -66,6 +66,13 @@ export const browserLoginSession = {
     return currentState;
   },
 
+  // The callback focuses the app before the new identity is committed.
+  isActive(): boolean {
+    const status = currentState?.status;
+    return status === BrowserLoginStatus.Opening || status === BrowserLoginStatus.Waiting
+      || status === BrowserLoginStatus.Verifying;
+  },
+
   subscribe(listener: Listener): () => void {
     listeners.add(listener);
     return () => {

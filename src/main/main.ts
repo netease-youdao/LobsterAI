@@ -714,7 +714,7 @@ import {
 import { modelContextWindowOwnerKey, registerModelContextWindowIpc, rememberedContextWindow } from './libs/modelContextWindows';
 import { ModelNetworkRecovery } from './libs/modelNetworkRecovery';
 import { buildPresetContextWindows } from './libs/modelPresetContext';
-import { createModelPresetClient, registerModelPresetIpc } from './libs/modelPresets';
+import { createModelPresetClient, registerModelPresetIpc, resolveAgentSyncPreset } from './libs/modelPresets';
 import { bindNativeRunUsageOwner, claimNativeRunTurnUsage, configureNativeUsageSessionTitleResolver, getNativeRunMediaUsageContext, isNativeUsageSessionId, recordNativeRunMediaTask } from './libs/nativeRunTurnUsage';
 import {
   migrateAgentModelRefs,
@@ -2416,7 +2416,7 @@ let resolveVirtualModelPresetForSession:
   | ((sessionId: string, presetId: ModelPresetId, persistBinding?: boolean | (() => void)) => Promise<string | null>)
   | null = null;
 let resolveVirtualModelPresetForSync:
-  | ((presetId: ModelPresetId) => Promise<string | null>)
+  | ((presetId: ModelPresetId, models: ServerModelMetadataInput[]) => Promise<string | null>)
   | null = null;
 let createRealtimeAsrSessionForIm:
   | ((options?: AsrRealtimeSessionRequest) => Promise<AsrRealtimeSessionResult>)
@@ -3584,7 +3584,7 @@ const syncOpenClawConfig = async (options: {
     if (agentPresetIds.size > 0 && resolveVirtualModelPresetForSync) {
       for (const presetId of agentPresetIds) {
         try {
-          const resolvedModelId = await resolveVirtualModelPresetForSync(presetId);
+          const resolvedModelId = await resolveVirtualModelPresetForSync(presetId, serverModels);
           if (resolvedModelId) {
             resolvedPresetModels.set(presetId, resolvedModelId);
             const virtualModelId = modelPresetModelId(presetId);
@@ -3598,6 +3598,7 @@ const syncOpenClawConfig = async (options: {
             };
           }
         } catch (error) {
+          if (!currentAccount() || !remoteCredentialsAllowed || isQuitting) return stopped;
           console.warn(`[DSH] Failed to resolve virtual model preset "${presetId}" during agent sync:`, error);
         }
         if (isQuitting) return stopped;
@@ -7127,14 +7128,9 @@ if (!gotTheLock) {
     return modelId;
   };
 
-  resolveVirtualModelPresetForSync = async (presetId) => {
-    const resolved = await modelPresetClient.resolve(`dsh-sync:${presetId}`, presetId, false);
-    const modelId = resolved.modelId?.trim();
-    if (!modelId || parseModelPresetModelId(modelId)) {
-      return null;
-    }
-    return modelId;
-  };
+  resolveVirtualModelPresetForSync = (presetId, models) =>
+    resolveAgentSyncPreset(modelPresetClient, presetId, getAuthTokens()?.accessToken ? models : null,
+      readAccountMode(getAuthUser()) === EnterpriseAccountMode.Enterprise);
 
   type AvailableServerModel = ServerModelMetadataInput & {
     modelId: string;
@@ -9375,6 +9371,8 @@ if (!gotTheLock) {
   });
 
   const activateLowCreditPurchaseOffer = async (signal?: AbortSignal): Promise<Record<string, unknown> | null> => {
+    if (cachedSubscriptionStatus === AuthSubscriptionStatus.Enterprise
+      || readAccountMode(getAuthUser()) === EnterpriseAccountMode.Enterprise) return null;
     try {
       const response = await fetchWithAuth(`${getServerApiBaseUrl()}/api/purchase-offers/low-credit/activate`, {
         method: 'POST',
@@ -9389,6 +9387,8 @@ if (!gotTheLock) {
       if (body.code !== 0 || !body.data) return null;
       return { ...body.data, receivedAtEpochMs: Date.now() };
     } catch (error) {
+      if (signal?.aborted || (error instanceof AuthSessionRequestError
+        && error.failureKind === AuthRefreshFailureKind.ContextChanged)) return null;
       console.warn('[Auth] low-credit purchase offer activation failed:', error);
       return null;
     }

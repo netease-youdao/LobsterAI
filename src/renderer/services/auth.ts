@@ -592,6 +592,10 @@ class AuthService {
 
     // Refresh quota and models when Electron window gains focus — user may have purchased on portal
     this.unsubWindowState = window.electron.window.onStateChanged((state) => {
+      if (state.isFocused && browserLoginSession.isActive()) {
+        writeAuthRendererLog('debug', 'skipping focus refresh during browser login');
+        return;
+      }
       if (state.isFocused && this.needsAuthRestore()) {
         void this.recoverAccount();
         return;

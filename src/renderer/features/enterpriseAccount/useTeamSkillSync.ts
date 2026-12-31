@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { useSelector } from 'react-redux';
 
+import { browserLoginSession } from '../../services/browserLoginSession';
 import { store } from '../../store';
 import { refreshEnterpriseAccountContext } from './context';
 import { selectEnterpriseAccountContext } from './selectors';
@@ -19,11 +20,14 @@ export function useTeamSkillSync(loggedIn: boolean) {
       } });
     };
     refresh();
-    window.addEventListener('focus', refresh);
+    const onFocus = () => {
+      if (!browserLoginSession.isActive()) refresh();
+    };
+    window.addEventListener('focus', onFocus);
     const timer = window.setInterval(refresh, 60000);
     return () => {
       mounted = false;
-      window.removeEventListener('focus', refresh);
+      window.removeEventListener('focus', onFocus);
       window.clearInterval(timer);
     };
   }, [loggedIn, enterpriseId, memberId]);

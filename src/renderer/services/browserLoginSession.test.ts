@@ -18,6 +18,25 @@ describe('browserLoginSession', () => {
     vi.useRealTimers();
   });
 
+  test('only defers focus refresh while a browser login is in progress', () => {
+    expect(browserLoginSession.isActive()).toBe(false);
+    browserLoginSession.start();
+    expect(browserLoginSession.isActive()).toBe(true);
+    browserLoginSession.handOff(LOGIN_URL);
+    expect(browserLoginSession.isActive()).toBe(true);
+    browserLoginSession.verify();
+    expect(browserLoginSession.isActive()).toBe(true);
+    browserLoginSession.verificationFailed();
+    expect(browserLoginSession.isActive()).toBe(false);
+    browserLoginSession.start();
+    browserLoginSession.cancel();
+    expect(browserLoginSession.isActive()).toBe(false);
+    browserLoginSession.start();
+    browserLoginSession.handOff(LOGIN_URL);
+    vi.advanceTimersByTime(BROWSER_LOGIN_SESSION_TTL_MS);
+    expect(browserLoginSession.isActive()).toBe(false);
+  });
+
   test('moves from opening to waiting and notifies subscribers', () => {
     const listener = vi.fn();
     const unsubscribe = browserLoginSession.subscribe(listener);

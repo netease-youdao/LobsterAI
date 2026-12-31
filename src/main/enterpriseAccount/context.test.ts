@@ -232,6 +232,23 @@ describe('enterprise account context refresh', () => {
     expect(getPersistedEnterpriseAccountContext(store)).toBeNull();
   });
 
+  test('discards failed requests from the old account but reports current failures', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const store = createStore();
+    const context = createContext(2002);
+    persistEnterpriseAccountContext(store, context);
+    const refresh = (current: boolean) => fetchEnterpriseAccountContext({
+      getServerBaseUrl: () => 'https://example.test',
+      fetchWithAuth: async () => { throw new Error('offline'); },
+      store,
+      isRequestCurrent: () => current,
+    });
+    await expect(refresh(false)).resolves.toMatchObject({ success: false, context });
+    expect(warn).not.toHaveBeenCalled();
+    await expect(refresh(true)).resolves.toMatchObject({ success: false, context });
+    expect(warn).toHaveBeenCalledOnce();
+  });
+
   test('does not overwrite a newer account after auth state changes', async () => {
     const store = createStore();
     const currentContext = createContext(2002);

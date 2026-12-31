@@ -1,5 +1,7 @@
+import { createHash } from 'node:crypto';
+
 import { CoworkSessionSource } from '../../shared/cowork/constants';
-import { type AvailableModelPreset, type ModelPresetId, ModelPresetIpc, modelPresetModelId, modelPresetPreferenceKey, parseModelPresetId, parseModelPresetPreference } from '../../shared/modelPresets/constants';
+import { type AvailableModelPreset, type ModelPresetId, ModelPresetIpc, modelPresetModelId, modelPresetPreferenceKey, parseModelPresetId, parseModelPresetModelId, parseModelPresetPreference } from '../../shared/modelPresets/constants';
 import { type ModelThinkingLevel, OpenClawProviderId, parseModelThinkingConfig, parseModelThinkingLevel } from '../../shared/providers';
 import { isManualContextWindowSession, selectableContextWindows } from '../../shared/providers/modelContextWindow';
 import { getServerModelMetadata, type ServerModelMetadataInput } from './claudeSettings';
@@ -62,6 +64,35 @@ export function createModelPresetClient(dependencies: Dependencies) {
       return request;
     },
   };
+}
+
+// Server bindings are sticky per session. Only background aliases may be rebound
+// when team permissions change. Real conversations keep their original session ID.
+export async function resolveAgentSyncPreset(
+  client: Pick<ReturnType<typeof createModelPresetClient>, 'resolve'>,
+  presetId: ModelPresetId,
+  signedInModels: readonly ServerModelMetadataInput[] | null,
+  enterprise: boolean,
+): Promise<string | null> {
+  const preset = signedInModels?.find(model => model.modelId === modelPresetModelId(presetId));
+  if (!signedInModels || !preset || preset.accessible === false) return null;
+
+  let sessionId = `dsh-sync:${presetId}`;
+  if (enterprise) {
+    const catalog = signedInModels
+      .filter(model => model.accessible !== false && !parseModelPresetModelId(model.modelId))
+      .map(model => JSON.stringify([model.modelId, model.provider, model.apiFormat]))
+      .sort();
+    if (!catalog.length) return null;
+    sessionId += ':' + createHash('sha256').update(JSON.stringify(catalog)).digest('hex').slice(0, 20);
+  }
+  const resolved = await client.resolve(sessionId, presetId, false);
+  const modelId = resolved.modelId.trim();
+  if (!modelId || parseModelPresetModelId(modelId)) return null;
+  if (enterprise && !signedInModels.some(model => model.modelId === modelId && model.accessible !== false)) {
+    return null;
+  }
+  return modelId;
 }
 
 export function registerModelPresetIpc(dependencies: {
