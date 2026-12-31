@@ -1,6 +1,6 @@
 import { spawnSync } from 'child_process';
 import { EventEmitter } from 'events';
-import * as fs from 'fs';
+import fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
@@ -82,7 +82,7 @@ describe('profile recovery through the host lifecycle', () => {
     const patch = path.join(profileDir, ProfileFile.Patch);
     const snapshot = path.join(profileDir, '.lobsterai-recovery', 'last-good.json');
     const bases = () => fs.readdirSync(path.dirname(profileDir)).filter(name => name.startsWith('lobsterai-base-'));
-    return { manager, health, callOps, postAuthenticatedRoute, phases, launch, profileDir, patch, snapshot, bases, hostBundleDir };
+    return { manager, health, callOps, postAuthenticatedRoute, phases, launch, profileDir, patch, snapshot, bases, hostBundleDir, runtimeDir };
   }
 
   test('recovers cached providers before Ready without a second launch or permission replay', async () => {
@@ -222,11 +222,76 @@ describe('profile recovery through the host lifecycle', () => {
     }
   });
 
+  test.each([DSH_HOST_BUNDLE_NAME, DSH_CHANNELS_BUNDLE_NAME])('detects a JS-only path mismatch for %s', async name => {
+    const channels = createTempDir();
+    createHostBundle(channels, true);
+    const { manager, launch, profileDir, phases, postAuthenticatedRoute } = fixture(channels);
+    const link = path.join(profileDir, 'node_modules', name);
+    const original = fs.realpathSync;
+    const realpath = vi.spyOn(fs, 'realpathSync').mockImplementation((target, options) => {
+      if (target === link) return original.native(link).toUpperCase();
+      return original(target, options);
+    });
+    Object.assign(realpath, { native: original.native });
+    try {
+      if (name === DSH_HOST_BUNDLE_NAME) {
+        await expect(manager.start()).rejects.toMatchObject({ errorCode: OpenClawEngineErrorCode.HostBundlePathMismatch });
+        expect(launch).not.toHaveBeenCalled();
+        expect(phases).toEqual([DshHostPhase.Starting, DshHostPhase.Failed]);
+      } else {
+        await manager.start();
+        expect(manager.getStatus()).toMatchObject({ phase: DshHostPhase.Ready, channelsUnavailable: true });
+        expect(postAuthenticatedRoute).not.toHaveBeenCalled();
+      }
+    } finally {
+      realpath.mockRestore();
+      await manager.stop();
+    }
+  });
+
+  test('keeps a late managed import failure only for this launch and excludes paths from the diagnostic', async () => {
+    const { manager, launch, callOps, runtimeDir } = fixture();
+    launch.mockRestore();
+    const entry = path.join(runtimeDir, 'lib', 'bin.js');
+    const waiting = 'console.log("dsh web: http://127.0.0.1:43210/?token=test"); setInterval(() => {}, 1000);';
+    const trigger = path.join(runtimeDir, 'trigger');
+    const errorLine = "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-session' imported from "
+      + 'C:\\Users\\Private Name\\dsh-profile\\managed-bundles\\lobsterai-host\\plugins\\ops-rpc.mjs';
+    fs.writeFileSync(entry, [
+      waiting,
+      'const timer = setInterval(() => {',
+      '  if (!require("node:fs").existsSync(' + JSON.stringify(trigger) + ')) return;',
+      '  clearInterval(timer);',
+      '  console.error(' + JSON.stringify(errorLine) + ');',
+      '}, 10);',
+    ].join('\n'));
+    const observed = Promise.withResolvers<void>();
+    manager.on('log', ({ text }) => { if (text === errorLine) observed.resolve(); });
+    const missingRoute = new Error('DSH ops "health" returned non-JSON HTTP 404: not found');
+    callOps.mockImplementationOnce(async () => {
+      fs.writeFileSync(trigger, '');
+      await observed.promise;
+      throw missingRoute;
+    }).mockRejectedValueOnce(missingRoute);
+    try {
+      await expect(manager.start()).rejects.toMatchObject({ errorCode: OpenClawEngineErrorCode.HostPluginImportFailed });
+      expect(manager.getStatus().lastError).toBe(
+        'DSH host ops unavailable (HTTP 404) · ERR_MODULE_NOT_FOUND (ops-rpc.mjs, @deepseek-ai/dsh-session)',
+      );
+      fs.writeFileSync(entry, waiting);
+      await expect(manager.restart()).rejects.toMatchObject({ errorCode: OpenClawEngineErrorCode.HostOpsUnavailable });
+      expect(manager.getStatus().lastError).not.toContain('ERR_MODULE_NOT_FOUND');
+    } finally {
+      await manager.stop();
+    }
+  });
+
   test('Quick Repair rebuilds a managed copy after a failed ops route even if the files look intact', async () => {
     const { manager, callOps, profileDir } = fixture();
     callOps.mockRejectedValueOnce(new Error('DSH ops "health" returned non-JSON HTTP 404: not found'));
     try {
       await expect(manager.start()).rejects.toThrow('HTTP 404');
+      expect(manager.getStatus().startupErrorCode).toBe(OpenClawEngineErrorCode.HostOpsUnavailable);
       const link = path.join(profileDir, 'node_modules', DSH_HOST_BUNDLE_NAME);
       const original = fs.statSync(link, { bigint: true }).ino;
       await manager.restart({ repairProfile: true });

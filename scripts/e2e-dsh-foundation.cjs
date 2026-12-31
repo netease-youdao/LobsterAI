@@ -113,6 +113,56 @@ async function verifyCredentialRecovery(host) {
 
 const E2E_EXTERNAL_PLUGIN_NAME = '@dsh-external/dsh-e2e-loader-probe';
 
+// A pre-fix launch under a differently cased userData path persisted that
+// spelling in both the profile manifest and the two managed junctions.
+async function verifyBundlePathUpgrade(host, cwd, sessionId) {
+  const alias = path.join(path.dirname(cwd), path.basename(cwd).toUpperCase());
+  if (!fs.existsSync(alias)) {
+    log('Skipping mixed-case profile upgrade on a case-sensitive volume.');
+    return;
+  }
+  assert.equal(fs.realpathSync.native(alias), fs.realpathSync.native(cwd));
+  const { DSH_CHANNELS_BUNDLE_NAME, DSH_HOST_BUNDLE_NAME, DshOpsAction } = require('../dist-electron/shared/dshEngine/hostConstants.js');
+  const { managedBundlePaths } = require('../dist-electron/main/libs/dsh/dshManagedBundles.js');
+  const { dshHomeDir, profileDir } = host.getStatus();
+  const copies = managedBundlePaths(path.join(alias, path.basename(dshHomeDir)));
+  const targets = [[DSH_HOST_BUNDLE_NAME, copies.host], [DSH_CHANNELS_BUNDLE_NAME, copies.channels]];
+  const manifestPath = path.join(profileDir, 'package.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  for (const [name, target] of targets) {
+    const link = path.join(profileDir, 'node_modules', name);
+    assert(fs.lstatSync(link).isSymbolicLink());
+    assert.equal(fs.realpathSync.native(link), fs.realpathSync.native(target));
+    removeTree(link);
+    fs.symlinkSync(target, link, process.platform === 'win32' ? 'junction' : 'dir');
+    manifest.dependencies[name] = 'file:' + target.replace(/\\/g, '/');
+  }
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  const marker = path.join(dshHomeDir, 'e2e-external-plugin-loaded.json');
+  fs.unlinkSync(marker);
+  const upgraded = host.createStagingHost(alias);
+  try {
+    await startIsolatedHost(upgraded, marker);
+    assertExternalPluginMarker(marker, 'mixed-case upgrade');
+    assert(!upgraded.isBaseProfile() && !upgraded.getStatus().channelsUnavailable);
+    assert(!fs.existsSync(path.join(dshHomeDir, 'node_modules')), 'Unexpected dependency copy in DSH_HOME');
+    const { dependencies } = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    for (const [name, target] of targets) {
+      const expected = fs.realpathSync.native(target);
+      assert.equal(fs.realpathSync(path.join(profileDir, 'node_modules', name)), expected);
+      assert.equal(dependencies[name], 'file:' + expected.replace(/\\/g, '/'));
+    }
+    const client = upgraded.getClient();
+    const health = await client.callOps(DshOpsAction.Health);
+    assert(health.ok && health.pluginsReady.approvalGuard && health.pluginsReady.opsRpc && health.sessionServicesReady);
+    assert.equal((await client.getSessionProjections(sessionId)).values.title, '改'.repeat(26));
+    assert((await client.createSession({ cwd })).sessionId);
+    log('Mixed-case profile upgrade passed with canonical bundle links, host health, history and session creation.');
+  } finally {
+    await upgraded.stop();
+  }
+}
+
 async function verifyBundleRecovery(host, cwd, sessionId) {
   const {
     DSH_CHANNELS_BUNDLE_NAME, DSH_CHANNELS_ROUTE_PATH, DSH_HOST_BUNDLE_NAME, DshChannelsAction, DshOpsAction,
@@ -424,14 +474,15 @@ async function main() {
     await hosts[1].stop();
     await verifyCredentialRecovery(hosts[1]);
     assert.equal((await hosts[0].getClient().callOps(DshOpsAction.Health)).ok, true);
+    const first = hosts[0];
+    const cwd = path.join(temp, 'first');
+    await first.stop();
+    await verifyBundlePathUpgrade(first, cwd, renamedSessionId);
     // Simulate an upgrade with only the durable history and no projection
     // cache. Reading the list must recover the title without opening an agent.
-    const first = hosts[0];
     const cacheDir = path.join(first.getStatus().dshHomeDir, 'storages', 'session_projcache', 'sessions');
-    await first.stop();
     fs.renameSync(cacheDir, path.join(temp, 'old-projections'));
     await first.start();
-    const cwd = path.join(temp, 'first');
     await first.syncAgents([{ id: 'main', name: 'main', enabled: true }], [cwd], [{ sessionId: renamedSessionId, cwd }]);
     const cold = (await first.getClient().listSessions()).items.find(row => row.sessionId === renamedSessionId);
     assert.equal(cold?.agentAvailable, false);

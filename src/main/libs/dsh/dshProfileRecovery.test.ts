@@ -265,6 +265,18 @@ describe('atomic profile writes', () => {
 });
 
 describe('extension startup evidence', () => {
+  test('keeps only the first managed dependency and plugin identifiers without triggering base mode', () => {
+    const diagnostics = new ExtensionBootDiagnostics();
+    const missing = "Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@deepseek-ai/dsh-tools' imported from ";
+    diagnostics.observe(missing + '/private/third-party/plugins/other.mjs');
+    diagnostics.observe(missing + '/private/managed-bundles/lobsterai-channels/plugins/channels-service.mjs');
+    expect(diagnostics.hostImportFailure).toBeUndefined();
+    diagnostics.observe(missing + '/private/managed-bundles/lobsterai-host/plugins/tool-disclosure.mjs?token=secret');
+    diagnostics.observe(missing + '/private/node_modules/@lobsterai/dsh-bundle/plugins/ops-rpc.mjs');
+    expect(diagnostics.hostImportFailure).toEqual({ dependency: '@deepseek-ai/dsh-tools', plugin: 'tool-disclosure.mjs' });
+    expect(diagnostics.canFallback).toBe(false);
+  });
+
   test('a listener resource failure takes precedence over plugin activation errors', () => {
     const diagnostics = new ExtensionBootDiagnostics();
     diagnostics.observe('dsh: startup failed: 2 required plugins did not activate');
