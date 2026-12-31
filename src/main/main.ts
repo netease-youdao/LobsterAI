@@ -17094,7 +17094,7 @@ if (!gotTheLock) {
         coworkEngineRouter?.stopAllSessions();
         if (confirmStops && quittingSessions.length) await remoteSessionCommands?.recovery.finishShutdown(quittingSessions, 1500);
       } finally {
-        remoteSessionCommands?.recovery.dispose();
+        remoteSessionCommands?.dispose();
         const stopped = remoteBridge?.dispose();
         disposeRemoteSecurity?.();
         remoteNetworkTransport.dispose();

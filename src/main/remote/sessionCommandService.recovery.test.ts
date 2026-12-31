@@ -41,6 +41,7 @@ function fixture() {
   }, getAgent: () => ({ enabled: true, model: 'provider/old' }), assertAgentAccess: vi.fn(),
   agentOwnership: { get: () => ({ version: '1' }), canView: () => true } } as unknown as CoworkStore;
   const runtime = Object.assign(new EventEmitter(), { cancelSessionConfirmed: vi.fn<NonNullable<CoworkRuntime['cancelSessionConfirmed']>>(async () => true), isSessionActive: vi.fn(() => false),
+    stopSession: vi.fn(),
     querySessionRecovery: vi.fn(async (): Promise<CoworkSessionRecoverySnapshot | null> => null),
     restoreSessionObservation: vi.fn(() => true), patchSession: vi.fn(async () => ({ modelOverride: 'provider/new' })),
     getRecoveryGatewayBootId: () => 'boot', getRecoveryGatewayProcessPid: () => 1234 });
@@ -395,6 +396,7 @@ it('bounds quit confirmation and retains intent for next startup without letting
   expect(f.remote.get('pendingRunStop:task')).toMatchObject({ runId: 'original-run' });
   await vi.advanceTimersByTimeAsync(1); response.resolve(true); await Promise.resolve(); await Promise.resolve();
   expect(f.remote.run('task')?.status).toBe('reconciling');
+  f.service.dispose();
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -948,4 +950,55 @@ it('bounds rapid running-reconciling observation loss loops until a real gateway
   await vi.advanceTimersByTimeAsync(100);
   expect(f.runtime.restoreSessionObservation).toHaveBeenCalledTimes(7);
   expect(f.remote.run('task')?.status).toBe(RemoteRunStatus.Running);
+});
+
+it('settles an orphaned running task whose gateway binding is gone and releases its stale turn', () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const run = f.remote.beginRun('task');
+  f.remote.prepareLocalDispatch('task');
+  f.remote.updateRun('task', 'running');
+  // Aged past the live stall threshold with no gatewayRun binding for this run.
+  f.remote.put('run:task', { ...f.remote.run('task')!, startedAt: new Date(Date.now() - 61 * 60_000).toISOString() });
+  vi.advanceTimersByTime(5 * 60_000);
+  expect(f.remote.run('task')).toMatchObject({ runId: run.runId, status: 'failed' });
+  expect(f.runtime.stopSession).toHaveBeenCalledWith('task');
+  expect(f.runtime.stopSession).toHaveBeenCalledTimes(1);
+});
+
+it('keeps an aged task alive while its gatewayRun binding still matches the current run', () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  const run = f.remote.beginRun('task');
+  f.remote.prepareLocalDispatch('task');
+  f.remote.updateRun('task', 'running');
+  f.remote.put('gatewayRun:task', { runId: 'gateway-1', remoteRunId: run.runId, sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  f.remote.put('run:task', { ...f.remote.run('task')!, startedAt: new Date(Date.now() - 2 * 60 * 60_000).toISOString() });
+  vi.advanceTimersByTime(5 * 60_000);
+  expect(f.remote.run('task')?.status).toBe('running');
+  expect(f.runtime.stopSession).not.toHaveBeenCalled();
+});
+
+it('waits out the stall threshold before treating a missing gateway binding as orphaned', () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.remote.beginRun('task');
+  f.remote.prepareLocalDispatch('task');
+  f.remote.updateRun('task', 'running');
+  f.remote.put('run:task', { ...f.remote.run('task')!, startedAt: new Date(Date.now() - 50 * 60_000).toISOString() });
+  vi.advanceTimersByTime(5 * 60_000);
+  expect(f.remote.run('task')?.status).toBe('running');
+  expect(f.runtime.stopSession).not.toHaveBeenCalled();
+});
+
+it('settles an aged reconciling task after the shorter reconcile stall threshold', () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.remote.beginRun('task');
+  f.remote.prepareLocalDispatch('task');
+  f.remote.updateRun('task', 'reconciling');
+  f.remote.put('run:task', { ...f.remote.run('task')!, startedAt: new Date(Date.now() - 31 * 60_000).toISOString() });
+  vi.advanceTimersByTime(5 * 60_000);
+  expect(f.remote.run('task')?.status).toBe('failed');
+  expect(f.runtime.stopSession).toHaveBeenCalledWith('task');
 });

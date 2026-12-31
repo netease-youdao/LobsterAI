@@ -108,7 +108,7 @@ export class RemoteSecurityCoordinator {
           const pending = this.store.db.prepare('SELECT * FROM remote_ownership_pending WHERE session_id=?').get(row.session_id) as { owner_user_id: string; owner_scope_key: string; operation_id: string; database_id: string | null } | undefined;
           const pendingMatches = pending && pending.owner_user_id === row.owner_user_id && pending.owner_scope_key === row.owner_scope_key
             && (pending.database_id === identity.databaseId || !migrated && legacyVerified && !pending.database_id);
-          if (!proof && (pendingMatches || !migrated && legacyVerified)) {
+          if (pendingMatches || (!migrated && legacyVerified)) {
             const operationId = pending?.operation_id || randomUUID();
             this.store.put(`ownershipProof:${row.session_id}`, { operationId, signature: this.journal.signOwnership({ ...fact, operationId }) });
             this.store.db.prepare('DELETE FROM remote_ownership_pending WHERE session_id=?').run(row.session_id);
