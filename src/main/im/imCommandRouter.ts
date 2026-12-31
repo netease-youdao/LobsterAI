@@ -58,7 +58,7 @@ export interface ImQueueSnapshot {
 
 export interface ImQueueControlPort {
   getQueueSnapshot(queueKey: string): ImQueueSnapshot;
-  stopQueue(queueKey: string, fallbackSessionId: string | null): Promise<ImStopOutcome>;
+  stopQueue(queueKey: string, fallbackSessionId: string | null, instanceId: string): Promise<ImStopOutcome>;
 }
 
 export interface ImModelSwitchResult {
@@ -340,18 +340,22 @@ export class ImCommandRouter {
     });
   }
 
+  async declineNewSession(event: ImCommandEvent, parsed: ParsedImSlashCommand, sessionId: string | null): Promise<void> {
+    await this.runWithReceipt(event, parsed, async () => ({ replyText: t('imReplyPreviousRunPending'), sessionId }));
+  }
+
   async executeNewSession<TEvent extends ImCommandEvent>(
     event: TEvent,
     parsed: ParsedImSlashCommand,
+    onReset?: (sessionId: string | null, followup?: TEvent) => void,
   ): Promise<ExecuteNewSessionResult<TEvent>> {
     if (!this.isCommandAuthorized(event, parsed)) {
       await this.sendPermissionDenied(event);
       return { sessionId: null };
     }
 
-    const result = await this.runWithReceipt<TEvent>(event, parsed, async () =>
-      this.resetSessionInPlace(event, parsed),
-    );
+    const result = await this.runWithReceipt<TEvent>(event, parsed,
+      () => this.resetSessionInPlace(event, parsed), onReset);
     return {
       sessionId: result?.sessionId ?? null,
       ...(result?.followupEvent ? { followupEvent: result.followupEvent } : {}),
@@ -368,6 +372,7 @@ export class ImCommandRouter {
     event: TEvent,
     parsed: ParsedImSlashCommand,
     action: () => Promise<CommandActionResult<TEvent>>,
+    onReset?: (sessionId: string | null, followup?: TEvent) => void,
   ): Promise<CommandActionResult<TEvent> | null> {
     const receiptKey = this.buildReceiptKey(event);
     const execute = async (): Promise<CommandActionResult<TEvent> | null> => {
@@ -395,15 +400,16 @@ export class ImCommandRouter {
 
       const result = await action();
 
-      if (receiptKey && store) {
-        store.markDone(
-          receiptKey,
-          parsed.command,
-          result.replyText,
-          result.sessionId ?? null,
-          this.now(),
-        );
-      }
+      // Commit the first prompt with its reset receipt before sending the
+      // notification. The process can exit while the platform is replying.
+      const commit = () => {
+        onReset?.(result.sessionId ?? null, result.followupEvent);
+        if (receiptKey && store) {
+          store.markDone(receiptKey, parsed.command, result.replyText, result.sessionId ?? null, this.now());
+        }
+      };
+      if (onReset && this.deps.coworkStore.runSessionTransaction) this.deps.coworkStore.runSessionTransaction(commit);
+      else commit();
 
       if (result.replyText) {
         await this.reply(event, result.replyText);
@@ -476,7 +482,7 @@ export class ImCommandRouter {
     queueControl: ImQueueControlPort,
   ): Promise<CommandActionResult> {
     const route = this.resolveRoute(event);
-    const outcome = await queueControl.stopQueue(queueKey, route?.existingSession?.id ?? null);
+    const outcome = await queueControl.stopQueue(queueKey, route?.existingSession?.id ?? null, inboundBot(event));
     let replyText: string;
     switch (outcome) {
       case ImStopOutcome.StopRequested:
@@ -506,6 +512,12 @@ export class ImCommandRouter {
     if (route.restored && !parsed.args) return { replyText: t('imCommandStatusRestored'), sessionId: null };
     const existingSession = route.existingSession;
     if (existingSession) {
+      // A cold stop has no in-memory queue. Rotating the native session now
+      // would retire the only transcript that can prove the prior outcome.
+      if (this.deps.coworkStore.remote?.activeDecisionRun(existingSession.id)
+        || this.deps.runtime.isSessionActive?.(existingSession.id)) {
+        return { replyText: t('imReplyPreviousRunPending'), sessionId: existingSession.id };
+      }
       if (typeof this.deps.runtime.resetSessionContext === 'function') {
         await this.deps.runtime.resetSessionContext(existingSession.id);
       } else {

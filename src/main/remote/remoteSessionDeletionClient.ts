@@ -1,12 +1,13 @@
 import { randomUUID } from 'crypto';
 import { performance } from 'perf_hooks';
 
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { type DeletionClaim, type DeletionCompletion, type DeletionOperation, type DeletionPermit, type DeletionReceipt, RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteTelemetryEvent as TelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
 import { ownershipOperationGate } from '../ownershipOperationGate';
 import { payloadHash, sameOwner } from './canonical';
+import type { PersistedGatewayRunBinding } from './legacyRunEvidence';
 import { matchesRemoteDeletionTargetScope, samePersistedRemoteEnvironment } from './remoteEnvironmentMigration';
 import { remoteFileTelemetryReason } from './remoteFileTelemetry';
 import { acknowledgeRemoteDeletionCompletion } from './remoteLocalGc';
@@ -31,7 +32,7 @@ export interface SessionDeletionDependencies {
   security?: { commit<T>(operationId: string, operation: unknown, apply: () => T): Promise<T> };
   reconcileStop(sessionId: string): Promise<boolean>;
 }
-const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
+const terminal = new Set<string>([RemoteRunStatus.Succeeded, RemoteRunStatus.Failed, RemoteRunStatus.Cancelled, RemoteRunStatus.Interrupted]);
 const terminalOperations = new Set<string>([RemoteDeletion.Completed, RemoteDeletion.Cancelled]);
 const Settled = 'settled';
 const Received = 'received';
@@ -102,6 +103,32 @@ export class RemoteSessionDeletionClient {
   }
   private guardMatches(entry: DeletionInbox): boolean {
     return payloadHash(this.deps.store.deletionGuard(entry.target.localSessionId)) === payloadHash(entry.operation.approvedGuard);
+  }
+  // A prior explicit stop can still be waiting for this very input. Acquiring
+  // the deletion fence suspends its retries, so the live permit takes over.
+  private compatibleStop(entry: DeletionInbox, context: Context): boolean {
+    const store = this.deps.store, id = entry.target.localSessionId;
+    const runId = entry.operation.approvedGuard.runId;
+    const phone = store.get<{ runId: string; owner: RemoteOwner; targetId: string }>(`pendingRunStop:${id}`);
+    const desktop = store.get<{ runId: string; owner: RemoteOwner; route: string; requestId: string; nativeId: string }>(`desktopStop:${id}`);
+    if (!phone && !desktop) return true;
+    const gateway = store.get<PersistedGatewayRunBinding>(`gatewayRun:${id}`);
+    const sameRoute = (route: string) => !!route && typeof route === 'string'
+      && samePersistedRemoteEnvironment(store, context, context.environment, route);
+    return !!runId && gateway?.remoteRunId === runId
+      && (!phone || phone.runId === runId && !!phone.owner && sameOwner(phone.owner, context.owner) && sameRoute(phone.targetId))
+      && (!desktop || desktop.runId === runId && !!desktop.owner && sameOwner(desktop.owner, context.owner)
+        && sameRoute(desktop.route) && desktop.requestId === gateway.runId && desktop.nativeId === gateway.sessionKey);
+  }
+  private ownsFence(entry: DeletionInbox): boolean {
+    const store = this.deps.store;
+    const fence = store.get<{ operationId: string; deletionVersion: string; localFenceId: string; phase: string }>(
+      `${RemoteDeletion.Fence}${entry.target.localSessionId}`);
+    return !!fence && fence.localFenceId === entry.localFenceId && fence.phase === entry.phase
+      && fence.operationId === entry.operation.operationId && fence.deletionVersion === entry.operation.deletionVersion
+      && entry.operation.deletionVersion === entry.claim.deletionVersion && entry.operation.sessionId === entry.target.sessionId
+      && entry.operation.deviceId === entry.target.deviceId
+      && payloadHash(store.get(this.key(entry))) === payloadHash(entry);
   }
   private localExists(id: string): boolean { return !!this.deps.store.db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(id); }
   private fence(entry: DeletionInbox, phase: string): void {
@@ -286,14 +313,17 @@ export class RemoteSessionDeletionClient {
     }
     if (!this.identity(entry)) return;
     if (entry.phase === RemoteDeletion.EffectStarted || entry.phase === RemoteDeletion.Reconciling) {
+      if (!this.ownsFence(entry) || !this.guardMatches(entry)) return;
       await this.deps.reconcileStop(entry.target.localSessionId);
-      if (!this.current()) return;
+      if (!this.current() || !this.identity(entry) || !this.ownsFence(entry)
+        || this.deps.runtime.isSessionActive(entry.target.localSessionId) !== false) return;
       const run = this.deps.store.run(entry.target.localSessionId);
       if (!run || !terminal.has(run.status) || run.runId !== entry.operation.approvedGuard.runId || !this.guardMatches(entry)) return;
       entry.stopStatus = run.status;
       this.deps.store.transaction(() => this.fence(entry, RemoteDeletion.Stopped));
     }
     if (entry.phase === RemoteDeletion.Stopped) {
+      if (this.deps.runtime.isSessionActive(entry.target.localSessionId) !== false) return;
       if (!entry.settlementReportId) await this.reportStopped(entry);
       if (available && entry.settlementReportId) await this.execute(entry, true);
     }
@@ -324,7 +354,9 @@ export class RemoteSessionDeletionClient {
     try {
       const store = this.deps.store;
       const observedGuard = store.deletionGuard(id), run = store.run(id);
+      const binding = payloadHash(store.get(`gatewayRun:${id}`));
       const active = run && !terminal.has(run.status) || this.deps.runtime.isSessionActive?.(id) === true;
+      if (deleteOnly && active) return;
       if (entry.claim.observationOnly || !this.guardMatches(entry) || active && entry.operation.action !== RemoteDeletion.StopAndDelete) {
         await this.sendReport(entry, { kind: 'needs_confirmation', ...(entry.claim.observationOnly ? { reason: 'AUTHORIZATION_CHANGED' } : {}), observedGuard, requiredAction: active ? RemoteDeletion.StopAndDelete : RemoteDeletion.Delete }); return;
       }
@@ -333,16 +365,21 @@ export class RemoteSessionDeletionClient {
       }
       const context = this.pollContext;
       if (!context?.enabled || !context.generation) return;
+      if (active && !this.compatibleStop(entry, context)) {
+        await this.sendReport(entry, { kind: 'blocked', reason: 'LOCAL_RECOVERY_REQUIRED' }); return;
+      }
       const generation = context.generation;
       const phase = deleteOnly ? RemoteDeletion.DeleteOnly : RemoteDeletion.Execute;
       const prepare = (): void => {
+        const existing = store.get<{ localFenceId: string }>(`${RemoteDeletion.Fence}${id}`);
+        if (existing && existing.localFenceId !== entry.localFenceId) throw new Error('Deletion fence changed');
         entry.journalRevision = String(BigInt(entry.journalRevision || '0') + 1n);
         this.fence(entry, deleteOnly ? RemoteDeletion.Stopped : RemoteDeletion.Prepared);
       };
       if (this.deps.security) await this.deps.security.commit(entry.operation.operationId, { target: entry.target, localFenceId: entry.localFenceId, phase: RemoteDeletion.Prepared }, prepare);
       else store.transaction(prepare);
       telemetry.emit(TelemetryEvent.SyncStage, { stage: 'prepared', outcome: 'succeeded' });
-      if (!this.current(context) || !this.executionAdmitted(entry)) return;
+      if (!this.current(context) || !this.executionAdmitted(entry) || !this.ownsFence(entry)) return;
       const started = performance.now();
       const permitRequest = {
         claimId: entry.claim.claimId, claimToken: entry.claim.claimToken, connectionGeneration: generation,
@@ -352,7 +389,7 @@ export class RemoteSessionDeletionClient {
       };
       entry.permitRequest = permitRequest; entry.permitRequestPending = true; this.save(entry);
       const permit = await this.request(`/session-deletions/${encodeURIComponent(entry.operation.operationId)}/permit`, 'POST', permitRequest) as DeletionPermit;
-      if (!this.current(context)) return;
+      if (!this.current(context) || !this.ownsFence(entry)) return;
       if (this.notIssued(entry, permit)) return;
       if (!permit.permitId || !permit.permitToken || !Number.isFinite(Date.parse(permit.permitUntil)) || !Number.isFinite(Date.parse(permit.serverTime))) throw new Error('Invalid deletion permit');
       entry.permit = permit; entry.permitRequestPending = false; delete entry.settlementReportId;
@@ -362,10 +399,11 @@ export class RemoteSessionDeletionClient {
       let serverTime = Date.parse(permit.serverTime), serverObservedAt = performance.now();
       let deadline = started + Math.min(30000, Math.max(0, Date.parse(permit.permitUntil) - serverTime));
       const permitted = (): boolean => permit.executionAllowed === true && (!permit.connectionGeneration || permit.connectionGeneration === generation) && this.identity(entry) && this.guardMatches(entry)
-        && this.executionAdmitted(entry)
+        && this.executionAdmitted(entry) && this.ownsFence(entry)
         && this.current(context) && performance.now() + 1000 < deadline;
       if (!permitted()) { if (deleteOnly) await this.reportStopped(entry); else await this.notStarted(entry); return; }
       const recordEffect = (): void => {
+        if (!this.ownsFence(entry)) throw new Error('Deletion fence changed');
         entry.journalRevision = String(BigInt(entry.journalRevision || '0') + 1n);
         this.fence(entry, deleteOnly ? RemoteDeletion.Stopped : RemoteDeletion.EffectStarted);
       };
@@ -380,27 +418,46 @@ export class RemoteSessionDeletionClient {
         void this.request(`/session-deletions/${encodeURIComponent(entry.operation.operationId)}/lease/renew`, 'POST', {
           claimId: entry.claim.claimId, claimToken: entry.claim.claimToken, permitId: permit.permitId, permitToken: permit.permitToken,
           deletionVersion: entry.operation.deletionVersion, connectionGeneration: generation, localPhase: RemoteDeletion.EffectStarted,
-        }).then((result: DeletionPermit) => {
-          if (!this.current(context)) return;
-          if (result.permitId === permit.permitId && Number.isFinite(Date.parse(result.permitUntil)) && Number.isFinite(Date.parse(result.serverTime))) {
-            serverTime = Date.parse(result.serverTime); serverObservedAt = performance.now();
-            deadline = began + Math.min(30000, Math.max(0, Date.parse(result.permitUntil) - serverTime));
+        }).then((result: Omit<DeletionPermit, 'executionAllowed'> & { executionAllowed?: boolean }) => {
+          // Renewal normally echoes only the permit ID/token, dates and state version.
+          // A delayed response cannot revive a lease lost while the request was in flight.
+          const now = Date.parse(result.serverTime), until = Date.parse(result.permitUntil);
+          if (!permitted() || result.executionAllowed !== undefined && result.executionAllowed !== true || result.permitId !== permit.permitId
+            || result.permitToken !== permit.permitToken
+            || (result.connectionGeneration !== undefined && result.connectionGeneration !== generation)
+            || !Number.isFinite(now) || now < serverTime || !Number.isFinite(until) || until <= now) {
+            deadline = 0;
+            return;
           }
+          serverTime = now;
+          serverObservedAt = performance.now();
+          deadline = began + Math.min(30000, until - now);
         }).catch(() => { deadline = 0; }).finally(() => { renewing = false; });
       }, 10000);
       renewal.unref?.();
       let confirmedStop = false;
       if (active && !deleteOnly) {
-        const confirmed = await this.deps.runtime.cancelSessionConfirmed?.(id);
-        if (!confirmed) {
-          this.deps.store.transaction(() => this.fence(entry, RemoteDeletion.Reconciling));
+        const checkIdentity = () => {
+          if (!this.ownsFence(entry) || !this.guardMatches(entry) || !sameOwner(entry.target, store.owner(id))
+            || !this.localExists(id) || (store.run(id)?.runId ?? null) !== observedGuard.runId
+            || binding !== payloadHash(store.get(`gatewayRun:${id}`))) throw new Error('Deletion stop identity changed');
+        };
+        const checkPermit = () => {
+          if (!permitted() || entry.phase !== RemoteDeletion.EffectStarted || entry.operation.action !== RemoteDeletion.StopAndDelete
+            || entry.claim.observationOnly || !this.compatibleStop(entry, context)) throw new Error('Deletion stop permit expired');
+        };
+        confirmedStop = await this.deps.service.stopForRemoteDeletion(id, observedGuard.runId, checkPermit, checkIdentity)
+          .catch(() => false);
+        checkIdentity();
+        if (!confirmedStop || this.deps.runtime.isSessionActive(id) !== false) {
+          this.deps.store.transaction(() => {
+            if (store.activeDecisionRun(id)) store.updateRun(id, RemoteRunStatus.Reconciling);
+            this.fence(entry, RemoteDeletion.Reconciling);
+          });
           await this.sendReport(entry, { kind: 'stop_unknown', permitId: permit.permitId, permitToken: permit.permitToken, localFenceId: entry.localFenceId, guard: observedGuard }); return;
         }
-        confirmedStop = true;
-        // A confirmed stop is a local fact even after routing changes; it grants no new delete/ACK permission.
-        if (sameOwner(entry.target, store.owner(id)) && this.guardMatches(entry) && store.run(id)?.runId === observedGuard.runId) store.updateRun(id, 'cancelled');
       }
-      entry.stopStatus = confirmedStop ? 'cancelled' : store.run(id)?.status || 'succeeded';
+      entry.stopStatus = store.run(id)?.status || (confirmedStop ? RemoteRunStatus.Cancelled : RemoteRunStatus.Succeeded);
       this.deps.store.transaction(() => this.fence(entry, RemoteDeletion.Stopped));
       if (!permitted() || store.run(id) && !terminal.has(store.run(id)!.status) || this.deps.runtime.isSessionActive?.(id) === true) {
         await this.reportStopped(entry); return;

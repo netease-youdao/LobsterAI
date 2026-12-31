@@ -336,11 +336,12 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
     return this.runtime.getForkCompactionSummary(sessionId, beforeCreatedAt);
   }
 
-  async cancelSessionConfirmed(sessionId: string, timeoutMs?: number, checkAccess?: () => void): Promise<boolean> {
+  async cancelSessionConfirmed(sessionId: string, timeoutMs?: number, checkAccess?: () => void,
+    checkReturnedInput?: (requestId: string) => void): Promise<boolean> {
     const check = () => { this.assertSessionAccess(sessionId); checkAccess?.(); };
     check();
     if (!this.runtime.cancelSessionConfirmed) return false;
-    return this.runtime.cancelSessionConfirmed(sessionId, timeoutMs, check);
+    return this.runtime.cancelSessionConfirmed(sessionId, timeoutMs, check, checkReturnedInput);
   }
 
   async respondToPermissionConfirmed(requestId: string, result: PermissionResult, options?: ApprovalDecisionOptions): Promise<ApprovalDecisionOutcome> {

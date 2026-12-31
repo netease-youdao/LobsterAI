@@ -101,7 +101,7 @@ function childReturns(events, inherited, requestId, turn, stoppedItems) {
   }
   if (!consumed || !senders.size || senders.size !== settled.size) return;
   if (stoppedItems) {
-    if (!stoppedItems.some(item => item.source.kind === relay) || awaitingDelivery.size !== stoppedItems.length
+    if (awaitingDelivery.size !== stoppedItems.length
       || stoppedItems.some(item => !awaitingDelivery.has(item.id) || !isDeepStrictEqual(admitted.get(item.id), item))) return;
   } else if (!delivered.size || awaitingDelivery.size) return;
   return senders.values();
@@ -191,7 +191,7 @@ export async function confirmDesktopChildren(ctx, payload, cancel, inspect, anal
     if (rechecking) return receipt;
     if (!cancel) return { status: 'interrupted', turn, hasActiveRun: false, idleChildrenConfirmed: true };
     if (agent) {
-      markUnflushedDesktopInput(agent);
+      markUnflushedDesktopInput(agent, requestId);
       agent.inbox.splice('next-step', 0, items.length, []);
       if (!await flushDesktopInput(ctx, agent) || agent.inbox.hasPending) return unknown;
     } else {

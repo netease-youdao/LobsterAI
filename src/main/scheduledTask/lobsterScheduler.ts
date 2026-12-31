@@ -4,6 +4,8 @@
 // upgrades cleanly, persist directly in `lobsterai.sqlite`, support IANA
 // timezones and `skipMissedJobs` on wake, and execute turns via DSH + deliver
 // results to `[定时]` sessions or `@lobsterai/dsh-channels`.
+import { isDeepStrictEqual } from 'node:util';
+
 import type Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
 import { EventEmitter } from 'events';
@@ -36,7 +38,11 @@ import type { RemoteOwner } from '../../shared/remote/constants';
 import { t } from '../i18n';
 import { type AutomationOwnershipPort, scheduledAutomationSourceId } from '../remote/automationOwnership';
 
+const WAIT_FOR_PREVIOUS_MS = 5 * 60_000;
+const CHECK_PREVIOUS_MS = 15_000;
+
 export interface LobsterSchedulerRunResult {
+  blockedBeforeDispatch?: true;
   stopped?: boolean;
   error?: string | null;
   sessionId?: string | null;
@@ -587,6 +593,7 @@ export class LobsterScheduler extends EventEmitter {
   private readonly skipMissedJobs: boolean;
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private stopGeneration = 0;
   private readonly runningControllers = new Map<string, AbortController>();
 
   constructor(options: LobsterSchedulerOptions) {
@@ -670,7 +677,9 @@ export class LobsterScheduler extends EventEmitter {
       this.reconcileMissedJobs();
     }
     this.timer = setInterval(() => {
-      void this.tick();
+      void this.tick().catch(error => {
+        console.error('[LobsterScheduler] Scheduled tick failed', error);
+      });
     }, this.tickIntervalMs);
   }
 
@@ -687,6 +696,8 @@ export class LobsterScheduler extends EventEmitter {
   }
 
   stop(): void {
+    // A previous tick can still be awaiting a run when a new timer starts.
+    this.stopGeneration += 1;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -696,7 +707,7 @@ export class LobsterScheduler extends EventEmitter {
     }
   }
 
-  private reconcileInterruptedRuns(): void {
+  private reconcileInterruptedRuns(tasks: ScheduledTask[] = this.listTasks()): void {
     const closeRuns = this.db.prepare(`
       UPDATE lobster_scheduled_task_runs SET status = ?, finished_at = ?, delivery_status = ?
       WHERE task_id = ? AND status = ?
@@ -704,7 +715,7 @@ export class LobsterScheduler extends EventEmitter {
     const now = this.now();
     const finishedAt = new Date(now).toISOString();
     this.db.transaction(() => {
-      for (const task of this.listTasks()) {
+      for (const task of tasks) {
         if (this.runningControllers.has(task.id)) continue;
         closeRuns.run(TaskStatus.Stopped, finishedAt, RunDeliveryStatus.NotRequested, task.id, TaskStatus.Running);
         if (task.state.runningAtMs !== null || task.state.lastStatus === TaskStatus.Running) {
@@ -736,6 +747,7 @@ export class LobsterScheduler extends EventEmitter {
     let skipped = 0;
     for (const task of this.listTasks()) {
       if (!task.enabled || this.runningControllers.has(task.id)) continue;
+      if (task.state.waitingRun) continue; // tick checks the original deadline, including after restart.
       if (task.state.nextRunAtMs !== null && task.state.nextRunAtMs < nowMs - this.tickIntervalMs) {
         const nextRunAtMs = computeNextRunAtMs(task.schedule, nowMs);
         task.state.nextRunAtMs = nextRunAtMs;
@@ -841,12 +853,6 @@ export class LobsterScheduler extends EventEmitter {
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
     const nextSchedule = patch.schedule !== undefined ? patch.schedule : existing.schedule;
     const nowMs = this.now();
-    // Re-arming an unchanged rule shifts unanchored intervals and skips a
-    // due occurrence when the user edits the prompt just before a tick.
-    const nextState = { ...existing.state };
-    if (nextEnabled !== existing.enabled || !sameScheduleTiming(existing.schedule, nextSchedule)) {
-      nextState.nextRunAtMs = nextEnabled ? computeNextRunAtMs(nextSchedule, nowMs) : null;
-    }
     const rawPayload = patch.payload ?? existing.payload;
     const nextPayload =
       rawPayload.kind === PayloadKind.AgentTurn && existing.payload.kind === PayloadKind.AgentTurn
@@ -863,30 +869,59 @@ export class LobsterScheduler extends EventEmitter {
 
     const agentId = patch.agentId !== undefined ? patch.agentId : existing.agentId;
     this.assertAgentAccess(agentId);
+    const sameTrigger = nextEnabled && nextSchedule.kind === ScheduleKind.At && existing.schedule.kind === ScheduleKind.At
+      && Date.parse(nextSchedule.at) === Date.parse(existing.schedule.at)
+      && isDeepStrictEqual(nextPayload, existing.payload) && agentId === existing.agentId
+      && isDeepStrictEqual(patch.delivery ?? existing.delivery, existing.delivery)
+      && (patch.sessionTarget ?? existing.sessionTarget) === existing.sessionTarget
+      && (patch.sessionKey === undefined || patch.sessionKey === existing.sessionKey);
+    const activeOneShot = existing.state.waitingRun
+      || (existing.schedule.kind === ScheduleKind.At && existing.state.runningAtMs !== null);
+    const preserve = sameTrigger && Boolean(activeOneShot);
+    const abandoned = !preserve && existing.state.waitingRun;
+    // Re-arming an unchanged rule shifts unanchored intervals and skips a
+    // due occurrence when the user edits the prompt just before a tick.
+    const recomputeNextRun = activeOneShot
+      ? !preserve
+      : (nextEnabled !== existing.enabled || !sameScheduleTiming(existing.schedule, nextSchedule));
+    const nextState: TaskState = {
+      ...existing.state,
+      waitingRun: preserve ? existing.state.waitingRun : undefined,
+      nextRunAtMs: recomputeNextRun
+        ? (nextEnabled ? computeNextRunAtMs(nextSchedule, nowMs) : null)
+        : existing.state.nextRunAtMs,
+    };
+    if (abandoned) {
+      nextState.lastError = null;
+      nextState.lastStatus = TaskStatus.Stopped;
+    }
     const updatedAt = nextTaskUpdatedAt(existing, nowMs);
-    this.db
-      .prepare(`
-        UPDATE lobster_scheduled_tasks
-        SET name = ?, description = ?, enabled = ?, schedule_json = ?, session_target = ?,
-            wake_mode = ?, payload_json = ?, delivery_json = ?, agent_id = ?, session_key = ?,
-            state_json = ?, updated_at = ?
-        WHERE id = ?
-      `)
-      .run(
-        patch.name ?? existing.name,
-        patch.description ?? existing.description,
-        nextEnabled ? 1 : 0,
-        JSON.stringify(nextSchedule),
-        patch.sessionTarget ?? existing.sessionTarget,
-        patch.wakeMode ?? existing.wakeMode,
-        JSON.stringify(nextPayload),
-        JSON.stringify(patch.delivery ?? existing.delivery),
-        agentId,
-        patch.sessionKey !== undefined ? patch.sessionKey : existing.sessionKey,
-        JSON.stringify(nextState),
-        updatedAt,
-        taskId,
-      );
+    this.db.transaction(() => {
+      if (abandoned) this.stopWaitingRun(taskId, abandoned.id);
+      this.db
+        .prepare(`
+          UPDATE lobster_scheduled_tasks
+          SET name = ?, description = ?, enabled = ?, schedule_json = ?, session_target = ?,
+              wake_mode = ?, payload_json = ?, delivery_json = ?, agent_id = ?, session_key = ?,
+              state_json = ?, updated_at = ?
+          WHERE id = ?
+        `)
+        .run(
+          patch.name ?? existing.name,
+          patch.description ?? existing.description,
+          nextEnabled && (!abandoned || nextState.nextRunAtMs !== null) ? 1 : 0,
+          JSON.stringify(nextSchedule),
+          patch.sessionTarget ?? existing.sessionTarget,
+          patch.wakeMode ?? existing.wakeMode,
+          JSON.stringify(nextPayload),
+          JSON.stringify(patch.delivery ?? existing.delivery),
+          agentId,
+          patch.sessionKey !== undefined ? patch.sessionKey : existing.sessionKey,
+          JSON.stringify(nextState),
+          updatedAt,
+          taskId,
+        );
+    })();
 
     const updated = this.getTask(taskId)!;
     this.emit('statusUpdate', { taskId, state: updated.state, enabled: updated.enabled });
@@ -907,10 +942,15 @@ export class LobsterScheduler extends EventEmitter {
     return res.changes > 0;
   }
 
+  private stopWaitingRun(taskId: string, id: string): void {
+    this.db.prepare('UPDATE lobster_scheduled_task_runs SET status=?,error=NULL WHERE task_id=? AND id=? AND status=?')
+      .run(TaskStatus.Stopped, taskId, id, TaskStatus.Error);
+  }
+
   stopTask(taskId: string): boolean {
     if (!this.canAccess(taskId)) return false;
     const controller = this.runningControllers.get(taskId);
-    if (!controller) return false;
+    if (!controller) return this.getTask(taskId)?.state.waitingRun ? Boolean(this.toggleTask(taskId, false)) : false;
     controller.abort(new Error('Scheduled task stopped by user'));
     return true;
   }
@@ -1214,14 +1254,29 @@ export class LobsterScheduler extends EventEmitter {
    * Evaluate all enabled tasks due at `now()` and execute them.
    */
   async tick(): Promise<string[]> {
+    const generation = this.stopGeneration;
     const nowMs = this.now();
     const firedIds: string[] = [];
     const due = this.dueTasks.all(nowMs) as { id: string; nextRunAtMs: number }[];
     for (const candidate of due.filter(row => this.canAccess(row.id))) {
+      if (generation !== this.stopGeneration) break;
       if (this.runningControllers.has(candidate.id)) continue;
       // Another tick or manual run may have finished while a preceding task was awaited.
       const task = this.getTask(candidate.id);
       if (!task?.enabled || task.state.nextRunAtMs !== candidate.nextRunAtMs) continue;
+      // The executor can finish while SQLite rejects the terminal write. The
+      // original due time is still present, but replaying it could repeat an action.
+      if (task.state.runningAtMs !== null || task.state.lastStatus === TaskStatus.Running) {
+        this.reconcileInterruptedRuns([task]);
+        this.emit('refresh');
+        continue;
+      }
+      const waiting = task.state.waitingRun;
+      if (waiting && (waiting.expiresAtMs <= this.now() || waiting.scope !== this.taskScope(task.id)
+        || task.schedule.kind !== ScheduleKind.At || task.state.lastStatus !== TaskStatus.Error)) {
+        this.expireWaitingRun(task, waiting.id);
+        continue;
+      }
       firedIds.push(task.id);
       await this.startTaskExecution(task, { manual: false }).completion;
     }
@@ -1244,6 +1299,20 @@ export class LobsterScheduler extends EventEmitter {
     return this.startRunNow(taskId).completion;
   }
 
+  private taskScope(id: string): string {
+    return this.noticeScope(this.ownership?.remote?.sourceOwner(scheduledAutomationSourceId(id)) ?? this.actor);
+  }
+
+  private expireWaitingRun(task: ScheduledTask, runId: string): void {
+    const state: TaskState = { ...task.state, waitingRun: undefined, nextRunAtMs: null, lastError: t('scheduledPreviousRunUnconfirmed') };
+    this.db.transaction(() => {
+      this.db.prepare('UPDATE lobster_scheduled_task_runs SET error=? WHERE task_id=? AND id=? AND status=?')
+        .run(state.lastError, task.id, runId, TaskStatus.Error);
+      this.saveTaskState(task, state, this.now(), false);
+    })();
+    this.emit('statusUpdate', { taskId: task.id, state, enabled: false });
+  }
+
   private startTaskExecution(
     task: ScheduledTask,
     options: { manual: boolean },
@@ -1253,15 +1322,33 @@ export class LobsterScheduler extends EventEmitter {
     }
     const startedMs = this.now();
     const startedIso = new Date(startedMs).toISOString();
-    const runId = randomUUID();
+    const waiting = options.manual ? undefined : task.state.waitingRun;
+    const runId = waiting?.id ?? randomUUID();
+    const scope = this.taskScope(task.id);
     const controller = new AbortController();
 
     const nextState: TaskState = {
       ...task.state,
+      waitingRun: undefined,
       runningAtMs: startedMs,
       lastStatus: TaskStatus.Running,
     };
     this.db.transaction(() => {
+      if (options.manual && task.state.waitingRun) this.stopWaitingRun(task.id, task.state.waitingRun.id);
+      // Disarm the retry in the same transaction as claiming its one run row.
+      // A crash from here on has an unknown outcome and cannot auto-resubmit.
+      if (waiting) {
+        const claimed = this.db.prepare(`
+          UPDATE lobster_scheduled_task_runs SET status=?, started_at=?, finished_at=NULL, duration_ms=NULL,
+            error=NULL, delivery_status=NULL WHERE id=? AND task_id=? AND status=? AND EXISTS (
+              SELECT 1 FROM lobster_scheduled_tasks WHERE id=? AND enabled=1
+                AND json_extract(state_json, '$.waitingRun.id')=?)
+        `).run(TaskStatus.Running, startedIso, runId, task.id, TaskStatus.Error, task.id, runId);
+        if (!claimed.changes) throw new Error('Scheduled run reservation changed');
+        this.saveTaskState(task, nextState, startedMs);
+        this.db.prepare('INSERT OR IGNORE INTO scheduled_run_notices(run_id, scope) VALUES (?,?)').run(runId, scope);
+        return;
+      }
       this.saveTaskState(task, nextState, startedMs);
       this.db
         .prepare(`
@@ -1278,9 +1365,7 @@ export class LobsterScheduler extends EventEmitter {
           startedIso,
           task.delivery.channel ?? null,
         );
-      const owner = this.ownership?.remote?.sourceOwner(scheduledAutomationSourceId(task.id)) ?? this.actor;
-      this.db.prepare('INSERT INTO scheduled_run_notices(run_id, scope) VALUES (?,?)')
-        .run(runId, this.noticeScope(owner));
+      this.db.prepare('INSERT INTO scheduled_run_notices(run_id, scope) VALUES (?,?)').run(runId, scope);
     })();
     this.runningControllers.set(task.id, controller);
     this.emit('statusUpdate', { taskId: task.id, state: nextState, enabled: task.enabled });
@@ -1308,6 +1393,7 @@ export class LobsterScheduler extends EventEmitter {
       startedIso,
       controller,
       options.manual,
+      scope,
     );
     return { runId, completion };
   }
@@ -1319,6 +1405,7 @@ export class LobsterScheduler extends EventEmitter {
     startedIso: string,
     controller: AbortController,
     isManual: boolean,
+    scope: string,
   ): Promise<ScheduledTaskRun> {
     let status: TaskStatus = TaskStatus.Success;
     let errorMsg: string | null = null;
@@ -1366,11 +1453,18 @@ export class LobsterScheduler extends EventEmitter {
     // `nextRunAtMs`. Recurring tasks compute the next slot after completion.
     const latestTask = this.readTask(task.id);
     if (!latestTask) return runRecord;
+    const expiresAtMs = task.state.waitingRun?.expiresAtMs ?? startedMs + WAIT_FOR_PREVIOUS_MS;
+    const defer = runResult.blockedBeforeDispatch && status === TaskStatus.Error && !isManual
+      && latestTask.enabled && latestTask.schedule.kind === ScheduleKind.At && expiresAtMs > finishedMs
+      && this.taskScope(task.id) === scope && latestTask.state.nextRunAtMs === task.state.nextRunAtMs;
     let keepEnabled = latestTask.enabled;
     let nextRunAtMs: number | null = null;
     if (keepEnabled) {
       if (latestTask.schedule.kind === ScheduleKind.At) {
-        if (isManual) {
+        if (defer) {
+          nextRunAtMs = Math.min(expiresAtMs, finishedMs + CHECK_PREVIOUS_MS);
+          runRecord.error = errorMsg = t('scheduledWaitingForPreviousRun');
+        } else if (isManual || latestTask.state.nextRunAtMs !== task.state.nextRunAtMs) {
           const futureRunMs = computeNextRunAtMs(latestTask.schedule, finishedMs);
           keepEnabled = futureRunMs !== null;
           nextRunAtMs = futureRunMs;
@@ -1386,18 +1480,20 @@ export class LobsterScheduler extends EventEmitter {
     const deliveryFailed =
       status === TaskStatus.Success && hasRunDeliveryFailure(runRecord, latestTask.delivery);
     const updatedState: TaskState = {
+      ...(defer ? { waitingRun: { id: runId, expiresAtMs, scope } } : {}),
       nextRunAtMs,
       lastRunAtMs: startedMs,
       lastStatus: status,
       lastError: errorMsg,
       lastDurationMs: durationMs,
       runningAtMs: null,
-      consecutiveErrors: status === TaskStatus.Error ? latestTask.state.consecutiveErrors + 1 : 0,
+      consecutiveErrors: defer ? latestTask.state.consecutiveErrors
+        : status === TaskStatus.Error ? latestTask.state.consecutiveErrors + 1 : 0,
       ...(deliveryFailed ? { lastDeliveryFailed: true } : {}),
     };
     const shouldDeleteAfterRun = Boolean(
       latestTask.schedule.kind === ScheduleKind.At
-      && !isManual
+      && !isManual && latestTask.state.nextRunAtMs === task.state.nextRunAtMs
       && latestTask.schedule.deleteAfterRun === true
       && status === TaskStatus.Success
       && runRecord.deliveryStatus !== RunDeliveryStatus.NotDelivered

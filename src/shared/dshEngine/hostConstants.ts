@@ -252,6 +252,12 @@ export const DshStepContextSource = {
 } as const;
 export type DshStepContextSource = typeof DshStepContextSource[keyof typeof DshStepContextSource];
 
+export const DshRemoteTurnStatus = {
+  Unknown: 'unknown', Queued: 'queued', Running: 'running',
+  Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Interrupted: 'interrupted',
+} as const;
+export type DshRemoteTurnStatus = typeof DshRemoteTurnStatus[keyof typeof DshRemoteTurnStatus];
+
 export const DshRemoteTurnUnknownReason = {
   InvalidPayload: 'invalid_payload',
   PersistenceUnavailable: 'persistence_unavailable',

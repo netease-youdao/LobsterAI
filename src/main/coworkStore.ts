@@ -126,6 +126,7 @@ import { RemoteStore } from './remote/remoteStore';
 import { remoteDiagnosticLog } from './remote/remoteSyncLog';
 import { captureRemoteTelemetry } from './remote/remoteTelemetry';
 import { foldScheduledSessions, UNFOLDED_SCHEDULED_SESSION_SQL } from './scheduledTask/foldScheduledSessions';
+import { ScheduledConversationBusy } from './scheduledTask/scheduledConversationBusy';
 import { deleteSubagentHistoryForSessions } from './subagentHistoryCleanup';
 
 const VISIBLE_COWORK_SESSION_SQL = `${VISIBLE_SUBAGENT_SESSION_SQL} AND ${UNFOLDED_SCHEDULED_SESSION_SQL}`;
@@ -4742,7 +4743,7 @@ export class CoworkStore {
         this.remote.assertNoDeletionEffect(existing);
         const session = this.getOne<{ status: string }>('SELECT status FROM cowork_sessions WHERE id = ?', [existing]);
         if (session?.status === CoworkSessionStatusValue.Running) {
-          throw new Error(t('scheduledConversationBusy'));
+          throw new ScheduledConversationBusy(existing);
         }
         this.updateSession(existing, { cwd, modelOverride: modelOverride ?? '', modelPresetId: null });
         return existing;

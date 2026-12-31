@@ -16,6 +16,7 @@ import { scheduledImDeliveryInstruction } from '../../im/imScheduledDelivery';
 import { scheduledPopoMessage } from '../../im/popoScheduledDelivery';
 import { type AutomationOwnershipPort, automationSessionOptions, canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn, scheduledAutomationSourceId } from '../../remote/automationOwnership';
 import type { LobsterSchedulerRunResult } from '../../scheduledTask/lobsterScheduler';
+import { ScheduledConversationBusy } from '../../scheduledTask/scheduledConversationBusy';
 import type { DshRuntimeAdapter } from '../agentEngine/dshRuntimeAdapter';
 
 type ScheduledRuntime = Pick<DshRuntimeAdapter, 'on' | 'off' | 'startSession' | 'stopSession'>;
@@ -311,9 +312,19 @@ export async function executeDshScheduledTask(
   if (!store.prepareScheduledTaskSession || !store.getScheduledRunSummary) {
     throw new Error('Scheduled task conversation store is unavailable.');
   }
-  const sessionId = store.prepareScheduledTaskSession({
-    taskId: task.id, agentId, title: `[${t('cronSessionPrefix')}] ${task.name}`, cwd, modelOverride,
+  const blocked = (sessionId: string): LobsterSchedulerRunResult => ({
+    sessionId, blockedBeforeDispatch: true, error: t('scheduledPreviousRunUnconfirmed'),
+    deliveryStatus: RunDeliveryStatus.NotRequested,
   });
+  let sessionId: string;
+  try {
+    sessionId = store.prepareScheduledTaskSession({
+      taskId: task.id, agentId, title: `[${t('cronSessionPrefix')}] ${task.name}`, cwd, modelOverride,
+    });
+  } catch (error) {
+    if (!(error instanceof ScheduledConversationBusy)) throw error;
+    return blocked(error.sessionId);
+  }
 
   let stopped = false;
   try {
@@ -324,10 +335,13 @@ export async function executeDshScheduledTask(
       // its binding is still intact and before appending another user message.
       await store.remote.waitRunRecovery();
       signal.throwIfAborted();
-      if (!await deps.reconcileSession?.(sessionId)) throw new Error(t('scheduledPreviousRunUnconfirmed'));
+      if (!await deps.reconcileSession?.(sessionId)) return blocked(sessionId);
       signal.throwIfAborted();
       turnOptions.checkAccount?.();
     }
+    // A delayed reconciliation must not extend the one-shot deadline.
+    const waiting = task.state?.waitingRun;
+    if (waiting?.id === runId && Date.now() >= waiting.expiresAtMs) return blocked(sessionId);
     stopped = await runScheduledTurn(
       deps.runtimeAdapter,
       sessionId,

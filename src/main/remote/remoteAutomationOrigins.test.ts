@@ -8,10 +8,11 @@ vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 import { DeliveryMode, PayloadKind, TaskStatus } from '../../scheduledTask/constants';
 import type { ScheduledTask } from '../../scheduledTask/types';
 import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
-import type { RemoteOwner } from '../../shared/remote/constants';
+import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import type { RemoteSyncTargetIdentity } from '../../shared/remote/syncTarget';
 import { type CoworkSession, CoworkStore } from '../coworkStore';
 import type { CoworkStartOptions } from '../libs/agentEngine/types';
+import { canConfirmDesktopRecovery, canWithdrawReturnedInput } from '../libs/dsh/dshDesktopChildRecovery';
 import { DshRemoteTurnEvidence } from '../libs/dsh/dshRemoteTurnEvidence';
 import { executeDshScheduledTask } from '../libs/dsh/dshScheduledTurn';
 import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
@@ -181,6 +182,41 @@ it('binds the DSH request before IM dispatch and rejects retries after a scope s
   expect(() => hooks.beforeDispatch('native-1', 'request-1')).toThrow();
 });
 
+it.each(['im:popo:bot', 'cron:daily'])('only permits the original stopped input from %s', source => {
+  const f = fixture();
+  f.activate('test');
+  const { remote } = f;
+  remote.bindSource(source, owner);
+  const id = f.materialize(source);
+  const hooks = prepareAutomationTurn(f.cowork, id, source);
+  const { runId } = remote.beginRun(id);
+  hooks.localTurnEvidence!.beforeDispatch('native', 'request');
+  remote.updateRun(id, RemoteRunStatus.Reconciling);
+  const allowed = (requestId = 'request') => canWithdrawReturnedInput(remote, id, runId, requestId, routes.test);
+  const stop = { runId, requestId: 'request', nativeId: 'native', owner, route: routes.test };
+  expect(allowed()).toBe(false);
+  remote.put('desktopStop:' + id, stop);
+  expect(allowed()).toBe(true);
+  expect(canConfirmDesktopRecovery(remote, id, runId, routes.test)).toBe(false);
+  remote.put('desktopStop:' + id, { ...stop, requestId: 'changed' });
+  expect(allowed()).toBe(false);
+  expect(allowed('changed')).toBe(false);
+  remote.put('desktopStop:' + id, stop);
+  remote.put('pendingRunStop:' + id, { runId, owner, targetId: routes.production });
+  expect(allowed()).toBe(false);
+  remote.remove('pendingRunStop:' + id);
+  remote.put('inputFence:' + id, { runId });
+  expect(allowed()).toBe(false);
+  remote.remove('inputFence:' + id);
+  remote.bindSource(source + '-other', owner);
+  remote.bindExecutionSource(id, source + '-other');
+  expect(allowed()).toBe(false);
+  remote.bindExecutionSource(id, source);
+  expect(allowed()).toBe(true);
+  f.db.prepare('DELETE FROM local_execution_origin WHERE session_id=?').run(id);
+  expect(allowed()).toBe(false);
+});
+
 it.each([true, false])('checks the prior scheduled run before starting a fresh native session (confirmed=%s)', async confirmed => {
   const f = fixture();
   f.activate('test');
@@ -214,6 +250,7 @@ it.each([true, false])('checks the prior scheduled run before starting a fresh n
   if (confirmed) expect(result.summary).toBe('done');
   else {
     expect(result.error).toBeTruthy();
+    expect(result.blockedBeforeDispatch).toBe(true);
     expect(f.remote.get(`gatewayRun:${sessionId}`)).toMatchObject({ sessionKey: 'native-old' });
   }
 });
