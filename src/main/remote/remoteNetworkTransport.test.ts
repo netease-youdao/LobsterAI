@@ -24,6 +24,15 @@ class Child extends EventEmitter {
   reply(message: any): void { this.emit('message', message); }
   request(): any { return this.messages.find(message => message.type === Message.Fetch); }
 }
+function heartbeat(child: Child, platform: NodeJS.Platform, rssMiB: number): void {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  try {
+    Object.defineProperty(process, 'platform', { value: platform });
+    child.reply({ type: Message.Alive, rss: rssMiB * 1024 * 1024 });
+  } finally {
+    Object.defineProperty(process, 'platform', descriptor);
+  }
+}
 const transports: RemoteNetworkTransport[] = [];
 const base = 'https://example.com/api/remote/v1';
 const settle = async (): Promise<void> => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
@@ -370,9 +379,17 @@ describe('supervised remote network transport', () => {
     for (let i = 0; i < 4; i++) { const next = request(transport); await settle(); children.at(-1)!.exit(); await expect(next).rejects.toThrow('WORKER_EXIT'); }
     await expect(request(transport)).rejects.toThrow(RemoteNetworkFailure.RestartBudget); expect(spawn).toHaveBeenCalledTimes(5);
   });
-  it('retires a worker that exceeds the observed memory budget and can recover later', async () => {
+  it('keeps a Windows Electron worker alive at its reported startup RSS', async () => {
     const { transport, children } = fixture(); const pending = request(transport); await settle();
-    children[0].reply({ type: Message.Alive, rss: 193 * 1024 * 1024 }); await expect(pending).rejects.toThrow('WORKER_EXIT');
+    heartbeat(children[0], 'win32', 260.5);
+    expect(children[0].kill).not.toHaveBeenCalled();
+    success(children[0]); await expect(pending).resolves.toHaveProperty('status', 200);
+  });
+  it.each([
+    ['win32', 385], ['darwin', 193], ['linux', 193],
+  ] as const)('retires an over-budget worker on %s and can recover later', async (platform, rssMiB) => {
+    const { transport, children } = fixture(); const pending = request(transport); await settle();
+    heartbeat(children[0], platform, rssMiB); await expect(pending).rejects.toThrow('WORKER_EXIT');
     await settle(); const next = request(transport); await settle(); success(children[1]); await next;
   });
 });
@@ -596,7 +613,7 @@ describe('content-free network performance diagnostics', () => {
     await expect(request(spawning)).rejects.toThrow(RemoteNetworkFailure.WorkerUnavailable);
     expect(events).toContainEqual(expect.objectContaining({ outcome: PerformanceOutcome.Failed, fields: { reason: PerformanceReason.Spawn } }));
     const { transport, children } = fixture(), pending = request(transport); await settle();
-    children[0].reply({ type: Message.Alive, rss: 193 * 1024 * 1024 }); await expect(pending).rejects.toThrow(RemoteNetworkFailure.WorkerExit); await settle();
+    heartbeat(children[0], 'linux', 193); await expect(pending).rejects.toThrow(RemoteNetworkFailure.WorkerExit); await settle();
     expect(events).toContainEqual(expect.objectContaining({ fields: expect.objectContaining({ reason: PerformanceReason.MemoryLimit, workerPid: 100, rssBytes: 193 * 1024 * 1024 }) }));
     expect(JSON.stringify(events)).not.toContain('private-');
   });
