@@ -27,7 +27,8 @@ export default function TeamMcpCards({ cards, update }: Props) {
   const [apiKey, setApiKey] = useState('');
   const authorization = useRef<AbortController | null>(null);
   useEffect(() => () => authorization.current?.abort(), []);
-  const [busy, setBusy] = useState(false);
+  const [busyId, setBusyId] = useState<string>();
+  const busy = busyId !== undefined;
   const [error, setError] = useState('');
   const current = target && cards.find(c => sameConnection(c.connector, target.connector)
     && c.unavailable === target.unavailable && c.reconnect === target.reconnect);
@@ -53,7 +54,7 @@ export default function TeamMcpCards({ cards, update }: Props) {
   async function change(card: TeamMcpCard, enabled: boolean | null) {
     if (busy) return;
     const connector = enabled === null && card.install ? card.install.connector : card.connector;
-    setBusy(true);
+    setBusyId(connector.id);
     setError('');
     const attempt = enabled ? new AbortController() : null;
     authorization.current = attempt;
@@ -66,7 +67,7 @@ export default function TeamMcpCards({ cards, update }: Props) {
       result = { success: false, reason: 'sync' };
     } finally {
       authorization.current = null;
-      setBusy(false);
+      setBusyId(undefined);
     }
     if (attempt?.signal.aborted) return;
     if (result.success) {
@@ -89,7 +90,8 @@ export default function TeamMcpCards({ cards, update }: Props) {
       <CardToggle
         isOn={card.install.enabled}
         label={i18nService.t(card.install.enabled ? 'disable' : 'enable') + ' ' + card.connector.name}
-        disabled={busy}
+        disabled={busyId === card.connector.id}
+        locked={busy}
         onToggle={() => {
           if (!card.install?.enabled && card.connector.auth !== 'none') open(card);
           else void change(card, !card.install?.enabled);

@@ -33,7 +33,7 @@ function captureAccount({ enterpriseId, memberId }: Pick<TeamSkillRequest, 'ente
 export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
   const account = useSelector(selectEnterpriseAccountContext);
   const available = useSelector((state: ReturnType<typeof store.getState>) => state.skill.skills);
-  const [busy, setBusy] = useState<string>();
+  const [busy, setBusy] = useState<{ id: string; toggling: boolean }>();
   const [error, setError] = useState('');
   const [review, setReview] = useState<{ request: TeamSkillRequest; result: TeamSkillResult }>();
   const [selected, setSelected] = useState<string>();
@@ -51,7 +51,10 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
     if (!current()) return;
     const started = Date.now();
     logEnterpriseAccountDiagnostic('debug', `[TeamSkills] Request action=${request.action}`);
-    setBusy(request.id);
+    setBusy({
+      id: request.id,
+      toggling: request.action === TeamSkillAction.Enable || request.action === TeamSkillAction.Disable,
+    });
     setError('');
     try {
       const result = await window.electron.skills.team(request);
@@ -82,7 +85,7 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
     if (busy || !onUseSkill || !account || readOnly) return;
     const current = captureAccount(account);
     if (!current()) return;
-    setBusy(card.skill.id);
+    setBusy({ id: card.skill.id, toggling: false });
     setError('');
     try {
       const updated = await refreshEnterpriseAccountContext({ shouldApply: current });
@@ -115,7 +118,7 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
 
   const actions = (card: TeamCard) => {
     const { skill, installed, unavailable } = card;
-    if (busy === skill.id) return <span className="text-xs text-muted">{t('loading')}</span>;
+    if (busy?.id === skill.id && !busy.toggling) return <span className="text-xs text-muted">{t('loading')}</span>;
     if (unavailable)
       return <span className="text-xs text-secondary">{t('skillTeamUnavailable')}</span>;
     const upgrade = installed && !sameRelease(skill, installed.skill);
@@ -146,7 +149,8 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
         )}
         {installed && !upgrade && !repair && (
           <CardToggle
-            disabled={!!busy}
+            disabled={busy?.id === skill.id}
+            locked={!!busy}
             isOn={installed.enabled}
             label={t(installed.enabled ? 'disable' : 'enable')}
             onToggle={() =>

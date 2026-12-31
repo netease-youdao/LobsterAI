@@ -6,6 +6,8 @@ interface CardToggleProps {
   onToggle: () => void;
   /** Keeps the state visible but inert, e.g. enterprise-managed read-only surfaces. */
   disabled?: boolean;
+  /** Another card is saving. Prevent conflicting writes without dimming this switch. */
+  locked?: boolean;
 }
 
 /**
@@ -16,17 +18,17 @@ interface CardToggleProps {
  * a button, an absolute box with no `left` resolves against the centered static
  * position, which pushes the knob off the track.
  */
-const CardToggle: React.FC<CardToggleProps> = ({ isOn, label, onToggle, disabled }) => (
+const CardToggle: React.FC<CardToggleProps> = ({ isOn, label, onToggle, disabled, locked }) => (
   <button
     type="button"
     role="switch"
     aria-checked={isOn}
     aria-label={label}
     title={label}
-    disabled={disabled}
+    disabled={disabled || locked}
     onClick={(event) => { event.stopPropagation(); onToggle(); }}
     className={`flex h-5 w-9 flex-shrink-0 items-center rounded-full transition-colors ${
-      disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer'
+      disabled ? 'cursor-not-allowed opacity-50' : locked ? 'cursor-wait' : 'cursor-pointer'
     } ${isOn ? 'bg-primary' : 'bg-gray-400 dark:bg-gray-600'}`}
   >
     <span
