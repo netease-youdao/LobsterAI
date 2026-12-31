@@ -24,6 +24,7 @@ const failed = { success: false };
 // Private archives are never part of the global skills root. DSH only sees live, verified copies.
 export class TeamSkillStore {
   private generation = 0;
+  private disposed = false;
   private queue = Promise.resolve();
   private owner = '';
   private installed = new Map<string, TeamInstall>();
@@ -60,12 +61,22 @@ export class TeamSkillStore {
     }
   }
 
+  // Logout must publish a policy change. Shutdown only removes verified runtime
+  // copies, since both the renderer and the DSH host are already stopping.
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    const active = this.live.size;
+    this.reset();
+    console.debug(`[TeamSkills] Shutdown cleanup active=${active}`);
+  }
+
   reset() {
     this.generation++;
     this.owner = '';
     this.pending = undefined;
     this.installed.clear();
-    const changed = this.live.size || this.official.size;
+    const changed = !this.disposed && (this.live.size || this.official.size);
     this.official.clear();
     for (const id of this.live.keys()) this.deactivate(id);
     if (changed) this.deps.changed();
@@ -89,7 +100,7 @@ export class TeamSkillStore {
   sync(result: EnterpriseAccountContextResult): Promise<EnterpriseAccountContextResult> {
     const epoch = this.generation;
     return this.serialize(async () => {
-      if (epoch !== this.generation) return { ...failed, context: null };
+      if (this.disposed || epoch !== this.generation) return { ...failed, context: null };
       const context = result.context;
       if (!context || this.scope(context) !== this.scope(this.deps.current())) {
         this.reset();
@@ -146,6 +157,7 @@ export class TeamSkillStore {
       }));
       return { ...result, context: { ...context, teamInstalls } };
     }).catch(() => {
+      if (this.disposed) return { ...failed, context: null };
       console.warn('[TeamSkills] Could not restore local installations');
       this.reset();
       return result;
@@ -184,6 +196,7 @@ export class TeamSkillStore {
   ): Promise<boolean> {
     const selected = ids?.filter(id => /^team-[a-f0-9]{20}$/.test(id));
     if (!selected?.length) return true;
+    if (this.disposed) return false;
     const epoch = this.generation;
     const result = await refresh();
     if (!result.success || !result.context || epoch !== this.generation
@@ -197,8 +210,9 @@ export class TeamSkillStore {
   change(request: TeamSkillRequest): Promise<TeamSkillResult> {
     const generation = this.generation;
     return this.serialize(async () => {
+      if (this.disposed || generation !== this.generation) return failed;
       const context = this.deps.current();
-      if (!context || generation !== this.generation || this.scope(context) !== this.owner
+      if (!context || this.scope(context) !== this.owner
           || context.enterpriseId !== request.enterpriseId || context.memberId !== request.memberId) return failed;
       const { id, action } = request;
       const installed = this.installed.get(id);
@@ -221,6 +235,7 @@ export class TeamSkillStore {
           }));
         } else if (action !== TeamSkillAction.Enable || !sameRelease(skill, installed?.skill)) return failed;
         const result = await this.activate(skill, generation, request, archive);
+        if (generation !== this.generation) return failed;
         if (!result.success) return result;
       }
       this.deps.changed();
@@ -237,8 +252,9 @@ export class TeamSkillStore {
       const file = archive ? path.join(stage, 'package.zip') : path.join(this.dir(skill.id), skill.sha256 + '.zip');
       if (archive) fs.writeFileSync(file, archive, { mode: 0o600 });
       const { dir, report } = await prepareTeamArchive(path.join(stage, 'content'), file, skill);
+      if (generation !== this.generation) return failed;
       const current = this.deps.current();
-      if (generation !== this.generation || this.scope(current) !== this.owner
+      if (this.scope(current) !== this.owner
           || !sameRelease(skill, current?.skillPolicy?.teamSkills.find(s => s.id === skill.id))) return failed;
       if (report.riskLevel === 'critical' || report.riskLevel === 'high') return { ...failed, blocked: true };
       if (report.riskLevel === 'medium' && archive) {

@@ -4,6 +4,7 @@ import { useSelector } from 'react-redux';
 
 import { sameRelease, TeamSkillAction, type TeamSkillRequest, type TeamSkillResult } from '../../../shared/enterpriseAccount/skillPolicy';
 import { refreshEnterpriseAccountContext } from '../../features/enterpriseAccount/context';
+import { logEnterpriseAccountDiagnostic } from '../../features/enterpriseAccount/diagnostics';
 import { selectEnterpriseAccountContext } from '../../features/enterpriseAccount/selectors';
 import type { TeamCard } from '../../features/enterpriseAccount/teamSkills';
 import { i18nService } from '../../services/i18n';
@@ -19,6 +20,14 @@ interface Props {
   cards: TeamCard[];
   readOnly?: boolean;
   onUseSkill?: (id: string) => void;
+}
+
+function captureAccount({ enterpriseId, memberId }: Pick<TeamSkillRequest, 'enterpriseId' | 'memberId'>) {
+  const generation = store.getState().auth.accountGeneration;
+  return () => {
+    const { auth, enterpriseAccount: { context } } = store.getState();
+    return auth.accountGeneration === generation && context?.enterpriseId === enterpriseId && context.memberId === memberId;
+  };
 }
 
 export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
@@ -38,25 +47,32 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
 
   const submit = async (request: TeamSkillRequest) => {
     if (busy || readOnly) return;
+    const current = captureAccount(request);
+    if (!current()) return;
+    const started = Date.now();
+    logEnterpriseAccountDiagnostic('debug', `[TeamSkills] Request action=${request.action}`);
     setBusy(request.id);
     setError('');
     try {
       const result = await window.electron.skills.team(request);
+      const status = result.success ? 'ok' : result.confirmation ? 'review' : result.blocked ? 'blocked' : 'failed';
+      logEnterpriseAccountDiagnostic(status === 'failed' ? 'warn' : 'debug',
+        `[TeamSkills] Response action=${request.action} result=${status} ms=${Date.now() - started}`);
+      if (!current()) return;
       if (result.report && result.confirmation) {
         setReview({ request, result });
         return;
       }
       if (!result.success) setError(t(result.blocked ? 'skillTeamBlocked' : 'skillTeamFailed'));
       else if (request.action === TeamSkillAction.Remove) close();
-      const current = () => {
-        const context = store.getState().enterpriseAccount.context;
-        return context?.enterpriseId === request.enterpriseId && context.memberId === request.memberId;
-      };
-      if (current()) await refreshEnterpriseAccountContext({ shouldApply: current });
+      await refreshEnterpriseAccountContext({ shouldApply: current });
+      if (!current()) return;
       const skills = await skillService.loadSkills();
       if (current()) store.dispatch(setSkills(skills));
     } catch {
-      setError(t('skillTeamFailed'));
+      logEnterpriseAccountDiagnostic('warn',
+        `[TeamSkills] Operation failed action=${request.action} ms=${Date.now() - started}`);
+      if (current()) setError(t('skillTeamFailed'));
     } finally {
       setBusy(undefined);
     }
@@ -64,10 +80,8 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
 
   const handleUseInstalled = async (card: TeamCard, runtimeId: string) => {
     if (busy || !onUseSkill || !account || readOnly) return;
-    const current = () => {
-      const context = store.getState().enterpriseAccount.context;
-      return context?.enterpriseId === account.enterpriseId && context.memberId === account.memberId;
-    };
+    const current = captureAccount(account);
+    if (!current()) return;
     setBusy(card.skill.id);
     setError('');
     try {
@@ -75,11 +89,16 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
       if (!current()) return;
       const installed = updated?.teamInstalls?.find(item => item.runtimeId === runtimeId);
       if (!installed?.enabled || !sameRelease(card.skill, installed.skill)) {
+        logEnterpriseAccountDiagnostic('warn', '[TeamSkills] Selection unavailable after policy refresh');
         setError(t('skillTeamUnavailable'));
         return;
       }
       close();
       onUseSkill(runtimeId);
+      logEnterpriseAccountDiagnostic('debug', '[TeamSkills] Selection passed to task composer');
+    } catch {
+      logEnterpriseAccountDiagnostic('warn', '[TeamSkills] Failed to select installed skill');
+      if (current()) setError(t('skillTeamFailed'));
     } finally {
       setBusy(undefined);
     }

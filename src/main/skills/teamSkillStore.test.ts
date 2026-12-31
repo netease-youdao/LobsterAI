@@ -29,9 +29,11 @@ function fixture() {
     enterpriseId: 8, memberId: 2, skillPolicy: { teamSkills: [skill], disabledOfficialIds: [] },
   } as unknown as EnterpriseAccountContext;
   const fetchWithAuth = vi.fn(async () => new Response(new Uint8Array(data)));
+  const current = vi.fn(() => context);
+  const changed = vi.fn();
   const build = () => new TeamSkillStore({
-    userData: () => root, origin: () => 'https://test.invalid', current: () => context,
-    fetchWithAuth, changed: vi.fn(),
+    userData: () => root, origin: () => 'https://test.invalid', current,
+    fetchWithAuth, changed,
   });
   const store = build();
   const request = (action: TeamSkillRequest['action']) => ({
@@ -39,7 +41,7 @@ function fixture() {
   });
   const sync = (instance = store) => instance.sync({ success: true, context });
   const install = () => store.change(request(TeamSkillAction.Install));
-  return { store, context, skill, sync, install, request, fetchWithAuth, build,
+  return { store, context, skill, sync, install, request, fetchWithAuth, build, current, changed,
     upgrade() {
       data = zip('2');
       Object.assign(skill, { version: '2', sha256: digest(data) });
@@ -48,6 +50,86 @@ function fixture() {
 }
 
 describe('team skill installation', () => {
+  it('disposes silently on quit without deleting the installation or reopening the store', async () => {
+    const { store, sync, install, request, build, fetchWithAuth, current, changed } = fixture();
+    await sync();
+    await install();
+    const { root, runtimeId } = store.active[0];
+    const pending = store.change(request(TeamSkillAction.Disable));
+    changed.mockClear();
+    current.mockClear();
+    store.dispose();
+    store.dispose();
+    expect(fs.existsSync(root)).toBe(false);
+    expect(store.active).toEqual([]);
+    expect((await pending).success).toBe(false);
+    expect((await sync()).success).toBe(false);
+    expect((await install()).success).toBe(false);
+    expect(await store.canRunSelection([runtimeId], sync)).toBe(false);
+    expect(current).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+
+    const next = build();
+    await sync(next);
+    expect(next.active[0].runtimeId).toBe(runtimeId);
+    expect(fetchWithAuth).toHaveBeenCalledTimes(1);
+    changed.mockClear();
+    next.reset();
+    expect(changed).toHaveBeenCalledOnce();
+  });
+
+  it('invalidates a download in progress on shutdown without publishing or installing it', async () => {
+    const { store, sync, install, fetchWithAuth, build, current, changed } = fixture();
+    await sync();
+    const fetch = fetchWithAuth.getMockImplementation()!;
+    fetchWithAuth.mockImplementationOnce(async () => {
+      store.dispose();
+      current.mockClear();
+      return fetch();
+    });
+    expect((await install()).success).toBe(false);
+    expect(current).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    expect((await sync(build())).context?.teamInstalls).toEqual([]);
+  });
+
+  it('ignores scan results arriving after the account database closes', async () => {
+    const { store, sync, install, current, changed } = fixture();
+    await sync();
+    vi.spyOn(scanner, 'scanSkillSecurity').mockImplementationOnce(async () => {
+      store.dispose();
+      current.mockClear();
+      return { riskLevel: 'low' } as Awaited<ReturnType<typeof scanner.scanSkillSecurity>>;
+    });
+    expect((await install()).success).toBe(false);
+    expect(current).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+    expect(store.active).toEqual([]);
+  });
+
+  it('defers cleanup of a locked runtime file until restart without losing the installation', async () => {
+    const { store, sync, install, changed, build, fetchWithAuth } = fixture();
+    await sync();
+    await install();
+    const { root, runtimeId } = store.active[0];
+    changed.mockClear();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const removal = vi.spyOn(fs, 'rmSync').mockImplementationOnce(() => {
+      throw Object.assign(new Error('File in use'), { code: 'EBUSY' });
+    });
+    store.dispose();
+    removal.mockRestore();
+    expect(warn).toHaveBeenCalledWith('[TeamSkills] Runtime cleanup deferred until restart');
+    expect(store.active).toEqual([]);
+    expect(changed).not.toHaveBeenCalled();
+    expect(fs.existsSync(root)).toBe(true);
+    const next = build();
+    await sync(next);
+    expect(fs.existsSync(root)).toBe(false);
+    expect(next.active[0].runtimeId).toBe(runtimeId);
+    expect(fetchWithAuth).toHaveBeenCalledOnce();
+  });
+
   it('downloads scoped bytes, restores on restart and removes local copies', async () => {
     const { store, sync, install, fetchWithAuth, build, request } = fixture();
     await sync();

@@ -9,6 +9,11 @@ export function applyEnterpriseAccountContext(
   const normalizedContext = context ?? null;
   const previousContext = store.getState().enterpriseAccount.context;
   store.dispatch(setEnterpriseAccountContext(normalizedContext));
+  const before = previousContext?.clientFeaturePolicy?.hiddenKeys ?? [];
+  const after = normalizedContext?.clientFeaturePolicy?.hiddenKeys ?? [];
+  if (before.length !== after.length || before.some(key => !after.includes(key))) {
+    logEnterpriseAccountDiagnostic('debug', `[ClientFeatures] Visibility changed hidden=${after.length}`);
+  }
   if (
     previousContext?.enterpriseId !== normalizedContext?.enterpriseId
     || previousContext?.role !== normalizedContext?.role

@@ -2444,6 +2444,7 @@ let webSearchHost: WebSearchHost | null = null;
 let browserCredentialService: BrowserCredentialService | null = null;
 let browserCredentialApprovalService: BrowserCredentialApprovalService | null = null;
 let skillManager: SkillManager | null = null;
+let unsubscribeSkillConfigSync: (() => void) | undefined;
 let mcpRuntime: McpRuntime | null = null;
 let teamMcp: TeamMcpStore | undefined;
 const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
@@ -3409,6 +3410,8 @@ const syncOpenClawConfig = async (options: {
   error?: string;
 }> => {
   try {
+    const stopped = { success: false, changed: false, error: 'Application is shutting down' };
+    if (isQuitting) return stopped;
     if (!remoteCredentialsAllowed) throw new Error('Account transition in progress');
     const currentAccount = remoteAccountTransition.capture();
     const bootstrap = getDshBootstrap();
@@ -3551,6 +3554,8 @@ const syncOpenClawConfig = async (options: {
       console.warn("[DSH] Failed to collect MCP servers during config sync:", mcpErr);
     }
 
+    // MCP discovery may finish after will-quit has closed the application store.
+    if (isQuitting) return stopped;
     const skills = getSkillManager().listSkills();
     const enabledIds = skills.filter(s => s.enabled).map(s => s.id);
     const disabledIds = skills.filter(s => !s.enabled).map(s => s.id);
@@ -3591,6 +3596,7 @@ const syncOpenClawConfig = async (options: {
         } catch (error) {
           console.warn(`[DSH] Failed to resolve virtual model preset "${presetId}" during agent sync:`, error);
         }
+        if (isQuitting) return stopped;
       }
     }
 
@@ -3686,6 +3692,7 @@ const syncOpenClawConfig = async (options: {
       waitForMcpServerId: options.waitForMcpServerId,
     });
 
+    if (isQuitting) return stopped;
     if (result.needsReauthMcpIds.length > 0) {
       console.warn(
         `[DSH] syncConfig (${options.reason}) skipped ${result.needsReauthMcpIds.length} MCP OAuth server(s) requiring re-authorization: ${result.needsReauthMcpIds.join(', ')}`,
@@ -3694,6 +3701,7 @@ const syncOpenClawConfig = async (options: {
 
     if (options.restartGatewayIfRunning && currentAccount() && bootstrap.hostManager.isReady()) {
       await bootstrap.restart();
+      if (isQuitting) return stopped;
     }
 
     return {
@@ -7454,10 +7462,12 @@ if (!gotTheLock) {
     changed: () => getSkillManager().teamChanged(),
   });
   getSkillManager().team = teamSkills;
-  app.once('will-quit', () => teamSkills.reset());
+  app.once('will-quit', () => teamSkills.dispose());
 
   const refreshEnterpriseAccountContext = (): ReturnType<typeof fetchEnterpriseAccountContext> => {
+    if (isQuitting) return Promise.resolve({ success: false, context: null });
     const generation = authAccountGeneration;
+    const current = () => !isQuitting && generation === authAccountGeneration;
     const requestAccountScope = getCurrentMediaAccountScope();
     const requestEnterpriseSession = captureEnterpriseAuthSessionSnapshot(requestAccountScope);
     if (pendingEnterpriseAccountContextRefresh?.generation === generation) {
@@ -7468,7 +7478,7 @@ if (!gotTheLock) {
       getServerBaseUrl: getServerApiBaseUrl,
       fetchWithAuth,
       store: getStore(),
-      isRequestCurrent: () => authAccountGeneration === generation && getAuthTokens() !== null,
+      isRequestCurrent: () => current() && getAuthTokens() !== null,
       onAccountModeMismatch: () => {
         handleEnterpriseAccountContextMismatch(
           EnterpriseApiErrorCode.AccountModeMismatch,
@@ -7482,8 +7492,8 @@ if (!gotTheLock) {
           requestSession: requestEnterpriseSession,
         });
       },
-    }).then(result => generation === authAccountGeneration
-      ? teamConnectors.sync(result).then(updated => generation === authAccountGeneration
+    }).then(result => current()
+      ? teamConnectors.sync(result).then(updated => current()
         ? teamSkills.sync(updated) : { success: false, context: null as typeof result.context })
       : { success: false, context: null as typeof result.context }).finally(() => {
       if (pendingEnterpriseAccountContextRefresh?.promise === promise) {
@@ -17181,6 +17191,8 @@ if (!gotTheLock) {
     desktopCompanionManager = null;
     messageSpeechController?.dispose();
     messageSpeechController = null;
+    unsubscribeSkillConfigSync?.();
+    unsubscribeSkillConfigSync = undefined;
     skillManager?.stopWatching();
     cancelAllMcpOAuthLogins();
     void neteaseMailDesktop.connection.cancelAuthorization();
@@ -17232,6 +17244,9 @@ if (!gotTheLock) {
 
     currentAppCleanupStep = 'dsh-runtime';
     const stopFailure = await dshStopped;
+    // Restore can bypass will-quit. Release runtime files after DSH stops
+    // using them and before the profile can be replaced.
+    skillManager?.team?.dispose();
     if (stopFailure && options.requireGatewayStopped) throw stopFailure.error;
 
     currentAppCleanupStep = 'html-preview-server';
@@ -18112,8 +18127,8 @@ if (!gotTheLock) {
     console.log('[Main] initApp: getSkillManager done');
 
     // When skills change (install/enable/disable/delete), re-sync DSH skills policy.
-    manager.onSkillsChanged(skillChangeBatch => {
-      if (isAuthGateBlocked()) return;
+    unsubscribeSkillConfigSync = manager.onSkillsChanged(skillChangeBatch => {
+      if (isQuitting || isAuthGateBlocked()) return;
       syncOpenClawConfig({ reason: 'skills-changed', skillChangeBatch }).catch(error => {
         console.warn('[Main] Failed to sync OpenClaw config after skills change:', error);
       });

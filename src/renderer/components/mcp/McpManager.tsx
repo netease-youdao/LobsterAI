@@ -1982,7 +1982,7 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
         </ManagementSearchHeader>
         <ContextCleanupBanner className="mb-3" />
 
-        <div className="flex min-w-0 items-center overflow-x-auto whitespace-nowrap border-b border-border">
+        <div className="flex min-w-0 items-center overflow-x-auto overflow-y-hidden whitespace-nowrap border-b border-border">
           {mcpTabsForTeam(teamCount).map(tab => {
             const selected = activeTab === tab;
             const count = tab === McpTab.Marketplace ? dynamicRegistry.length
@@ -1997,7 +1997,7 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
                   reportMcpAction('tab_change', { source: 'mcp_manager', activeTab, targetTab: tab });
                   setActiveTab(tab);
                 }}
-                className={`relative px-2.5 pb-2.5 pt-0.5 ${MANAGEMENT_TITLE_TEXT} font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50 ${selected ? 'text-foreground' : 'text-secondary hover:text-foreground'}`}
+                className={`relative px-2.5 pb-2.5 pt-0.5 ${MANAGEMENT_TITLE_TEXT} font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/50 ${selected ? 'text-foreground' : 'text-secondary hover:text-foreground'}`}
               >
                 {i18nService.t(MCP_TAB_LABEL_KEYS[tab])}
                 {count > 0 && (
@@ -2005,7 +2005,7 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
                     {count}
                   </span>
                 )}
-                {selected && <span aria-hidden="true" className="absolute -bottom-px inset-x-0 h-0.5 rounded-full bg-foreground" />}
+                {selected && <span aria-hidden="true" className="absolute bottom-0 inset-x-0 h-0.5 rounded-full bg-foreground" />}
               </button>
             );
           })}
