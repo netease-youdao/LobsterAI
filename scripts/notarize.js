@@ -1,6 +1,7 @@
 const { notarize } = require('@electron/notarize');
 const path = require('path');
 const { verifyMacWebAuthnEntitlements } = require('./mac-webauthn-entitlements.cjs');
+const { verifySignedMacRustSidecars } = require('./rust-sidecar-package.cjs');
 
 // This afterSign hook owns notarization and stapling. Keep mac.notarize=false
 // in electron-builder.json so inherited APPLE_* credentials do not also trigger
@@ -27,6 +28,7 @@ exports.default = async function notarizing(context) {
   // Notarization and codesign --verify do not validate restricted entitlements
   // against a provisioning profile. Catch non-launchable apps before uploading.
   verifyMacWebAuthnEntitlements(appPath);
+  await verifySignedMacRustSidecars(appPath);
 
   if (!process.env.APPLE_ID || !process.env.APPLE_APP_SPECIFIC_PASSWORD) {
     console.warn('⚠️  跳过公证: 未设置 APPLE_ID 或 APPLE_APP_SPECIFIC_PASSWORD');

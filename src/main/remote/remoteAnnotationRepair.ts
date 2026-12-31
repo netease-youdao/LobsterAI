@@ -58,6 +58,7 @@ export function annotationRepairCandidates(core: Database.Database, ledger: Remo
   stmts.checked.delete(key);
   const result: RecoveryCandidate[] = [];
   let next = '';
+  let verifiedUsers = 0;
   if (page.length) {
     const source = getCoreSourceStatement(core);
     for (const item of page) {
@@ -66,14 +67,25 @@ export function annotationRepairCandidates(core: Database.Database, ledger: Remo
       if (!/^[A-Za-z0-9_-]{1,64}$/u.test(objectId)) continue;
       const row = source.get(localId, objectId) as { revision: number; deleted: number; type: string; sequence: number } | undefined;
       if (!row || row.deleted || row.type !== 'user') continue;
-      if (item.version === RemoteAnnotationDisplayVersion && item.source_revision === String(row.revision)) continue;
+      if (item.version === RemoteAnnotationDisplayVersion && item.source_revision === String(row.revision)) {
+        verifiedUsers += 1;
+        continue;
+      }
       result.push({ object_id: objectId, revision: row.revision, kind: 'message', position: row.sequence, annotationCheck: true });
       if (result.length === CandidateLimit) break;
     }
   }
   // Do not dirty the sidecar just to rotate over already checked pages.
+  // Non-user rows (assistant/tool) never carry annotationDisplayVersion, so a page
+  // whose user rows are all verified (or a steady-state rotation after a completed
+  // durable pass) advances purely in memory without synchronous F_FULLFSYNC writes.
   // On eviction or restart we repeat a bounded scan from the durable cursor.
-  if (page.length && !result.length && page.every(item => item.version === RemoteAnnotationDisplayVersion)) {
+  const allVerifiedOnPage = verifiedUsers > 0
+    || page.every(item => item.version === RemoteAnnotationDisplayVersion);
+  const completedDurablePass = previous !== undefined
+    && previous.writer_generation === writerGeneration
+    && previous.object_cursor === '';
+  if (page.length && !result.length && (allVerifiedOnPage || completedDurablePass)) {
     if (stmts.checked.size >= 2048) stmts.checked.delete(stmts.checked.keys().next().value!);
     stmts.checked.set(key, page.length === ScanLimit ? next : 'message:');
   } else if ((next || previous?.object_cursor) && (previous?.writer_generation !== writerGeneration || previous.object_cursor !== next)) {

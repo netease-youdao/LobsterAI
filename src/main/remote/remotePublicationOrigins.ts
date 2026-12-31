@@ -6,6 +6,7 @@ import type { RemoteAgentCatalogItem, RemoteOwner } from '../../shared/remote/co
 import type { RemoteSyncTargetIdentity } from '../../shared/remote/syncTarget';
 import { payloadHash } from './canonical';
 import { hasNoRemoteAgentPublicationAuthority } from './remoteAgentPublicationEvidence';
+import { hasTableCached, prepareCached } from './sqliteStmtCache';
 
 export const RemotePublicationKind = { Session: 'session', Agent: 'agent', Source: 'source' } as const;
 type Kind = typeof RemotePublicationKind[keyof typeof RemotePublicationKind];
@@ -18,7 +19,7 @@ export function matchesPublicationSource(
     && (origin.data_space_id === null || origin.data_space_id === current.dataSpaceId);
 }
 export interface AutomationSessionFilter { sql: string; parameters: Array<string | null> }
-const exists = (db: Database.Database, table: string): boolean => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);
+const exists = (db: Database.Database, table: string): boolean => hasTableCached(db, table);
 const normalize = (route: string): string => {
   const url = new URL(route);
   if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Invalid remote publication route');
@@ -27,15 +28,15 @@ const normalize = (route: string): string => {
 export { normalize as normalizePublicationRoute };
 export const remotePublicationTargetSpace = (db: Database.Database, targetId: string): string | null => {
   if (!exists(db, 'remote_sync_targets')) return null;
-  const row = db.prepare('SELECT sync_target_json FROM remote_sync_targets WHERE target_id=?').get(targetId) as { sync_target_json: string | null } | undefined;
+  const row = prepareCached(db, 'SELECT sync_target_json FROM remote_sync_targets WHERE target_id=?').get(targetId) as { sync_target_json: string | null } | undefined;
   if (!row) return null;
   if (row.sync_target_json) return (JSON.parse(row.sync_target_json) as RemoteSyncTargetIdentity).dataSpaceId;
   if (!exists(db, 'remote_publication_legacy_targets')) return null;
-  const legacy = db.prepare('SELECT route FROM remote_publication_legacy_targets WHERE target_id=?').get(targetId) as { route: string } | undefined;
+  const legacy = prepareCached(db, 'SELECT route FROM remote_publication_legacy_targets WHERE target_id=?').get(targetId) as { route: string } | undefined;
   return legacy ? `legacy-route:${legacy.route}` : null;
 };
 const enabled = (db: Database.Database): boolean => exists(db, 'remote_publication_policy')
-  && !!db.prepare('SELECT 1 FROM remote_publication_policy WHERE id=1').get();
+  && !!prepareCached(db, 'SELECT 1 FROM remote_publication_policy WHERE id=1').get();
 
 /** Local source authority is independent of mutable transport mappings and delivery receipts. */
 export class RemotePublicationOrigins {
@@ -58,7 +59,7 @@ export class RemotePublicationOrigins {
   }
   setCurrentTargetProvider(provider: () => { owner: RemoteOwner; route: string; dataSpaceId: string } | null): void { this.currentTarget = provider; }
   private get(kind: Kind, id: string): Origin | undefined {
-    return this.db.prepare('SELECT route,data_space_id,owner_user_id,owner_scope_key FROM remote_publication_origins WHERE kind=? AND local_id=?').get(kind, id) as Origin | undefined;
+    return prepareCached(this.db, 'SELECT route,data_space_id,owner_user_id,owner_scope_key FROM remote_publication_origins WHERE kind=? AND local_id=?').get(kind, id) as Origin | undefined;
   }
   capture(kind: Kind, id: string, owner: RemoteOwner | null, parentId?: string): void {
     if (parentId) {
@@ -415,16 +416,16 @@ export class RemotePublicationOrigins {
 export function remotePublicationAllowed(db: Database.Database, kind: Kind, id: string, owner: RemoteOwner, targetId: string): boolean {
   if (kind === RemotePublicationKind.Agent && id === AgentId.Main) return true;
   if (!enabled(db)) return true;
-  const origin = db.prepare('SELECT * FROM remote_publication_origins WHERE kind=? AND local_id=?').get(kind, id) as Origin | undefined;
+  const origin = prepareCached(db, 'SELECT * FROM remote_publication_origins WHERE kind=? AND local_id=?').get(kind, id) as Origin | undefined;
   const space = remotePublicationTargetSpace(db, targetId);
   return !!space && origin?.owner_user_id === owner.userId && origin.owner_scope_key === owner.scopeKey && origin.data_space_id === space;
 }
 
 export function remotePublicationForeign(db: Database.Database, id: string, owner: RemoteOwner, targetId: string): boolean {
   if (!enabled(db)) return false;
-  const origin = db.prepare('SELECT * FROM remote_publication_origins WHERE kind=? AND local_id=?').get(RemotePublicationKind.Session, id) as Origin | undefined;
+  const origin = prepareCached(db, 'SELECT * FROM remote_publication_origins WHERE kind=? AND local_id=?').get(RemotePublicationKind.Session, id) as Origin | undefined;
   const space = remotePublicationTargetSpace(db, targetId);
-  if (origin?.data_space_id?.startsWith('legacy-route:') && space && db.prepare('SELECT 1 FROM remote_publication_routes WHERE owner_user_id=? AND owner_scope_key=? AND route=? AND data_space_id=?')
+  if (origin?.data_space_id?.startsWith('legacy-route:') && space && prepareCached(db, 'SELECT 1 FROM remote_publication_routes WHERE owner_user_id=? AND owner_scope_key=? AND route=? AND data_space_id=?')
     .get(owner.userId, owner.scopeKey, origin.data_space_id.slice('legacy-route:'.length), space)) return false; // State lookup only; publication still requires claimSession proof.
   return !!origin && (origin.route !== null || !!origin.data_space_id) && !remotePublicationAllowed(db, RemotePublicationKind.Session, id, owner, targetId);
 }

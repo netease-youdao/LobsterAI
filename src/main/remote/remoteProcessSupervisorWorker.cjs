@@ -38,7 +38,10 @@ function start() {
   const startTime = performance.now();
   child = launch.fork
     ? fork(launch.fork, [], launch.options)
-    : spawn(launch.executable, launch.args, { ...launch.options, stdio: ['ignore', 'pipe', 'pipe'] });
+    : spawn(launch.executable, launch.args, {
+      ...launch.options,
+      stdio: launch.options?.stdio ?? ['ignore', 'pipe', 'pipe'],
+    });
   const createMs = performance.now() - startTime;
   child.on('error', fail);
   // On Windows a concurrently launched sibling may keep a copy of an IPC

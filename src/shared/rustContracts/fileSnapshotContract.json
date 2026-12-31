@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "limits": {
+    "accountCacheBytes": 209715200,
+    "globalCacheBytes": 1073741824,
+    "minDiskFreeBytes": 536870912,
+    "maxInputBytes": 10485760
+  },
+  "errorCodes": {
+    "accessDenied": { "code": "FILE_ACCESS_DENIED", "transient": true },
+    "transferBusy": { "code": "FILE_TRANSFER_BUSY", "transient": true },
+    "finalSnapshotUnavailable": { "code": "FINAL_SNAPSHOT_UNAVAILABLE", "transient": true },
+    "sourceChanged": { "code": "FILE_SOURCE_CHANGED", "transient": false },
+    "tooLarge": { "code": "FILE_TOO_LARGE", "transient": false },
+    "contentInvalid": { "code": "FILE_CONTENT_INVALID", "transient": false }
+  },
+  "disallowedControlHex": [
+    "00", "01", "08", "0b", "0c", "0e", "1f", "7f", "c280", "c29f"
+  ],
+  "allowedWhitespaceHex": [
+    "09", "0a", "0d", "20"
+  ],
+  "goldenZipHelloIndexHtmlHex": "504b03041400000800000000212886a6103605000000050000000a000000696e6465782e68746d6c68656c6c6f504b01023f031400000800000000212886a6103605000000050000000a000000000000000000000000000000808100000000696e6465782e68746d6c504b05060000000001000100380000002d0000000000"
+}

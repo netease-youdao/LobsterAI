@@ -1,0 +1,41 @@
+[package]
+name = "lobster-companion-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lobster-companion-native"
+path = "src/main.rs"
+
+[dependencies]
+lobster-ipc = { path = "../lobster-ipc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "NSArray",
+  "NSString",
+  "NSURL",
+  "alloc",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "NSPasteboard",
+  "NSPasteboardItem",
+  "NSRunningApplication",
+  "NSWorkspace",
+  "alloc",
+  "libc",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }

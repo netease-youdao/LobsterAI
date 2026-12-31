@@ -443,3 +443,43 @@ test.skipIf(!existsSync(cacheModule))('cold checkpoints preserve other rows and 
     other: existing, title: { ver: 1, seq: 7, val: 'Restored' },
   });
 });
+
+test('deferWarmup resolves directory registration immediately without blocking on cold projection warmup', async () => {
+  const { createAgentWorkspaceSync } = await import(helper);
+  const { statePath, registry, history } = await fixture();
+  const header = { id: 'slow-cold-session', cwd: history, createdAt: 1 };
+  let releaseList!: () => void;
+  const listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+  const list = vi.fn(async () => {
+    await listGate;
+    return [{ header }];
+  });
+  const warm = vi.fn(async () => true);
+  const close = vi.fn(async () => {});
+  const open = vi.fn(async () => ({ header, close }));
+  const services: Record<string, unknown> = {
+    workspaceRegistry: registry,
+    sessionPersistence: { list },
+    sessionProjectionCache: { warmColdListProjections: warm },
+    sessionData: { open },
+    sessionProjections: {
+      summaryKeys: () => new Set(['title', 'sessionListMetadata']),
+      getProjectionsFromCache: vi.fn(() => undefined),
+    },
+  };
+  const sync = createAgentWorkspaceSync({
+    get: (key: string) => services[key],
+    logger: { info: vi.fn(), warn: vi.fn() },
+  }, statePath);
+
+  const result = await sync([history], undefined, { deferWarmup: true });
+  expect(result).toMatchObject({
+    deferred: false,
+    registeredCount: 1,
+    createdCount: 1,
+    warmupDeferred: true,
+  });
+  expect(list).not.toHaveBeenCalled();
+  expect(warm).not.toHaveBeenCalled();
+  releaseList();
+});

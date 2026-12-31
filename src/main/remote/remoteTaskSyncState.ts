@@ -13,6 +13,7 @@ import { readRecoveryLedger, recoveryDisplay, type RecoveryLedger,RecoveryOutcom
 import { ImportPartHashMismatch, RemoteRecoveryPolicyVersion } from './remoteSyncRecoveryPolicy';
 import { emitCommittedTelemetry, SyncTelemetry } from './remoteSyncTelemetry';
 import { captureRemoteTelemetry } from './remoteTelemetry';
+import { hasTableCached, prepareCached } from './sqliteStmtCache';
 
 export { type TaskSyncContext, TaskSyncFailureReason, type TaskSyncHealth, TaskSyncPhase, type TaskSyncRecord } from './remoteDisplayHealthTask';
 
@@ -91,10 +92,10 @@ export class RemoteTaskSyncState {
   }
   private args(context: TaskSyncContext, id: string): string[] { return [...identity(context), id]; }
   get(context: TaskSyncContext, id: string): TaskSyncRecord | null {
-    return this.db.prepare('SELECT * FROM remote_sync_task_state WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?').get(...this.args(context, id)) as TaskSyncRecord || null;
+    return prepareCached(this.db, 'SELECT * FROM remote_sync_task_state WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?').get(...this.args(context, id)) as TaskSyncRecord || null;
   }
   private ensure(context: TaskSyncContext, id: string): TaskSyncRecord {
-    this.db.prepare('INSERT OR IGNORE INTO remote_sync_task_state(owner_user_id,owner_scope_key,target_key,device_id,local_session_id,pending_since,manual_retry_at,recovery_probe_version) VALUES(?,?,?,?,?,?,-1,?)').run(...this.args(context, id), this.now(), RECOVERY_PROBE_VERSION);
+    prepareCached(this.db, 'INSERT OR IGNORE INTO remote_sync_task_state(owner_user_id,owner_scope_key,target_key,device_id,local_session_id,pending_since,manual_retry_at,recovery_probe_version) VALUES(?,?,?,?,?,?,-1,?)').run(...this.args(context, id), this.now(), RECOVERY_PROBE_VERSION);
     return this.get(context, id)!;
   }
   eligible(context: TaskSyncContext, id: string): boolean {
@@ -111,10 +112,10 @@ export class RemoteTaskSyncState {
     return projectionProbeEligible(this.db, id, value.reason);
   }
   reconcileProjectionFailures(context: TaskSyncContext, canReconcile: (id: string) => boolean): void {
-    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_projection_faults'").get()) return;
+    if (!hasTableCached(this.db, 'remote_projection_faults')) return;
     const contextKey = JSON.stringify(identity(context));
     const cursor = this.projectionReconcileCursor.context === contextKey ? this.projectionReconcileCursor.id : '';
-    const rows = this.db.prepare(`SELECT s.local_session_id,s.reason FROM remote_sync_task_state s
+    const rows = prepareCached(this.db, `SELECT s.local_session_id,s.reason FROM remote_sync_task_state s
       JOIN remote_projection_faults p ON p.session_id=s.local_session_id AND p.probe_epoch=p.epoch
       JOIN remote_session_revisions r ON r.session_id=s.local_session_id AND p.published_revision=r.revision
       WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND phase='isolated'
@@ -133,7 +134,7 @@ export class RemoteTaskSyncState {
         continue; // A task-local admission failure must not monopolize the first recovery page.
       }
       // Local publication permits remote reconciliation. Only a later cloud ACK marks the revision clean.
-      this.db.prepare(`UPDATE remote_sync_task_state SET phase='reconciling',next_retry_at=server_retry_at
+      prepareCached(this.db, `UPDATE remote_sync_task_state SET phase='reconciling',next_retry_at=server_retry_at
         WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=? AND phase='isolated'`)
         .run(...this.args(context,row.local_session_id));
     }
@@ -144,7 +145,7 @@ export class RemoteTaskSyncState {
     promotedIds: string[]; scanned: number; hasMore: boolean;
   } {
     const size = Math.max(1, Math.min(50, Number.isSafeInteger(limit) ? limit : 50));
-    const rows = this.db.prepare(`SELECT * FROM remote_sync_task_state WHERE owner_user_id=? AND owner_scope_key=?
+    const rows = prepareCached(this.db, `SELECT * FROM remote_sync_task_state WHERE owner_user_id=? AND owner_scope_key=?
         AND target_key=? AND device_id=? AND (recovery_probe_version=0 OR recovery_probe_version=1 AND reason='REMOTE_RETRY_HINT_INVALID'
           OR recovery_probe_version>=0 AND recovery_probe_version<? AND reason=?
           OR recovery_probe_version>=0 AND recovery_probe_version<? AND reason=?
@@ -158,7 +159,7 @@ export class RemoteTaskSyncState {
           INPUT_SCHEMA_CAPABILITY_RECOVERY_PROBE_VERSION, TaskSyncFailureReason.Capability,
           size + 1,
         ) as TaskSyncRecord[];
-    const findRow = this.db.prepare(`SELECT s.* FROM remote_sync s JOIN cowork_sessions c ON c.id=s.local_id
+    const findRow = prepareCached(this.db, `SELECT s.* FROM remote_sync s JOIN cowork_sessions c ON c.id=s.local_id
       JOIN cowork_session_ownership o ON o.session_id=s.local_id
       WHERE s.local_id=? AND s.device_id=? AND o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`);
     // Admission may read the independent control ledger, which forbids access inside a
@@ -254,23 +255,37 @@ export class RemoteTaskSyncState {
     return changed;
   }
   served(context: TaskSyncContext, id: string): void {
-    this.ensure(context, id);
-    this.db.prepare('UPDATE remote_sync_task_state SET last_served_at=? WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?').run(this.now(), ...this.args(context, id));
+    const now = this.now();
+    prepareCached(
+      this.db,
+      `INSERT INTO remote_sync_task_state(owner_user_id,owner_scope_key,target_key,device_id,local_session_id,pending_since,last_served_at,manual_retry_at,recovery_probe_version)
+       VALUES(?,?,?,?,?,?,?,-1,?)
+       ON CONFLICT(owner_user_id,owner_scope_key,target_key,device_id,local_session_id)
+       DO UPDATE SET last_served_at=excluded.last_served_at`,
+    ).run(...this.args(context, id), now, now, RECOVERY_PROBE_VERSION);
   }
   defer(context: TaskSyncContext, id: string, delayMs: number): void {
-    this.ensure(context, id);
-    this.db.prepare("UPDATE remote_sync_task_state SET next_retry_at=MAX(?,next_retry_at,server_retry_at) WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=? AND phase NOT IN ('isolated','closed')").run(this.now() + delayMs, ...this.args(context, id));
+    const now = this.now();
+    const retryAt = Math.max(0, now + delayMs);
+    prepareCached(
+      this.db,
+      `INSERT INTO remote_sync_task_state(owner_user_id,owner_scope_key,target_key,device_id,local_session_id,pending_since,next_retry_at,manual_retry_at,recovery_probe_version)
+       VALUES(?,?,?,?,?,?,?,-1,?)
+       ON CONFLICT(owner_user_id,owner_scope_key,target_key,device_id,local_session_id)
+       DO UPDATE SET next_retry_at=CASE WHEN phase NOT IN ('isolated','closed')
+         THEN MAX(excluded.next_retry_at,next_retry_at,server_retry_at) ELSE next_retry_at END`,
+    ).run(...this.args(context, id), now, retryAt, RECOVERY_PROBE_VERSION);
   }
   /** Quit may expedite healthy local work, never a failed request or server deadline. */
   resumeLocalDeferral(context: TaskSyncContext, id: string): void {
-    this.db.prepare(`UPDATE remote_sync_task_state SET next_retry_at=server_retry_at
+    prepareCached(this.db, `UPDATE remote_sync_task_state SET next_retry_at=server_retry_at
       WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?
         AND phase='ready' AND failure_count=0`).run(...this.args(context, id));
   }
   /** A successful state query is not a publication ACK and must not reset a failure or repair budget. */
   resumeAfterVerification(context: TaskSyncContext, id: string): void {
     this.ensure(context, id);
-    this.db.prepare(`UPDATE remote_sync_task_state SET phase=CASE WHEN server_retry_at>? THEN 'backoff' ELSE 'ready' END,
+    prepareCached(this.db, `UPDATE remote_sync_task_state SET phase=CASE WHEN server_retry_at>? THEN 'backoff' ELSE 'ready' END,
       next_retry_at=server_retry_at WHERE owner_user_id=? AND owner_scope_key=? AND target_key=? AND device_id=? AND local_session_id=?
       AND phase='reconciling'`).run(this.now(), ...this.args(context, id));
     this.report(context, id, SyncTelemetry.Stage.Reconcile, SyncTelemetry.Outcome.Completed);
@@ -467,12 +482,12 @@ export class RemoteTaskSyncState {
       ORDER BY ${priority}${orderClause}`;
     const args = [context.target, context.deviceId, context.owner.userId, context.owner.scopeKey, this.now(), future ? NEVER : this.now(), ...admissionArgs, ...publicationAllowed.params, ...(preferred.length ? [JSON.stringify(preferred)] : [])];
     if (!include) {
-      return this.db.prepare(`SELECT s.*,${deadline} AS retry_at ${fromAndWhere} LIMIT ?`).all(...args, bounded) as Array<SyncRow & { retry_at: number }>;
+      return prepareCached(this.db, `SELECT s.*,${deadline} AS retry_at ${fromAndWhere} LIMIT ?`).all(...args, bounded) as Array<SyncRow & { retry_at: number }>;
     }
     // Always complete SQLite reads before invoking `include`, which may lazily open the
     // sidecar control ledger and write its core locator table on the same connection.
     const pageSize = Math.max(bounded, 100);
-    const firstPage = this.db.prepare(`SELECT s.*,${deadline} AS retry_at ${fromAndWhere} LIMIT ?`).all(...args, pageSize) as Array<SyncRow & { retry_at: number }>;
+    const firstPage = prepareCached(this.db, `SELECT s.*,${deadline} AS retry_at ${fromAndWhere} LIMIT ?`).all(...args, pageSize) as Array<SyncRow & { retry_at: number }>;
     const results: Array<SyncRow & { retry_at: number }> = [];
     const seen = new Set<string>();
     for (const row of firstPage) {
@@ -484,8 +499,8 @@ export class RemoteTaskSyncState {
     if (firstPage.length < pageSize) return results;
     // If every row in the first page was skipped (e.g. adopted by availability),
     // scan ordered IDs once in a single query instead of quadratic OFFSET pagination.
-    const remaining = this.db.prepare(`SELECT s.local_id,${deadline} AS retry_at ${fromAndWhere}`).all(...args) as Array<{ local_id: string; retry_at: number }>;
-    const rowStmt = this.db.prepare('SELECT * FROM remote_sync WHERE local_id=?');
+    const remaining = prepareCached(this.db, `SELECT s.local_id,${deadline} AS retry_at ${fromAndWhere}`).all(...args) as Array<{ local_id: string; retry_at: number }>;
+    const rowStmt = prepareCached(this.db, 'SELECT * FROM remote_sync WHERE local_id=?');
     for (const item of remaining) {
       if (seen.has(item.local_id)) continue;
       seen.add(item.local_id);

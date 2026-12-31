@@ -46,6 +46,7 @@ import { remoteDiagnosticLog, remoteLogMessage, remoteSyncErrorMetadata } from '
 import { activeRemoteSyncTargetContext } from './remoteSyncTargetStore';
 import { hasTaskUsageRunOrigin, isInheritedTaskUsage, readTaskUsageState, remoteTaskUsage, remoteTurnUsage, taskUsageVisible } from './remoteTaskCredits';
 import { RemoteTaskDataError } from './remoteTaskSyncState';
+import { getDbMutationToken, isPrepareSpied, prepareCached } from './sqliteStmtCache';
 
 export interface ProjectionRecord { eventType: string; payload: Record<string, any> }
 export interface RemoteEvent extends ProjectionRecord { eventId: string; sourceSeq: string; occurredAt: string }
@@ -125,7 +126,7 @@ export class RemoteStore {
     for (const [id, until] of this.recentDecisions) if (until <= now) this.recentDecisions.delete(id);
     // An approval may wait through several imports. Its first snapshot keeps
     // priority across retries and restarts until the decision closes or the first snapshot is acknowledged.
-    const pending = this.db.prepare(`WITH approvals AS (
+    const pending = prepareCached(this.db, `WITH approvals AS (
       SELECT key,substr(key,instr(key,':')+1) AS session_and_request,json_extract(value,'$.runId') AS run_id
       FROM remote_state INDEXED BY idx_remote_pending_approval WHERE ${pendingApprovalSql}
     ) SELECT DISTINCT s.local_id FROM approvals a
@@ -473,25 +474,30 @@ export class RemoteStore {
   /** Rebuild only scheduling hints from atomic revisions. No ACK or immutable request is changed. */
   refreshProjectionHints(): void {
     if (!this.synchronizationReady) return;
-    this.db.transaction(() => {
-      const preferred = this.enabledOwner ? this.interactivePrioritySessionIds(this.enabledOwner) : [];
-      const priority = preferred.length ? 'CASE WHEN r.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
-      const rows = this.db.prepare(`SELECT r.session_id,r.revision FROM remote_session_revisions r
+    const preferred = this.enabledOwner ? this.interactivePrioritySessionIds(this.enabledOwner) : [];
+    const priority = preferred.length ? 'CASE WHEN r.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
+    const scanSql = `SELECT r.session_id,r.revision FROM remote_session_revisions r
         LEFT JOIN remote_projection_scan s ON s.session_id=r.session_id
-        WHERE s.session_id IS NULL OR r.revision>s.revision ORDER BY ${priority}r.dirty_at,r.session_id LIMIT 128`)
-        .all(...(preferred.length ? [JSON.stringify(preferred)] : [])) as Array<{ session_id: string; revision: number }>;
+        WHERE s.session_id IS NULL OR r.revision>s.revision ORDER BY ${priority}r.dirty_at,r.session_id LIMIT 128`;
+    const scanArgs = preferred.length ? [JSON.stringify(preferred)] : [];
+    const initialRows = prepareCached(this.db, scanSql).all(...scanArgs) as Array<{ session_id: string; revision: number }>;
+    if (!initialRows.length) return;
+    this.db.transaction(() => {
+      const rows = prepareCached(this.db, scanSql).all(...scanArgs) as Array<{ session_id: string; revision: number }>;
+      const insertDirty = prepareCached(this.db, 'INSERT OR IGNORE INTO remote_dirty VALUES (?)');
+      const insertContentDirty = prepareCached(this.db, 'INSERT OR IGNORE INTO remote_content_dirty VALUES (?)');
+      const upsertScan = prepareCached(this.db, 'INSERT INTO remote_projection_scan VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET revision=excluded.revision');
       for (const row of rows) {
         if (this.canProjectDeletion(row.session_id) && !this.isSyncClosed(row.session_id)) {
-          this.db.prepare('INSERT OR IGNORE INTO remote_dirty VALUES (?)').run(row.session_id);
-          this.db.prepare('INSERT OR IGNORE INTO remote_content_dirty VALUES (?)').run(row.session_id);
+          insertDirty.run(row.session_id);
+          insertContentDirty.run(row.session_id);
         }
-        this.db.prepare(`INSERT INTO remote_projection_scan VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET revision=excluded.revision`)
-          .run(row.session_id, row.revision);
+        upsertScan.run(row.session_id, row.revision);
       }
     })();
   }
   private canProjectDeletion(sessionId: string): boolean {
-    if (!this.db.prepare("SELECT 1 FROM remote_state WHERE key='localGcDeleted:'||?").get(sessionId)) return true;
+    if (!prepareCached(this.db, "SELECT 1 FROM remote_state WHERE key='localGcDeleted:'||?").get(sessionId)) return true;
     return reconcileRemoteDeletionSync(this, sessionId).kind === RemoteDeletionSyncKind.LegacyDelete;
   }
   private markProjectionDirty(sessionId: string): void {
@@ -522,13 +528,13 @@ export class RemoteStore {
   waitRunRecovery(): Promise<void> { return this.runRecovery; }
 
   private touchProjection(sessionId: string): void {
-    this.db.prepare(`INSERT INTO remote_session_revisions(session_id,revision,dirty_at) VALUES (?,1,?)
+    prepareCached(this.db, `INSERT INTO remote_session_revisions(session_id,revision,dirty_at) VALUES (?,1,?)
       ON CONFLICT(session_id) DO UPDATE SET dirty_at=CASE WHEN revision=clean_revision THEN excluded.dirty_at ELSE dirty_at END,revision=revision+1`).run(sessionId, Date.now());
   }
   projectionRevision(sessionId: string): number {
-    return (this.db.prepare('SELECT revision FROM remote_session_revisions WHERE session_id=?').get(sessionId) as { revision: number } | undefined)?.revision || 0;
+    return (prepareCached(this.db, 'SELECT revision FROM remote_session_revisions WHERE session_id=?').get(sessionId) as { revision: number } | undefined)?.revision || 0;
   }
-  projectionPublishing(sessionId: string): boolean { return !!this.db.prepare('SELECT 1 FROM remote_projection_publications WHERE session_id=?').get(sessionId); }
+  projectionPublishing(sessionId: string): boolean { return !!prepareCached(this.db, 'SELECT 1 FROM remote_projection_publications WHERE session_id=?').get(sessionId); }
   retryProjections(): void { this.db.prepare('DELETE FROM remote_projection_failures').run(); }
   requestProjectionRecheck(sessionId: string): { accepted: boolean; reason?: string } {
     if (!this.synchronizationReady || this.isRunIsolated(sessionId) || this.hasIndependentHistoryFence(sessionId)) return { accepted: false, reason: 'REMOTE_PROJECTION_NOT_READY' };
@@ -606,7 +612,7 @@ export class RemoteStore {
     const preferred = this.projectionPriorityIds.length ? this.projectionPriorityIds : this.interactivePrioritySessionIds(this.enabledOwner);
     const priority = preferred.length ? 'CASE WHEN d.session_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END,' : '';
     const useUpdatedAt = this.sessionHasUpdatedAt();
-    const query = this.db.prepare(`SELECT d.session_id FROM (
+    const query = prepareCached(this.db, `SELECT d.session_id FROM (
       SELECT session_id FROM remote_dirty UNION SELECT session_id FROM remote_projection_publications
     ) d JOIN cowork_session_ownership o ON o.session_id=d.session_id
       JOIN remote_sync s ON s.local_id=d.session_id LEFT JOIN remote_projection_failures f ON f.session_id=d.session_id
@@ -1198,13 +1204,13 @@ export class RemoteStore {
     if (parts[1] && ['approval', 'question', 'localApprovalBlocker'].includes(parts[0])) {
       const runId = (value as { runId?: unknown })?.runId;
       if (typeof runId === 'string' && runId) {
-        const existing = this.db.prepare('SELECT run_id,session_id FROM remote_decision_bindings WHERE key=?').get(key) as { run_id: string; session_id: string } | undefined;
+        const existing = prepareCached(this.db, 'SELECT run_id,session_id FROM remote_decision_bindings WHERE key=?').get(key) as { run_id: string; session_id: string } | undefined;
         if (existing && (existing.run_id !== runId || existing.session_id !== parts[1])) throw new Error('REMOTE_DECISION_BINDING_CHANGED');
-        this.db.prepare('INSERT INTO remote_decision_bindings VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET body_hash=excluded.body_hash')
+        prepareCached(this.db, 'INSERT INTO remote_decision_bindings VALUES (?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET body_hash=excluded.body_hash')
           .run(key, parts[1], runId, payloadHash(this.owner(parts[1])), payloadHash(value));
       }
     }
-    this.db.prepare('INSERT INTO remote_state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, encoded);
+    prepareCached(this.db, 'INSERT INTO remote_state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, encoded);
     if (parts[1] && ['run', 'runHistory', 'approval', 'question'].includes(parts[0])) {
       const object = value as Record<string, any>;
       const type = ['run', 'runHistory'].includes(parts[0]) ? 'run.updated' : `${parts[0]}.updated`;
@@ -1220,17 +1226,17 @@ export class RemoteStore {
       if (sessionId) { this.touchProjection(sessionId); touchAvailabilityControl(this.db, sessionId); this.markProjectionDirty(sessionId); }
     }
   }
-  remove(key: string): void { this.db.prepare('DELETE FROM remote_state WHERE key=?').run(key); }
+  remove(key: string): void { prepareCached(this.db, 'DELETE FROM remote_state WHERE key=?').run(key); }
   countKeys(prefix: string, limit: number): number {
-    return (this.db.prepare('SELECT COUNT(*) AS count FROM (SELECT 1 FROM remote_state WHERE key>=? AND key<? LIMIT ?)')
+    return (prepareCached(this.db, 'SELECT COUNT(*) AS count FROM (SELECT 1 FROM remote_state WHERE key>=? AND key<? LIMIT ?)')
       .get(prefix, `${prefix}\uffff`, Math.max(1, Math.min(1000, limit))) as { count: number }).count;
   }
   entries<T>(prefix: string, after?: string, limit?: number): Array<{ key: string; value: T }> {
     const upperBound = `${prefix}\uffff`;
     const rows = after !== undefined || limit !== undefined
-      ? this.db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<? AND key>? ORDER BY key LIMIT ?')
+      ? prepareCached(this.db, 'SELECT key,value FROM remote_state WHERE key>=? AND key<? AND key>? ORDER BY key LIMIT ?')
         .all(prefix, upperBound, after || '', Math.max(1, Math.min(200, Number.isFinite(limit) ? Math.floor(limit!) : 50)))
-      : this.db.prepare('SELECT key,value FROM remote_state WHERE key>=? AND key<? ORDER BY key').all(prefix, upperBound);
+      : prepareCached(this.db, 'SELECT key,value FROM remote_state WHERE key>=? AND key<? ORDER BY key').all(prefix, upperBound);
     return (rows as any[])
       .map(row => ({ key: row.key, value: JSON.parse(row.value) as T }));
   }
@@ -1239,7 +1245,7 @@ export class RemoteStore {
     nextCursor: string | null;
   } {
     const limit = Math.max(1, Math.min(100, Number.isSafeInteger(options.limit) ? options.limit! : 50));
-    const rows = this.db.prepare(`SELECT key,length(CAST(value AS BLOB)) AS bytes,
+    const rows = prepareCached(this.db, `SELECT key,length(CAST(value AS BLOB)) AS bytes,
       CASE WHEN length(CAST(value AS BLOB))<=1048576 THEN value ELSE NULL END AS value FROM remote_state
       WHERE key>=? AND key<? AND key>? ORDER BY key LIMIT ?`).all(prefix, `${prefix}\uffff`, options.after || '', limit) as Array<{ key: string; value: string | null; bytes: number }>;
     return { rows: rows.map(row => {
@@ -1499,11 +1505,31 @@ export class RemoteStore {
   controlBinding(sessionId: string): CoreRemoteBinding | null {
     return this.controlBindingStmt.get(sessionId) as CoreRemoteBinding || null;
   }
+  private controlBindingsCache = new Map<string, { token: string; rows: CoreRemoteBinding[] }>();
   controlBindings(owner: RemoteOwner, limit?: number, offset = 0, order: 'identity' | 'recent' = 'identity'): CoreRemoteBinding[] {
     const bounded = limit !== undefined;
     const size = Number.isSafeInteger(limit) ? Math.min(128,Math.max(1,limit!)) : 32;
     const skip = Number.isSafeInteger(offset) ? Math.max(0,offset) : 0;
     const useRecent = order === 'recent' && this.sessionHasUpdatedAt();
+    // Avoid repeating full-owner multi-table joins + temp B-tree sorts across every
+    // 32-row availability pagination offset while the underlying database is unchanged.
+    if (!isPrepareSpied(this.db)) {
+      const cacheKey = `${owner.userId}\0${owner.scopeKey}\0${useRecent ? 'recent' : 'identity'}`;
+      const token = getDbMutationToken(this.db);
+      let cached = this.controlBindingsCache.get(cacheKey);
+      if (!cached || cached.token !== token) {
+        const allRows = prepareCached(this.db, `SELECT s.local_id,s.session_id,s.device_id,s.sync_environment,s.migration_frozen FROM remote_sync s
+          JOIN cowork_session_ownership o ON o.session_id=s.local_id ${useRecent ? 'LEFT JOIN cowork_sessions c ON c.id=s.local_id' : ''}
+          WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed' ORDER BY ${useRecent ? 'CASE WHEN c.id IS NULL THEN 1 ELSE 0 END DESC, COALESCE(c.updated_at,0) DESC,' : ''} s.local_id`)
+          .all(owner.userId, owner.scopeKey) as CoreRemoteBinding[];
+        if (this.controlBindingsCache.size >= 8) {
+          this.controlBindingsCache.delete(this.controlBindingsCache.keys().next().value!);
+        }
+        cached = { token, rows: allRows };
+        this.controlBindingsCache.set(cacheKey, cached);
+      }
+      return bounded ? cached.rows.slice(skip, skip + size) : cached.rows.slice();
+    }
     return this.db.prepare(`SELECT s.local_id,s.session_id,s.device_id,s.sync_environment,s.migration_frozen FROM remote_sync s
       JOIN cowork_session_ownership o ON o.session_id=s.local_id ${useRecent ? 'LEFT JOIN cowork_sessions c ON c.id=s.local_id' : ''}
       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed' ORDER BY ${useRecent ? 'CASE WHEN c.id IS NULL THEN 1 ELSE 0 END DESC, COALESCE(c.updated_at,0) DESC,' : ''} s.local_id ${bounded ? 'LIMIT ? OFFSET ?' : ''}`)
@@ -1511,16 +1537,16 @@ export class RemoteStore {
   }
   sync(sessionId: string): SyncRow | null { return this.syncStmt.get(sessionId) as SyncRow || null; }
   sessions(owner: RemoteOwner): SyncRow[] {
-    return this.db.prepare(`SELECT s.* FROM remote_sync s JOIN cowork_session_ownership o ON o.session_id=s.local_id
+    return prepareCached(this.db, `SELECT s.* FROM remote_sync s JOIN cowork_session_ownership o ON o.session_id=s.local_id
       WHERE o.owner_user_id=? AND o.owner_scope_key=? AND o.ownership_status='confirmed'`).all(owner.userId, owner.scopeKey) as SyncRow[];
   }
   localSessionId(remoteSessionId: string): string | null {
-    return (this.db.prepare('SELECT local_id FROM remote_sync WHERE session_id=?').get(remoteSessionId) as any)?.local_id || null;
+    return (prepareCached(this.db, 'SELECT local_id FROM remote_sync WHERE session_id=?').get(remoteSessionId) as any)?.local_id || null;
   }
   bindRemote(sessionId: string, remoteId: string, deviceId: string, environment?: string | null): void {
     const row = this.sync(sessionId);
     if (row?.sync_protocol_version === RemoteRetention.Version && (row.session_id !== remoteId || row.device_id !== deviceId)) throw new RemoteSyncStateError('Cannot rebind an active synchronization stream');
-    this.db.prepare('UPDATE remote_sync SET session_id=?,device_id=?,sync_environment=COALESCE(sync_environment,?) WHERE local_id=?')
+    prepareCached(this.db, 'UPDATE remote_sync SET session_id=?,device_id=?,sync_environment=COALESCE(sync_environment,?) WHERE local_id=?')
       .run(remoteId, deviceId, this.projectionIdentity?.environment || environment || null, sessionId);
   }
   setDeletionProjectionSupported(supported: boolean): void {

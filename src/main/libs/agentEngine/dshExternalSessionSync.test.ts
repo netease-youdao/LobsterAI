@@ -1557,4 +1557,37 @@ describe('DshExternalSessionSync', () => {
     expect(deleteSessionFiles).not.toHaveBeenCalledWith('dsh-shared-live');
     expect(h.sessions.get('cw-live-owner')?.messages.map((m) => m.content)).toEqual(['Live follow-up']);
   });
+
+  test('uses sessionExists fast path and yields cooperatively across large session reconciles', async () => {
+    const h = createHarness();
+    const getSessionSpy = vi.spyOn(h.coworkStore, 'getSession');
+    const sessionExistsSpy = vi.fn((id: string) => h.sessions.has(id));
+    h.coworkStore.sessionExists = sessionExistsSpy;
+
+    const items: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 45; i++) {
+      const coworkId = `cw-bulk-${i}`;
+      const dshId = `dsh-bulk-${i}`;
+      h.seedSession({ id: coworkId, claudeSessionId: `dsh:${dshId}` });
+      h.bindingStore.upsertBinding({ coworkSessionId: coworkId, dshSessionId: dshId, syncedSeq: 10 });
+      items.push({
+        sessionId: dshId,
+        cwd: '/work',
+        blank: false,
+        running: false,
+        projections: { asOfSeq: 10 },
+      });
+    }
+
+    const client = new FakeDshClient();
+    client.listSessions.mockResolvedValue({ items });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => {
+      expect(sessionExistsSpy).toHaveBeenCalledTimes(45);
+    });
+
+    expect(getSessionSpy).not.toHaveBeenCalled();
+    expect(client.getSessionEvents).not.toHaveBeenCalled();
+    h.sync.dispose();
+  });
 });

@@ -1,5 +1,6 @@
 build/*
 !build/entitlements.mac.plist
+!build/entitlements.rust-sidecar.mac.plist
 !build/icons/
 !build/icons/**
 release/
@@ -19,6 +20,8 @@ vendor/dsh-runtime/
 vendor/dsh-cua/
 vendor/dsh-dist/
 vendor/darkline/
+vendor/rust-sidecars/
+rust/target/
 
 # Tar archives generated during Windows packaging
 build-tar/

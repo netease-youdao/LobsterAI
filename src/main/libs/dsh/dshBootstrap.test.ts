@@ -1047,6 +1047,94 @@ describe('DshBootstrap.syncAllConfig', () => {
     await bootstrap.stop();
   });
 
+  test('deferExternalSync defers historical workspace warmup on startup and invalidates archived version cache on writes', async () => {
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-dsh-bootstrap-'));
+    tempDirs.push(userDataDir);
+    const db = new Database(':memory:');
+    openDbs.push(db);
+    db.exec(`
+      CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, claude_session_id TEXT, cwd TEXT, updated_at INTEGER);
+      CREATE TABLE cowork_message_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, active INTEGER NOT NULL, snapshot_json TEXT);
+    `);
+    db.prepare('INSERT INTO cowork_sessions VALUES (?, ?, ?, ?)').run('cw-1', 'dsh:hist-1', userDataDir, 1000);
+    db.prepare('INSERT INTO cowork_message_versions (active, snapshot_json) VALUES (?, ?)').run(
+      0,
+      JSON.stringify({ storedSessionId: 'dsh:archived-v1' }),
+    );
+
+    const bootstrap = new DshBootstrap({
+      userDataDir,
+      db,
+      skillsDir: path.join(userDataDir, 'SKILLs'),
+      coworkStore: {
+        runSessionTransaction: operation => operation(),
+        getSession: () => null,
+        addMessage: () => ({ id: 'msg-1', type: 'assistant', content: '', timestamp: Date.now() }),
+        updateMessageContent: () => undefined,
+        deleteMessage: () => false,
+        updateSession: () => undefined,
+      },
+      getDefaultCwd: () => userDataDir,
+      runtimePaths: {
+        runtimeDir: path.join(userDataDir, 'runtime'),
+        hostBundleDir: path.join(userDataDir, 'host-bundle'),
+        channelsBundleDir: path.join(userDataDir, 'channels-bundle'),
+      },
+    });
+
+    vi.spyOn(bootstrap.hostManager, 'isReady').mockReturnValue(true);
+    vi.spyOn(bootstrap.hostManager, 'getClient').mockReturnValue({} as DshTypertClient);
+    vi.spyOn(bootstrap.hostManager, 'syncProviders').mockResolvedValue({ ok: true });
+    vi.spyOn(bootstrap.hostManager, 'syncSkillsPolicy').mockResolvedValue({ ok: true });
+    vi.spyOn(bootstrap.hostManager, 'syncMcpServers').mockResolvedValue({ ok: true });
+    const syncAgentsSpy = vi.spyOn(bootstrap.hostManager, 'syncAgents').mockResolvedValue({ ok: true });
+    const refreshWorkspacesSpy = vi.spyOn(bootstrap.hostManager, 'refreshAgentWorkspaces').mockResolvedValue({ ok: true });
+
+    const result = await bootstrap.syncAllConfig(
+      {
+        providers: {},
+        mcpServers: [],
+        skillsPolicy: { enabledIds: null, disabledIds: [] },
+        agents: [{ id: 'main', name: 'Main', enabled: true, workingDirectory: userDataDir }],
+      },
+      { deferExternalSync: true, skipHostToolsSync: true },
+    );
+
+    expect(result.success).toBe(true);
+    expect(syncAgentsSpy).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ id: 'main' })]),
+      [userDataDir],
+      undefined,
+      { deferWorkspaceWarmup: true },
+    );
+    expect(refreshWorkspacesSpy).not.toHaveBeenCalled();
+
+    // Background workspace session attachment runs shortly after critical sync resolves.
+    await vi.waitFor(() => {
+      expect(refreshWorkspacesSpy).toHaveBeenCalledTimes(1);
+    }, { timeout: 1_000 });
+    expect(refreshWorkspacesSpy).toHaveBeenCalledWith(
+      undefined,
+      expect.arrayContaining([expect.objectContaining({ sessionId: 'hist-1', cwd: userDataDir })]),
+    );
+
+    // Cached archived message version DSH ID lookup matches case-insensitively and invalidates on writes.
+    const checkArchived = (id: string) => (bootstrap as unknown as {
+      isArchivedMessageVersionDshSession: (sid: string) => boolean;
+    }).isArchivedMessageVersionDshSession(id);
+    expect(checkArchived('archived-v1')).toBe(true);
+    expect(checkArchived('ARCHIVED-V1')).toBe(true);
+    expect(checkArchived('archived-v2')).toBe(false);
+
+    db.prepare('INSERT INTO cowork_message_versions (active, snapshot_json) VALUES (?, ?)').run(
+      0,
+      JSON.stringify({ storedSessionId: 'dsh:archived-v2' }),
+    );
+    expect(checkArchived('archived-v2')).toBe(true);
+
+    await bootstrap.stop();
+  });
+
   test('doStart completes without blocking on slow legacy backup backfills', async () => {
     const { bootstrap, db } = createTestBootstrap();
     const slowBackfill = deferred<{ status: 'skipped'; tasksImported: number; runsImported: number }>();

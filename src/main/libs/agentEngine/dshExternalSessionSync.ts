@@ -77,6 +77,7 @@ function matchesStoredTitle(session: { title: string; source?: CoworkSessionSour
 
 export interface DshExternalSyncCoworkStorePort {
   assertSessionAccess(sessionId: string): void;
+  sessionExists?(sessionId: string): boolean;
   getLatestUserMessage?(sessionId: string): CoworkMessage | null;
   getSession(
     sessionId: string,
@@ -790,8 +791,19 @@ export class DshExternalSessionSync {
       return;
     }
 
+    // Yield cooperatively across large session lists (e.g. 3k+ DSH sessions) so
+    // main-thread IPC, streaming, and UI events are never starved during boot reconcile.
+    let sliceStartedAt = performance.now();
+    let itemsInSlice = 0;
     for (const rawItem of items) {
       if (this.disposed || this.client !== client) break;
+      if (itemsInSlice >= 32 || (itemsInSlice > 0 && performance.now() - sliceStartedAt >= 8)) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        if (this.disposed || this.client !== client) break;
+        sliceStartedAt = performance.now();
+        itemsInSlice = 0;
+      }
+      itemsInSlice += 1;
       const summary = parseSessionSummary(rawItem, this.summaryCache);
       if (!summary) continue;
       this.summaryCache.set(summary.sessionId, summary);
@@ -844,8 +856,10 @@ export class DshExternalSessionSync {
     if (!sid) return null;
     const binding = this.bindingStore.getByDshSessionId(sid);
     if (binding) {
-      const existing = this.coworkStore.getSession(binding.coworkSessionId, 0);
-      if (existing) {
+      const exists = this.coworkStore.sessionExists
+        ? this.coworkStore.sessionExists(binding.coworkSessionId)
+        : Boolean(this.coworkStore.getSession(binding.coworkSessionId, 0));
+      if (exists) {
         this.runtimeBridge.registerDshSessionMapping(sid, binding.coworkSessionId);
         return binding.coworkSessionId;
       }

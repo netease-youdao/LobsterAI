@@ -7,7 +7,7 @@ import { AgentId, AgentOwnerKind, AgentSource } from '../../shared/agent/constan
 import { usesManagedPresetAvatar } from '../../shared/agent/presetAvatar';
 import { REMOTE_AGENT_CATALOG_BYTES, REMOTE_AGENT_CATALOG_ITEMS, type RemoteAgentCatalogItem, RemoteAgentReason, RemoteAgentState, type RemoteAgentSummary, type RemoteOwner } from '../../shared/remote/constants';
 import type { AgentOwnerStore } from '../agentOwnership';
-import { payloadHash, sameOwner } from './canonical';
+import { payloadHash, sameOwner, stableJson } from './canonical';
 import { remoteWorkspaceProbe } from './defaultWorkspace';
 import { remotePublicationAllowed,RemotePublicationKind } from './remotePublicationOrigins';
 import type { RemoteStore } from './remoteStore';
@@ -143,20 +143,36 @@ export class RemoteAgentCatalog {
     if (!context && !previous && cached?.version === identity.version && !reservedExpertIcon(cached.icon)) icon = cached.icon;
     let version = identity.version;
     const kind = identity.ownerKind;
+    const needsProjection = Boolean(context || previous || reservedExpertIcon(cached?.icon));
+    const shouldTouch = needsProjection && (
+      [previous, cached].some(prior => prior && prior.version === version && prior.icon !== icon)
+      || !previous && !cached && icon !== safeIcon(sourceIcon ?? '')
+    );
+    const buildSummary = (resolvedVersion: string): RemoteAgentSummary => row
+      ? { agentId, name: safeName(row.name), icon, kind, version: resolvedVersion,
+        state: row.enabled ? RemoteAgentState.Available : RemoteAgentState.Disabled }
+      : { ...cached!, icon, version: resolvedVersion, state: identity.deletedAt ? RemoteAgentState.Deleted : RemoteAgentState.Unknown };
+    if (!shouldTouch) {
+      const nextProjection: IconProjection | null = needsProjection
+        ? { sourceIcon, icon, version, supported, ...expert, ...(useLegacyIcon ? { useLegacyIcon } : {}) }
+        : null;
+      const projectionChanged = nextProjection !== null
+        && (!previous || stableJson(previous) !== stableJson(nextProjection));
+      const summary = buildSummary(version);
+      const summaryChanged = !cached || stableJson(cached) !== stableJson(summary);
+      if (!projectionChanged && !summaryChanged) return summary;
+      return this.ownership.transaction(() => {
+        if (projectionChanged && nextProjection) this.store.put(projectionKey, nextProjection);
+        if (summaryChanged) this.store.put(`agentSummary:${agentId}`, summary);
+        return summary;
+      });
+    }
     return this.ownership.transaction(() => {
-      if (context || previous || reservedExpertIcon(cached?.icon)) {
-        if ([previous, cached].some(prior => prior && prior.version === version && prior.icon !== icon)
-          || !previous && !cached && icon !== safeIcon(sourceIcon ?? '')) {
-          // Include tombstones only for display migration; ownership and deletion state stay unchanged.
-          this.ownership.touch(agentId, true);
-          version = this.ownership.get(agentId)!.version;
-        }
-        this.store.put(projectionKey, { sourceIcon, icon, version, supported, ...expert, ...(useLegacyIcon ? { useLegacyIcon } : {}) });
-      }
-      const summary: RemoteAgentSummary = row
-        ? { agentId, name: safeName(row.name), icon, kind, version,
-          state: row.enabled ? RemoteAgentState.Available : RemoteAgentState.Disabled }
-        : { ...cached!, icon, version, state: identity.deletedAt ? RemoteAgentState.Deleted : RemoteAgentState.Unknown };
+      // Include tombstones only for display migration; ownership and deletion state stay unchanged.
+      this.ownership.touch(agentId, true);
+      version = this.ownership.get(agentId)!.version;
+      this.store.put(projectionKey, { sourceIcon, icon, version, supported, ...expert, ...(useLegacyIcon ? { useLegacyIcon } : {}) });
+      const summary = buildSummary(version);
       this.store.put(`agentSummary:${agentId}`, summary);
       return summary;
     });
@@ -192,13 +208,18 @@ export class RemoteAgentCatalog {
       const workspaceKey = this.workspaceKey(owner, deviceId, identity.agentId);
       const bindings = this.store.get<WorkspaceBinding[]>(workspaceKey) || [];
       let binding = path && bindings.at(-1)?.path === path ? bindings.at(-1) : undefined;
-      this.store.transaction(() => {
-        if (path && !binding) { binding = { agentId: identity.agentId, workspaceId: randomUUID(), path, available }; bindings.push(binding); }
-        if (binding) binding.available = available;
-        this.store.put(workspaceKey, bindings);
-        this.store.put(stateKey, fingerprint);
-        if (previous !== null && previous !== fingerprint) this.ownership.touch(identity.agentId);
-      });
+      const needsBindingCreate = Boolean(path && !binding);
+      const needsBindingAvailabilityUpdate = Boolean(binding && binding.available !== available);
+      const needsFingerprintUpdate = previous !== fingerprint;
+      if (needsBindingCreate || needsBindingAvailabilityUpdate || needsFingerprintUpdate) {
+        this.store.transaction(() => {
+          if (path && !binding) { binding = { agentId: identity.agentId, workspaceId: randomUUID(), path, available }; bindings.push(binding); }
+          if (binding) binding.available = available;
+          if (needsBindingCreate || needsBindingAvailabilityUpdate) this.store.put(workspaceKey, bindings);
+          if (needsFingerprintUpdate) this.store.put(stateKey, fingerprint);
+          if (previous !== null && previous !== fingerprint) this.ownership.touch(identity.agentId);
+        });
+      }
       const summary = this.agentSummary(identity.agentId, owner)!;
       const row = this.row(identity.agentId)!;
       items.push({ agentId: summary.agentId, name: summary.name, icon: summary.icon, kind: summary.kind as 'default' | 'owned', version: summary.version,

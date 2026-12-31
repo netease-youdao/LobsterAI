@@ -93,6 +93,7 @@ import {
 import { backfillLegacySessionsToDshAsync } from '../../migration/legacySessionSeeder';
 import { prepareArchivedLegacyTranscripts } from '../../migration/legacyTranscriptArchive';
 import type { AutomationOwnershipPort } from '../../remote/automationOwnership';
+import { getDbMutationToken, hasTableCached, prepareCached } from '../../remote/sqliteStmtCache';
 import {
   LobsterScheduler,
   type LobsterSchedulerRunResult,
@@ -257,6 +258,7 @@ export interface DshBootstrapOptions {
   skillsDir: string;
   emailConfigDir?: string;
   coworkStore: DshCoworkStorePort & AutomationOwnershipPort & {
+    sessionExists?: CoworkStore['sessionExists'];
     createSession?: CoworkStore['createSession'];
     addExternalMessage?: DshExternalSyncCoworkStorePort['addMessage'];
     updateExternalSession?: DshExternalSyncCoworkStorePort['updateSession'];
@@ -660,6 +662,10 @@ export class DshBootstrap {
   private mcpNamesById = new Map<string, string>();
   private lastMcpServerRecords: LobsterMcpServerRecord[] = [];
   private lastNeedsReauthMcpKey = '';
+  private archivedVersionDshIdsCache: {
+    mutationToken: string;
+    ids: Set<string>;
+  } | null = null;
   private readonly mcpOAuthRefreshScheduler: McpOAuthRefreshScheduler;
   private retentionStartupTimer: ReturnType<typeof setTimeout> | null = null;
   private retentionIntervalTimer: ReturnType<typeof setInterval> | null = null;
@@ -981,6 +987,9 @@ export class DshBootstrap {
       const createSessionFn = options.coworkStore.createSession;
       const externalStorePort: DshExternalSyncCoworkStorePort = {
         assertSessionAccess: id => options.coworkStore.remote?.assertActor(id, options.coworkStore.remoteCreationOwner?.() ?? null),
+        ...(options.coworkStore.sessionExists
+          ? { sessionExists: (sessionId: string) => options.coworkStore.sessionExists!(sessionId) }
+          : {}),
         getSession: (sessionId, messageLimit) => {
           const s = options.coworkStore.getSession(sessionId, messageLimit);
           if (!s) return null;
@@ -1465,14 +1474,28 @@ export class DshBootstrap {
     const trimmed = dshSessionId.trim();
     if (!trimmed) return false;
     try {
-      const table = this.options.db
-        .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'cowork_message_versions'")
-        .get();
-      if (!table) return false;
-      const row = this.options.db
-        .prepare('SELECT 1 AS found FROM cowork_message_versions WHERE active = 0 AND snapshot_json LIKE ? LIMIT 1')
-        .get(`%"dsh:${trimmed}"%`);
-      return row !== undefined;
+      const db = this.options.db;
+      if (!hasTableCached(db, 'cowork_message_versions')) return false;
+      const mutationToken = getDbMutationToken(db);
+      if (this.archivedVersionDshIdsCache && this.archivedVersionDshIdsCache.mutationToken === mutationToken) {
+        return this.archivedVersionDshIdsCache.ids.has(trimmed.toLowerCase());
+      }
+      const rows = prepareCached(
+        db,
+        'SELECT snapshot_json FROM cowork_message_versions WHERE active = 0',
+      ).all() as Array<{ snapshot_json: string | null }>;
+      const ids = new Set<string>();
+      const pattern = /"dsh:([^"]+)"/gi;
+      for (const row of rows) {
+        if (typeof row.snapshot_json !== 'string' || !row.snapshot_json) continue;
+        pattern.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = pattern.exec(row.snapshot_json)) !== null) {
+          ids.add(match[1].toLowerCase());
+        }
+      }
+      this.archivedVersionDshIdsCache = { mutationToken, ids };
+      return ids.has(trimmed.toLowerCase());
     } catch {
       return false;
     }
@@ -2158,16 +2181,24 @@ export class DshBootstrap {
         const workspaceDirectories = [...new Set(agents.map(
           agent => agent.workingDirectory || this.options.getDefaultCwd(agent.id),
         ))];
-        const knownSessions = this.listActiveDshSessionsForWorkspaceSync();
+        const knownSessions = deferExternalSync
+          ? undefined
+          : this.listActiveDshSessionsForWorkspaceSync();
         const roster = agents.map(agent => agent.id === AgentId.Main && !agent.workingDirectory?.trim()
           ? { ...agent, workingDirectory: this.options.getDefaultCwd(agent.id) }
           : agent);
-        batch.add(() => manager.syncAgents(roster, workspaceDirectories, knownSessions));
+        batch.add(() => manager.syncAgents(
+          roster,
+          workspaceDirectories,
+          knownSessions,
+          deferExternalSync ? { deferWorkspaceWarmup: true } : undefined,
+        ));
       }
 
       let needsReauthIds: string[] = [];
 
       if (deferExternalSync) {
+        const criticalSyncStartedAt = performance.now();
         const hasOAuthMcp = input.mcpServers.some((s) => s.enabled !== false && s.oauthEnabled);
         const immediateMcpRecords = hasOAuthMcp
           ? input.mcpServers.filter((s) => !s.oauthEnabled)
@@ -2197,8 +2228,21 @@ export class DshBootstrap {
         if (this.hostManager.isReady()) {
           this.initialConfigSynced = true;
         }
+        console.log(
+          `[DshStartup] stage=initial-config-synced reason=${reason} phaseMs=${Math.round(performance.now() - criticalSyncStartedAt)}`,
+        );
 
-        // Phase 2 (non-blocking): OAuth MCP token resolution + IM channel connections.
+        // Phase 2 (non-blocking): OAuth MCP token resolution, historical
+        // workspace session attachment/warmup, and IM channel connections.
+        if (agents && this.hostManager.isReady()) {
+          const timer = setTimeout(() => {
+            if (generation !== this.lifecycleGeneration || !this.hostManager.isReady()) return;
+            void this.refreshAgentWorkspacesWithSessions().catch((error) => {
+              console.warn('[DshBootstrap] Background agent workspace session sync failed:', error);
+            });
+          }, 150);
+          timer.unref?.();
+        }
         if (hasOAuthMcp) {
           void this.syncMcpServersOnly('startup-oauth-mcp');
         } else {

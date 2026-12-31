@@ -21,6 +21,7 @@ const appPath = path.join(appOutDir, `${config.productName}.app`);
 function fixture(env: Record<string, string> = credentials) {
   const notarize = vi.fn().mockResolvedValue(undefined);
   const verifyMacWebAuthnEntitlements = vi.fn();
+  const verifySignedMacRustSidecars = vi.fn().mockResolvedValue({ present: false, files: [] });
   const exports: { default?: (context: unknown) => Promise<void> } = {};
   const hookPath = path.resolve(__dirname, '..', config.afterSign);
   // Run the actual hook without reading local credentials or contacting Apple.
@@ -32,6 +33,7 @@ function fixture(env: Record<string, string> = credentials) {
       if (id === '@electron/notarize') return { notarize };
       if (id === 'dotenv') return { config: vi.fn() };
       if (id === './mac-webauthn-entitlements.cjs') return { verifyMacWebAuthnEntitlements };
+      if (id === './rust-sidecar-package.cjs') return { verifySignedMacRustSidecars };
       return require(id);
     },
   }, { filename: hookPath });
@@ -52,6 +54,7 @@ function fixture(env: Record<string, string> = credentials) {
   return {
     notarize,
     verifyMacWebAuthnEntitlements,
+    verifySignedMacRustSidecars,
     packager,
     hook: exports.default!,
     finishSigning: () => packager.doSignAfterPack(
@@ -72,13 +75,14 @@ afterEach(() => {
 
 describe('macOS release notarization', () => {
   test('notarizes exactly once through afterSign with inherited Apple credentials', async () => {
-    const { finishSigning, notarize, packager, verifyMacWebAuthnEntitlements } = fixture();
+    const { finishSigning, notarize, packager, verifyMacWebAuthnEntitlements, verifySignedMacRustSidecars } = fixture();
     const builtInOptions = vi.spyOn(packager, 'getNotarizeOptions');
 
     await finishSigning();
 
     expect(builtInOptions).not.toHaveBeenCalled();
     expect(verifyMacWebAuthnEntitlements).toHaveBeenCalledWith(appPath);
+    expect(verifySignedMacRustSidecars).toHaveBeenCalledWith(appPath);
     expect(notarize).toHaveBeenCalledTimes(1);
     expect(notarize).toHaveBeenCalledWith({
       appPath,
@@ -102,6 +106,14 @@ describe('macOS release notarization', () => {
     verifyMacWebAuthnEntitlements.mockImplementation(() => { throw new Error('No matching profile'); });
 
     await expect(finishSigning()).rejects.toThrow('No matching profile');
+    expect(notarize).not.toHaveBeenCalled();
+  });
+
+  test('blocks notarization when signed Rust sidecar verification fails', async () => {
+    const { finishSigning, notarize, verifySignedMacRustSidecars } = fixture();
+    verifySignedMacRustSidecars.mockRejectedValueOnce(new Error('Forbidden entitlement'));
+
+    await expect(finishSigning()).rejects.toThrow('Forbidden entitlement');
     expect(notarize).not.toHaveBeenCalled();
   });
 

@@ -1272,6 +1272,7 @@ export class DshHostManager extends EventEmitter {
     agents: DshHostAgentSpec[],
     workspaceDirectories?: string[],
     knownSessions?: DshWorkspaceSessionRef[],
+    options?: { deferWorkspaceWarmup?: boolean },
   ): Promise<Record<string, unknown>> {
     const payload = {
       agents,
@@ -1280,7 +1281,10 @@ export class DshHostManager extends EventEmitter {
     };
     this.lastAgentSync = payload;
     if (!this.isReady()) return { deferred: true };
-    return this.getClient().callOps(DshOpsAction.SyncAgents, payload);
+    return this.getClient().callOps(DshOpsAction.SyncAgents, {
+      ...payload,
+      ...(options?.deferWorkspaceWarmup ? { deferWorkspaceWarmup: true } : {}),
+    });
   }
 
   async refreshAgentWorkspaces(
@@ -1734,7 +1738,10 @@ export class DshHostManager extends EventEmitter {
       }
     }
     if (this.lastAgentSync) {
-      await replay(DshOpsAction.SyncAgents, this.lastAgentSync);
+      await replay(DshOpsAction.SyncAgents, {
+        ...this.lastAgentSync,
+        deferWorkspaceWarmup: true,
+      });
     }
     if (this.lastSubagentBindings.size > 0) {
       await replay(DshOpsAction.SyncSubagentBindings, {

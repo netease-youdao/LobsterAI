@@ -734,6 +734,7 @@ import {
   writeBootstrapFile,
 } from './libs/openclawMemoryFile';
 import { collectOpenWithArgv, findBundledPathArg, OpenWithPathQueue } from './libs/openWithPathQueue';
+import { perfBaseline } from './libs/perfBaseline';
 import { applyCoverMediaPolicy } from './libs/pptCoverPolicy';
 import { PptCreationStore } from './libs/pptCreationStore';
 import {
@@ -744,6 +745,7 @@ import {
 import { readProcessTreeMemory } from './libs/processTreeMemory';
 import { buildProviderSelection } from './libs/providerSelection';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
+import { disposeRustFileSnapshotBridge, rustCompanionBridge } from './libs/rustBridge';
 import { isAnalyticsEndpointUrl, sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
 import { ServerRouteContextTracker } from './libs/serverRouteContext';
 import { recordSessionModelChange } from './libs/sessionModelChange';
@@ -2677,6 +2679,7 @@ const getDshBootstrap = (): DshBootstrap => {
         agentOwnership: storeInstance.agentOwnership,
         messageEdits: storeInstance.messageEdits,
         messageVersions: storeInstance.messageVersions,
+        sessionExists: sessionId => storeInstance.sessionExists(sessionId),
         getSession: (sessionId, messageLimit) => storeInstance.getSession(sessionId, messageLimit),
         getClaudeSessionId: sessionId => storeInstance.getClaudeSessionId(sessionId),
         getSessionIdByClaudeSessionId: claudeSessionId => storeInstance.getSessionIdByClaudeSessionId(claudeSessionId),
@@ -6927,6 +6930,19 @@ if (!gotTheLock) {
 
   const initializeRemoteBackgroundServices = (): void => {
     remotePerformance.start();
+    try {
+      perfBaseline.start({
+        logDir: path.dirname(getLogFilePath()),
+        dbPath: () => store?.getDbPath(),
+        sampleAppMetrics: () => app.getAppMetrics().map(metric => ({
+          pid: metric.pid,
+          type: metric.type,
+          name: metric.name,
+          rssBytes: (metric.memory?.workingSetSize ?? 0) * 1024,
+          cpuPercent: metric.cpu?.percentCPUUsage ?? 0,
+        })),
+      });
+    } catch { /* Optional baseline telemetry must never block startup. */ }
     try {
       remoteTelemetryRuntime = initializeRemoteTelemetry({
         store: getStore(), reporter: getMainLogReporter(), appVersion: app.getVersion(),
@@ -17119,8 +17135,11 @@ if (!gotTheLock) {
         const stopped = remoteBridge?.dispose();
         disposeRemoteSecurity?.();
         remoteNetworkTransport.dispose();
+        await disposeRustFileSnapshotBridge().catch((): void => undefined);
+        await rustCompanionBridge.dispose().catch((): void => undefined);
         await stopped;
         remotePerformance.stop();
+        perfBaseline.stop();
       }
     };
     void remoteTelemetryRuntime?.dispose();

@@ -13,6 +13,7 @@ import { archivedRemoteSyncReferences } from './remoteSyncTargetStore';
 import { SyncTelemetry } from './remoteSyncTelemetry';
 import { captureRemoteTelemetry } from './remoteTelemetry';
 import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
+import { prepareCached } from './sqliteStmtCache';
 
 export const RemoteProjectionFailure = {
   ContextChanged: 'REMOTE_PROJECTION_CONTEXT_CHANGED',
@@ -64,17 +65,17 @@ export class RemoteProjectionCoordinator {
   private async once(): Promise<void> {
     if (Date.now() >= this.nextRecheck) {
       this.nextRecheck = Date.now() + 60_000;
-      const due = this.store.db.prepare(`SELECT f.session_id FROM remote_projection_failures f
+      const due = prepareCached(this.store.db, `SELECT f.session_id FROM remote_projection_failures f
         LEFT JOIN remote_projection_rechecks r ON r.session_id=f.session_id
         WHERE f.reason IN ('REMOTE_PROJECTION_BUDGET','REMOTE_PROJECTION_PUBLICATION_INVALID')
           AND (r.next_retry IS NULL OR r.next_retry<=?) ORDER BY COALESCE(r.next_retry,0),f.session_id LIMIT 1`).get(Date.now()) as { session_id: string } | undefined;
       if (due) {
-        this.store.db.prepare('INSERT INTO remote_projection_rechecks VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET next_retry=excluded.next_retry')
+        prepareCached(this.store.db, 'INSERT INTO remote_projection_rechecks VALUES(?,?) ON CONFLICT(session_id) DO UPDATE SET next_retry=excluded.next_retry')
           .run(due.session_id, Date.now() + 300_000);
         this.store.requestProjectionRecheck(due.session_id);
       }
     }
-    const device = this.store.db.prepare("SELECT next_retry FROM remote_projection_worker_budget WHERE session_id='*'").get() as { next_retry: number } | undefined;
+    const device = prepareCached(this.store.db, "SELECT next_retry FROM remote_projection_worker_budget WHERE session_id='*'").get() as { next_retry: number } | undefined;
     if (device && device.next_retry > Date.now()) return;
     const work = this.store.nextProjectionWork();
     if (!work) return;
@@ -93,7 +94,7 @@ export class RemoteProjectionCoordinator {
     try {
       await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
       // A crashed worker may leave a disposable snapshot. Never accumulate another 256 MiB per retry.
-      const publications = this.store.db.prepare('SELECT path FROM remote_projection_publications').all() as Array<{ path: unknown }>;
+      const publications = prepareCached(this.store.db, 'SELECT path FROM remote_projection_publications').all() as Array<{ path: unknown }>;
       const protectedPaths = new Set(publications.filter((row): row is { path: string } => typeof row.path === 'string' && path.isAbsolute(row.path)).map(row => path.resolve(row.path)));
       let referencesUnknown = publications.some(row => typeof row.path !== 'string' || !path.isAbsolute(row.path));
       try { for (const file of archivedRemoteSyncReferences(this.store, true).paths) protectedPaths.add(path.resolve(file)); }

@@ -588,7 +588,8 @@ export function apply(ctx) {
             if (Array.isArray(p.workspaceDirectories) || Array.isArray(p.knownSessions)) {
               const dirs = Array.isArray(p.workspaceDirectories) ? p.workspaceDirectories : [];
               const knownSessions = Array.isArray(p.knownSessions) ? p.knownSessions : undefined;
-              workspaceSync = await syncAgentWorkspaces(dirs, knownSessions).catch(error => {
+              const deferWarmup = p.deferWorkspaceWarmup === true;
+              workspaceSync = await syncAgentWorkspaces(dirs, knownSessions, { deferWarmup }).catch(error => {
                 ctx.logger.warn('[LobsterAgentWorkspaces] Failed to sync Agent workspaces:', error);
                 return undefined;
               });

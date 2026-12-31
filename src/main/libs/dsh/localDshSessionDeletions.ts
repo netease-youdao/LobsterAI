@@ -4,11 +4,10 @@ import { CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { CoworkSessionSource, CoworkSessionStatusValue } from '../../../shared/cowork/constants';
 import { CoworkMessageEditPhase } from '../../../shared/cowork/messageEdit';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { hasTableCached, prepareCached } from '../../remote/sqliteStmtCache';
 
 function hasTable(db: Database.Database, name: string): boolean {
-  return Boolean(
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
-  );
+  return hasTableCached(db, name);
 }
 
 /** The host DeleteSessionFiles operation accepts a single safe directory name. */
@@ -25,9 +24,20 @@ export function isPendingMessageEditDshSession(db: Database.Database, dshSession
     ? dshSessionId.slice(DSH_SESSION_ID_PREFIX.length).trim()
     : dshSessionId.trim();
   if (!normalized || !hasTable(db, 'cowork_message_edits')) return false;
+  // Fast exit when no pending edits exist (avoids json_extract scans during 3k-session reconcile).
+  const hasAnyPending = prepareCached(
+    db,
+    'SELECT 1 FROM cowork_message_edits WHERE phase NOT IN (@committed, @restored) LIMIT 1',
+  ).get({
+    committed: CoworkMessageEditPhase.Committed,
+    restored: CoworkMessageEditPhase.Restored,
+  });
+  if (!hasAnyPending) return false;
   const storedId = DSH_SESSION_ID_PREFIX + normalized;
   return Boolean(
-    db.prepare(`
+    prepareCached(
+      db,
+      `
       SELECT 1 FROM cowork_message_edits
       WHERE phase NOT IN (@committed, @restored)
         AND json_valid(operation_json)
@@ -36,7 +46,8 @@ export function isPendingMessageEditDshSession(db: Database.Database, dshSession
           OR json_extract(operation_json, '$.dsh.forkedSessionId') = @storedId COLLATE NOCASE
         )
       LIMIT 1
-    `).get({
+    `,
+    ).get({
       committed: CoworkMessageEditPhase.Committed,
       restored: CoworkMessageEditPhase.Restored,
       storedId,

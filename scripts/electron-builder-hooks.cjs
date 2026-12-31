@@ -472,13 +472,22 @@ async function beforePack(context) {
 
 async function afterPack(context) {
   const { preparePackagedCua, verifyMacCuaSignatures } = require('./dsh-workbench/cua-package.cjs');
+  const {
+    signPackagedWindowsRustSidecars,
+    stagePackagedRustSidecars,
+    verifyUniversalPackagedRustSidecars,
+  } = require('./rust-sidecar-package.cjs');
   if (isMacTarget(context)) {
     verifyPackagedMacSkills(context, context.packager.projectDir);
   }
 
   if (isWindowsTarget(context)) {
-    verifyPackagedDshRuntimeAsar(path.join(context.appOutDir, 'resources'), { isWindows: true });
-    preparePackagedCua(path.join(context.appOutDir, 'resources'), 'win32-' + resolveTargetArch(context));
+    const winResources = path.join(context.appOutDir, 'resources');
+    verifyPackagedDshRuntimeAsar(winResources, { isWindows: true });
+    stagePackagedRustSidecars(winResources, 'win-x64');
+    const { signFile } = require('./win-sign.cjs');
+    await signPackagedWindowsRustSidecars(winResources, signFile);
+    preparePackagedCua(winResources, 'win32-' + resolveTargetArch(context));
     writeWindowsPayloadSizeFragment(context);
   }
 
@@ -489,6 +498,13 @@ async function afterPack(context) {
     if (existsSync(appPath)) {
       const resourcesDir = path.join(appPath, 'Contents', 'Resources');
       verifyPackagedDshRuntimeAsar(resourcesDir);
+      if (context?.arch === 4) {
+        // Universal post-merge pass: verify lipo-merged fat Mach-O binaries before signing.
+        verifyUniversalPackagedRustSidecars(resourcesDir);
+      } else {
+        const macTarget = resolveTargetArch(context) === 'x64' ? 'mac-x64' : 'mac-arm64';
+        stagePackagedRustSidecars(resourcesDir, macTarget);
+      }
       removeAllBinDirsInResourceTree(path.join(resourcesDir, 'app.asar.unpacked'), 'app.asar.unpacked');
       verifyMacCuaSignatures(preparePackagedCua(resourcesDir, 'darwin-' + resolveTargetArch(context)));
       applyMacIconFix(appPath);

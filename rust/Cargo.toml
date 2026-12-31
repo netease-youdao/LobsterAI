@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/lobster-ipc",
+  "crates/lobster-file-snapshot",
+  "crates/lobster-remote-net",
+  "crates/lobster-companion-native",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
