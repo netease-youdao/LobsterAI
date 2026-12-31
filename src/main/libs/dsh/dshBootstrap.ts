@@ -1107,6 +1107,7 @@ export class DshBootstrap {
       memoryService: this.memoryService,
       isMemoryEnabled: options.getMemoryEnabled,
       scheduler: this.scheduler,
+      resolveSessionScheduleId: id => options.coworkStore.getSession(id, 0)?.scheduledTaskId,
       onScheduleMutated: () => {
         this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
       },

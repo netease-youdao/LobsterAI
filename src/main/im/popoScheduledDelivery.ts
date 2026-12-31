@@ -35,15 +35,23 @@ export function popoScheduleInstruction(event: DshImInboundEvent): string {
   ].filter(Boolean).join(' ');
 }
 
+// Some tool calls populate every optional field. An empty mention list only
+// clears recipients when a group is explicitly selected. Keep malformed values
+// visible to the route and UID validators.
+export function hasPopoScheduleArgs({ popoGroup, popoAtUids }: Record<string, unknown>): boolean {
+  return (popoGroup !== undefined && (typeof popoGroup !== 'string' || popoGroup.trim() !== ''))
+    || (popoAtUids !== undefined && (!Array.isArray(popoAtUids) || popoAtUids.length > 0));
+}
+
 export function readPopoScheduleDelivery(
   args: Record<string, unknown>,
   resolveGroup?: (group: string) => ScheduledTaskDelivery | undefined,
 ): ScheduledTaskDelivery | undefined {
-  if (args.popoGroup === undefined && args.popoAtUids === undefined) return undefined;
-  const group = args.popoGroup ?? CURRENT_GROUP;
-  const route = typeof group === 'string' && resolveGroup?.(group.trim());
+  if (!hasPopoScheduleArgs(args)) return undefined;
+  const group = args.popoGroup === undefined ? CURRENT_GROUP : args.popoGroup;
+  const route = typeof group === 'string' && resolveGroup?.(group.trim() || CURRENT_GROUP);
   if (!route) throw new Error(t('popoScheduleGroupUnavailable'));
-  const uids = args.popoAtUids ?? [];
+  const uids = args.popoAtUids === undefined ? [] : args.popoAtUids;
   if (!Array.isArray(uids) || !uids.every(isPopoMentionUid)) throw new Error(t('popoScheduleInvalidMention'));
   return { ...route, ...(uids.length ? { popoAtUids: [...new Set(uids)] } : {}) };
 }

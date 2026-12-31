@@ -4431,6 +4431,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         ...(officeAgentPrompt ? { officeAgentPrompt } : {}),
         mediaTurnInstruction: params.mediaInstruction ?? '',
         imDeliveryInstruction: params.imDeliveryInstruction ?? '',
+        // Both automatic and manual task executions start a fresh turn via startSession.
+        scheduleFollowUpId: params.isContinue && !params.remoteTurn && !session.imPlatform && !params.imDeliveryInstruction
+          ? session.scheduledTaskId?.trim() || null : null,
         ...(session.executionMode ? { executionMode: session.executionMode } : {}),
         permissionPreset: effectivePermissionPreset,
         ...(!params.autoApprove && explicitPermissionPreset ? { permissionPresetExplicit: true } : {}),

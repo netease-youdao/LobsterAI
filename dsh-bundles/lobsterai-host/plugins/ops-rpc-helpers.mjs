@@ -164,6 +164,13 @@ export function mergeBoundSessionContext(prev, payload, validPermissionPresets =
     ...(mergedUnlocked.size > 0 ? { unlockedCapabilities: [...mergedUnlocked] } : {}),
   };
 
+  // A new turn must not inherit edit guidance. A steer or settings update
+  // can patch requestId or other fields without starting a new trace.
+  if (typeof p.scheduleFollowUpId === 'string' && p.scheduleFollowUpId.trim()) {
+    context.scheduleFollowUpId = p.scheduleFollowUpId.trim();
+  } else if (p.scheduleFollowUpId === null || (p.traceId && p.traceId !== base.traceId)) {
+    delete context.scheduleFollowUpId;
+  }
   if (p.activeRunId === null) {
     delete context.activeRunId;
   }

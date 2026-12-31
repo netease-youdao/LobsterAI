@@ -653,6 +653,80 @@ test('startRunNow launches execution without blocking and records sessionId on e
   expect(runEvents.at(-1)).toEqual({ id: runId, status: TaskStatus.Error, taskName: 'Background Job' });
 });
 
+test('prompt edits and repeated interval settings keep the pending occurrence until timing actually changes', () => {
+  let clock = 100_000;
+  const scheduler = new LobsterScheduler({ db: createMemoryDb(), now: () => clock });
+  const task = scheduler.createTask({ ...recurringJob, enabled: true });
+  const original = task.state.nextRunAtMs;
+  clock += 20_000;
+  const edited = scheduler.updateTask(task.id, { payload: { kind: PayloadKind.AgentTurn, message: 'Updated' } });
+  expect(edited?.state.nextRunAtMs).toBe(original);
+  clock += 10_000;
+  const echoed = scheduler.updateTask(task.id, {
+    enabled: true, schedule: { everyMs: 60_000, kind: ScheduleKind.Every },
+  });
+  expect(echoed?.state.nextRunAtMs).toBe(original);
+
+  const interval = { kind: ScheduleKind.Every, everyMs: 90_000 } as const;
+  expect(scheduler.updateTask(task.id, { schedule: interval })?.state.nextRunAtMs).toBe(clock + 90_000);
+  const anchored = { ...interval, anchorMs: clock + 5_000 };
+  expect(scheduler.updateTask(task.id, { schedule: anchored })?.state.nextRunAtMs).toBe(anchored.anchorMs);
+  expect(scheduler.toggleTask(task.id, false)?.state.nextRunAtMs).toBeNull();
+  clock += 30_000;
+  expect(scheduler.updateTask(task.id, { name: 'Renamed' })?.state.nextRunAtMs).toBeNull();
+  expect(scheduler.toggleTask(task.id, true)?.state.nextRunAtMs).toBe(anchored.anchorMs + interval.everyMs);
+});
+
+test('a repeated cron during the tick window still runs the updated prompt exactly once', async () => {
+  let clock = Date.parse('2026-12-29T10:19:00Z');
+  const executor = vi.fn(async () => ({}));
+  const scheduler = new LobsterScheduler({ db: createMemoryDb(), now: () => clock, executor });
+  const schedule = { kind: ScheduleKind.Cron, expr: '20 18 * * *', tz: 'Asia/Shanghai' } as const;
+  const task = scheduler.createTask({ ...recurringJob, schedule, enabled: true });
+  clock = Date.parse('2026-12-29T10:20:02Z');
+  const payload = { kind: PayloadKind.AgentTurn, message: 'Updated' } as const;
+  const updated = scheduler.updateTask(task.id, { schedule: { ...schedule }, enabled: true, payload });
+  expect(updated?.state.nextRunAtMs).toBe(Date.parse('2026-12-29T10:20:00Z'));
+  expect(await scheduler.tick()).toEqual([task.id]);
+  expect(await scheduler.tick()).toEqual([]);
+  expect(executor).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ payload }), expect.anything(), expect.any(String));
+  const moved = scheduler.updateTask(task.id, { schedule: { ...schedule, tz: 'UTC' } });
+  expect(moved?.state.nextRunAtMs).toBe(Date.parse('2026-12-29T18:20:00Z'));
+});
+
+test('editing a due one-shot keeps its pending occurrence even if the ISO offset changes', () => {
+  let clock = Date.parse('2026-12-29T10:19:00Z');
+  const scheduler = new LobsterScheduler({ db: createMemoryDb(), now: () => clock });
+  const task = scheduler.createTask({
+    ...recurringJob, enabled: true, schedule: { kind: ScheduleKind.At, at: '2026-12-29T10:20:00Z' },
+  });
+  clock += 60_001;
+  const updated = scheduler.updateTask(task.id, {
+    name: 'Renamed', schedule: { kind: ScheduleKind.At, at: '2026-12-29T18:20:00+08:00', deleteAfterRun: true },
+  });
+  expect(updated?.state.nextRunAtMs).toBe(task.state.nextRunAtMs);
+});
+
+test('task revisions increase across same-millisecond edits, clock rollback and run state writes', async () => {
+  let clock = 100_000;
+  const scheduler = new LobsterScheduler({ db: createMemoryDb(), now: () => clock, executor: async () => ({}) });
+  const task = scheduler.createTask(recurringJob);
+  const edit = scheduler.updateTask(task.id, { name: 'First' })!;
+  expect(Date.parse(edit.updatedAt)).toBeGreaterThan(Date.parse(task.updatedAt));
+  clock -= 10_000;
+  const next = scheduler.updateTask(task.id, { name: 'Second' })!;
+  expect(Date.parse(next.updatedAt)).toBeGreaterThan(Date.parse(edit.updatedAt));
+  const run = scheduler.startRunNow(task.id);
+  const started = scheduler.getTask(task.id)!;
+  expect(Date.parse(started.updatedAt)).toBeGreaterThan(Date.parse(next.updatedAt));
+  const during = scheduler.updateTask(task.id, { name: 'While running' })!;
+  const result = await run.completion;
+  const after = scheduler.getTask(task.id)!;
+  expect(Date.parse(after.updatedAt)).toBeGreaterThan(Date.parse(during.updatedAt));
+  expect(after.name).toBe(during.name);
+  expect(Date.parse(result.finishedAt!)).toBe(clock);
+});
+
 test('updateTask preserves bound workingDirectory and timeoutSeconds when partial UI payload omits them', () => {
   const scheduler = new LobsterScheduler({ db: createMemoryDb() });
   const created = scheduler.createTask({
