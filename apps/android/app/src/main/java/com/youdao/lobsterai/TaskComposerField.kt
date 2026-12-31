@@ -3,6 +3,7 @@ package com.youdao.lobsterai
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
@@ -77,6 +78,7 @@ internal data class TaskComposerStopControl(
     val isEnabled: Boolean,
     val isStopping: Boolean,
     val action: () -> Unit,
+    val onQueueSend: (() -> Unit)? = null,
 )
 
 /** The same compact task input is used by Home and remote conversation detail. */
@@ -293,6 +295,35 @@ internal fun TaskComposerField(
             }
 
             if (stopControl != null) {
+                val queueSend = stopControl.onQueueSend
+                val showQueueSend = hasContent && queueSend != null && stopControl.isEnabled && !stopControl.isStopping
+                if (showQueueSend) {
+                    IconButton(
+                        onClick = {
+                            updateValue(fieldValueState.copy(composition = null))
+                            focusManager.clearFocus(); keyboardController?.hide()
+                            expanded = false
+                            queueSend()
+                        },
+                        modifier = actionSize.semantics {
+                            contentDescription = L10n.source("加入待发队列")
+                        },
+                    ) {
+                        Box(
+                            Modifier.size(32.dp).background(
+                                if (dark) LobsterColors.DarkComposerSendBackground else LobsterColors.ComposerSendBackground,
+                                CircleShape,
+                            ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            LobsterIcon(
+                                LobsterIconName.SendArrow,
+                                16.dp,
+                                tint = if (dark) LobsterColors.DarkComposerSendForeground else LobsterColors.ComposerSendForeground,
+                            )
+                        }
+                    }
+                }
                 IconButton(
                     onClick = {
                         focusManager.clearFocus(); keyboardController?.hide()
@@ -303,18 +334,27 @@ internal fun TaskComposerField(
                         contentDescription = L10n.source(if (stopControl.isStopping) "正在停止当前任务" else "停止当前任务")
                     },
                 ) {
-                    Box(Modifier.size(32.dp)
+                    val subtleStop = showQueueSend
+                    val stopBg = when {
+                        subtleStop && dark -> Color(0xFF272B3A)
+                        subtleStop -> Color(0xFFF3F4F6)
+                        !stopControl.isEnabled && !stopControl.isStopping && dark -> LobsterColors.DarkComposerSendDisabledBackground
+                        !stopControl.isEnabled && !stopControl.isStopping -> LobsterColors.ComposerSendDisabledBackground
+                        dark -> LobsterColors.DarkComposerSendBackground
+                        else -> LobsterColors.ComposerSendBackground
+                    }
+                    val stopIconColor = when {
+                        subtleStop && dark -> Color.White
+                        subtleStop -> Color(0xFF111827)
+                        dark -> LobsterColors.DarkComposerSendForeground
+                        else -> LobsterColors.ComposerSendForeground
+                    }
+                    val stopModifier = Modifier.size(32.dp)
                         .alpha(if (stopControl.isStopping) 0.62f else 1f)
-                        .background(
-                            when {
-                                !stopControl.isEnabled && !stopControl.isStopping && dark -> LobsterColors.DarkComposerSendDisabledBackground
-                                !stopControl.isEnabled && !stopControl.isStopping -> LobsterColors.ComposerSendDisabledBackground
-                                dark -> LobsterColors.DarkComposerSendBackground
-                                else -> LobsterColors.ComposerSendBackground
-                            }, CircleShape), contentAlignment = Alignment.Center) {
-                        Box(Modifier.size(10.dp).background(
-                            if (dark) LobsterColors.DarkComposerSendForeground else LobsterColors.ComposerSendForeground,
-                            RoundedCornerShape(2.5.dp)))
+                        .background(stopBg, CircleShape)
+                        .then(if (subtleStop) Modifier.border(.5.dp, modalBorderColor(), CircleShape) else Modifier)
+                    Box(stopModifier, contentAlignment = Alignment.Center) {
+                        Box(Modifier.size(10.dp).background(stopIconColor, RoundedCornerShape(2.5.dp)))
                     }
                 }
             } else if (actions.showSend) {

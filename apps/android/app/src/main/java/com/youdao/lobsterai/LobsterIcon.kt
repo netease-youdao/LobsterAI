@@ -133,6 +133,7 @@ internal enum class LobsterIconName(@DrawableRes val drawable: Int, val mirrorsI
     FeedbackCircle(R.drawable.desktop_feedback_circle),
     Model(R.drawable.agent_settings_cube),
     SendArrow(R.drawable.desktop_send_arrow),
+    SendPlane(R.drawable.tabler_send),
     Photo(R.drawable.tabler_photo),
     PointsStack(R.drawable.tabler_points_stack),
     Presentation(R.drawable.tabler_presentation),

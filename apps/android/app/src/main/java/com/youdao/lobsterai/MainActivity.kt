@@ -387,7 +387,13 @@ class MainActivity : AdaptiveOrientationActivity() {
     private var cloudFileGeneration by mutableIntStateOf(0)
     private var cloudFileChecks by mutableIntStateOf(0)
     private val fileCheckLock = kotlinx.coroutines.sync.Mutex()
+    private data class CloudQueuedFollowUp(
+        val taskId: String,
+        val text: String,
+        val sendImmediately: Boolean = false,
+    )
     private var cloudSubmitting by mutableStateOf(false)
+    private var cloudQueuedFollowUp by mutableStateOf<CloudQueuedFollowUp?>(null)
     private val composerSubmitting get() = if (inCloud) cloudFileChecks > 0 || cloudSubmitting || workspace?.writing == true else remoteHomeSubmitting
 
     /** Capture before handing control to the system picker, permission prompt, or speech recognizer. */
@@ -405,6 +411,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         if (ids.isNotEmpty()) lifecycleScope.launch { ws.abort(ids) }
     }
     private fun resetCloudInput(clearHome: Boolean = true) {
+        cloudQueuedFollowUp = null
         discardCloudUploads()
         workspace?.rejection = null
         cloudFileGeneration++
@@ -422,6 +429,24 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
     private fun cloudHistoryAction(operation: String, page: String) =
         AppAnalytics.record(RLogAction.HISTORY, "operation" to operation, "page" to page)
+
+    private fun startNewCloudTaskWithSeed(seedText: String, preferredModelRef: String? = null) {
+        val ws = workspace ?: return
+        cloudQueuedFollowUp = null
+        cancelVoiceInput()
+        ws.select(true)
+        ws.scheduleDraft = null
+        cloudDraft = seedText
+        if (preferredModelRef != null) {
+            ws.creationOptions?.cloudRows("models")
+                ?.firstOrNull { it.field("modelRef") == preferredModelRef }
+                ?.let { ws.model = it }
+        }
+        resetCloudInput(clearHome = false)
+        ws.close()
+        screen = Screen.HOME
+        homeVoiceEditFocusRequest++
+    }
 
     @JvmOverloads
     private fun openCloudTask(id: String, origin: Screen, entry: String? = null) {
@@ -2692,6 +2717,9 @@ class MainActivity : AdaptiveOrientationActivity() {
                 if (tagged) ScheduleSuggestions(composerDraft.isEmpty()) {
                     if (scheduleTagged && composerDraft.isEmpty() && !composerSubmitting) composerDraft = it
                 }
+                val activeQueuedFollowUp = cloudQueuedFollowUp?.takeIf { cloudDetail && ws?.active == true && it.taskId == ws.taskId }
+                val activeStopping = ws?.run?.field("status") == "cancelling"
+                val attachmentOnlyPlaceholder = ws != null && !tagged && composerFiles.isNotEmpty() && composerDraft.isBlank() && !(cloudDetail && ws.active)
                 TaskComposerField(
                         compactHomeLayout = !cloudDetail,
                         permissionControl = if (!canChoosePermission) null else {{
@@ -2705,7 +2733,24 @@ class MainActivity : AdaptiveOrientationActivity() {
                         attachmentEnabled = !tagged && !importingDocument && (fileLimit > 0 || offerSchedule),
                         inputLocked = homeLocked != null && composerDraft.isEmpty() && composerFiles.isEmpty(),
                         onLockedTap = { LobsterHaptics.play(window.decorView, LobsterHaptics.Event.SelectionChanged); statusHighlightToken++ },
-                        stopControl = if (cloudDetail && ws?.active == true) TaskComposerStopControl(!ws.writing && ws.run?.field("status") != "cancelling", ws.run?.field("status") == "cancelling") { cloudCommand("cancel") } else null,
+                        stopControl = if (cloudDetail && ws?.active == true) TaskComposerStopControl(
+                            isEnabled = !ws.writing && !activeStopping,
+                            isStopping = activeStopping,
+                            action = { cloudCommand("cancel") },
+                            onQueueSend = {
+                                val currentId = ws.taskId
+                                val draftText = cloudReply.trim()
+                                if (currentId != null && !ws.writing && !cloudSubmitting && !activeStopping &&
+                                    (draftText.isNotEmpty() || cloudReplyFiles.isNotEmpty())) {
+                                    cloudQueuedFollowUp = CloudQueuedFollowUp(
+                                        taskId = currentId,
+                                        text = draftText,
+                                        sendImmediately = false,
+                                    )
+                                    cloudReply = ""
+                                }
+                            },
+                        ) else null,
                         text = composerDraft,
                         onTextChange = {
                             composerInputMode.selectVoiceMode(false)
@@ -2713,7 +2758,104 @@ class MainActivity : AdaptiveOrientationActivity() {
                             composerDraft = it
                             if (ws == null) user?.let { owner -> scheduleDraftSave(owner.userId, "__new__", it, reportError = false) }
                         },
-                        contextHeader = if (cloudDetail) null else if (tagged) {{
+                        contextHeader = if (cloudDetail) {
+                            if (activeQueuedFollowUp == null) null else {{
+                                val fileCount = cloudReplyFiles.size
+                                val previewLine = when {
+                                    activeQueuedFollowUp.text.isNotEmpty() && fileCount > 0 ->
+                                        "${activeQueuedFollowUp.text} · ${t("%d 个附件").format(fileCount)}"
+                                    activeQueuedFollowUp.text.isNotEmpty() -> activeQueuedFollowUp.text
+                                    fileCount > 0 -> t("已选 %d 个附件").format(fileCount)
+                                    else -> ""
+                                }
+                                val iconTint = MaterialTheme.colorScheme.onSurfaceVariant
+                                val stoppingToSend = activeQueuedFollowUp.sendImmediately || activeStopping
+                                Row(
+                                    Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (stoppingToSend) {
+                                        LobsterActivityIndicator()
+                                        Text(
+                                            if (previewLine.isNotEmpty()) "${t("正在停止并发送")} · $previewLine"
+                                            else t("正在停止，结束后立即发送"),
+                                            style = LobsterTypography.Caption.copy(fontSize = 13.sp),
+                                            color = iconTint,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        IconButton(
+                                            onClick = {
+                                                if (cloudReply.isBlank() && activeQueuedFollowUp.text.isNotEmpty()) {
+                                                    cloudReply = activeQueuedFollowUp.text
+                                                }
+                                                cloudQueuedFollowUp = null
+                                            },
+                                            modifier = Modifier.size(32.dp).semantics {
+                                                contentDescription = t("取消待发")
+                                            },
+                                        ) {
+                                            LobsterIcon(LobsterIconName.Close, 16.dp, tint = iconTint)
+                                        }
+                                    } else {
+                                        LobsterIcon(LobsterIconName.Clock, 15.dp, tint = iconTint)
+                                        Text(
+                                            previewLine,
+                                            style = LobsterTypography.Caption.copy(fontSize = 13.5.sp, fontWeight = FontWeight.Medium),
+                                            color = titleTextColor(),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f).clickable {
+                                                if (activeQueuedFollowUp.text.isNotEmpty() && cloudReply.isBlank()) {
+                                                    cloudReply = activeQueuedFollowUp.text
+                                                    homeVoiceEditFocusRequest++
+                                                }
+                                                cloudQueuedFollowUp = null
+                                            },
+                                        )
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            if (ws?.writing != true) {
+                                                IconButton(
+                                                    onClick = {
+                                                        cloudQueuedFollowUp = activeQueuedFollowUp.copy(sendImmediately = true)
+                                                        cloudCommand("cancel")
+                                                    },
+                                                    modifier = Modifier.size(32.dp).semantics {
+                                                        contentDescription = t("立即发送")
+                                                    },
+                                                ) {
+                                                    LobsterIcon(LobsterIconName.SendPlane, 16.dp, tint = iconTint)
+                                                }
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    if (activeQueuedFollowUp.text.isNotEmpty() && cloudReply.isBlank()) {
+                                                        cloudReply = activeQueuedFollowUp.text
+                                                        homeVoiceEditFocusRequest++
+                                                    }
+                                                    cloudQueuedFollowUp = null
+                                                },
+                                                modifier = Modifier.size(32.dp).semantics {
+                                                    contentDescription = t("编辑待发内容")
+                                                },
+                                            ) {
+                                                LobsterIcon(LobsterIconName.Pencil, 16.dp, tint = iconTint)
+                                            }
+                                            IconButton(
+                                                onClick = { cloudQueuedFollowUp = null },
+                                                modifier = Modifier.size(32.dp).semantics {
+                                                    contentDescription = t("删除待发内容")
+                                                },
+                                            ) {
+                                                LobsterIcon(LobsterIconName.Trash, 16.dp, tint = iconTint)
+                                            }
+                                        }
+                                    }
+                                }
+                            }}
+                        } else if (tagged) {{
                             ScheduleComposerHeader(!composerSubmitting) {
                                 cancelVoiceInput()
                                 if (cloudDraft.isEmpty() && cloudHomeFiles.isEmpty()) cloudDraft = ws?.scheduleDraft.orEmpty()
@@ -2740,10 +2882,14 @@ class MainActivity : AdaptiveOrientationActivity() {
                                 isCustom = ws == null && iconModel?.source == RemoteModelSource.CUSTOM,
                                 enabled = !cloudDetail || canChooseFollowModel, onClick = openModel)
                         }},
-                        placeholder = if (tagged) scheduleText("想让云端何时做什么？", "What should run, and when?")
-                            else homeLocked ?: if (cloudDetail) "分配一个任务或提问任何问题" else customAgent
-                            ?.let { t("向 %@ 发送任务…").replace("%@", it.name) }
-                            ?: "分配一个任务或提问任何问题",
+                        placeholder = when {
+                            tagged -> scheduleText("想让云端何时做什么？", "What should run, and when?")
+                            attachmentOnlyPlaceholder -> "可补充要求，或直接发送"
+                            cloudDetail && ws?.active == true -> if (activeQueuedFollowUp != null) "当前结束后自动发送" else "输入内容，当前结束后自动发送"
+                            else -> homeLocked ?: if (cloudDetail) "分配一个任务或提问任何问题" else customAgent
+                                ?.let { t("向 %@ 发送任务…").replace("%@", it.name) }
+                                ?: "分配一个任务或提问任何问题"
+                        },
                         hasAttachments = !tagged && composerFiles.isNotEmpty(),
                         canSend = if (ws == null) !importingDocument && targetReady && options != null && !remoteHomeSubmitting && !customUnavailable else cloudFileChecks == 0 && !cloudSubmitting && !ws.writing && (if (cloudDetail) ws.canContinue && !ws.followModelNeedsReview else ws.canChooseCreationModel),
                         canStartVoiceInput = targetReady && !composerSubmitting && !customUnavailable,
@@ -4394,7 +4540,12 @@ class MainActivity : AdaptiveOrientationActivity() {
                 } else ws.refresh(id)
                 ws.list()
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { if (workspace === ws && ws.taskId == id) toast(cloudError(e)) }
+            catch (e: Exception) {
+                if (kind == "cancel" && cloudQueuedFollowUp?.taskId == id) {
+                    cloudQueuedFollowUp = cloudQueuedFollowUp?.copy(sendImmediately = false)
+                }
+                if (workspace === ws && ws.taskId == id) toast(cloudError(e))
+            }
         }
     }
 
@@ -4777,6 +4928,21 @@ class MainActivity : AdaptiveOrientationActivity() {
         }
         val activeRunId = ws.run?.field("id")
         val activeRunStatus = ws.run?.field("status")
+        val lastUserMessageText = remember(rows) {
+            rows.lastOrNull { it.field("role") == "user" }?.cloudMessage()?.body?.trim().orEmpty()
+        }
+        LaunchedEffect(ws, id, ws.active, ws.canContinue, ws.writing, cloudSubmitting, cloudQueuedFollowUp) {
+            val queued = cloudQueuedFollowUp
+            if (queued != null && queued.taskId == id && !ws.active && !ws.writing && !cloudSubmitting) {
+                cloudQueuedFollowUp = null
+                if (queued.text.isNotBlank()) cloudReply = queued.text
+                if (ws.canContinue && !ws.followModelNeedsReview && (cloudReply.isNotBlank() || cloudReplyFiles.isNotEmpty())) {
+                    sendCloudInput()
+                } else if (!ws.canContinue && (cloudReply.isNotBlank() || cloudReplyFiles.isNotEmpty())) {
+                    toast(t("当前任务暂不支持继续，内容已保留"))
+                }
+            }
+        }
         val imageRuns = remember(snapshotRows) {
             snapshotRows.filter { it.section == "tools" &&
                 (it.item.field("mediaOperationId") != null || it.item.field("name") == "cloud_generate_image") }
@@ -5050,7 +5216,66 @@ class MainActivity : AdaptiveOrientationActivity() {
                         onLocated = { pinned = false; hasScrolled = true }, onLatest = ::goToLatest)
                 }
                 // A local function reference compares equal even when the review arrives after the composer.
-                if (ws.active || ws.canContinue) Composer(onScheduleConfirmation = { guideScheduleConfirmation() })
+                if (ws.active || ws.canContinue) {
+                    Composer(onScheduleConfirmation = { guideScheduleConfirmation() })
+                } else if (ws.snapshot != null && ws.task?.optBoolean("canContinue") == false &&
+                    (ws.task?.field("recoveryState") == "unavailable" ||
+                        ws.run?.field("reason") in setOf("QUEUE_TIMEOUT", "CHECKPOINT_LIMIT_EXCEEDED"))) {
+                    val dark = isLobsterInDarkTheme()
+                    val reasonHint = when (ws.run?.field("reason")) {
+                        "QUEUE_TIMEOUT" -> "任务等待超时，请新建任务重试"
+                        "CHECKPOINT_LIMIT_EXCEEDED" -> "任务数据已达上限，请新建任务"
+                        else -> "当前任务暂不支持继续"
+                    }
+                    val seedText = cloudReply.trim().ifEmpty { lastUserMessageText }
+                    val seedModelRef = ws.run?.optJSONObject("selection")?.optJSONObject("model")?.field("modelRef")
+                    val barShape = HomePanelShape(24.dp)
+                    val barSurface = if (dark) LobsterColors.DarkElevatedSurface else LobsterColors.ElevatedSurface
+                    val barBorder = if (dark) LobsterColors.DarkComposerBorder else LobsterColors.ComposerBorder
+                    val btnBg = if (dark) LobsterColors.DarkComposerSendBackground else LobsterColors.ComposerSendBackground
+                    val btnFg = if (dark) LobsterColors.DarkComposerSendForeground else LobsterColors.ComposerSendForeground
+                    Surface(color = conversationPageSurface()) {
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+                                .padding(start = 16.dp, end = 16.dp, top = 8.dp),
+                        ) {
+                            Surface(
+                                modifier = Modifier.fillMaxWidth()
+                                    .homeSoftShadow(24.dp, if (dark) LobsterColors.DarkComposerShadow else LobsterColors.ComposerShadow, 8.dp, 2.dp)
+                                    .homePanelBorder(barShape, .75.dp, barBorder),
+                                shape = barShape,
+                                color = barSurface,
+                            ) {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 10.dp, bottom = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                ) {
+                                    Text(
+                                        t(reasonHint),
+                                        style = LobsterTypography.SecondaryBody,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Surface(
+                                        onClick = { startNewCloudTaskWithSeed(seedText, seedModelRef) },
+                                        shape = CircleShape,
+                                        color = btnBg,
+                                        modifier = Modifier.height(36.dp),
+                                    ) {
+                                        Box(Modifier.padding(horizontal = 16.dp), contentAlignment = Alignment.Center) {
+                                            Text(t("新建任务"), style = LobsterTypography.ButtonLabel, color = btnFg, maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                            ComposerGenerationNotice()
+                        }
+                    }
+                }
             }
             if (!ws.active && !ws.canContinue && ws.snapshot == null && error == null) {
                 val summary = ws.tasks.firstOrNull { it.field("id") == id }
@@ -5187,6 +5412,10 @@ class MainActivity : AdaptiveOrientationActivity() {
                                         activityAvailable = false, desktopActions = false, generatedFiles = generatedFiles, userAttachments = originalAttachments,
                                         responseIsActive = ws.active && row.field("runId") == ws.run?.field("id"),
                                         onCloudShare = if (runIsTerminal) ({ share(mid) }) else null,
+                                        onUserEdit = if (ws.active || ws.canContinue) ({ editedText ->
+                                            cloudReply = editedText
+                                            homeVoiceEditFocusRequest++
+                                        }) else null,
                                         cloudCredits = turnCredits)
                                 }
                             }
@@ -5283,22 +5512,27 @@ class MainActivity : AdaptiveOrientationActivity() {
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             if (showCurrentRunStatus) {
-                                currentRun?.let { CloudRunStatus(it, rows, ws) }
+                                val canQuickEditCancelled = !ws.active && ws.canContinue &&
+                                    currentRun?.field("status") == "cancelled" &&
+                                    lastUserMessageText.isNotBlank() && !ws.writing && !cloudSubmitting
+                                currentRun?.let {
+                                    CloudRunStatus(
+                                        run = it,
+                                        rows = rows,
+                                        ws = ws,
+                                        onEditLast = if (canQuickEditCancelled) ({
+                                            cloudReply = lastUserMessageText
+                                            homeVoiceEditFocusRequest++
+                                        }) else null,
+                                        onRetryLast = if (canQuickEditCancelled && !ws.followModelNeedsReview) ({
+                                            cloudReply = lastUserMessageText
+                                            sendCloudInput()
+                                        }) else null,
+                                    )
+                                }
                             }
                             currentRunFallbackCredits?.let { CloudTurnCreditsLabel(it) }
                         }
-                    }
-                }
-                if (!ws.active && ws.task?.optBoolean("canContinue") == false && (ws.task?.field("recoveryState") == "unavailable" ||
-                    currentRun?.field("reason") in setOf("QUEUE_TIMEOUT", "CHECKPOINT_LIMIT_EXCEEDED"))) {
-                    item {
-                        val hint = when (currentRun?.field("reason")) {
-                            "QUEUE_TIMEOUT" -> "任务等待超时，请新建任务重试"
-                            "CHECKPOINT_LIMIT_EXCEEDED" -> "任务保存的数据已达上限，如需继续请新建任务"
-                            else -> "可查看聊天记录，如需继续请新建任务"
-                        }
-                        Text(t(hint), Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = LobsterTypography.SecondaryBody)
                     }
                 }
                 if (activeRunId in imagePanels) item(key = "image/" + activeRunId) { activeRunId?.let { imagePanel(it) } }
@@ -5402,7 +5636,13 @@ class MainActivity : AdaptiveOrientationActivity() {
     }
 
     @Composable
-    private fun CloudRunStatus(run: JSONObject, rows: List<JSONObject>, ws: CloudWorkspace) {
+    private fun CloudRunStatus(
+        run: JSONObject,
+        rows: List<JSONObject>,
+        ws: CloudWorkspace,
+        onEditLast: (() -> Unit)? = null,
+        onRetryLast: (() -> Unit)? = null,
+    ) {
         val status = run.field("status")
         val id = run.field("id")
         run.runFailureNotice()?.let { failure ->
@@ -5437,9 +5677,33 @@ class MainActivity : AdaptiveOrientationActivity() {
                         executing?.liveToolLabel() ?: label, waiting, remember(start) { start?.let { runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrNull() } })
                 }
             } else Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (run.cloudActive() && status != "waiting_user") LobsterActivityIndicator()
-                    Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.SecondaryBody)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (run.cloudActive() && status != "waiting_user") LobsterActivityIndicator()
+                        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.SecondaryBody)
+                    }
+                    if (onEditLast != null) {
+                        Row(
+                            Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onEditLast)
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            LobsterIcon(LobsterIconName.Pencil, 14.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(t("编辑重发"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Caption)
+                        }
+                    }
+                    if (onRetryLast != null) {
+                        Row(
+                            Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onRetryLast)
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            LobsterIcon(LobsterIconName.Refresh, 14.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(t("重试"), color = MaterialTheme.colorScheme.onSurfaceVariant, style = LobsterTypography.Caption)
+                        }
+                    }
                 }
                 if (status == "reconciling") {
                     run.cloudRecoveryHint(::t)?.let { hint ->
@@ -8762,7 +9026,9 @@ class MainActivity : AdaptiveOrientationActivity() {
     @Composable
     private fun ConversationUserBubble(
         rawText: String, messageId: String,
-        modifier: Modifier = Modifier, textBlocks: List<RemoteContentBlock> = emptyList(), content: @Composable () -> Unit,
+        modifier: Modifier = Modifier, textBlocks: List<RemoteContentBlock> = emptyList(),
+        onEdit: ((String) -> Unit)? = null,
+        content: @Composable () -> Unit,
     ) {
         var menu by remember(messageId) { mutableStateOf(false) }
         val taggedText = if (LocalCloudMessageSnapshot.current) untagSchedulePrompt(rawText) else null
@@ -8773,7 +9039,10 @@ class MainActivity : AdaptiveOrientationActivity() {
             .pointerInput(messageId) { detectTapGestures(onLongPress = { menu = true }) }
             .semantics(mergeDescendants = true) {
                 onLongClick { menu = true; true }
-                customActions = listOf(CustomAccessibilityAction(t("复制消息")) { copy(); true })
+                customActions = buildList {
+                    add(CustomAccessibilityAction(t("复制消息")) { copy(); true })
+                    if (onEdit != null) add(CustomAccessibilityAction(t("重新编辑")) { onEdit(text); true })
+                }
             }
         Box(modifier.fillMaxWidth().padding(start = 44.dp), contentAlignment = Alignment.CenterEnd) {
             Box {
@@ -8796,6 +9065,12 @@ class MainActivity : AdaptiveOrientationActivity() {
                         menu = false
                         copy()
                     }
+                    if (onEdit != null) {
+                        LobsterActionMenuItem(t("重新编辑"), LobsterIconName.Pencil) {
+                            menu = false
+                            onEdit(text)
+                        }
+                    }
                 }
             }
         }
@@ -8815,6 +9090,7 @@ class MainActivity : AdaptiveOrientationActivity() {
         generatedFiles: (@Composable () -> Unit)? = null,
         userAttachments: (@Composable () -> Unit)? = null,
         onCloudShare: (() -> Unit)? = null,
+        onUserEdit: ((String) -> Unit)? = null,
         cloudCredits: TurnCreditsDisplay? = null,
         remoteUsage: RemoteTurnUsage? = null,
     ) {
@@ -8824,7 +9100,13 @@ class MainActivity : AdaptiveOrientationActivity() {
             val separator = if (textBlocks.any { it.isDesktopQuote }) "\n\n" else "\n"
             val visibleText = textBlocks.mapNotNull { it.text?.takeIf(String::isNotBlank) }.joinToString(separator)
                 .ifBlank { if (attachments.isEmpty()) message.body else "" }.trim()
-            ConversationUserBubble(visibleText, message.id, modifier, textBlocks = if (desktopActions) textBlocks else emptyList()) {
+            ConversationUserBubble(
+                visibleText,
+                message.id,
+                modifier,
+                textBlocks = if (desktopActions) textBlocks else emptyList(),
+                onEdit = onUserEdit,
+            ) {
                 userAttachments?.invoke()
                 UserAttachmentRows(attachments, RemoteContentBlock::canPreviewInputImage) { attachment, inGrid ->
                     RemoteUserAttachment(attachment, sessionId, message.id, inGrid)
