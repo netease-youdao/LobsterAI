@@ -63,6 +63,14 @@ export const markRemoteExecutionDispatched = (): void => {
 };
 export { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 const terminal = new Set(['succeeded', 'failed', 'cancelled', 'interrupted']);
+
+/**
+ * Stall thresholds for the ghost-run watchdog. A non-terminal run that exceeds its
+ * threshold and has lost its gateway binding (or has no live in-memory turn) means
+ * the remote engine is gone but the event-driven reconcile never fired. Settle it.
+ */
+const GHOST_RUN_STALL_MS = { reconciling: 30 * 60 * 1000, live: 60 * 60 * 1000 } as const;
+const GHOST_RUN_SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 interface InputFence extends CoworkModelProjection {
   schemaVersion?: number;
   preparedProcessId?: string;
@@ -110,6 +118,7 @@ export class SessionCommandService {
   private readonly recovering = new Map<string, Promise<boolean>>();
   private readonly observedRuns = new Map<string, { runId: string; status: 'succeeded' | 'failed' | 'cancelled' | 'interrupted' | 'reconciling'; error?: string; gatewayRunId?: string }>();
   private readonly lastRecoveryDiagnostics = new Map<string, RecoverySnapshotDiagnostic>();
+  private ghostWatchdog: ReturnType<typeof setInterval> | null = null;
 
   private recordRecoveryDiagnostic(sessionId: string, entry: RecoverySnapshotDiagnostic): void {
     if (!this.lastRecoveryDiagnostics.has(sessionId) && this.lastRecoveryDiagnostics.size >= 128) {
@@ -822,6 +831,41 @@ export class SessionCommandService {
       console.warn('[SessionCommand] Control observation requires recovery', error);
     }
   }
+  /**
+   * Reconcile is event-driven, so a run whose gateway silently disappeared never settles:
+   * nothing reports the outcome and the durable run stays non-terminal forever, blocking
+   * later input/model changes (and keeping any in-memory turn busy). This periodic sweep
+   * settles such orphaned runs as failed and releases the stale in-memory turn.
+   * Guards against false positives:
+   *  - only runs older than GHOST_RUN_STALL_MS are considered;
+   *  - a gatewayRun binding that matches the current run means the engine may still be alive;
+   *  - passive runs and local goal commands never own a gateway binding;
+   *  - a pending stop intent or in-flight input fence belongs to the normal recovery path.
+   */
+  private sweepGhostRuns(): void {
+    try {
+      const rows = this.store.remote.db
+        .prepare("SELECT key FROM remote_state WHERE key LIKE 'run:%'")
+        .all() as Array<{ key: string }>;
+      for (const row of rows) {
+        const sessionId = row.key.slice('run:'.length);
+        if (!sessionId || inLocalGoalCommand(sessionId) || preparingLocalGoalCommand(sessionId)) continue;
+        const run = this.store.remote.run(sessionId);
+        if (!run || terminal.has(run.status)) continue;
+        if (this.store.remote.isPassiveRun(sessionId, run.runId)) continue;
+        if (this.store.remote.get(`pendingRunStop:${sessionId}`) !== null) continue;
+        if (this.store.remote.get(`inputFence:${sessionId}`) !== null) continue;
+        const stall = run.status === 'reconciling' ? GHOST_RUN_STALL_MS.reconciling : GHOST_RUN_STALL_MS.live;
+        const startedAt = run.startedAt ? Date.parse(run.startedAt) : NaN;
+        if (!Number.isFinite(startedAt) || Date.now() - startedAt < stall) continue;
+        const mapping = this.store.remote.get<{ remoteRunId?: string }>(`gatewayRun:${sessionId}`);
+        if (mapping?.remoteRunId === run.runId) continue;
+        this.observeRun(sessionId, 'failed', t('remoteModelConnectionInterrupted'));
+        remoteDiagnosticLog('desktop.run.ghost_settled', { localSessionId: sessionId, runId: run.runId, status: run.status }, 'info');
+        try { this.runtime.stopSession(sessionId); } catch { /* The durable terminal state is already committed. */ }
+      }
+    } catch { /* A sweep failure must never interfere with normal command processing. */ }
+  }
   private startHandler: ((options: any) => Promise<any>) | null = null;
   private continueHandler: ((options: any) => Promise<any>) | null = null;
   constructor(private readonly store: CoworkStore, private readonly runtime: CoworkRuntime, private readonly getOwner: () => RemoteOwner | null,
@@ -878,6 +922,14 @@ export class SessionCommandService {
     }));
     // The runtime may have reconstructed dispatching -> unknown before these listeners existed.
     for (const pending of runtime.listPendingPermissions?.() || []) this.observeControl(pending.sessionId, () => this.permission(pending.sessionId, pending.request));
+    // Event-driven reconcile never fires when the engine vanishes silently; run a periodic watchdog to settle orphaned runs.
+    this.ghostWatchdog = setInterval(() => this.sweepGhostRuns(), GHOST_RUN_SWEEP_INTERVAL_MS);
+    this.ghostWatchdog.unref?.();
+  }
+  /** Releases the watchdog interval and pending recovery timers on shutdown/tests. */
+  dispose(): void {
+    if (this.ghostWatchdog) { clearInterval(this.ghostWatchdog); this.ghostWatchdog = null; }
+    this.recovery.dispose();
   }
   configure(start: (options: any) => Promise<any>, resume: (options: any) => Promise<any>): void { this.startHandler = start; this.continueHandler = resume; }
   isSubmitting(id: string): boolean { return this.submitting.has(id) || this.recovering.has(id) || this.pendingFollowUps.has(id); }

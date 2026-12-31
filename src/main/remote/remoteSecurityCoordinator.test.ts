@@ -82,6 +82,19 @@ describe('remote execution durability stays outside ordinary desktop writes', ()
     expect(f.store().owner('unverified')).toEqual(owner); expect(f.store().get('ownershipProof:unverified')).toBeNull();
     expect(f.store().needsSecurityRecovery()).toBe(true);
   });
+  it('re-signs a stale ownership proof instead of quarantining the trusted session', async () => {
+    const f = fixture(); await f.security().available(); f.reopen(); f.create('stale-proof');
+    // The old proof no longer verifies with the current identity key, while the pending record matches.
+    f.store().put('ownershipProof:stale-proof', { operationId: 'old', signature: '0'.repeat(64) });
+    await f.security().available();
+    expect(f.db.prepare("SELECT ownership_status FROM cowork_session_ownership WHERE session_id='stale-proof'").get())
+      .toEqual({ ownership_status: 'confirmed' });
+    expect(f.db.prepare('SELECT * FROM remote_ownership_pending').all()).toEqual([]);
+    // The re-signed proof keeps the session confirmed on the next startup as well.
+    await f.security().available();
+    expect(f.db.prepare("SELECT ownership_status FROM cowork_session_ownership WHERE session_id='stale-proof'").get())
+      .toEqual({ ownership_status: 'confirmed' });
+  });
   it('recovers committed-core / pending-external finalization without re-executing a command', async () => {
     const f = fixture(); f.create('task'); const security = f.security(); await security.available();
     f.io.failWrite = f.io.writes + 2;
