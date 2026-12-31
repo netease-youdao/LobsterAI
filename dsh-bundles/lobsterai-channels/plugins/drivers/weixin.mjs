@@ -494,6 +494,9 @@ export class WeixinChannelDriver extends BaseChannelDriver {
   async pollLoop(signal) {
     let nextTimeoutMs = DEFAULT_LONG_POLL_TIMEOUT_MS;
     let consecutiveFailures = 0;
+    // Reuse temporary IDs only while retrying this exact poll. Equal text
+    // elsewhere, even in the next slot of this batch, is a separate delivery.
+    const retryIds = new Map();
 
     while (!signal.aborted) {
       const reqAbort = createRequestAbort(nextTimeoutMs, signal);
@@ -553,10 +556,6 @@ export class WeixinChannelDriver extends BaseChannelDriver {
           this.setState('connected', null, { accountId: this.accountId });
         }
 
-        if (typeof data?.get_updates_buf === 'string' && data.get_updates_buf !== '') {
-          this.cursor = data.get_updates_buf;
-        }
-
         const msgs = Array.isArray(data?.msgs) ? data.msgs : [];
         const eligibleMsgs = [];
         for (const msg of msgs) {
@@ -573,7 +572,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
         // Download CDN media for all messages in this poll batch concurrently so
         // multi-image bursts sent together arrive back-to-back in order.
         const preparedEvents = await Promise.all(
-          eligibleMsgs.map(async ({ msg, senderId }) => {
+          eligibleMsgs.map(async ({ msg, senderId }, index) => {
             const items = Array.isArray(msg?.item_list) ? msg.item_list : [];
             const references = items.filter(item => item?.ref_msg).map(item => item.ref_msg);
             const quotes = references.map(ref => this.resolveQuote(senderId, ref));
@@ -593,6 +592,18 @@ export class WeixinChannelDriver extends BaseChannelDriver {
             });
             const quotedFileKeys = messageReferenceKeys(this.accountId, senderId, quoteIds);
             if (!text && attachments.length === 0) return null;
+            let messageId = String(msg.message_id ?? '').trim();
+            if (!messageId || messageId === '0') {
+              const itemKeys = messageReferenceKeys(this.accountId, senderId, items.map(item => item?.msg_id));
+              if (itemKeys.length) {
+                messageId = 'item:' + itemKeys.join('.');
+              } else {
+                const digest = createHash('sha256').update(JSON.stringify(msg)).digest('hex');
+                const previous = retryIds.get(index);
+                messageId = previous?.digest === digest ? previous.messageId : randomUUID();
+                retryIds.set(index, { digest, messageId });
+              }
+            }
             return {
               platform: 'weixin',
               instanceId: this.instanceId,
@@ -602,7 +613,7 @@ export class WeixinChannelDriver extends BaseChannelDriver {
               ...(rawText !== text ? { commandText: rawText } : {}),
               ...(attachments.length > 0 ? { attachments } : {}),
               ...(quotedFileKeys.length ? { quotedFileKeys } : {}),
-              messageId: String(msg?.message_id || ''),
+              messageId,
               chatType: 'direct',
               replyContext: msg?.context_token ? { contextToken: String(msg.context_token) } : undefined,
             };
@@ -610,12 +621,14 @@ export class WeixinChannelDriver extends BaseChannelDriver {
         );
 
         for (const event of preparedEvents) {
-          if (!event) continue;
-          try {
-            await this.onInbound(event);
-          } catch (inboundErr) {
-            console.warn('[WeixinChannelDriver] inbound handler failed:', inboundErr);
-          }
+          if (signal.aborted) return;
+          if (event) await this.onInbound(event);
+        }
+        retryIds.clear();
+        // iLink advances a whole batch at once. Leave the cursor at the
+        // previous batch on failure so missed receipts can be retried.
+        if (typeof data?.get_updates_buf === 'string' && data.get_updates_buf !== '') {
+          this.cursor = data.get_updates_buf;
         }
       } catch (error) {
         reqAbort.cleanup();

@@ -115,18 +115,16 @@ test('a historical Agent claim restores existing scheduled and DingTalk turns on
     await handler.enqueue(event);
     expect(runtime.continueSession).toHaveBeenCalledWith(im, event.text, expect.anything());
     expect(sendReply).toHaveBeenCalledTimes(1);
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     for (const other of [bob, enterprise, null]) {
       f.switchTo(other);
       expect(() => runtime.startSession.mock.calls[0][2]?.checkAccount?.()).toThrow();
       expect(scheduler.getTask('daily')).toBeNull();
       expect(scheduler.listAllRuns()).toEqual([]);
       await expect(scheduler.runNow('daily')).rejects.toThrow();
-      await handler.enqueue(event);
+      expect(() => handler.enqueue(event)).toThrow('IM source access denied');
       expect(store.canReadSession(im, other)).toBe(false);
       expect(store.canReadSession(scheduled, other)).toBe(false);
     }
-    expect(warn).toHaveBeenCalledWith(`[DshImInbound] Source access denied platform=${platform} agent=${agentId}`);
     expect(runtime.startSession).toHaveBeenCalledTimes(1);
     expect(runtime.continueSession).toHaveBeenCalledTimes(1);
     expect(sendReply).toHaveBeenCalledTimes(1);

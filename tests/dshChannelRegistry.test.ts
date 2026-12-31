@@ -353,3 +353,27 @@ describe('DSH ChannelManager multi-instance prefix resolution', () => {
     ).rejects.toThrow(/ambiguous/);
   });
 });
+
+test.each([null, { ok: false, handled: false }, { ok: false, blocked: true }])(
+  'never submits directly when the Electron receipt is missing or rejected (%j)', async result => {
+    const { ChannelManager } = await import(REGISTRY_PATH);
+    const prompt = vi.fn();
+    const manager = new ChannelManager({ ctx: { get: () => ({ prompt }) },
+      requireBridge: true, bridgeNotify: async () => result });
+    await expect(manager.handleInbound({ platform: 'popo', chatId: 'group', text: 'alert' }, 'main'))
+      .rejects.toThrow('IM receipt unavailable');
+    expect(prompt).not.toHaveBeenCalled();
+  },
+);
+
+test('an oversized attachment batch goes to the desktop as one rejection, without a partial prompt', async () => {
+  const { ChannelManager } = await import(REGISTRY_PATH);
+  const bridgeNotify = vi.fn(async (_payload: Record<string, unknown>) => ({ handled: true }));
+  const manager = new ChannelManager({ ctx: {}, requireBridge: true, bridgeNotify });
+  const attachment = { name: 'photo', dataBase64: 'a'.repeat(16 * 1024 * 1024) };
+  await manager.handleInbound({ platform: 'popo', chatId: 'group', messageId: 'one', text: 'alert',
+    attachments: [attachment, attachment] }, 'main');
+  expect(bridgeNotify).toHaveBeenCalledTimes(1);
+  expect(bridgeNotify.mock.calls[0][0]).toMatchObject({ attachmentLimitExceeded: true, messageId: 'one' });
+  expect(bridgeNotify.mock.calls[0][0]).not.toHaveProperty('attachments');
+});

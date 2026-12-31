@@ -8,12 +8,15 @@ import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 
 import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
+import { DEFAULT_IM_INSTANCE_ID } from '../../shared/im/agentBinding';
+import { legacyWeixinAccountId } from '../../shared/im/weixin';
 import { PlatformRegistry } from '../../shared/platform';
 import { t } from '../i18n';
 import { preserveImOrigins } from '../remote/remoteCloudSyncPolicy';
 import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import { type FeishuGroupSessionRoute, findLegacyFeishuGroupSession } from './feishuGroupSessionMapping';
 import { ImCommandReceiptStore, initializeImCommandReceiptsTable } from './imCommandReceiptStore';
+import { ImInboundInbox } from './imInboundInbox';
 import { type DirectSessionRoute, findLegacyDirectSession } from './legacyDirectSessionMapping';
 import { canReuseQQGroupSession, findQQGroupSession, hasConflictingQQGroupPeer, resolveQQGroupPeer } from './qqGroupSessionMapping';
 import {
@@ -131,6 +134,7 @@ function normalizeNimLegacyConversationPrefix(runtimeAccountId: string): string 
 export class IMStore {
   private db: Database.Database;
   private commandReceiptStore?: ImCommandReceiptStore;
+  private inboundInbox?: ImInboundInbox;
 
   constructor(db: Database.Database) {
     this.db = db;
@@ -144,6 +148,17 @@ export class IMStore {
       this.commandReceiptStore = new ImCommandReceiptStore(this.db);
     }
     return this.commandReceiptStore;
+  }
+
+  getInboundInbox(): ImInboundInbox {
+    return this.inboundInbox ??= new ImInboundInbox(this.db);
+  }
+
+  private updateBot(platform: RetainedImPlatform, instanceId: string, config: object, replaced: boolean): void {
+    this.db.transaction(() => {
+      if (replaced) this.getInboundInbox().archiveInstance(platform, instanceId);
+      this.setConfigValue(`${platform}:${instanceId}`, config);
+    })();
   }
 
   private initializeTables() {
@@ -1125,7 +1140,8 @@ export class IMStore {
   setDingTalkInstanceConfig(instanceId: string, config: Partial<DingTalkInstanceConfig>): void {
     const current = this.getDingTalkInstanceConfig(instanceId);
     if (current) {
-      this.setConfigValue(`dingtalk:${instanceId}`, { ...current, ...config });
+      const next = { ...current, ...config };
+      this.updateBot(RetainedImPlatform.DingTalk, instanceId, next, current.clientId?.trim() !== next.clientId?.trim());
     } else {
       this.setConfigValue(`dingtalk:${instanceId}`, {
         ...DEFAULT_DINGTALK_OPENCLAW_CONFIG,
@@ -1137,6 +1153,7 @@ export class IMStore {
   }
 
   deleteDingTalkInstance(instanceId: string): void {
+    this.getInboundInbox().removeInstance(RetainedImPlatform.DingTalk, instanceId);
     const now = Date.now();
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`dingtalk:${instanceId}`);
     // Clean up session mappings for this instance
@@ -1201,7 +1218,9 @@ export class IMStore {
   setFeishuInstanceConfig(instanceId: string, config: Partial<FeishuInstanceConfig>): void {
     const current = this.getFeishuInstanceConfig(instanceId);
     if (current) {
-      this.setConfigValue(`feishu:${instanceId}`, { ...current, ...config });
+      const next = { ...current, ...config };
+      this.updateBot(RetainedImPlatform.Feishu, instanceId, next,
+        current.appId?.trim() !== next.appId?.trim() || current.domain !== next.domain);
     } else {
       this.setConfigValue(`feishu:${instanceId}`, {
         ...DEFAULT_FEISHU_OPENCLAW_CONFIG,
@@ -1213,6 +1232,7 @@ export class IMStore {
   }
 
   deleteFeishuInstance(instanceId: string): void {
+    this.getInboundInbox().removeInstance(RetainedImPlatform.Feishu, instanceId);
     const now = Date.now();
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`feishu:${instanceId}`);
     // Clean up session mappings for this instance
@@ -1277,7 +1297,8 @@ export class IMStore {
   setDiscordInstanceConfig(instanceId: string, config: Partial<DiscordInstanceConfig>): void {
     const current = this.getDiscordInstanceConfig(instanceId);
     if (current) {
-      this.setConfigValue(`discord:${instanceId}`, { ...current, ...config });
+      const next = { ...current, ...config };
+      this.updateBot(RetainedImPlatform.Discord, instanceId, next, current.botToken?.trim() !== next.botToken?.trim());
     } else {
       this.setConfigValue(`discord:${instanceId}`, {
         ...DEFAULT_DISCORD_OPENCLAW_CONFIG,
@@ -1289,6 +1310,7 @@ export class IMStore {
   }
 
   deleteDiscordInstance(instanceId: string): void {
+    this.getInboundInbox().removeInstance(RetainedImPlatform.Discord, instanceId);
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`discord:${instanceId}`);
     this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(`discord:${instanceId}`);
   }
@@ -1463,7 +1485,9 @@ export class IMStore {
   setTelegramInstanceConfig(instanceId: string, config: Partial<TelegramInstanceConfig>): void {
     const current = this.getTelegramInstanceConfig(instanceId);
     if (current) {
-      this.setConfigValue(`telegram:${instanceId}`, { ...current, ...config });
+      const next = { ...current, ...config };
+      this.updateBot(RetainedImPlatform.Telegram, instanceId, next,
+        current.botToken?.trim().split(':')[0] !== next.botToken?.trim().split(':')[0]);
     } else {
       this.setConfigValue(`telegram:${instanceId}`, {
         ...DEFAULT_TELEGRAM_OPENCLAW_CONFIG,
@@ -1475,6 +1499,7 @@ export class IMStore {
   }
 
   deleteTelegramInstance(instanceId: string): void {
+    this.getInboundInbox().removeInstance(RetainedImPlatform.Telegram, instanceId);
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`telegram:${instanceId}`);
     this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(`telegram:${instanceId}`);
   }
@@ -1531,7 +1556,8 @@ export class IMStore {
   setQQInstanceConfig(instanceId: string, config: Partial<QQInstanceConfig>): void {
     const current = this.getQQInstanceConfig(instanceId);
     if (current) {
-      this.setConfigValue(`qq:${instanceId}`, { ...current, ...config });
+      const next = { ...current, ...config };
+      this.updateBot(RetainedImPlatform.QQ, instanceId, next, current.appId?.trim() !== next.appId?.trim());
     } else {
       this.setConfigValue(`qq:${instanceId}`, {
         ...DEFAULT_QQ_CONFIG,
@@ -1543,6 +1569,7 @@ export class IMStore {
   }
 
   deleteQQInstance(instanceId: string): void {
+    this.getInboundInbox().removeInstance(RetainedImPlatform.QQ, instanceId);
     const botPlatform = `qq:${instanceId}`;
     this.db.transaction(() => {
       this.db.prepare('DELETE FROM im_config WHERE key = ?').run(botPlatform);
@@ -1606,6 +1633,7 @@ export class IMStore {
   }
 
   deleteWecomInstance(instanceId: string): void {
+    this.getInboundInbox().removeInstance(RetainedImPlatform.WeCom, instanceId);
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`wecom:${instanceId}`);
     // Clean up session mappings for this instance
     this.db.prepare('DELETE FROM im_session_mappings WHERE platform = ?').run(`wecom:${instanceId}`);
@@ -1637,6 +1665,10 @@ export class IMStore {
         if (botId && botId !== activeWecomBotId(previous.get(instanceId))) {
           const owner = [...byId.values()].find(other => other.instanceId !== instanceId && activeWecomBotId(other) === botId);
           if (owner) throw new Error(t('imWecomDuplicateBot', { name: owner.instanceName || owner.instanceId }));
+        }
+        const prior = previous.get(instanceId);
+        if (prior && prior.botId?.trim() !== instance.botId?.trim()) {
+          this.getInboundInbox().archiveInstance(RetainedImPlatform.WeCom, instanceId);
         }
         this.setConfigValue(`wecom:${instanceId}`, instance);
       }
@@ -1685,7 +1717,8 @@ export class IMStore {
   setPopoInstanceConfig(instanceId: string, config: Partial<PopoInstanceConfig>): void {
     const current = this.getPopoInstanceConfig(instanceId);
     if (current) {
-      this.setConfigValue(`popo:${instanceId}`, { ...current, ...config });
+      const next = { ...current, ...config };
+      this.updateBot(RetainedImPlatform.Popo, instanceId, next, current.appKey?.trim() !== next.appKey?.trim());
     } else {
       this.setConfigValue(`popo:${instanceId}`, {
         ...DEFAULT_POPO_CONFIG,
@@ -1697,6 +1730,7 @@ export class IMStore {
   }
 
   deletePopoInstance(instanceId: string): void {
+    this.getInboundInbox().removeInstance(RetainedImPlatform.Popo, instanceId);
     this.db.prepare('DELETE FROM im_config WHERE key = ?').run(`popo:${instanceId}`);
     this.db
       .prepare('DELETE FROM im_session_mappings WHERE platform = ?')
@@ -1730,7 +1764,18 @@ export class IMStore {
         (next as unknown as Record<string, unknown>)[key] = value;
       }
     }
-    this.setConfigValue('weixin', next);
+    this.db.transaction(() => {
+      const accounts = new Map((next.accounts ?? []).map(account => [legacyWeixinAccountId(account.accountId), account]));
+      for (const prior of [current, ...(current.accounts ?? [])]) {
+        if (!prior.accountId && !prior.userId) continue;
+        const instance = prior === current ? DEFAULT_IM_INSTANCE_ID : legacyWeixinAccountId(prior.accountId);
+        const replacement = prior === current ? next : accounts.get(instance);
+        if (!replacement || (prior.userId ? prior.userId !== replacement.userId : prior.accountId !== replacement.accountId)) {
+          this.getInboundInbox().removeInstance(RetainedImPlatform.Weixin, instance);
+        }
+      }
+      this.setConfigValue('weixin', next);
+    })();
   }
 
   // ==================== IM Settings ====================

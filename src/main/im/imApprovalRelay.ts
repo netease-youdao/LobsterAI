@@ -336,6 +336,21 @@ export class ImApprovalRelay {
     return true;
   }
 
+  // The handler must durably queue an unrelated message before acknowledging
+  // the inbound RPC. Keep this decision synchronous with approval interception.
+  shouldIntercept(queueKey: string, event: Pick<ImApprovalInboundCandidate, 'text' | 'senderId'>): ImApprovalReplyHandleResult {
+    const pending = this.pendingByQueue.get(queueKey);
+    if (!pending) return { handled: false };
+    if (pending.route.canAccess?.() === false) {
+      return { handled: !!parseImApprovalReply(event.text), ignoredUnauthorizedSender: true };
+    }
+    if (pending.route.chatType === ImPeerKind.Group
+      && (!readNonEmptyString(pending.route.requesterSenderId) || pending.route.requesterSenderId !== event.senderId)) {
+      return { handled: false, ignoredUnauthorizedSender: true };
+    }
+    return { handled: !pending.acknowledging || !!parseImApprovalReply(event.text) };
+  }
+
   async tryHandleInboundReply(
     queueKey: string,
     event: ImApprovalInboundCandidate,
@@ -347,16 +362,8 @@ export class ImApprovalRelay {
 
     if (pending.route.canAccess?.() === false) return { handled: true };
 
-    // In group chats, only the user who triggered the active turn may approve/deny it.
-    if (
-      pending.route.chatType === ImPeerKind.Group
-      && (!readNonEmptyString(pending.route.requesterSenderId)
-        || pending.route.requesterSenderId !== event.senderId)
-    ) {
-      return { handled: false, ignoredUnauthorizedSender: true };
-    }
-
-    if (pending.acknowledging) return { handled: !!parseImApprovalReply(event.text) };
+    const decisionRoute = this.shouldIntercept(queueKey, event);
+    if (!decisionRoute.handled || pending.acknowledging) return decisionRoute;
 
     // Refresh replyContext (e.g. WeChat iLink context_token) synchronously BEFORE
     // unblocking the runtime turn so the final assistant reply uses the freshest token.

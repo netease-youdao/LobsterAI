@@ -1,11 +1,17 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason } from '../../shared/dshEngine/hostConstants';
+import { RemoteRunStatus } from '../../shared/remote/constants';
 import { type DeletionClaim, type DeletionReceipt,RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteSyncTarget } from '../../shared/remote/syncTarget';
 import type { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
+import { canConfirmIdleChildren, canWithdrawReturnedInput } from '../libs/dsh/dshDesktopChildRecovery';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
+import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
 import { payloadHash } from './canonical';
 import { migrateRemoteEnvironment } from './remoteEnvironmentMigration';
 import { recordRemoteSessionDeletion, RemoteLocalGc } from './remoteLocalGc';
@@ -59,12 +65,165 @@ function fixture(localEnvironment = environment, serviceScope = localEnvironment
   });
   const deps = { store, service, runtime, context: () => ({ owner, environment: localEnvironment, deviceId: 'device', generation: '1', enabled, routeEpoch }), request, reconcileStop: vi.fn(async () => false) };
   const client = new RemoteSessionDeletionClient(deps);
-  return { db, store, claim, service, runtime, cleanup, request, client, deps, exists: () => !!db.prepare("SELECT 1 FROM cowork_sessions WHERE id='local'").get(),
+  return { db, store, claim, service, runtime, cleanup, request, client, deps, core, exists: () => !!db.prepare("SELECT 1 FROM cowork_sessions WHERE id='local'").get(),
     returnToSameRoute: () => { routeEpoch += 2; },
     active: () => { active = true; store.put('run:local', { runId: 'run', status: 'running', statusVersion: '1' }); }, disable: () => { enabled = false; }, requeue: () => { claimed = false; claim.claim.claimToken = 'rotated-token'; }, lose: () => { loseReport = true; } };
 }
 
+function returnedTurn(starting = false) {
+  const f = fixture();
+  const id = 'local', runId = 'desktop-run', requestId = 'desktop-request', sessionKey = 'session-native';
+  const { store, core, runtime } = f;
+  store.beginRun(id, runId);
+  store.prepareLocalDispatch(id);
+  store.markExecutionDispatch(id, runId);
+  store.markRunDispatched(id);
+  store.put('gatewayRun:local', { runId: requestId, remoteRunId: runId, sessionKey, gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  if (!starting) store.updateRun(id, RemoteRunStatus.Running);
+  f.claim.operation.approvedGuard = store.deletionGuard(id);
+  const finalize = vi.fn(), updateSession = vi.fn();
+  Object.assign(core, { getSession: () => ({ claudeSessionId: DSH_SESSION_ID_PREFIX + sessionKey }),
+    finalizeStreamingMessages: finalize, updateSession });
+  const returned = { status: DshRemoteTurnStatus.Cancelled, turn: 4, pendingItem: 'claim', hasActiveRun: true,
+    activity: { nextTurn: 1, nextStep: 0, children: 0 } };
+  const withdrawn = { status: DshRemoteTurnStatus.Cancelled, turn: 4, hasActiveRun: false };
+  const callOps = vi.fn().mockResolvedValue(withdrawn);
+  const client = { callOps } as unknown as DshTypertClient;
+  const evidence = new DshRemoteTurnEvidence(() => core, () => client);
+  vi.mocked(runtime.cancelSessionConfirmed!).mockImplementation((key, timeout, check, authorize) =>
+    evidence.cancel(key, timeout, undefined, check, authorize).catch(() => false));
+  return { ...f, id, runId, requestId, returned, withdrawn, callOps, finalize, updateSession };
+}
+
 describe('bidirectional session deletion control lane', () => {
+  it('an admitted cold input can be stopped before the running event under the same deletion permit', async () => {
+    const f = returnedTurn(true);
+    f.callOps.mockResolvedValueOnce({ ...f.returned, turn: null, accepted: true,
+      status: DshRemoteTurnStatus.Unknown, unknownReason: DshRemoteTurnUnknownReason.ColdQueued })
+      .mockResolvedValue({ ...f.withdrawn, turn: null });
+    await f.client.poll(true, true);
+    expect(f.callOps.mock.calls[1][1]).toMatchObject({ requestId: f.requestId, confirmReturnedInput: { turn: null, itemId: 'claim' } });
+    expect(f.exists()).toBe(false);
+  });
+  it.each([true, false])('uses the current stop-and-delete lease to withdraw exactly one claim (lost receipt: %s)', async lost => {
+    const f = returnedTurn();
+    f.callOps.mockResolvedValueOnce(f.returned);
+    if (lost) f.callOps.mockRejectedValueOnce(new Error('Response lost'));
+    await f.client.poll(true, true);
+    expect(f.callOps.mock.calls.map(([action]) => action)).toEqual([
+      DshOpsAction.InspectRemoteTurn, DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectRemoteTurn,
+    ]);
+    expect(f.callOps.mock.calls[1][1]).toMatchObject({ requestId: f.requestId, confirmReturnedInput: { turn: 4, itemId: 'claim' } });
+    expect(f.finalize).toHaveBeenCalledExactlyOnceWith(f.id);
+    expect(f.updateSession).toHaveBeenCalledWith(f.id, { status: CoworkSessionStatusValue.Idle }, { touchUpdatedAt: false });
+    expect(f.store.get('pendingRunStop:local')).toBeNull();
+    expect(f.exists()).toBe(false);
+    expect(f.request.mock.calls.filter(([path]) => path.endsWith('/permit'))).toHaveLength(1);
+  });
+
+  it.each(['route', 'fence', 'permit', 'binding', 'approval'])('rejects a changed %s before a targeted delete POST', async change => {
+    const f = returnedTurn();
+    f.callOps.mockResolvedValueOnce(f.returned).mockImplementationOnce(async (_action, _params, _signal, check) => {
+      check();
+      if (change === 'route') f.returnToSameRoute();
+      if (change === 'fence') f.store.put(RemoteDeletion.Fence + f.id, { localFenceId: 'successor' });
+      if (change === 'permit') {
+        const { key, value } = f.store.entries<any>(RemoteDeletion.Inbox)[0];
+        value.permit.permitToken = 'replacement';
+        f.store.put(key, value);
+      }
+      if (change === 'binding') f.store.put('gatewayRun:local', { runId: 'successor' });
+      if (change === 'approval') f.store.put('inputFence:local', { operationId: 'model-change' });
+      check();
+      return f.withdrawn;
+    }).mockResolvedValue(f.returned);
+    await f.client.poll(true, true);
+    expect(f.exists()).toBe(true);
+    expect(f.finalize).not.toHaveBeenCalled();
+    expect(f.store.get('pendingRunStop:local')).toBeNull();
+    expect(f.store.get(RemoteDeletion.Closed + f.id)).toBeNull();
+    if (change === 'fence') expect(f.store.get(RemoteDeletion.Fence + f.id)).toEqual({ localFenceId: 'successor' });
+    if (change === 'permit') expect(f.store.entries<any>(RemoteDeletion.Inbox)[0].value.permit.permitToken).toBe('replacement');
+  });
+
+  it.each([true, false])('a stop-and-delete permit can finish a matching earlier stop only (matching: %s)', async matching => {
+    const f = returnedTurn();
+    f.store.put('pendingRunStop:local', { runId: f.runId, owner, targetId: matching ? environment : customEnvironment });
+    f.store.put('desktopStop:local', { runId: f.runId, owner, requestId: f.requestId, nativeId: 'session-native', route: environment });
+    f.callOps.mockResolvedValueOnce(f.returned);
+    await f.client.poll(true, true);
+    expect(f.exists()).toBe(!matching);
+    expect(f.store.get('pendingRunStop:local') === null).toBe(matching);
+    expect(f.store.get('desktopStop:local') === null).toBe(matching);
+    expect(f.callOps.mock.calls.filter(([action]) => action === DshOpsAction.CancelDesktopTurn)).toHaveLength(matching ? 1 : 0);
+    expect(f.store.get(RemoteDeletion.Fence + f.id)).toBeNull();
+  });
+
+  it.each([{}, { executionAllowed: false }, { connectionGeneration: 'other' }, { permitToken: 'rotated' },
+    { permitId: 'other' }, { permitUntil: 'invalid' }])('validates the lease renewal before a delayed withdrawal %j', async change => {
+    vi.useFakeTimers();
+    const f = returnedTurn();
+    const request = f.request.getMockImplementation()!;
+    f.request.mockImplementation(async (path, method, body) => {
+      if (path.endsWith('/lease/renew')) return {
+        permitId: 'permit', permitToken: 'permit-token', stateVersion: '3',
+        serverTime: new Date().toISOString(), permitUntil: new Date(Date.now() + 30000).toISOString(), ...change,
+      };
+      return request(path, method, body);
+    });
+    f.callOps.mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 12000));
+      return f.returned;
+    });
+    const work = f.client.poll(true, true);
+    await vi.advanceTimersByTimeAsync(12500);
+    await work;
+    const valid = Object.keys(change).length === 0;
+    expect(f.request.mock.calls.some(([path]) => path.endsWith('/lease/renew'))).toBe(true);
+    expect(f.callOps.mock.calls.filter(([action]) => action === DshOpsAction.CancelDesktopTurn)).toHaveLength(valid ? 1 : 0);
+    expect(f.exists()).toBe(!valid);
+  });
+
+  it('only observes a previously cancelled active stream after restart and requires a fresh delete-only permit', async () => {
+    const f = returnedTurn();
+    const active = vi.spyOn(f.runtime, 'isSessionActive').mockReturnValue(true);
+    f.callOps.mockResolvedValueOnce(f.returned);
+    await f.client.poll(true, true);
+    expect(f.store.run(f.id)?.status).toBe(RemoteRunStatus.Reconciling);
+    expect(f.store.get(RemoteDeletion.Fence + f.id)).toMatchObject({ phase: RemoteDeletion.Reconciling });
+    expect(f.exists()).toBe(true);
+    expect(f.finalize).not.toHaveBeenCalled();
+    f.deps.reconcileStop.mockImplementation(async () => {
+      f.store.updateRun(f.id, RemoteRunStatus.Cancelled);
+      return true;
+    });
+    await new RemoteSessionDeletionClient(f.deps).poll(true, true);
+    expect(f.exists()).toBe(true);
+    active.mockReturnValue(false);
+    await new RemoteSessionDeletionClient(f.deps).poll(true, true);
+    expect(f.exists()).toBe(false);
+    expect(f.runtime.cancelSessionConfirmed).toHaveBeenCalledOnce();
+    expect(f.request.mock.calls.filter(([path]) => path.endsWith('/permit')).map(([, , body]) => body.phase))
+      .toEqual([RemoteDeletion.Execute, RemoteDeletion.DeleteOnly]);
+  });
+
+  it('a deletion fence permits only observation of its exact idle children and never grants an ordinary withdrawal', async () => {
+    const f = returnedTurn();
+    f.callOps.mockResolvedValue({ status: DshRemoteTurnStatus.Unknown });
+    await f.client.poll(true, true);
+    const inspect = () => canConfirmIdleChildren(f.store, f.id, f.runId, f.requestId, environment, false);
+    expect(inspect()).toBe(true);
+    expect(canConfirmIdleChildren(f.store, f.id, f.runId, 'wrong-request', environment, false)).toBe(false);
+    expect(() => canWithdrawReturnedInput(f.store, f.id, f.runId, f.requestId, environment)).toThrow();
+    const original = f.store.deletionGuard(f.id);
+    f.store.put(RemoteDeletion.Guard + f.id, { ...original, version: '999' });
+    expect(inspect).toThrow();
+    f.store.put(RemoteDeletion.Guard + f.id, original);
+    f.store.put(RemoteDeletion.Fence + f.id, { phase: RemoteDeletion.Reconciling, localFenceId: 'successor' });
+    expect(inspect).toThrow();
+    expect(f.exists()).toBe(true);
+  });
+
   it('wakes publication for the matching task only after a confirmed cancellation without a permit', async () => {
     const f = fixture(), onCancelled = vi.fn();
     const normal = f.request.getMockImplementation()!;

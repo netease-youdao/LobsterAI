@@ -43,6 +43,8 @@ export class PopoChannelDriver extends BaseChannelDriver {
     this.logInfo = message => (options.log?.info ? options.log.info(message) : console.info(message));
     this.logWarn = message => (options.log?.warn ? options.log.warn(message) : console.warn(message));
     this.seen = new Set();
+    this.delivering = new Map();
+    this.peerTail = new Map();
   }
 
   async connect(signal) {
@@ -109,6 +111,8 @@ export class PopoChannelDriver extends BaseChannelDriver {
       let finished = false;
       let shuttingDown = false;
       let subscriptionId = null;
+      let protocol;
+      let ordered = Promise.resolve();
       let disconnectReceiptId = null;
       let lastServerActivityAt = Date.now();
       let serverHeartbeatTimeoutMs = 0;
@@ -212,13 +216,14 @@ export class PopoChannelDriver extends BaseChannelDriver {
           }
           if (command === 'CONNECTED' && !heartbeat) {
             subscriptionId = randomUUID();
+            protocol = headers.version;
             const serverHb = parseStompServerHeartbeatMs(headers['heart-beat']);
             const effectiveServerHb = serverHb > 0 ? Math.max(this.heartbeatMs, serverHb) : 0;
             serverHeartbeatTimeoutMs = effectiveServerHb > 0 ? effectiveServerHb * 3.5 : 0;
             ws.send(stompFrame('SUBSCRIBE', {
               id: subscriptionId,
               destination: '/robots/msg/OpenClaw/' + this.robotUid,
-              ack: 'auto',
+              ack: protocol === '1.2' || protocol === '1.1' ? 'client-individual' : 'client',
             }));
             clearTimeout(handshake);
             this.logInfo(
@@ -250,14 +255,26 @@ export class PopoChannelDriver extends BaseChannelDriver {
           } else if (command === 'MESSAGE') {
             try {
               const event = readMercuryEvent(body, this.config.aesKey);
-              if (event) {
-                void this.handleEvent(event).catch(err => {
-                  this.logWarn(
-                    `[POPO] Inbound delivery failed (instance=${this.instanceId}, eventType=${event.eventType ?? 'unknown'}): ${err instanceof Error ? err.message : String(err)}`,
-                  );
-                });
+              const deliver = async () => {
+                if (finished || shuttingDown) return;
+                if (event) await this.handleEvent(event, headers['message-id']);
+                if (finished || shuttingDown || signal.aborted) return;
+                const id = protocol === '1.2' ? headers.ack : headers['message-id'];
+                // Some older Mercury endpoints send no version or receipt id.
+                if (!protocol && !id) return;
+                if (!id || /[\r\n]/.test(id)) throw new Error('Missing or invalid POPO receipt id');
+                ws.send(stompFrame('ACK', protocol === '1.2' ? { id } : {
+                  'message-id': id, ...(protocol === '1.1' ? { subscription: subscriptionId } : {}),
+                }));
+              };
+              // STOMP 1.0 ACK is cumulative. Never acknowledge past a failed delivery.
+              if (protocol === '1.0' || (!protocol && headers['message-id'])) {
+                ordered = ordered.then(deliver).catch(finish);
+              } else {
+                void deliver().catch(finish);
               }
             } catch (err) {
+              if (protocol === '1.0' || !protocol) return finish(err);
               this.logWarn(
                 `[POPO] Invalid incoming robot event (instance=${this.instanceId}): ${err instanceof Error ? err.message : String(err)}`,
               );
@@ -284,15 +301,36 @@ export class PopoChannelDriver extends BaseChannelDriver {
     return this.api.downloadFile(file.fileId);
   }
 
-  async handleEvent(event) {
+  async handleEvent(event, transportId) {
     const msg = popoMessage(event, this.robotUid);
     if (!msg || !this.abortController || this.abortController.signal.aborted) return;
     const signal = this.abortController.signal;
-    if (msg.messageId) {
-      if (this.seen.has(msg.messageId)) return;
-      this.seen.add(msg.messageId);
+    const peer = JSON.stringify([msg.chatType, msg.chatId]);
+    const key = msg.messageId || transportId ? JSON.stringify([peer, msg.messageId || transportId]) : null;
+    if (key && this.seen.has(key)) return;
+    if (key && this.delivering.has(key)) return this.delivering.get(key);
+    // An attachment download may otherwise let /stop or /new overtake the
+    // message it is meant to control. Peers stay independent.
+    const prior = this.peerTail.get(peer);
+    const deliver = () => {
+      signal.throwIfAborted();
+      return this.deliverEvent(msg, signal, transportId);
+    };
+    const pending = prior ? prior.then(deliver) : deliver();
+    if (key) this.delivering.set(key, pending);
+    this.peerTail.set(peer, pending);
+    try {
+      await pending;
+      signal.throwIfAborted();
+      if (key) this.seen.add(key);
       if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value);
+    } finally {
+      if (this.peerTail.get(peer) === pending) this.peerTail.delete(peer);
+      if (key && this.delivering.get(key) === pending) this.delivering.delete(key);
     }
+  }
+
+  async deliverEvent(msg, signal, transportId) {
     const group = msg.chatType === 'group';
     const policy = (group ? this.config.groupPolicy : this.config.dmPolicy) ?? 'open';
     const allow = (group ? this.config.groupAllowFrom : this.config.allowFrom) ?? [];
@@ -357,6 +395,7 @@ export class PopoChannelDriver extends BaseChannelDriver {
     }
     if (signal.aborted) return;
     await this.onInbound({ ...message,
+      ...(!message.messageId && transportId ? { messageId: 'stomp:' + transportId } : {}),
       replyContext: { replyToMessageId: message.messageId, senderId: message.senderId, isGroup: message.chatType === 'group',
         ...(mentionUids?.length ? { popoMentionUids: mentionUids } : {}) },
       platform: this.platform, instanceId: this.instanceId,
@@ -434,5 +473,7 @@ export class PopoChannelDriver extends BaseChannelDriver {
     await this.closeWebhook?.();
     this.closeWebhook = null;
     this.seen.clear();
+    this.peerTail.clear();
+    this.delivering.clear();
   }
 }

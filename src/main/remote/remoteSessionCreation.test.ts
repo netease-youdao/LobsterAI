@@ -11,8 +11,9 @@ vi.mock('electron', () => ({ app: { getAppPath: () => '/mock' } }));
 import { delayed, fixture as childJournal, remoteTurnOperation, siblingReplyFixture, stopped } from '../../../tests/fixtures/dshDesktopChildRecovery';
 import { AgentId } from '../../shared/agent/constants';
 import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
-import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshPermissionPreset, DshRemoteTurnUnknownReason } from '../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../shared/remote/constants';
+import { RemoteDeletion } from '../../shared/remote/deletions';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { AgentAccessError } from '../agentOwnership';
 import { CoworkStore } from '../coworkStore';
@@ -1105,7 +1106,7 @@ it('keeps the desktop in stopping state between a live stream abort and durable 
   expect(remote.get(`desktopStop:${id}`)).toBeNull();
 });
 
-function stoppedDesktopFixture(file?: string) {
+function stoppedDesktopFixture(file?: string, beforeOfflineSettle?: () => Promise<void>) {
   const original = detachedDesktopTurn(file);
   const { id, requestId, native, run, binding } = original;
   const intent = { owner, route: RemoteEnvironment.Test, requestId, nativeId: native, runId: run.runId };
@@ -1123,6 +1124,7 @@ function stoppedDesktopFixture(file?: string) {
   const stop = new DshDesktopStop({
     store: () => remote, runSessionTransaction: operation => store.runSessionTransaction(operation),
     owner: actor, route: () => intent.route, client: () => client,
+    beforeOfflineSettle,
     evidence: new DshRemoteTurnEvidence(() => store, () => client),
     settle: (sessionId, _, status) => remote.updateRun(sessionId, status),
   });
@@ -1159,6 +1161,85 @@ it('settles a lost discard receipt on fresh observation without resending the wi
   expect(remote.get(`desktopStop:${id}`)).toBeTruthy();
   expect(await resume()).toBe(true);
   expect(callOps.mock.calls.filter(([, params]) => params.confirmReturnedInput)).toHaveLength(1);
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Cancelled);
+});
+
+it('an existing deletion fence allows only an observation of the original stop, including an active stream without replay', async () => {
+  const { stop, remote, store, id, requestId, callOps, resume } = stoppedDesktopFixture();
+  remote.put(RemoteDeletion.Fence + id, { phase: RemoteDeletion.Reconciling });
+  expect(stop.observePending(id, requestId, () => {})).toBeUndefined();
+  expect(await resume()).toBe(false);
+  expect(callOps).not.toHaveBeenCalled();
+  const client = { callOps } as unknown as DshTypertClient;
+  const evidence = new DshRemoteTurnEvidence(() => store, () => client);
+  callOps.mockReset().mockResolvedValue(withdrawn);
+  await evidence.query(id, requestId);
+  expect(callOps.mock.calls[0][0]).toBe(DshOpsAction.InspectRemoteTurn);
+  expect(callOps.mock.calls[0][1]).toMatchObject({ requestId, flushPendingDiscard: true });
+  remote.remove(RemoteDeletion.Fence + id);
+  await evidence.query(id, requestId);
+  expect(callOps.mock.calls[1][1]).not.toHaveProperty('flushPendingDiscard');
+});
+
+it('a persisted stop can target one cold queued input only before any native turn has started', async () => {
+  const { callOps, remote, id, resume } = stoppedDesktopFixture();
+  const queued = { ...returnedInput, status: DshRemoteTurnStatus.Unknown, turn: null, accepted: true,
+    unknownReason: DshRemoteTurnUnknownReason.ColdQueued };
+  callOps.mockReset().mockResolvedValueOnce(queued).mockResolvedValueOnce(withdrawn);
+  expect(await resume()).toBe(false);
+  expect(remote.get(`desktopStop:${id}`)).toBeTruthy();
+  callOps.mockResolvedValueOnce(queued).mockResolvedValue({ ...withdrawn, turn: null });
+  expect(await resume()).toBe(true);
+  expect(callOps.mock.calls[3][1].confirmReturnedInput).toEqual({ turn: null, itemId: queued.pendingItem });
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Cancelled);
+});
+
+it.each([DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Failed, DshRemoteTurnStatus.Interrupted])(
+  'a successor arriving during replay blocks settlement of an earlier %s receipt', async status => {
+    const replay = vi.fn(async () => {});
+    const { callOps, remote, id, resume } = stoppedDesktopFixture(undefined, replay);
+    const receipt = { ...withdrawn, status };
+    callOps.mockReset().mockResolvedValueOnce(receipt).mockResolvedValueOnce({ ...receipt, hasActiveRun: true })
+      .mockResolvedValue(receipt);
+    expect(await resume()).toBe(false);
+    expect(replay).toHaveBeenCalledOnce();
+    expect(remote.get(`desktopStop:${id}`)).toBeTruthy();
+    expect(remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+    expect(await resume()).toBe(true);
+    expect(remote.run(id)?.status).toBe(status);
+  },
+);
+
+it('retains the stop if a successor arrives during replay after the original withdrawal reply was lost', async () => {
+  const replay = vi.fn(async () => {});
+  const { callOps, remote, id, resume } = stoppedDesktopFixture(undefined, replay);
+  callOps.mockRejectedValueOnce(new Error('reply lost'));
+  expect(await resume()).toBe(false);
+  callOps.mockResolvedValueOnce(withdrawn).mockResolvedValueOnce({ ...withdrawn, hasActiveRun: true });
+  expect(await resume()).toBe(false);
+  expect(replay).toHaveBeenCalledOnce();
+  expect(remote.get(`desktopStop:${id}`)).toBeTruthy();
+  expect(remote.run(id)?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(await resume()).toBe(true);
+  expect(callOps.mock.calls.filter(([, params]) => params.confirmReturnedInput)).toHaveLength(1);
+});
+
+it('retries a failed durable withdrawal even after the Host acknowledged cancellation of the running turn', async () => {
+  const { callOps, remote, id, resume, requestId } = stoppedDesktopFixture();
+  const target = { turn: returnedInput.turn, itemId: returnedInput.pendingItem };
+  callOps.mockReset().mockResolvedValueOnce({
+    status: DshRemoteTurnStatus.Running, turn: target.turn, stopId: requestId, cancelRequested: true,
+  }).mockResolvedValueOnce(returnedInput).mockRejectedValueOnce(new Error('disk full'))
+    .mockResolvedValueOnce({ status: DshRemoteTurnStatus.Unknown, hasActiveRun: true, pendingReturnedInputFlush: target })
+    .mockResolvedValue(withdrawn);
+  expect(await resume()).toBe(false);
+  expect(remote.get(`desktopStop:${id}`)).toBeTruthy();
+  expect(await resume()).toBe(true);
+  expect(callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectDesktopTurn, DshOpsAction.CancelDesktopTurn,
+    DshOpsAction.InspectDesktopTurn, DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectDesktopTurn,
+  ]);
+  expect(callOps.mock.calls[4][1].confirmReturnedInput).toEqual(target);
   expect(remote.run(id)?.status).toBe(RemoteRunStatus.Cancelled);
 });
 
@@ -1207,7 +1288,8 @@ it('rejects an owner change during withdrawal, an outdated receipt or a successo
   });
   expect(await resume()).toBe(false);
   actor.mockReturnValue(owner);
-  for (const reply of [returnedInput, { ...withdrawn, turn: 1 }, { ...withdrawn, hasActiveRun: undefined }]) {
+  for (const reply of [returnedInput, { ...withdrawn, turn: 1 }, { ...withdrawn, hasActiveRun: undefined },
+    { ...withdrawn, accepted: false }, { ...withdrawn, stopId: 'another' }]) {
     callOps.mockResolvedValueOnce(returnedInput).mockResolvedValueOnce(reply);
     expect(await resume()).toBe(false);
   }

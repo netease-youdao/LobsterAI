@@ -6,10 +6,12 @@
 import { randomUUID } from 'node:crypto';
 
 import { classifyErrorKey } from '../../common/coworkErrorClassify';
+import { DesktopStopTiming } from '../../shared/cowork/desktopStop';
 import {
   buildCoworkImageAttachmentPreviews,
   type CoworkImageAttachmentPayload,
 } from '../../shared/cowork/imageAttachments';
+import { isPlanCommandPrompt } from '../../shared/cowork/planMode';
 import {
   RetainedImPlatform,
   type RetainedImPlatform as RetainedImPlatformType,
@@ -25,12 +27,12 @@ import { ImPeerKind } from '../../shared/platform';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import type { CoworkMessage } from '../coworkStore';
 import { lookupTranslation, t } from '../i18n';
-import type { CoworkLocalMediaAttachment, CoworkRuntime, CoworkStartOptions } from '../libs/agentEngine/types';
+import type { CoworkLocalMediaAttachment, CoworkRuntime, CoworkRuntimeEvents, CoworkStartOptions } from '../libs/agentEngine/types';
 import { isGoalCommandPrompt } from '../libs/dsh/dshGoalPrompt';
 import { buildChannelDisplayName } from '../libs/openclawChannelSessionSync';
 import { recordImHistoryTurn } from '../remote/automationHistoryLedger';
 import { canUseAutomationSource, imAutomationSourceId, prepareAutomationTurn } from '../remote/automationOwnership';
-import { sameOwner } from '../remote/canonical';
+import { payloadHash, sameOwner } from '../remote/canonical';
 import { isRetainedImPlatform } from './dshChannelsBridge';
 import { type ActiveFeishuHistory, FEISHU_HISTORY_INSTRUCTION } from './feishuHistoryTool';
 import { ImApprovalRelay } from './imApprovalRelay';
@@ -52,6 +54,7 @@ import {
   resolveImQueueIdentity,
   syncFeishuTopicMappingsAndTitle,
 } from './imConversationRoute';
+import { type ImInboundInbox, imInboundKey, ImInboundPhase, ImInboundSuperseded } from './imInboundInbox';
 import { ImReplyMessageType, isDeepSeekInhouse, stripInhouseThinking, stripThinkingBlocks } from './imReplyGuard';
 import { beginImReply, withImReplyFooter } from './imReplyProgress';
 import { buildImOriginScheduleDelivery, imScheduleInstruction } from './imScheduledDelivery';
@@ -114,6 +117,8 @@ export interface DshImInboundEvent {
   /** Bot's own username when known (used to filter Telegram `/cmd@other_bot` commands). */
   botUsername?: string;
   attachments?: DshImInboundAttachment[];
+  /** The bridge omitted the entire media batch. Never interpret the surviving caption. */
+  attachmentLimitExceeded?: boolean;
   messageId?: string;
   quotedFileKeys?: string[];
   chatType?: 'direct' | 'group';
@@ -125,6 +130,7 @@ export interface DshImInboundEvent {
 export type DshImInboundCoworkStorePort = ImRouteCoworkStorePort;
 
 export interface DshImInboundIMStorePort extends ImRouteIMStorePort {
+  getInboundInbox?(): ImInboundInbox;
   getWeixinQuotedFiles(sessionId: string, keys: string[]): CoworkLocalMediaAttachment[];
   getFeishuInstanceConfig(instanceId: string): Pick<FeishuOpenClawConfig, 'streaming' | 'footer'> | null;
 }
@@ -144,6 +150,8 @@ export type DshImInboundCommandDeps = Pick<
 >;
 
 export interface DshImInboundHandlerDeps extends DshImInboundCommandDeps {
+  isInboundConfigured?: (platform: string, instanceId: string, agentId: string) => boolean;
+  canResumeInbound?: (platform: string, instanceId: string, agentId: string) => boolean;
   coworkStore: DshImInboundCoworkStorePort;
   imStore: DshImInboundIMStorePort;
   runtime: ImTurnRuntime & Pick<CoworkRuntime, 'startSession' | 'continueSession'>
@@ -183,7 +191,15 @@ const DEFAULT_MEDIA_COALESCE_MS = 1_200;
 const DEFAULT_MAX_COALESCE_WAIT_MS = 4_000;
 const MAX_SEEN_MESSAGE_IDS = 512;
 
-type QueuedImEvent = DshImInboundEvent & { desktopOwner: RemoteOwner | null };
+type QueuedImEvent = DshImInboundEvent & {
+  desktopOwner: RemoteOwner | null;
+  receivedAt: number;
+  inboxKey?: string;
+  recovered?: boolean;
+  prepared?: { sessionId: string; requestId: string };
+};
+
+const inboxKeys = (events: QueuedImEvent[]) => events.flatMap(event => event.inboxKey ? [event.inboxKey] : []);
 
 function sameDesktopAccount(left: RemoteOwner | null, right: RemoteOwner | null): boolean {
   return left === null ? right === null : sameOwner(left, right);
@@ -191,6 +207,17 @@ function sameDesktopAccount(left: RemoteOwner | null, right: RemoteOwner | null)
 
 interface ActiveImRun {
   sessionId: string | null;
+  requestId?: string;
+  consumed?: boolean;
+  waitingFor?: { sessionId: string; runId: string };
+  declining?: boolean;
+  canReply?: () => boolean;
+  replyFailed?: boolean;
+  unconfirmedStop?: boolean;
+  retainInput?: boolean;
+  submitted?: boolean;
+  submitFailed?: boolean;
+  stopping?: { request: Promise<ImStopOutcome>; handoff: Promise<void>; cancelWait: () => void };
   interrupted: boolean;
   finishedWithoutStop?: boolean;
   detach?: () => void;
@@ -207,10 +234,11 @@ interface ConversationQueueState {
   debounceTimer: ReturnType<typeof setTimeout> | null;
   firstPendingAt: number | null;
   activeRun: ActiveImRun | null;
-  waiters: Array<() => void>;
+  waiters: Map<QueuedImEvent, () => void>;
 }
 
 function parseInboundSlashCommand(event: DshImInboundEvent): ParsedImSlashCommand | null {
+  if (event.attachmentLimitExceeded) return null;
   return parseImSlashCommand({
     text: event.text,
     commandText: event.commandText,
@@ -224,6 +252,10 @@ function parseInboundSlashCommand(event: DshImInboundEvent): ParsedImSlashComman
 function sameGroupTurn(first: DshImInboundEvent, next: DshImInboundEvent): boolean {
   return first === next || Boolean(first.senderId && first.senderId === next.senderId
     && inboundBot(first) === inboundBot(next));
+}
+
+function hasImage(event: DshImInboundEvent): boolean {
+  return Boolean(event.attachments?.some(attachment => attachment.kind === DshImAttachmentKind.Image));
 }
 
 function extractTurnReplyText(
@@ -305,9 +337,10 @@ export function parseDshImInboundEvent(payload: unknown): DshImInboundEvent | nu
   const platform = typeof rec.platform === 'string' ? rec.platform.trim().toLowerCase() : '';
   const chatId = typeof rec.chatId === 'string' ? rec.chatId.trim() : '';
   const text = typeof rec.text === 'string' ? rec.text.trim() : '';
-  const attachments = parseAttachments(rec.attachments);
+  const attachmentLimitExceeded = rec.attachmentLimitExceeded === true;
+  const attachments = attachmentLimitExceeded ? [] : parseAttachments(rec.attachments);
   const quotedFileKeys = platform === RetainedImPlatform.Weixin ? parseWeixinFileKeys(rec.quotedFileKeys) : undefined;
-  if (!platform || !isRetainedImPlatform(platform) || !chatId || (!text && attachments.length === 0)) {
+  if (!platform || !isRetainedImPlatform(platform) || !chatId || (!text && attachments.length === 0 && !attachmentLimitExceeded)) {
     return null;
   }
   return {
@@ -327,6 +360,7 @@ export function parseDshImInboundEvent(payload: unknown): DshImInboundEvent | nu
       ? { botUsername: rec.botUsername.trim() }
       : {}),
     ...(attachments.length > 0 ? { attachments } : {}),
+    ...(attachmentLimitExceeded ? { attachmentLimitExceeded } : {}),
     ...(quotedFileKeys ? { quotedFileKeys } : {}),
     messageId: typeof rec.messageId === 'string' ? rec.messageId.trim() : undefined,
     chatType: rec.chatType === 'group' ? 'group' : 'direct',
@@ -358,6 +392,9 @@ export class DshImInboundHandler {
   private readonly maxCoalesceWaitMs: number;
   private readonly conversations = new Map<string, ConversationQueueState>();
   private readonly seenMessageIds = new Set<string>();
+  private readonly inbox?: ImInboundInbox;
+  private readonly queuedKeys = new Set<string>();
+  private readonly resumedSources = new Set<string>();
   private readonly pendingNewSessionCommands = new WeakMap<DshImInboundEvent, ParsedImSlashCommand>();
   private readonly approvalRelay: ImApprovalRelay | null;
   private readonly commandRouter: ImCommandRouter;
@@ -365,6 +402,7 @@ export class DshImInboundHandler {
 
   constructor(deps: DshImInboundHandlerDeps) {
     this.deps = deps;
+    this.inbox = deps.imStore.getInboundInbox?.();
     this.turnEvents = new ImTurnEventRouter(deps.runtime);
     this.mediaCoalesceMs = deps.mediaCoalesceMs ?? DEFAULT_MEDIA_COALESCE_MS;
     this.maxCoalesceWaitMs = deps.maxCoalesceWaitMs ?? DEFAULT_MAX_COALESCE_WAIT_MS;
@@ -415,10 +453,8 @@ export class DshImInboundHandler {
           hasPendingApproval: Boolean(this.approvalRelay?.hasPendingApproval(queueKey)),
         };
       },
-      stopQueue: (queueKey, fallbackSessionId) => this.stopConversationQueue(
-        queueKey,
-        fallbackSessionId,
-        this.deps.coworkStore.remoteCreationOwner?.() ?? null,
+      stopQueue: (queueKey, fallbackSessionId, instanceId) => this.stopConversationQueue(
+        queueKey, fallbackSessionId, this.deps.coworkStore.remoteCreationOwner?.() ?? null, instanceId,
       ),
     };
   }
@@ -437,10 +473,13 @@ export class DshImInboundHandler {
         state.activeRun.interrupted = true;
         state.activeRun.discardOnStop = true;
         state.activeRun.detach?.();
+        state.activeRun.stopping?.cancelWait();
       }
-      for (const resolve of state.waiters.splice(0)) resolve();
+      for (const resolve of state.waiters.values()) resolve();
+      state.waiters.clear();
     }
     this.conversations.clear();
+    this.queuedKeys.clear();
   }
 
   getFeishuHistory(sessionId: string): ActiveFeishuHistory | undefined {
@@ -452,7 +491,8 @@ export class DshImInboundHandler {
 
   resolveActiveImScheduleDelivery(sessionId: string) {
     for (const { activeRun } of this.conversations.values()) {
-      if (activeRun?.sessionId !== sessionId || activeRun.interrupted || !activeRun.dispatchedToRuntime) continue;
+      if (activeRun?.sessionId !== sessionId || activeRun.interrupted || !activeRun.dispatchedToRuntime
+        || activeRun.canReply?.() === false) continue;
       const event = activeRun.events[activeRun.events.length - 1];
       const platform = event.platform.trim().toLowerCase();
       if (!isRetainedImPlatform(platform)) return undefined;
@@ -481,7 +521,8 @@ export class DshImInboundHandler {
 
   resolvePopoScheduleGroup(sessionId: string, group: string) {
     for (const { activeRun } of this.conversations.values()) {
-      if (activeRun?.sessionId !== sessionId || activeRun.interrupted || !activeRun.dispatchedToRuntime) continue;
+      if (activeRun?.sessionId !== sessionId || activeRun.interrupted || !activeRun.dispatchedToRuntime
+        || activeRun.canReply?.() === false) continue;
       const event = activeRun.events[activeRun.events.length - 1];
       const instance = inboundBot(event);
       const agent = event.agentId || 'main';
@@ -495,38 +536,122 @@ export class DshImInboundHandler {
     return undefined;
   }
 
+  /** Replay only durable, never-submitted messages for the current account. */
+  resumePending(platform?: string, instanceId?: string): number {
+    if (!this.inbox || this.disposed) return 0;
+    const store = this.deps.coworkStore;
+    const desktopOwner = store.remoteCreationOwner?.() ?? null;
+    let count = 0;
+    const queues = new Set<string>();
+    for (const row of this.inbox.pending(desktopOwner, platform, instanceId)) {
+      if (this.queuedKeys.has(row.key)
+        || !canUseAutomationSource(store, imAutomationSourceId(row.platform, row.instanceId))) continue;
+      let inbound: DshImInboundEvent | null;
+      let pendingReset: boolean;
+      try {
+        const payload = JSON.parse(row.payload);
+        inbound = parseDshImInboundEvent(payload);
+        pendingReset = payload?.pendingReset === true;
+      } catch { continue; }
+      if (!inbound || inbound.platform !== row.platform || inboundBot(inbound) !== row.instanceId
+        || (inbound.messageId && imInboundKey(inbound, desktopOwner) !== row.key)
+        || this.deps.isInboundConfigured?.(row.platform, row.instanceId, inbound.agentId || 'main') === false
+        || this.deps.canResumeInbound?.(row.platform, row.instanceId, inbound.agentId || 'main') === false) continue;
+      const command = parseInboundSlashCommand(inbound);
+      if (pendingReset ? command?.command !== ImSlashCommand.New || !command.args || row.requestId : command) continue;
+      const identity = resolveImQueueIdentity(inbound, this.deps.imStore);
+      if (!identity) continue;
+      if (inbound.attachmentLimitExceeded) {
+        void this.declineOversized({ ...inbound, desktopOwner, receivedAt: row.receivedAt }, row.key);
+        count++;
+        continue;
+      }
+      this.queuedKeys.add(row.key);
+      const prepared = row.sessionId && row.requestId ? { sessionId: row.sessionId, requestId: row.requestId } : undefined;
+      const event = { ...inbound, desktopOwner, receivedAt: row.receivedAt, inboxKey: row.key, prepared, recovered: true };
+      if (command) this.pendingNewSessionCommands.set(event, command);
+      void this.enqueueConversationEvent(identity.queueKey, event, { interruptActiveRun: false, deferDrain: true });
+      queues.add(identity.queueKey);
+      count++;
+    }
+    // Restore a previously prepared multi-message batch before draining its first item.
+    for (const queueKey of queues) this.scheduleDrain(queueKey, this.conversations.get(queueKey)!);
+    return count;
+  }
+
+  private remember(key: string): void {
+    this.seenMessageIds.add(key);
+    if (this.seenMessageIds.size > MAX_SEEN_MESSAGE_IDS) {
+      const oldest = this.seenMessageIds.values().next().value;
+      if (oldest !== undefined) this.seenMessageIds.delete(oldest);
+    }
+  }
+
+  private release(state: ConversationQueueState, event: QueuedImEvent): void {
+    if (event.inboxKey) {
+      this.queuedKeys.delete(event.inboxKey);
+      if (!this.inbox) this.remember(event.inboxKey);
+    }
+    state.waiters.get(event)?.();
+    state.waiters.delete(event);
+  }
+
+  // Reject separately, including while another message is awaiting approval.
+  // A caption such as "/stop" or "1" is not a command or a permission decision.
+  private async declineOversized(event: QueuedImEvent, key: string): Promise<void> {
+    this.queuedKeys.add(key);
+    try {
+      const sent = await this.sendReplySafe(event.platform, inboundBot(event), event.chatId,
+        t('imAttachmentBatchTooLarge'), event.replyContext, undefined, undefined,
+        () => sameDesktopAccount(event.desktopOwner, this.deps.coworkStore.remoteCreationOwner?.() ?? null));
+      if (!this.disposed) {
+        if (sent) this.closeInbox([key], ImInboundPhase.Declined);
+        else this.holdInbox([key]);
+      }
+    } finally {
+      this.queuedKeys.delete(key);
+      if (!this.inbox) this.remember(key);
+    }
+  }
+
   enqueue(inbound: DshImInboundEvent): Promise<void> {
-    if (this.disposed) return Promise.resolve();
+    if (this.disposed) throw new Error('IM inbound handler is closed');
     const desktopOwner = this.deps.coworkStore.remoteCreationOwner?.() ?? null;
-    const event: QueuedImEvent = { ...inbound, desktopOwner };
+    const event: QueuedImEvent = { ...inbound, desktopOwner, receivedAt: Date.now() };
     const platform = event.platform.trim().toLowerCase();
     const instanceId = inboundBot(event);
     const agentId = event.agentId?.trim() || 'main';
 
     const sourceId = imAutomationSourceId(platform, instanceId);
-    if (!canUseAutomationSource(this.deps.coworkStore, sourceId)) {
-      console.warn(`[DshImInbound] Source access denied platform=${platform} agent=${agentId}`);
-      return Promise.resolve();
+    if (!canUseAutomationSource(this.deps.coworkStore, sourceId)
+      || this.deps.isInboundConfigured?.(platform, instanceId, agentId) === false) {
+      throw new Error('IM source access denied');
     }
-    if (event.messageId) {
-      const dedupeKey = `${platform}:${instanceId}:${event.messageId}`;
-      if (this.seenMessageIds.has(dedupeKey)) {
-        return Promise.resolve();
-      }
-      this.seenMessageIds.add(dedupeKey);
-      while (this.seenMessageIds.size > MAX_SEEN_MESSAGE_IDS) {
-        const oldest = this.seenMessageIds.values().next().value;
-        if (oldest === undefined) break;
-        this.seenMessageIds.delete(oldest);
-      }
+    const parsedCommand = parseInboundSlashCommand(event);
+    const sourceKey = payloadHash([desktopOwner, sourceId, agentId]);
+    // During bootstrap the channel may receive B while an earlier A is still
+    // waiting for the host. Persist B in the same FIFO instead of bypassing A.
+    const resetWithPrompt = parsedCommand?.command === ImSlashCommand.New && !!parsedCommand.args;
+    const durable = this.inbox && (!parsedCommand || resetWithPrompt);
+    const defer = durable && this.deps.canResumeInbound?.(platform, instanceId, agentId) === false;
+    if (defer) this.resumedSources.delete(sourceKey);
+    else if (durable && !event.attachmentLimitExceeded && !this.resumedSources.has(sourceKey)) {
+      this.resumePending(platform, instanceId);
+      this.resumedSources.add(sourceKey);
     }
+    const key = imInboundKey(event, desktopOwner);
+    if (this.queuedKeys.has(key) || this.seenMessageIds.has(key) || this.inbox?.has(key)) return Promise.resolve();
 
     const identity = resolveImQueueIdentity(event, this.deps.imStore);
-    if (!identity) return Promise.resolve();
+    if (!identity) throw new Error('IM conversation unavailable');
     const { queueKey } = identity;
+    if (event.attachmentLimitExceeded) {
+      if (this.inbox && !this.inbox.accept(key, inbound, desktopOwner, event.receivedAt)) return Promise.resolve();
+      return defer ? Promise.resolve() : this.declineOversized(event, key);
+    }
 
-    const parsedCommand = parseInboundSlashCommand(event);
     if (parsedCommand) {
+      if (event.messageId && !durable) this.remember(key);
       console.debug(
         `[DshImInbound] Dispatching slash command platform=${platform} instance=${instanceId} command=${parsedCommand.command} messageId=${event.messageId ?? 'none'}`,
       );
@@ -543,6 +668,16 @@ export class DshImInboundHandler {
         if (replayed) {
           return this.commandRouter.sendReplyText(event, replayed.replyText);
         }
+        const current = this.conversations.get(queueKey)?.activeRun;
+        if (current && (current.waitingFor || current.canReply?.() === false || !sameDesktopAccount(current.events[0].desktopOwner, desktopOwner)
+          || inboundBot(current.events[0]) !== instanceId)) {
+          return this.commandRouter.declineNewSession(event, parsedCommand, current.waitingFor?.sessionId ?? null);
+        }
+        if (this.inbox && resetWithPrompt) {
+          if (!this.inbox.accept(key, inbound, desktopOwner, event.receivedAt, true) || defer) return Promise.resolve();
+          event.inboxKey = key;
+          this.queuedKeys.add(key);
+        }
         this.approvalRelay?.cancelPendingForQueue(queueKey, t('imCommandNewCancelledApprovalReason'));
         this.pendingNewSessionCommands.set(event, parsedCommand);
         return this.enqueueConversationEvent(queueKey, event, { interruptActiveRun: true });
@@ -553,27 +688,52 @@ export class DshImInboundHandler {
     // If an approval request is currently awaiting confirmation for this IM
     // conversation, intercept the reply instead of interrupting the active turn.
     const activeRun = this.conversations.get(queueKey)?.activeRun;
+    let interruptActiveRun = true;
     if (activeRun && sameDesktopAccount(desktopOwner, activeRun.events[0].desktopOwner)
       && inboundBot(activeRun.events[0]) === instanceId && this.approvalRelay?.hasPendingApproval(queueKey)) {
-      return this.approvalRelay.tryHandleInboundReply(queueKey, {
-        text: event.text,
-        senderId: event.senderId,
-        chatType: event.chatType,
-        replyContext: event.replyContext,
-        onReplyContextUpdated: (updated) => {
-          activeRun.latestReplyContext = updated;
-        },
-      }).then((result) => {
-        if (result.handled) {
-          return;
+      const route = this.approvalRelay.shouldIntercept(queueKey, event);
+      if (route.handled) {
+        if (event.messageId) {
+          if (this.inbox && !this.inbox.consumeApproval(key, event, desktopOwner, event.receivedAt)) return Promise.resolve();
+          if (!this.inbox) this.remember(key);
         }
-        return this.enqueueConversationEvent(queueKey, event, {
-          interruptActiveRun: !result.ignoredUnauthorizedSender,
-        });
-      });
+        return this.approvalRelay.tryHandleInboundReply(queueKey, {
+          text: event.text,
+          senderId: event.senderId,
+          chatType: event.chatType,
+          replyContext: event.replyContext,
+          onReplyContextUpdated: (updated) => { activeRun.latestReplyContext = updated; },
+        }).then((): void => undefined);
+      }
+      interruptActiveRun = !route.ignoredUnauthorizedSender;
     }
 
-    return this.enqueueConversationEvent(queueKey, event, { interruptActiveRun: true });
+    // The channel bridge acknowledges immediately after this synchronous write.
+    if (this.inbox && !this.inbox.accept(key, inbound, desktopOwner, event.receivedAt)) return Promise.resolve();
+    if (defer) return Promise.resolve();
+    this.queuedKeys.add(key);
+    event.inboxKey = key;
+    return this.enqueueConversationEvent(queueKey, event, { interruptActiveRun });
+  }
+
+  private holdInbox(keys: string[], requestId?: string): void {
+    try {
+      this.inbox?.review(keys, requestId);
+    } catch {
+      console.error('[DshImInbound] Unable to record unresolved delivery');
+    }
+  }
+
+  private closeInbox(...args: Parameters<ImInboundInbox['close']>): boolean {
+    if (!this.inbox || !args[0].length) return true;
+    try {
+      this.inbox.close(...args);
+      return true;
+    } catch {
+      console.error('[DshImInbound] Unable to finalize delivery');
+      this.holdInbox(args[0], args[2]);
+      return false;
+    }
   }
 
   private async requestStopSession(sessionId: string): Promise<ImStopOutcome> {
@@ -591,33 +751,131 @@ export class DshImInboundHandler {
     return ImStopOutcome.StopUnavailable;
   }
 
+  // sessionStopped ends the stream before DSH has necessarily drained its inbox.
+  // Keep the handoff tied to the interrupted request even after its monitor closes.
+  private stopActiveRun(state: ConversationQueueState, run: ActiveImRun, sessionId: string): Promise<ImStopOutcome> {
+    if (run.stopping) return run.stopping.request;
+    // If stop wins while the adapter prepares a user row, no later callback or
+    // restart may send that prompt. Already-submitted rows are unaffected.
+    this.closeInbox(inboxKeys(run.events), ImInboundPhase.Declined, run.requestId);
+    const scope = this.turnEvents.open(sessionId);
+    const { promise, resolve } = Promise.withResolvers<ImStopOutcome>();
+    // Delivery only bounds one RPC. A valid stop may need additional probes.
+    const timeout = setTimeout(() => resolve(ImStopOutcome.StopUnavailable), DesktopStopTiming.Recovery);
+    timeout.unref?.();
+    const cancelWait = () => resolve(ImStopOutcome.StopUnavailable);
+    scope.events.on('runTermination', (_, requestId) => {
+      if (requestId && requestId === run.requestId && !this.deps.runtime.isSessionActive?.(sessionId)) {
+        resolve(ImStopOutcome.StopRequested);
+      }
+    });
+    const handoff = promise.then(async outcome => {
+      clearTimeout(timeout);
+      scope.close();
+      if (outcome === ImStopOutcome.StopUnavailable && !this.disposed && !run.finishedWithoutStop) {
+        run.unconfirmedStop = true;
+        // Never replay dispatched work. Decline only the new, unsent messages.
+        const declined = state.pendingEvents.filter(event => sameDesktopAccount(event.desktopOwner, run.events[0].desktopOwner));
+        const closed = this.closeInbox(inboxKeys(declined), ImInboundPhase.Declined);
+        state.pendingEvents = state.pendingEvents.filter(event => !sameDesktopAccount(event.desktopOwner, run.events[0].desktopOwner));
+        if (!state.pendingEvents.length) state.firstPendingAt = null;
+        for (const event of declined) {
+          await this.replyNotAccepted(event, !closed);
+          this.release(state, event);
+        }
+        run.stopping = undefined;
+      }
+    });
+    // /stop gets the actual engine response, even if the queue wait expires first.
+    const request = this.requestStopSession(sessionId);
+    run.stopping = { request, handoff, cancelWait };
+    void request.then(outcome => {
+      if (outcome === ImStopOutcome.StopRequested) {
+        run.unconfirmedStop = false;
+        run.detach?.();
+        resolve(outcome);
+      } else if (!state.pendingEvents.length) cancelWait();
+    });
+    return request;
+  }
+
+  private async replyNotAccepted(event: QueuedImEvent, unconfirmed = false): Promise<void> {
+    await this.sendReplySafe(event.platform.trim().toLowerCase(), inboundBot(event), event.chatId.trim(),
+      t(unconfirmed ? 'imReplyDeliveryUnconfirmed' : 'imReplyPreviousRunPending'), event.replyContext, undefined, undefined,
+      () => sameDesktopAccount(event.desktopOwner, this.deps.coworkStore.remoteCreationOwner?.() ?? null));
+  }
+
+  // The stream can publish complete before the bound run is durably terminal.
+  // Recheck the ledger after the notification, never release on the event alone.
+  private async waitForPreviousRun(run: ActiveImRun, sessionId: string, runId: string): Promise<void> {
+    run.waitingFor = { sessionId, runId };
+    const scope = this.turnEvents.open(sessionId);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const timeout = setTimeout(resolve, DesktopStopTiming.Recovery);
+    timeout.unref?.();
+    run.detach = resolve;
+    const check = () => {
+      try {
+        if (!this.deps.coworkStore.remote?.activeDecisionRun(sessionId)) resolve();
+      } catch { resolve(); } // The caller revalidates the session before dispatch.
+    };
+    scope.events.on('runTermination', check);
+    // A cold recovery can settle the ledger without a live stream notification.
+    const poll = setInterval(check, DesktopStopTiming.Delivery);
+    poll.unref?.();
+    try {
+      await promise;
+    } finally {
+      run.waitingFor = undefined;
+      run.detach = undefined;
+      clearInterval(poll);
+      clearTimeout(timeout);
+      scope.close();
+    }
+  }
+
+  private hasPreviousRun(sessionId: string): boolean {
+    return Boolean(this.deps.runtime.isSessionActive?.(sessionId)
+      || this.deps.coworkStore.remote?.activeDecisionRun(sessionId));
+  }
+
   private async stopConversationQueue(
     queueKey: string,
     fallbackSessionId: string | null,
     desktopOwner: RemoteOwner | null,
+    instanceId: string,
   ): Promise<ImStopOutcome> {
-    const cancelledApproval = Boolean(
-      this.approvalRelay?.cancelPendingForQueue(queueKey, t('imCommandStopCancelledApprovalReason')),
-    );
     const state = this.conversations.get(queueKey);
+    const matches = (event: QueuedImEvent) => sameDesktopAccount(desktopOwner, event.desktopOwner)
+      && inboundBot(event) === instanceId;
+    const cancelledApproval = Boolean((!state?.activeRun || matches(state.activeRun.events[0]))
+      && this.approvalRelay?.cancelPendingForQueue(queueKey, t('imCommandStopCancelledApprovalReason')));
+    // /stop may be the first delivery after restart, before channel-ready.
+    // Cancel cold work here instead of waking it up to process the command.
+    const cold: string[] = [];
+    for (const row of this.inbox?.pending(desktopOwner, undefined, instanceId) ?? []) {
+      if (this.queuedKeys.has(row.key)) continue;
+      let event: DshImInboundEvent | null;
+      try { event = parseDshImInboundEvent(JSON.parse(row.payload)); } catch { continue; }
+      if (event && resolveImQueueIdentity(event, this.deps.imStore)?.queueKey === queueKey) cold.push(row.key);
+    }
+    this.closeInbox(cold, ImInboundPhase.Declined);
     if (!state) {
-      if (cancelledApproval) {
-        return ImStopOutcome.StoppedPending;
-      }
-      if (fallbackSessionId && this.deps.runtime.isSessionActive?.(fallbackSessionId)) {
-        return this.requestStopSession(fallbackSessionId);
-      }
-      return ImStopOutcome.NothingToStop;
+      if (fallbackSessionId && this.hasPreviousRun(fallbackSessionId)) return this.requestStopSession(fallbackSessionId);
+      return cancelledApproval || cold.length ? ImStopOutcome.StoppedPending : ImStopOutcome.NothingToStop;
     }
 
     const active = state.activeRun;
     const pendingBarriers = state.pendingEvents.filter(
-      (ev) => this.isNewSessionBarrier(ev) || !sameDesktopAccount(desktopOwner, ev.desktopOwner),
+      (ev) => this.isNewSessionBarrier(ev) || !matches(ev),
     );
-    const cancelledPending = pendingBarriers.length < state.pendingEvents.length;
+    const cancelled = state.pendingEvents.filter(ev => !this.isNewSessionBarrier(ev) && matches(ev));
+    const cancelledPending = cancelled.length > 0 || cold.length > 0;
+    this.closeInbox(inboxKeys(cancelled), ImInboundPhase.Declined);
+    for (const event of cancelled) this.release(state, event);
     state.pendingEvents = pendingBarriers;
 
-    if (!active || !sameDesktopAccount(desktopOwner, active.events[0].desktopOwner)
+    if (!active || !matches(active.events[0])
       || active.isNewSessionBarrier || this.isNewSessionBarrier(active.events[0])) {
       if (!active && state.debounceTimer) {
         clearTimeout(state.debounceTimer);
@@ -628,7 +886,7 @@ export class DshImInboundHandler {
       if (cancelledPending || cancelledApproval) {
         return ImStopOutcome.StoppedPending;
       }
-      if (fallbackSessionId && this.deps.runtime.isSessionActive?.(fallbackSessionId)) {
+      if (!active && fallbackSessionId && this.hasPreviousRun(fallbackSessionId)) {
         return this.requestStopSession(fallbackSessionId);
       }
       return ImStopOutcome.NothingToStop;
@@ -637,18 +895,28 @@ export class DshImInboundHandler {
     if (active.dispatchedToRuntime && active.sessionId) {
       const queueOutcome = cancelledPending || cancelledApproval ? ImStopOutcome.StoppedPending : ImStopOutcome.NothingToStop;
       if (active.finishedWithoutStop) return queueOutcome;
-      const outcome = await this.requestStopSession(active.sessionId);
+      const outcome = await this.stopActiveRun(state, active, active.sessionId);
       return active.finishedWithoutStop ? queueOutcome : outcome;
     }
+    this.closeInbox(inboxKeys(active.events), ImInboundPhase.Declined);
     active.discardOnStop = true;
     active.interrupted = true;
+    if (active.waitingFor) {
+      const { sessionId, runId } = active.waitingFor;
+      const current = this.deps.coworkStore.remote?.activeDecisionRun(sessionId);
+      active.detach?.();
+      if (current && current.runId === runId && fallbackSessionId === sessionId) {
+        return this.requestStopSession(sessionId);
+      }
+      if (current) return ImStopOutcome.StopUnavailable;
+    }
     return ImStopOutcome.StoppedPending;
   }
 
   private enqueueConversationEvent(
     queueKey: string,
     event: QueuedImEvent,
-    options: { interruptActiveRun: boolean },
+    options: { interruptActiveRun: boolean; deferDrain?: boolean },
   ): Promise<void> {
     if (this.disposed) return Promise.resolve();
     let state = this.conversations.get(queueKey);
@@ -658,13 +926,13 @@ export class DshImInboundHandler {
         debounceTimer: null,
         firstPendingAt: null,
         activeRun: null,
-        waiters: [],
+        waiters: new Map(),
       };
       this.conversations.set(queueKey, state);
     }
 
     const completion = new Promise<void>((resolve) => {
-      state!.waiters.push(resolve);
+      state!.waiters.set(event, resolve);
     });
 
     state.pendingEvents.push(event);
@@ -674,25 +942,23 @@ export class DshImInboundHandler {
 
     const activeRun = state.activeRun;
     if (activeRun && sameDesktopAccount(event.desktopOwner, activeRun.events[0].desktopOwner)) {
-      // Interrupt the in-flight turn immediately so rapid multi-image bursts or
-      // follow-up corrections don't wait for the stale reply to finish.
+      // A single group sender can be an alert bot forwarding unrelated requests.
+      // Even in DMs, dispatch/acceptance only proves queueing, not consumption.
       const isIncomingNewBarrier = this.isNewSessionBarrier(event);
-      const canInterrupt = isIncomingNewBarrier
-        || event.chatType !== ImPeerKind.Group
-        || state.pendingEvents.every(pending => sameGroupTurn(activeRun.events[0], pending));
-      if (!activeRun.isNewSessionBarrier && !this.isNewSessionBarrier(activeRun.events[0]) && canInterrupt && options.interruptActiveRun && !state.activeRun.interrupted) {
-        state.activeRun.interrupted = true;
-        if (isIncomingNewBarrier) {
-          state.activeRun.discardOnStop = true;
-        }
-        if (state.activeRun.sessionId) {
-          console.log(
-            `[DshImInbound] Interrupting active turn platform=${event.platform} session=${state.activeRun.sessionId} due to new inbound message`,
-          );
-          void this.requestStopSession(state.activeRun.sessionId);
+      const canInterrupt = !activeRun.declining && activeRun.canReply?.() !== false && (isIncomingNewBarrier
+        || (!activeRun.waitingFor && event.chatType !== ImPeerKind.Group && (!activeRun.dispatchedToRuntime
+          || (activeRun.consumed && state.pendingEvents.length === 1))));
+      if (!activeRun.isNewSessionBarrier && canInterrupt && options.interruptActiveRun && !activeRun.interrupted) {
+        if (!activeRun.dispatchedToRuntime) {
+          if (isIncomingNewBarrier) this.closeInbox(inboxKeys(activeRun.events), ImInboundPhase.Declined);
+          activeRun.interrupted = true;
+          activeRun.discardOnStop = isIncomingNewBarrier;
+          activeRun.detach?.();
+        } else if (activeRun.sessionId && activeRun.detach) {
+          void this.stopActiveRun(state, activeRun, activeRun.sessionId);
         }
       }
-    } else if (!activeRun) {
+    } else if (!activeRun && !options.deferDrain) {
       this.scheduleDrain(queueKey, state);
     }
 
@@ -706,12 +972,11 @@ export class DshImInboundHandler {
     }
     if (state.activeRun || state.pendingEvents.length === 0) return;
 
-    const hasImageAttachment = state.pendingEvents.some((ev) =>
-      (ev.attachments ?? []).some((att) => att.kind === DshImAttachmentKind.Image),
-    );
+    const first = state.pendingEvents[0];
+    const hasImageAttachment = first.chatType === ImPeerKind.Group ? hasImage(first) : state.pendingEvents.some(hasImage);
     let delayMs = 0;
     if (hasImageAttachment && this.mediaCoalesceMs > 0) {
-      const elapsed = Date.now() - (state.firstPendingAt ?? Date.now());
+      const elapsed = Date.now() - (state.firstPendingAt ?? first.receivedAt);
       const remainingCap = Math.max(0, this.maxCoalesceWaitMs - elapsed);
       delayMs = Math.min(this.mediaCoalesceMs, remainingCap);
     }
@@ -734,10 +999,8 @@ export class DshImInboundHandler {
     if (this.conversations.get(queueKey) === state) {
       this.conversations.delete(queueKey);
     }
-    const waiters = state.waiters.splice(0);
-    for (const resolve of waiters) {
-      resolve();
-    }
+    for (const resolve of state.waiters.values()) resolve();
+    state.waiters.clear();
   }
 
   private async drainConversation(queueKey: string): Promise<void> {
@@ -753,14 +1016,29 @@ export class DshImInboundHandler {
       state.debounceTimer = null;
     }
 
-    // Each turn has one requester, addressed bot and reply context.
+    // Group text events are independent turns. An image burst from one sender
+    // to one bot can include a single trailing caption.
     const first = state.pendingEvents[0];
-    const nextTurn = state.pendingEvents.findIndex((event, index) => index > 0 && (
-      !sameDesktopAccount(first.desktopOwner, event.desktopOwner)
-      || this.isNewSessionBarrier(first) || this.isNewSessionBarrier(event)
-      || (first.chatType === ImPeerKind.Group && !sameGroupTurn(first, event))
-    ));
-    const batch = state.pendingEvents.splice(0, nextTurn < 0 ? state.pendingEvents.length : nextTurn);
+    let count = 1;
+    while (count < state.pendingEvents.length) {
+      const event = state.pendingEvents[count];
+      if (!sameDesktopAccount(first.desktopOwner, event.desktopOwner)
+        || first.prepared?.requestId !== event.prepared?.requestId
+        || first.recovered !== event.recovered
+        || this.isNewSessionBarrier(first) || this.isNewSessionBarrier(event)) break;
+      if (first.chatType === ImPeerKind.Group || (first.recovered && !first.prepared)) {
+        const previous = state.pendingEvents[count - 1];
+        if (!hasImage(first) || !sameGroupTurn(first, event) || previous.text.trim()
+          || event.receivedAt - first.receivedAt > this.maxCoalesceWaitMs
+          || event.receivedAt - previous.receivedAt > this.mediaCoalesceMs) break;
+        if (!hasImage(event)) {
+          if (!event.attachments?.length && !event.quotedFileKeys?.length) count++;
+          break;
+        }
+      }
+      count++;
+    }
+    const batch = state.pendingEvents.splice(0, count);
     state.firstPendingAt = null;
     const run: ActiveImRun = {
       sessionId: null,
@@ -773,9 +1051,22 @@ export class DshImInboundHandler {
 
     try {
       await this.processBatch(batch, run, queueKey);
-    } catch (error: unknown) {
-      console.error(`[DshImInbound] Unhandled error processing platform=${first.platform}`, error);
+    } catch (error) {
+      if (error instanceof ImInboundSuperseded) {
+        run.retainInput = true;
+        return;
+      }
+      console.error(`[DshImInbound] Unexpected turn failure platform=${first.platform} submitted=${!!run.submitted}`);
+      // An exception is not a refusal. A queued/preparing input still has
+      // positive proof of non-dispatch; keep it for a later recovery pass.
+      run.retainInput = true;
+      if (!run.interrupted && !this.disposed) {
+        run.declining = true;
+        if (run.submitted) this.holdInbox(inboxKeys(batch), run.requestId);
+        for (const event of batch) await this.replyNotAccepted(event, true);
+      }
     } finally {
+      if (run.stopping) await run.stopping.handoff;
       if (state.activeRun === run) {
         state.activeRun = null;
       }
@@ -786,6 +1077,18 @@ export class DshImInboundHandler {
         if (state.firstPendingAt === null) {
           state.firstPendingAt = Date.now();
         }
+      } else {
+        // An account switch or shutdown must leave never-submitted work queued.
+        try {
+          if (!this.disposed && !run.retainInput && !run.declining && (!run.unconfirmedStop || run.finishedWithoutStop)
+            && (run.dispatchedToRuntime || sameDesktopAccount(first.desktopOwner, this.deps.coworkStore.remoteCreationOwner?.() ?? null))) {
+            this.closeInbox(inboxKeys(batch), !run.dispatchedToRuntime ? ImInboundPhase.Declined
+              : run.replyFailed ? ImInboundPhase.ReplyFailed : ImInboundPhase.Settled, run.requestId);
+          }
+        } catch {
+          console.error('[DshImInbound] Unable to check delivery owner at completion');
+        }
+        for (const event of batch) this.release(state, event);
       }
       if (state.pendingEvents.length > 0) {
         this.scheduleDrain(queueKey, state);
@@ -843,11 +1146,40 @@ export class DshImInboundHandler {
       : undefined;
     if (newSessionCommand) {
       try {
-        const result = await this.commandRouter.executeNewSession(batch[0], newSessionCommand);
+        const event = batch[0];
+        const store = this.deps.coworkStore;
+        const sourceId = imAutomationSourceId(event.platform, inboundBot(event));
+        if (!sameDesktopAccount(event.desktopOwner, store.remoteCreationOwner?.() ?? null)
+          || !canUseAutomationSource(store, sourceId)
+          || store.agentOwnership?.canView(event.agentId || 'main', store.remote?.sourceOwner(sourceId) ?? null) === false) return;
+        const inbox = this.inbox;
+        const key = event.inboxKey;
+        const onReset = inbox && key ? (sessionId: string | null, followup?: QueuedImEvent) => {
+          const prompt = followup ? parseDshImInboundEvent({ ...followup, messageId: event.messageId }) : undefined;
+          if (prompt === null) throw new Error('Invalid IM reset prompt');
+          inbox.finishReset(key, run.requestId!, sessionId, prompt);
+        } : undefined;
+        if (inbox && key) {
+          if (!this.commandRouter.isCommandAuthorized(event, newSessionCommand)) {
+            await this.commandRouter.sendPermissionDenied(event);
+            return;
+          }
+          run.requestId = inbox.beginReset(key);
+          run.submitted = true;
+        }
+        const result = await this.commandRouter.executeNewSession(event, newSessionCommand, onReset);
         if (result.followupEvent) {
           const state = this.conversations.get(queueKey);
           if (state) {
-            state.pendingEvents.unshift({ ...result.followupEvent, desktopOwner: batch[0].desktopOwner });
+            const followup = result.followupEvent;
+            // Transfer the live delivery key to the prompt until it settles.
+            delete event.inboxKey;
+            const resolve = state.waiters.get(batch[0]);
+            if (resolve) {
+              state.waiters.delete(batch[0]);
+              state.waiters.set(followup, resolve);
+            }
+            state.pendingEvents.unshift(followup);
             if (state.firstPendingAt === null) {
               state.firstPendingAt = Date.now();
             }
@@ -869,7 +1201,13 @@ export class DshImInboundHandler {
     const store = this.deps.coworkStore;
     const currentOwner = latestEvent.desktopOwner;
     const isCurrentAccount = () => !this.disposed && sameDesktopAccount(currentOwner, store.remoteCreationOwner?.() ?? null);
-    if (!isCurrentAccount()) return;
+    const deferOffline = () => {
+      if (!this.inbox || !latestEvent.inboxKey || this.deps.canResumeInbound?.(platform, instanceId, agentId) !== false) return false;
+      this.resumedSources.delete(payloadHash([currentOwner, sourceId, agentId]));
+      run.retainInput = true;
+      return true;
+    };
+    if (!isCurrentAccount() || deferOffline()) return;
     if (!canUseAutomationSource(store, sourceId)) return;
     const chatId = latestEvent.chatId.trim();
     if (!chatId) return;
@@ -1019,10 +1357,35 @@ export class DshImInboundHandler {
       return;
     }
 
-    const route = resolveRoute();
+    let route = resolveRoute();
     if (!route) return;
 
+    const previousSessionId = route.existingSession?.id;
+    const previous = previousSessionId && remote?.activeDecisionRun(previousSessionId);
+    if (previousSessionId && previous && remote) {
+      await this.waitForPreviousRun(run, previousSessionId, previous.runId);
+      if (run.interrupted || !isCurrentAccount() || deferOffline() || !canUseAutomationSource(store, sourceId)) return;
+      route = resolveRoute();
+      if (!route) return;
+      if (route.existingSession?.id !== previousSessionId || remote.activeDecisionRun(previousSessionId)) {
+        // Seal this decision before any asynchronous IM delivery. A retry
+        // arriving during the refusal must never resurrect the old prompt.
+        run.declining = true;
+        run.discardOnStop = true;
+        const closed = this.closeInbox(inboxKeys(batch), ImInboundPhase.Declined);
+        for (const event of batch) await this.replyNotAccepted(event, !closed);
+        return;
+      }
+    }
+
     let session = route.existingSession;
+    const prepared = latestEvent.prepared;
+    if (prepared && prepared.sessionId !== session?.id) {
+      run.declining = true;
+      const closed = this.closeInbox(inboxKeys(batch), ImInboundPhase.Declined);
+      for (const event of batch) await this.replyNotAccepted(event, !closed);
+      return;
+    }
     const isExistingSession = Boolean(session);
 
     if (!session) {
@@ -1134,6 +1497,49 @@ export class DshImInboundHandler {
       if (run.interrupted || !isCurrentAccount() || !canUseAutomationSource(store, sourceId)) return;
       turnOptions.checkAccount?.();
     }
+    if (deferOffline()) return;
+    const requestId = randomUUID();
+    const keys = inboxKeys(batch);
+    const inbox = keys.length ? this.inbox : undefined;
+    const nativeCommand = isGoalCommandPrompt(modelPrompt) || isPlanCommandPrompt(modelPrompt);
+    let skipInitialUserMessage = false;
+    if (prepared) {
+      const previousUser = session.messages?.findLast(message => message.type === 'user');
+      if (previousUser?.metadata?.requestId === prepared.requestId) {
+        skipInitialUserMessage = true;
+      } else if (session.messages?.some(message => message.metadata?.requestId === prepared.requestId)) {
+        // Do not replace a newer user message after a desktop edit or retry.
+        run.declining = true;
+        const closed = this.closeInbox(keys, ImInboundPhase.Declined, prepared.requestId);
+        for (const event of batch) await this.replyNotAccepted(event, !closed);
+        return;
+      }
+    }
+    run.requestId = requestId;
+    inbox?.prepare(keys, sessionId, requestId, prepared?.requestId);
+    // Native commands can have effects without a prompt admission. Fence them
+    // now. Ordinary prompts remain recoverable until the adapter is about to send.
+    if (inbox && nativeCommand) {
+      inbox.submit(keys, sessionId, requestId);
+      run.submitted = true;
+    }
+    const beforeImDispatch = inbox && !nativeCommand ? (nativeId: string, id: string, userMessageId?: string) => {
+      if (!nativeId || id !== requestId || !isCurrentAccount() || !canUseAutomationSource(store, sourceId)) {
+        throw new Error('IM dispatch identity changed');
+      }
+      if (!run.submitted && deferOffline()) throw new Error(t('imReplyDeliveryUnconfirmed'));
+      try {
+        inbox.submit(keys, sessionId, requestId, nativeId, userMessageId);
+        run.submitted = true;
+      } catch (error) {
+        if (error instanceof ImInboundSuperseded && !run.submitted) run.retainInput = true;
+        else run.submitFailed = true;
+        throw new Error(t('imReplyDeliveryUnconfirmed'));
+      }
+    } : undefined;
+    const canReply = () => isCurrentAccount() && canResumeClaim?.() !== false && canUseAutomationSource(store, sourceId)
+      && (!inbox || inbox.hasActiveRoute(keys[0], requestId));
+    run.canReply = canReply;
     run.dispatchedToRuntime = true;
     this.approvalRelay?.registerActiveRoute({
       sessionId,
@@ -1142,7 +1548,7 @@ export class DshImInboundHandler {
       instanceId,
       chatId,
       chatType: latestEvent.chatType ?? 'direct',
-      canAccess: canResumeClaim,
+      canAccess: canReply,
       requesterSenderId: latestEvent.senderId,
       replyContext: run.latestReplyContext,
     });
@@ -1163,20 +1569,41 @@ export class DshImInboundHandler {
           rootMessageId: typeof reply?.rootMessageId === 'string' ? reply.rootMessageId : undefined,
         },
         cwd: resolvedCwd,
-        canRead: () => Boolean(run.feishuHistory) && !run.interrupted && isCurrentAccount()
-          && canUseAutomationSource(store, sourceId) && canResumeClaim?.() !== false,
+        canRead: () => Boolean(run.feishuHistory) && !run.interrupted && canReply(),
       };
       instructions.push(FEISHU_HISTORY_INSTRUCTION);
     }
     const scope = this.turnEvents.open(sessionId);
     try {
+      if (latestEvent.chatType !== ImPeerKind.Group) {
+        // The adapter creates empty assistant messages before streaming deltas.
+        // Ignore placeholders, user delivery metadata and replayed history.
+        let streamingId: string | undefined;
+        const onMessage: CoworkRuntimeEvents['message'] = (_id, message) => {
+          if (beforeMessageIds.has(message.id)) return;
+          if (message.type === ImReplyMessageType.Assistant) {
+            streamingId = message.id;
+            if (message.content?.trim()) run.consumed = true;
+          } else if (message.type === ImReplyMessageType.ToolUse || message.type === ImReplyMessageType.ToolResult) {
+            run.consumed = true;
+          }
+        };
+        scope.events.on('message', onMessage);
+        scope.events.on('messageUpdate', (_id, messageId, content) => {
+          if (streamingId && messageId === streamingId && content?.trim()) run.consumed = true;
+        });
+      }
       if (IM_REPLY_FEEDBACK_PLATFORMS.has(platform) && feedback && latestReplyContext) {
         progress = beginImReply(scope.events, sessionId, { platform, instanceId, chatId, replyContext: latestReplyContext }, async request =>
-          !isCurrentAccount() || canResumeClaim?.() === false ? {} : feedback(request), { finalOnly });
+          canReply() ? feedback(request) : {}, { finalOnly });
       }
       outcome = await this.runTurnAndAwaitOutcome(run, sessionId, modelPrompt, {
         events: scope.events,
-        turnOptions: { ...turnOptions, ...media }, isExistingSession, platform,
+        turnOptions: {
+          ...turnOptions, ...media, ...(beforeImDispatch ? { beforeImDispatch } : {}),
+          ...(skipInitialUserMessage ? { skipInitialUserMessage } : {}),
+        },
+        isExistingSession, platform,
         canAccess: () => isCurrentAccount() && canUseAutomationSource(store, sourceId),
         imDeliveryInstruction: instructions.filter(Boolean).join('\n') || undefined,
         imSessionTitle,
@@ -1196,7 +1623,15 @@ export class DshImInboundHandler {
       this.approvalRelay?.unregisterActiveRoute(sessionId);
     }
 
-    if (!isCurrentAccount() || canResumeClaim?.() === false || !canUseAutomationSource(store, sourceId)) return;
+    if (run.retainInput) return;
+    if (run.submitFailed && outcome.kind !== ImTurnResult.Complete && !run.stopping) {
+      run.retainInput = true;
+      if (run.submitted) this.holdInbox(keys, requestId);
+      await progress?.finish('');
+      for (const event of batch) await this.replyNotAccepted(event, true);
+      return;
+    }
+    if (!canReply()) return;
     this.deps.notifySessionsChanged?.(sessionId);
 
     const effectiveReplyContext = run.latestReplyContext ?? latestReplyContext;
@@ -1218,7 +1653,9 @@ export class DshImInboundHandler {
       const slashIdx = modelOverride.indexOf('/');
       const provider = slashIdx > 0 ? modelOverride.slice(0, slashIdx) : undefined;
       const errorReply = formatImTurnErrorReply(outcome.error, provider);
-      if (!await progress?.finish(errorReply)) await this.sendReplySafe(platform, instanceId, chatId, errorReply, effectiveReplyContext, undefined, undefined, canResumeClaim);
+      if (!await progress?.finish(errorReply)) {
+        run.replyFailed = !await this.sendReplySafe(platform, instanceId, chatId, errorReply, effectiveReplyContext, undefined, undefined, canReply);
+      }
       return;
     }
 
@@ -1241,7 +1678,7 @@ export class DshImInboundHandler {
     if (!assistantReply && isGoalCommandPrompt(modelPrompt)) {
       const goal = updatedSession?.goal;
       const text = goal ? t('imCommandGoalStatus', { objective: goal.objective, status: goal.status }) : t('imCommandNoGoal');
-      await this.sendReplySafe(platform, instanceId, chatId, text, effectiveReplyContext, undefined, undefined, canResumeClaim);
+      run.replyFailed = !await this.sendReplySafe(platform, instanceId, chatId, text, effectiveReplyContext, undefined, undefined, canReply);
       return;
     }
     const workspace = session.cwd || resolvedCwd;
@@ -1252,7 +1689,7 @@ export class DshImInboundHandler {
         replyText = recoverImImageReply(latestEvent.text, assistantReply, workspace);
       }
     }
-    if (canResumeClaim?.() === false) return;
+    if (!canReply()) return;
     if (finalOnly && !replyText) replyText = t('taskThinkingOnly');
     const fileWorkspace = canDeliverImFiles(platform) && hasImFileReference(replyText) ? workspace : undefined;
     const feishu = platform === RetainedImPlatform.Feishu ? this.deps.imStore.getFeishuInstanceConfig(instanceId) : null;
@@ -1262,13 +1699,15 @@ export class DshImInboundHandler {
     ].filter(Boolean).join(' · ') : '';
     if (!fileWorkspace && await progress?.finish(withImReplyFooter(replyText, replyFooter))) return;
     if (!replyText) {
+      run.replyFailed = true;
       console.warn(
         `[DshImInbound] Turn completed with empty assistant reply for ${platform}:${instanceId} session=${sessionId}`,
       );
       return;
     }
 
-    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace, fileWorkspace ? progress?.finish : undefined, canResumeClaim, replyFooter);
+    const sent = await this.sendReplySafe(platform, instanceId, chatId, replyText, effectiveReplyContext, fileWorkspace, fileWorkspace ? progress?.finish : undefined, canReply, replyFooter);
+    run.replyFailed = !sent;
     if (sent) {
       console.debug(
         `[DshImInbound] Replied platform=${platform} session=${sessionId} chars=${replyText.length}`,
@@ -1283,7 +1722,8 @@ export class DshImInboundHandler {
     options: {
       events: ImTurnEvents;
       canAccess: () => boolean;
-      turnOptions: ReturnType<typeof prepareAutomationTurn> & Pick<CoworkStartOptions, 'mediaSelection' | 'bindMediaTurn'>;
+      turnOptions: ReturnType<typeof prepareAutomationTurn> & Pick<CoworkStartOptions,
+        'mediaSelection' | 'bindMediaTurn' | 'beforeImDispatch' | 'skipInitialUserMessage'>;
       platform: RetainedImPlatformType;
       imSessionTitle?: string;
       imDeliveryInstruction?: string;
@@ -1296,7 +1736,7 @@ export class DshImInboundHandler {
     },
   ): Promise<ImTurnOutcome> {
     return new Promise((resolve) => {
-      const requestId = randomUUID();
+      const requestId = run.requestId!;
       let dispatchFinished = false;
       const finish = (outcome: ImTurnOutcome) => {
         if (!run.detach) return;

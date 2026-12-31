@@ -4,7 +4,10 @@ import { completedLegacyCuaTurn, CUA_ACTIVITY, isCuaNotice, isPtcResetNotice, PT
 import { CHILD_RETURN_REASON, confirmDesktopChildren } from './desktop-child-recovery.mjs';
 import { INTERRUPTED_TURN, isInterruptedTurnNotice } from './interrupted-turn-context.mjs';
 import { PAGE_SIZE, replayPage, WINDOW_SIZE } from './remote-transcript-cache.mjs';
-import { confirmReturnedDesktopInput, flushDesktopInput, hasUnflushedDesktopInput } from './returned-desktop-input.mjs';
+import {
+  canRetryInputFlush, confirmReturnedDesktopInput, flushDesktopInput, hasUnflushedDesktopInput,
+  markUnflushedDesktopInput, pendingReturnedInputFlush,
+} from './returned-desktop-input.mjs';
 
 // Session-local durable evidence. Inherited input belongs to the original request's session.
 const UNKNOWN = 'unknown';
@@ -522,7 +525,7 @@ export function inspectRemoteTurn(events, inheritedCount, requestId, afterSeq, i
       const removed = queue.splice(data.start, count, ...data.inserted);
       if (inherited) { for (const message of data.inserted) inheritedIds.add(message.id); continue; }
       if (data.target === 'next-step' && data.outcome === 'canceled' && !queue.length && onlyStoppedNotices(removed)) {
-        if (removed.some(item => item.source.kind === 'agent-message')) childDiscardSeq = seq;
+        childDiscardSeq = seq;
         status = CANCELLED;
       }
       if (data.outcome === 'canceled' && removed.some(owns)) { status = CANCELLED; unknownReason = undefined; unknownForeignSources = undefined; }
@@ -1024,17 +1027,19 @@ export async function recoverDesktopSteers(ctx, payload) {
   if (agent) {
     if (agent.status !== 'idle' || !agent.runMaintenance || !sessions?.flush) return false;
     return agent.runMaintenance(async signal => {
+      if (hasUnflushedDesktopInput(agent) && !canRetryInputFlush(agent, requestId)) return false;
       const seq = agent.session.seq;
       const events = agent.session.snapshotEvents(0);
       if (seq !== events.length) return false;
       const batch = plan(events, agent.session.inheritedEventCount);
       if (!batch || signal.aborted || agents.get(sessionId) !== agent || agent.session.seq !== seq
         || (batch.proof._closedQueue ? !matchesClosedQueue(agent, batch.proof) : agent.inbox.hasPending)) return false;
+      markUnflushedDesktopInput(agent, requestId);
       for (const item of [...batch.pending].reverse()) {
         if (!agent.inbox.remove(item.id)) return false;
         ctx.get('fileUploads')?.retirePrompt(agent, item.rpcId);
       }
-      return await sessions.flush(agent.session) === true && !signal.aborted && agents.get(sessionId) === agent;
+      return await flushDesktopInput(ctx, agent) && !signal.aborted && agents.get(sessionId) === agent;
     });
   }
   const persistence = ctx.get('sessionPersistence');
@@ -1127,8 +1132,16 @@ async function readRemoteTurn(ctx, payload, cancel, desktopStop) {
   const key = replay ? JSON.stringify([sessionId, requestId, payload.localSteerIds ?? null]) : undefined;
   const agent = ctx.get('agents')?.get(sessionId);
   if (agent) {
-    if (hasUnflushedDesktopInput(agent) && (!desktopStop || !cancel || !await flushDesktopInput(ctx, agent)
-      || ctx.get('agents')?.get(sessionId) !== agent)) return { status: UNKNOWN, hasActiveRun: true };
+    const blocked = { status: UNKNOWN, hasActiveRun: true };
+    const current = () => ctx.get('agents')?.get(sessionId) === agent && !hasUnflushedDesktopInput(agent);
+    if (hasUnflushedDesktopInput(agent)) {
+      if (payload.interaction) return blocked;
+      const readOnlyRecovery = !cancel && (replay || payload.flushPendingDiscard === true);
+      const retry = !readOnlyRecovery && pendingReturnedInputFlush(agent, requestId);
+      if (retry) return { ...blocked, pendingReturnedInputFlush: retry };
+      if (!canRetryInputFlush(agent, requestId, readOnlyRecovery)
+        || !await flushDesktopInput(ctx, agent) || !current()) return blocked;
+    }
     const inspect = () => {
       const revision = replay && Number.isSafeInteger(agent.session.seq) ? agent.session.seq : undefined;
       let evidence = replay && replayPage(agent.session, key, revision, payload.afterSeq);
@@ -1153,33 +1166,30 @@ async function readRemoteTurn(ctx, payload, cancel, desktopStop) {
     };
     let evidence = inspect();
     if (evidence._stoppedNotices && agent.status === 'idle') {
-      if (evidence._stoppedNotices.some(item => item.source.kind === 'agent-message')) {
-        return { ...stripInternal(evidence), canFinalizeChildren: true };
-      }
-      if (!cancel) return { ...stripInternal(evidence), canFinalizeStop: true };
-      const notices = evidence._stoppedNotices;
-      const seq = agent.session.seq;
-      if (Number.isSafeInteger(seq) && await allChildrenEnded(ctx, sessionId, notices.map(item => item.source.senderSessionId), desktopStop)
-        && ctx.get('agents')?.get(sessionId) === agent && agent.status === 'idle' && agent.session.seq === seq
-        && agent.inbox?.nextTurn.length === 0 && agent.inbox.nextStep.length === notices.length
-        && notices.every((item, index) => agent.inbox.nextStep[index].id === item.id)) {
-        agent.inbox.splice('next-step', 0, notices.length, []);
-        const sessions = ctx.get('sessions');
-        if (sessions?.flush && !await sessions.flush(agent.session)) throw new Error('Desktop stop durability unavailable');
-        if (ctx.get('agents')?.get(sessionId) !== agent) return { status: UNKNOWN };
-      }
-      return stripInternal(inspect());
+      return { ...stripInternal(evidence), canFinalizeChildren: true };
     }
     if (desktopStop && cancel && evidence.accepted && evidence.status === 'running' && Array.isArray(payload.localSteerIds) && agent.inbox) {
       const linked = new Set(payload.localSteerIds);
-      for (const item of [...agent.inbox.nextTurn, ...agent.inbox.nextStep]) {
-        if (item.source?.kind === 'user' && linked.has(item.source.rpcId)) agent.inbox.remove(item.id);
+      const steers = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].filter(item =>
+        item.source?.kind === 'user' && linked.has(item.source.rpcId));
+      if (steers.length) {
+        if (!ctx.get('sessions')?.flush) return blocked;
+        markUnflushedDesktopInput(agent, requestId);
+        for (const item of steers) {
+          if (agent.inbox.remove(item.id)) ctx.get('fileUploads')?.retirePrompt(agent, item.source.rpcId);
+        }
+        if (!await flushDesktopInput(ctx, agent) || !current()) return blocked;
+        evidence = inspect();
       }
-      evidence = inspect();
     }
     if (cancel && evidence.status === 'queued' && evidence.pendingItem) {
       const item = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].find(message => message.id === evidence.pendingItem);
-      if (item?.source?.rpcId === requestId) agent.inbox.remove(item.id);
+      if (item?.source?.rpcId === requestId) {
+        if (!ctx.get('sessions')?.flush) return blocked;
+        markUnflushedDesktopInput(agent, requestId);
+        if (agent.inbox.remove(item.id)) ctx.get('fileUploads')?.retirePrompt(agent, requestId);
+        if (!await flushDesktopInput(ctx, agent) || !current()) return blocked;
+      }
       return stripInternal(inspect());
     }
     const settleEndedChildrenLive = async (current) => {
@@ -1238,23 +1248,8 @@ async function readRemoteTurn(ctx, payload, cancel, desktopStop) {
     if (recoverCua && handle.access === 'write' && handle.id === sessionId && !ctx.get('agents')?.get(sessionId)) {
       evidence = recoverCompletedStop(events, handle.inheritedEventCount, payload, evidence, cancel);
     }
-    if (evidence._stoppedNotices?.some(item => item.source.kind === 'agent-message')) {
+    if (evidence._stoppedNotices) {
       return { ...stripInternal(evidence), canFinalizeChildren: true, canCancel: false };
-    }
-    if (evidence._stoppedNotices && cancel && handle.access === 'write' && handle.id === sessionId
-      && events.every((event, index) => event.seq === index) && Number.isFinite(events.at(-1)?.time)
-      && await allChildrenEnded(ctx, sessionId, evidence._stoppedNotices.map(item => item.source.senderSessionId), desktopStop)
-      && !ctx.get('agents')?.get(sessionId)) {
-      // Same durable discard as DSH inbox.splice, under the exclusive writer;
-      // never activate the cold session or replay its prompt to drain the inbox.
-      const discard = { type: 'agent/inbox/spliced', seq: events.length, time: events.at(-1).time,
-        data: { target: 'next-step', start: 0, inserted: [], removedCount: evidence._stoppedNotices.length, outcome: 'canceled' } };
-      const repaired = inspectRemoteTurn([...events, discard], handle.inheritedEventCount, requestId, undefined, undefined, payload.localSteerIds);
-      if (repaired.status === CANCELLED && !repaired.hasActiveRun) {
-        await handle.append([discard]);
-        await handle.flush();
-        evidence = repaired;
-      }
     }
     if (!payload.interaction && evidence.status === 'running'
       && evidence._parentTerminal && evidence._pendingChildren?.length
@@ -1471,7 +1466,7 @@ export async function inspectSessionIdle(ctx, payload) {
   const agents = ctx.get('agents');
   const liveAgent = agents?.get(sessionId);
   if (liveAgent) {
-    if (liveAgent.status === 'running' || liveAgent.inbox?.hasPending) {
+    if (liveAgent.status === 'running' || liveAgent.inbox?.hasPending || hasUnflushedDesktopInput(liveAgent)) {
       return { idle: false, reason: SESSION_IDLE_REASON.AgentActive, lastTurnEndAt: null };
     }
     const events = liveAgent.session.snapshotEvents(0);
@@ -1486,7 +1481,7 @@ export async function inspectSessionIdle(ctx, payload) {
       return { idle: false, reason: SESSION_IDLE_REASON.ChildrenActive, lastTurnEndAt: summary.lastTurnEndAt };
     }
     const rechecked = agents?.get(sessionId);
-    if (rechecked && (rechecked.status === 'running' || rechecked.inbox?.hasPending)) {
+    if (rechecked !== liveAgent || rechecked.status === 'running' || rechecked.inbox?.hasPending || hasUnflushedDesktopInput(rechecked)) {
       return { idle: false, reason: SESSION_IDLE_REASON.AgentActive, lastTurnEndAt: summary.lastTurnEndAt };
     }
     return {

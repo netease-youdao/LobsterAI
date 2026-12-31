@@ -1337,6 +1337,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       imDeliveryInstruction: options.imDeliveryInstruction,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
+      beforeImDispatch: options.beforeImDispatch,
       localTurnEvidence: options.localTurnEvidence,
       checkAccount: options.checkAccount,
       requestId: options.requestId,
@@ -1374,6 +1375,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       imDeliveryInstruction: options.imDeliveryInstruction,
       retryContext: this.retryContext(options),
       remoteTurn: options.remoteTurn,
+      beforeImDispatch: options.beforeImDispatch,
       localTurnEvidence: options.localTurnEvidence,
       checkAccount: options.checkAccount,
       requestId: options.requestId,
@@ -2906,8 +2908,9 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     return proof;
   }
 
-  cancelSessionConfirmed(sessionId: string, timeoutMs?: number, checkAccess?: () => void): Promise<boolean> {
-    return this.remoteEvidence.cancel(sessionId, timeoutMs, undefined, checkAccess).catch(() => false);
+  cancelSessionConfirmed(sessionId: string, timeoutMs?: number, checkAccess?: () => void,
+    checkReturnedInput?: (requestId: string) => void): Promise<boolean> {
+    return this.remoteEvidence.cancel(sessionId, timeoutMs, undefined, checkAccess, checkReturnedInput).catch(() => false);
   }
 
   describeDesktopStop(sessionId: string, wake = false) {
@@ -3234,31 +3237,19 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
     const previousDshSessionId = this.resolveExistingDshSessionId(sessionId);
 
-    this.remoteEvidence.stopObservation(sessionId);
-    this.stopSession(sessionId);
-    const pendingCancel = this.pendingCancels.get(sessionId);
-    if (pendingCancel) {
-      await pendingCancel.catch((): void => undefined);
-    }
-
-    // Clear ephemeral runtime state while preserving model, thinking level,
-    // context window preference, and permission preset on the session.
-    this.lastCancelledTurnBySession.delete(sessionId);
-    this.sessionAllowedScopes.delete(sessionId);
-    this.sessionUnlockedCapabilities.delete(sessionId);
-    this.sessionResolvedContextTokens.delete(sessionId);
-    this.sessionBoundModels.delete(sessionId);
-    this.knownPlanStates.delete(sessionId);
-    this.knownGoalStates.delete(sessionId);
-
-    if (previousDshSessionId) {
-      this.trackInternalDshSessionId(previousDshSessionId);
-      this.externalSessionSync?.stopPassiveFollow(previousDshSessionId);
-      this.dshToCoworkSession.delete(previousDshSessionId);
-      this.liveProjectionsByDshSession.delete(previousDshSessionId);
-      this.liveDshSessionIds.delete(previousDshSessionId);
-    }
-
+    const previousRunId = this.store.remote?.run(sessionId)?.runId;
+    const assertIdle = () => {
+      const remote = this.store.remote;
+      remote?.assertActor(sessionId, this.store.remoteCreationOwner?.() ?? null);
+      remote?.assertNoDeletionEffect(sessionId);
+      if (this.isSessionActive(sessionId) || this.startingTurns.has(sessionId) || this.pendingCancels.has(sessionId)
+        || remote?.run(sessionId)?.runId !== previousRunId || remote?.activeDecisionRun(sessionId) || remote?.get(`desktopStop:${sessionId}`)
+        || remote?.get(`pendingRunStop:${sessionId}`) || remote?.get(`inputFence:${sessionId}`)
+        || !this.store.getSession(sessionId, 0) || this.resolveExistingDshSessionId(sessionId) !== previousDshSessionId) {
+        throw new Error(t('coworkSessionCommandBusy'));
+      }
+    };
+    assertIdle();
     let nextDshSessionId: string | null = null;
     if (this.hostManager.isReady()) {
       try {
@@ -3281,6 +3272,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
     let dividerMessage: CoworkMessage | null = null;
     this.store.runSessionTransaction(() => {
+      assertIdle();
       this.store.updateSession(sessionId, {
         claudeSessionId: nextDshSessionId ? formatStoredDshSessionId(nextDshSessionId) : null,
         goal: null,
@@ -3297,6 +3289,25 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         },
       });
     });
+
+    this.remoteEvidence.stopObservation(sessionId);
+    // Clear ephemeral runtime state while preserving model, thinking level,
+    // context window preference, and permission preset on the session.
+    this.lastCancelledTurnBySession.delete(sessionId);
+    this.sessionAllowedScopes.delete(sessionId);
+    this.sessionUnlockedCapabilities.delete(sessionId);
+    this.sessionResolvedContextTokens.delete(sessionId);
+    this.sessionBoundModels.delete(sessionId);
+    this.knownPlanStates.delete(sessionId);
+    this.knownGoalStates.delete(sessionId);
+
+    if (previousDshSessionId) {
+      this.trackInternalDshSessionId(previousDshSessionId);
+      this.externalSessionSync?.stopPassiveFollow(previousDshSessionId);
+      this.dshToCoworkSession.delete(previousDshSessionId);
+      this.liveProjectionsByDshSession.delete(previousDshSessionId);
+      this.liveDshSessionIds.delete(previousDshSessionId);
+    }
 
     if (previousDshSessionId) {
       // Persist exclusion and remove retired DSH transcript files on disk so a
@@ -4030,6 +4041,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       imSessionTitle?: string;
       imDeliveryInstruction?: string;
       remoteTurn?: CoworkStartOptions['remoteTurn'];
+      beforeImDispatch?: CoworkStartOptions['beforeImDispatch'];
       localTurnEvidence?: CoworkStartOptions['localTurnEvidence'];
       retryContext?: Record<string, unknown>;
       requestId?: string;
@@ -4703,6 +4715,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
             }, () => this.ensureReadyClient(abortController.signal), abortController.signal, params.checkAccount, () => {
               assertAgentSettingsLocalWriteAllowed(agentId);
               params.bindMediaTurn?.();
+              params.beforeImDispatch?.(dshSessionId, requestId, turn.userMessageId);
               return submissionEvidence?.beforeDispatch(dshSessionId, requestId);
             }, submissionEvidence && this.supportsRemoteTurns() ? async owner => {
               const proof = await owner.callOps(DshOpsAction.InspectRemoteTurn,

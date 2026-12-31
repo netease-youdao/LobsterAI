@@ -11,6 +11,7 @@ export function stableJson(value: unknown): string {
   throw new Error('Remote payload must contain finite JSON values');
 }
 export const payloadHash = (value: unknown): string => createHash('sha256').update(stableJson(value), 'utf8').digest('hex');
+export const mobileRequestId = (runId: string): string => 'mobile-' + createHash('sha256').update(runId).digest('hex');
 /** Wire digests use the sorted JSON emitted by the server’s Jackson encoder. */
 export function serverCanonicalJson(value: unknown): string {
   // Consume escaped backslashes as pairs so literal text such as "\\u001b" stays intact.

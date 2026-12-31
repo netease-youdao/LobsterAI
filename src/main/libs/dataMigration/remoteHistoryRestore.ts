@@ -4,10 +4,12 @@ import path from 'node:path';
 
 import Database from 'better-sqlite3';
 
+import { ScheduleKind, TaskStatus } from '../../../scheduledTask/constants';
 import { CoworkSessionStatusValue } from '../../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
 import { RemoteHistoryRestore, type RemoteOwner, RemoteRunStatus } from '../../../shared/remote/constants';
 import { RemoteDeletion } from '../../../shared/remote/deletions';
+import { ImInboundPhase } from '../../im/imInboundInbox';
 import { TrustedWriteContext, withTrustedMigrationWrite } from '../../migration/remoteWriteContext';
 import { matchesRestoreIdentity, remoteIdentityRoot } from '../../remote/installationIdentity';
 import { isCloudSyncExcludedSession } from '../../remote/remoteCloudSyncPolicy';
@@ -15,6 +17,7 @@ import { hasNoRemotePublicationAuthority } from '../../remote/remotePublicationE
 import { normalizePublicationRoute, RemotePublicationKind } from '../../remote/remotePublicationOrigins';
 import { LocalDshSessionDeletions } from '../dsh/localDshSessionDeletions';
 import type { PostRestoreSafeStoragePort } from './postRestoreSanitizer';
+import { getSqliteTableColumns, sqliteTableExists as hasTable } from './sqliteMigrationSnapshot';
 
 export interface DetachRemoteHistoryOptions {
   /**
@@ -35,9 +38,6 @@ const TERMINAL_RUN_STATUSES = new Set<string>([
 ]);
 const TERMINAL_COMMAND_STATUSES = new Set<string>(['applied', 'rejected', 'expired']);
 const TERMINAL_IMPORT_STATES = new Set<string>(['committed', 'aborted', 'expired']);
-
-const hasTable = (db: Database.Database, name: string): boolean =>
-  Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
 
 function normalizeOptionalRoute(route: string | null | undefined): string | null {
   if (typeof route !== 'string' || !route.trim()) return null;
@@ -185,11 +185,51 @@ function lineage(db: Database.Database): string | undefined {
   return rows.some(row => row.key === 'databaseInstance') ? JSON.stringify(rows) : undefined;
 }
 
+function hasColumns(db: Database.Database, table: string, required: string[]): boolean {
+  if (!hasTable(db, table)) return false;
+  const columns = getSqliteTableColumns(db, table);
+  return required.every(column => columns.includes(column));
+}
+
+// A restored snapshot can predate delivery on the original machine. Keep the
+// message keys and run history, but never dispatch the snapshot's queued work.
+function retireRestoredQueues(db: Database.Database): void {
+  if (hasColumns(db, 'im_inbound_inbox', ['phase', 'payload', 'closed_at'])) {
+    const { Queued, Preparing, Declined } = ImInboundPhase;
+    db.prepare(`UPDATE im_inbound_inbox SET payload=NULL,
+      phase=CASE WHEN phase IN (?,?) THEN ? ELSE phase END,
+      closed_at=CASE WHEN phase IN (?,?) THEN ? ELSE closed_at END
+    WHERE phase IN (?,?) OR payload IS NOT NULL`)
+      .run(Queued, Preparing, Declined, Queued, Preparing, Date.now(), Queued, Preparing);
+  }
+
+  if (!hasColumns(db, 'lobster_scheduled_tasks', ['id', 'schedule_json', 'state_json', 'enabled'])) return;
+  // Only a deferred one-shot owns a retry reservation. Never stop unrelated
+  // runs, including in-flight runs or other errors for the same task.
+  const waiting = db.prepare(`SELECT id, json_extract(state_json, '$.waitingRun.id') AS runId
+    FROM lobster_scheduled_tasks WHERE CASE WHEN json_valid(schedule_json) AND json_valid(state_json) THEN
+      json_extract(schedule_json, '$.kind') = ? AND json_extract(state_json, '$.lastStatus') = ?
+      AND json_extract(state_json, '$.runningAtMs') IS NULL AND json_type(state_json, '$.waitingRun.id') = 'text'
+    END`).all(ScheduleKind.At, TaskStatus.Error) as { id: string; runId: string }[];
+  if (!waiting.length) return;
+  const disarm = db.prepare(`UPDATE lobster_scheduled_tasks SET enabled=0,
+    state_json=json_set(json_remove(state_json, '$.waitingRun'), '$.nextRunAtMs', NULL,
+      '$.lastStatus', ?, '$.lastError', NULL) WHERE id=?`);
+  const stop = hasColumns(db, 'lobster_scheduled_task_runs', ['task_id', 'id', 'status', 'error'])
+    ? db.prepare('UPDATE lobster_scheduled_task_runs SET status=?, error=NULL WHERE task_id=? AND id=? AND status=?')
+    : null;
+  for (const { id, runId } of waiting) {
+    stop?.run(TaskStatus.Stopped, id, runId, TaskStatus.Error);
+    disarm.run(TaskStatus.Stopped, id);
+  }
+}
+
 /** The original archive retains its entire ledger. Only matching target lineages may reuse live remote state. */
 export function prepareRestoredRemoteHistory(db: Database.Database, targetDbPath: string, crossMachine: boolean,
   appData?: string, cipher?: PostRestoreSafeStoragePort | null): string | undefined {
   const sourceHasRemote = hasTable(db, 'remote_state');
   let targetHasRemote = false;
+  let matchingLineage = false;
   if (fs.existsSync(targetDbPath)) {
     let target: Database.Database | undefined;
     try {
@@ -199,13 +239,16 @@ export function prepareRestoredRemoteHistory(db: Database.Database, targetDbPath
       if (!crossMachine && source && source === lineage(target) && appData && cipher) {
         const entries = new Map((JSON.parse(source) as { key: string; value: string }[]).map(row => [row.key, JSON.parse(row.value) as unknown]));
         const root = remoteIdentityRoot(appData, entries.get(RemoteHistoryRestore.NamespaceKey) ?? null);
-        if (!entries.get('securityJournalConflict') && matchesRestoreIdentity(root, path.dirname(targetDbPath), cipher,
+        matchingLineage = !entries.get('securityJournalConflict') && matchesRestoreIdentity(root, path.dirname(targetDbPath), cipher,
           entries.get('databaseInstance'), entries.get('databaseCheckpoint') ?? 0,
-          entries.get('securityJournalMigrated') === true, entries.get('securityJournalHead'))) return;
+          entries.get('securityJournalMigrated') === true, entries.get('securityJournalHead'));
       }
     } catch { targetHasRemote = true; } finally { target?.close(); }
   }
-  if (!sourceHasRemote && !targetHasRemote && !crossMachine) return;
+  if (matchingLineage || (!sourceHasRemote && !targetHasRemote && !crossMachine)) {
+    db.transaction(retireRestoredQueues)(db);
+    return;
+  }
   return detachRemoteHistory(db, randomUUID(), true);
 }
 
@@ -217,6 +260,9 @@ export function detachRemoteHistory(
 ): string {
   db.transaction(() => {
     db.pragma('defer_foreign_keys = ON');
+    // An identity reset also detaches remote history on a live database.
+    // Its local inbox and scheduler still own their original queued work.
+    if (detachNativeSessions) retireRestoredQueues(db);
     db.exec('CREATE TABLE IF NOT EXISTS remote_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
 
     const preserveOwner = !detachNativeSessions ? (options?.preserveWritableForOwner ?? null) : null;

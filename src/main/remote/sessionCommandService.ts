@@ -19,7 +19,7 @@ import { RemoteTelemetryEvent } from '../../shared/remote/telemetry';
 import type { CoworkStore } from '../coworkStore';
 import { lookupTranslation, t } from '../i18n';
 import { type CoworkModelOperationProof, type CoworkModelProjection, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type CoworkSessionRecoverySnapshot, type PermissionRequest } from '../libs/agentEngine/types';
-import { canConfirmDesktopRecovery } from '../libs/dsh/dshDesktopChildRecovery';
+import { canConfirmIdleChildren } from '../libs/dsh/dshDesktopChildRecovery';
 import { inLocalGoalCommand, isGoalCommandPrompt, preparingLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import { type OwnershipOperationGate, ownershipOperationGate } from '../ownershipOperationGate';
@@ -549,7 +549,7 @@ export class SessionCommandService {
           const canSettleChildren = () => !fence && (run.status === RemoteRunStatus.Reconciling || run.status === RemoteRunStatus.WaitingLocal
             || confirmingCompletion && this.store.getSession(sessionId, 0)?.status === CoworkSessionStatusValue.Completed)
             && snapshot.status === DshRemoteTurnStatus.Unknown && inactiveDesktop()
-            && canConfirmDesktopRecovery(this.store.remote, sessionId, run.runId, this.ownershipOptions.recoveryTarget?.() ?? null, confirmingCompletion);
+            && canConfirmIdleChildren(this.store.remote, sessionId, run.runId, gatewayRunId, this.ownershipOptions.recoveryTarget?.() ?? null, confirmingCompletion);
           if (idleChildren && locallyActive) return false;
           const terminalStatus = idleChildren ? RemoteRunStatus.Interrupted : snapshot.status as 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
           if (locallyActive && run.status === RemoteRunStatus.Reconciling && this.runtime.reconcileTerminalActiveTurn) {

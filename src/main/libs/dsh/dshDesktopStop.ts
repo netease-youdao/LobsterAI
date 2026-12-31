@@ -7,12 +7,15 @@ import { type RemoteOwner, RemoteRunStatus } from '../../../shared/remote/consta
 import { sameOwner } from '../../remote/canonical';
 import type { RemoteStore } from '../../remote/remoteStore';
 import type { CoworkSessionRecoverySnapshot } from '../agentEngine/types';
-import { canConfirmDesktopRecovery, isIdleChildCandidate } from './dshDesktopChildRecovery';
+import { canConfirmDesktopRecovery, canConfirmStoppedChildren, canWithdrawReturnedInput, isIdleChildCandidate } from './dshDesktopChildRecovery';
 import type { SteerEvidence } from './dshRecoveredSteers';
 import { type DshRemoteTurnEvidence, DshRemoteTurnStatus } from './dshRemoteTurnEvidence';
+import { observingDeletionStop, returnedInputTarget, withdrawReturnedInput } from './dshReturnedInput';
 import type { DshTypertClient } from './dshTypertClient';
 
 const prefix = 'desktopStop:';
+const RecoveryTarget = { Input: 'input', Children: 'children' } as const;
+type RecoveryTarget = typeof RecoveryTarget[keyof typeof RecoveryTarget];
 const coldStopReminderMs = 10 * 60_000;
 const terminal = [DshRemoteTurnStatus.Cancelled, DshRemoteTurnStatus.Succeeded, DshRemoteTurnStatus.Failed, DshRemoteTurnStatus.Interrupted] as const;
 type End = typeof terminal[number];
@@ -50,10 +53,10 @@ type Progress = {
   requestId: string; runId: string; since: number; failures: number; missedHeartbeats: number; stage: DesktopStopStage; foreground?: number;
   client?: DshTypertClient; cancelledTurn?: number; lastSeq?: number; lastChange: number; wake?: AbortSignal;
 };
-type Status = SteerEvidence & { stopId?: string; cancelRequested?: boolean; foreground?: number; seq?: number; status?: string; turn?: number; hasActiveRun?: boolean; canCancel?: boolean; canFinalizeStop?: boolean;
+type Status = SteerEvidence & { stopId?: string; cancelRequested?: boolean; foreground?: number; seq?: number; status?: string; turn?: number | null; hasActiveRun?: boolean; canCancel?: boolean; canFinalizeStop?: boolean;
   accepted?: boolean; canFinalizeChildren?: boolean; idleChildrenConfirmed?: boolean; childDiscardConfirmed?: boolean;
   mayRepairInterruptedTurn?: boolean;
-  pendingItem?: string; activity?: CoworkSessionRecoverySnapshot['activity'];
+  pendingItem?: string; pendingReturnedInputFlush?: { turn: number | null; itemId: string }; activity?: CoworkSessionRecoverySnapshot['activity'];
   unknownReason?: string; foreignSourceKinds?: string[]; recoveredCompletedCua?: boolean };
 
 function repeatedColdReceipt(progress: Progress, stopId: string, receipt: Status): boolean {
@@ -186,6 +189,7 @@ export class DshDesktopStop {
   // fast receipt to unblock this request without starting a second inspection.
   observePending(id: string, requestId: string, checkAccess: () => void): Promise<void> | undefined {
     checkAccess();
+    if (observingDeletionStop(this.deps.store(), id)) return;
     const work = this.resumePending(id, requestId);
     if (!work) return;
     return new Promise<void>(resolve => {
@@ -267,19 +271,25 @@ export class DshDesktopStop {
     })().catch((): void => undefined).finally(() => { this.recovering = undefined; });
   }
 
-  private check(id: string, intent: Intent, store: RemoteStore, targeted = false): void {
+  private check(id: string, intent: Intent, store: RemoteStore, target?: RecoveryTarget): void {
+    if (observingDeletionStop(store, id)) throw new Error('Deletion owns the stop');
     const actor = this.deps.owner();
     if (this.deps.route() !== intent.route) throw new Error('Desktop stop route changed');
     if (actor !== null ? !sameOwner(actor, intent.owner) : intent.owner !== null) throw new Error('Desktop stop owner changed');
     try { store.assertActor(id, actor); }
     catch (error) {
-      if (targeted) throw error;
+      if (target) throw error;
       store.assertQuarantinedStop(id, intent.runId, actor);
     }
     const binding = this.deps.evidence.binding(id, intent.requestId);
     if (binding?.remoteRunId !== intent.runId || binding.sessionKey !== intent.nativeId) throw new Error('Desktop stop binding changed');
-    if (targeted && (!canConfirmDesktopRecovery(store, id, intent.runId, intent.route) || binding.localSteerIds?.length)) {
-      throw new Error('Desktop recovery ownership changed');
+    if (target) {
+      const authorized = target === RecoveryTarget.Input
+        ? canWithdrawReturnedInput(store, id, intent.runId, intent.requestId, intent.route)
+        : canConfirmStoppedChildren(store, id, intent.runId, intent.requestId, intent.route);
+      if (!authorized || binding.localSteerIds !== undefined && (!Array.isArray(binding.localSteerIds) || binding.localSteerIds.length)) {
+        throw new Error('Desktop recovery ownership changed');
+      }
     }
   }
 
@@ -338,13 +348,12 @@ export class DshDesktopStop {
       progress.stage = DesktopStopStage.Sending;
     }
     const signal = AbortSignal.timeout(DesktopStopTiming.Recovery);
-    let confirmingInput = false;
-    let confirmingChildren = false;
+    let recoveryTarget: RecoveryTarget | undefined;
     const check = () => {
       signal.throwIfAborted();
       checkAccess?.();
       if (this.deps.client() !== client || this.deps.store() !== store) throw new Error('Desktop stop Host or store changed');
-      this.check(id, intent, store, confirmingInput || confirmingChildren);
+      this.check(id, intent, store, recoveryTarget);
       const saved = store.get<Intent>(prefix + id);
       if (!saved || !sameStop(saved, intent)
         || saved.route !== intent.route || (intent.owner ? !sameOwner(saved.owner, intent.owner) : saved.owner !== null)) {
@@ -374,7 +383,7 @@ export class DshDesktopStop {
       stage: progress.stage, failures: progress.failures, missedHeartbeats: progress.missedHeartbeats, timeout, status: observation.status, turn: observation.turn, canCancel: observation.canCancel,
       reason: detail ?? observation.unknownReason ?? (observation.foreignSourceKinds?.length ? DshRemoteTurnUnknownReason.ForeignInput : undefined),
       mayRepair: observation.mayRepairInterruptedTurn, repairAttempted: attemptedRepair,
-      sources: observation.foreignSourceKinds, activity: observation.activity, confirmingInput,
+      sources: observation.foreignSourceKinds, activity: observation.activity, recoveryTarget,
     });
     // A lost HTTP reply doesn't undo a Host-side cancellation. Inspect first
     // and only retry the conditional operation for this exact binding.
@@ -396,7 +405,7 @@ export class DshDesktopStop {
           progress.lastSeq = result.seq;
           progress.lastChange = Date.now();
         }
-        if (result.stopId === params.stopId && result.cancelRequested && result.turn !== undefined) {
+        if (result.stopId === params.stopId && result.cancelRequested && typeof result.turn === 'number') {
           progress.cancelledTurn = result.turn;
         }
         progress.foreground = result.foreground;
@@ -438,7 +447,8 @@ export class DshDesktopStop {
       }
       const backoff = inspectionBackoff(signal, progress.wake);
       let attemptedFinalization = false;
-      if ((observation.status === DshRemoteTurnStatus.Unknown && observation.mayRepairInterruptedTurn !== true && !repeatedCold)
+      if ((observation.status === DshRemoteTurnStatus.Unknown && observation.mayRepairInterruptedTurn !== true
+        && !returnedInputTarget(observation) && !repeatedCold)
         || (observation.status === DshRemoteTurnStatus.Running && observation.canCancel === false)) report(false);
       for (;;) {
         check();
@@ -462,7 +472,7 @@ export class DshDesktopStop {
         if (discard || observation.status === DshRemoteTurnStatus.Unknown && isIdleChildCandidate(observation)) {
           const turn = observation.turn;
           if (!Number.isSafeInteger(turn)) return false;
-          confirmingChildren = true;
+          recoveryTarget = RecoveryTarget.Children;
           check();
           const receipt = await client.callOps<Status>(discard ? DshOpsAction.CancelDesktopTurn : DshOpsAction.InspectDesktopTurn,
             { ...params, confirmChildren: { turn } }, signal, check);
@@ -476,23 +486,18 @@ export class DshDesktopStop {
           // A previous attempt may have persisted the discard but lost its reply.
           if (observation.status !== DshRemoteTurnStatus.Cancelled || observation.hasActiveRun !== false
             || !Number.isSafeInteger(observation.turn)) return false;
-          confirmingChildren = true;
+          recoveryTarget = RecoveryTarget.Children;
           check();
         }
-        if (terminal.includes(observation.status as End)) {
-          // DSH returns an unopened step's claim to next-turn before reporting
-          // the user abort. Only an explicit local stop may withdraw that item.
-          const { turn, pendingItem, activity } = observation;
-          if (observation.status === DshRemoteTurnStatus.Cancelled && observation.hasActiveRun === true
-            && Number.isSafeInteger(turn) && typeof pendingItem === 'string' && pendingItem
-            && activity?.nextTurn === 1 && activity.nextStep === 0 && activity.children === 0 && !activity.agentRunning) {
-            confirmingInput = true;
-            check();
-            const receipt = await client.callOps<Status>(DshOpsAction.CancelDesktopTurn,
-              { ...params, confirmReturnedInput: { turn, itemId: pendingItem } }, signal, check);
-            check();
-            if (receipt.status !== DshRemoteTurnStatus.Cancelled || receipt.turn !== turn || receipt.hasActiveRun !== false) {
-              report(false, 'Returned desktop input could not be verified or withdrawn');
+        const target = returnedInputTarget(observation);
+        if (target || terminal.includes(observation.status as End)) {
+          const turn = target?.turn ?? observation.turn;
+          if (target) {
+            if (progress.cancelledTurn !== undefined && target.turn !== progress.cancelledTurn) return false;
+            recoveryTarget = RecoveryTarget.Input;
+            const receipt = await withdrawReturnedInput(client, params, target, signal, check);
+            if (!receipt) {
+              report(false, 'Returned input could not be verified or withdrawn');
               return false;
             }
             observation = receipt;
@@ -524,12 +529,15 @@ export class DshDesktopStop {
           // A previous worker may have committed an interruption and lost the RPC reply.
           const interruptedStop = observation.status === DshRemoteTurnStatus.Interrupted
             && (attemptedRepair || store.get('pendingRunStop:' + id) !== null);
-          if (confirmingInput || confirmingChildren || interruptedStop) {
-            // Replay may have yielded to a successor. Read once more before committing.
+          if (recoveryTarget !== undefined || interruptedStop || this.deps.beforeOfflineSettle && !observation.recoveredCompletedCua) {
+            // A stop can race a natural completion, failure, or interruption.
+            // Replay may have yielded to a successor in any of these cases.
             check();
             const fresh = await client.callOps<Status>(DshOpsAction.InspectDesktopTurn,
               observation.idleChildrenConfirmed ? { ...params, confirmChildren: { turn } } : params, signal, check);
             if (fresh.status !== observation.status || fresh.turn !== turn || fresh.hasActiveRun !== false
+              || fresh.stopId !== undefined && fresh.stopId !== params.stopId
+              || fresh.accepted === false && observation.accepted !== false
               || observation.idleChildrenConfirmed && !fresh.idleChildrenConfirmed
               || observation.childDiscardConfirmed && !fresh.childDiscardConfirmed) {
               report(false, 'Desktop turn changed during settlement');
@@ -539,7 +547,7 @@ export class DshDesktopStop {
           let clearedPendingRunStop = false;
           this.deps.runSessionTransaction(() => {
             check();
-            clearedPendingRunStop = confirmingInput || confirmingChildren
+            clearedPendingRunStop = recoveryTarget !== undefined
               || ((attemptedRepair || interruptedStop) && store.get('pendingRunStop:' + id) !== null
                 && canConfirmDesktopRecovery(store, id, intent.runId, intent.route));
             this.deps.settle(id, intent.requestId, observation.status as End);
@@ -564,6 +572,9 @@ export class DshDesktopStop {
           attemptedTurn = observation.turn;
         }
       }
+    } catch (error) {
+      if (recoveryTarget && !signal.aborted && !this.retries.has(id)) report(false, 'Targeted stop could not be confirmed');
+      throw error;
     } finally {
       signal.onabort = null;
     }
