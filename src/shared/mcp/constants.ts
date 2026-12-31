@@ -1,4 +1,8 @@
+export const TEAM_MCP_SERVER_PREFIX = 'team-';
+
 export const McpIpcChannel = {
+  Team: 'mcp:team',
+  TeamCancel: 'mcp:team-cancel',
   List: 'mcp:list',
   Create: 'mcp:create',
   Update: 'mcp:update',

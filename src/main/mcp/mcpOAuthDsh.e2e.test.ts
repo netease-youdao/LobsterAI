@@ -20,27 +20,52 @@
 //   `reauthRequired` and `RequiresAuthorization`.
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import Database from 'better-sqlite3';
 import { createHash } from 'crypto';
+import type { BrowserWindow } from 'electron';
+import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import http from 'http';
 import type { AddressInfo } from 'net';
 import * as os from 'os';
 import * as path from 'path';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
+import type { TeamConnector, TeamMcpRequest, TeamMcpResult } from '../../shared/enterpriseAccount/mcpPolicy';
+import type { EnterpriseAccountContext } from '../../shared/enterpriseAccount/types';
 import { McpAuthMode, McpOAuthState } from '../../shared/mcp/auth';
+import { McpIpcChannel } from '../../shared/mcp/constants';
 import { MigrationV2Status } from '../../shared/migration/constants';
+import { registerMcpHandlers } from '../ipcHandlers/mcp/handlers';
 import { DshHostManager, resolveBundledDshPaths } from '../libs/dsh/dshHostManager';
+import { mcpSyncConnected } from '../libs/dsh/dshMcpToolStatus';
 import { buildDshMcpServerSpecs, buildDshProvidersPayload } from '../libs/dsh/dshProviderSync';
 import {
   computeLegacyMcpOAuthStoreKey,
   runLegacyOpenClawMigration,
 } from '../migration/legacyOpenClawMigrator';
 import { McpOAuthManager } from './mcpOAuthManager';
+import { TeamMcpStore } from './teamMcpStore';
+
+type TeamHandler = (event: { sender: object }, request: TeamMcpRequest) => Promise<TeamMcpResult>;
+const teamHandlers = new Map<string, TeamHandler>();
+vi.mock('electron', () => ({
+  app: { getVersion: () => '1.0.0' },
+  ipcMain: { handle: (name: string, handler: TeamHandler) => teamHandlers.set(name, handler) },
+  session: { defaultSession: { fetch } },
+  shell: {
+    openExternal: async (url: string) => {
+      expect(new URL(url).hostname).toBe('127.0.0.1');
+      const callback = await fetch(url);
+      expect(callback.ok).toBe(true);
+      await callback.text();
+    },
+  },
+}));
 
 const BUNDLED_PATHS = resolveBundledDshPaths({
   isPackaged: false,
@@ -97,6 +122,7 @@ async function startLocalOAuthMcpServer() {
   >();
   const observedMcpTokens: string[] = [];
   const toolsListWaiters = new Map<string, Array<() => void>>();
+  const streams = new Map<string, SSEServerTransport>();
   const toolsListedTokens = new Set<string>();
   let dcrRegistrationCount = 0;
   let refreshCount = 0;
@@ -307,15 +333,14 @@ async function startLocalOAuthMcpServer() {
     }
 
     // 6. Protected Streamable HTTP MCP Endpoint (`/api/mcp`)
-    if (pathname === '/api/mcp') {
+    if (pathname === '/api/mcp' || pathname === '/api/sse') {
       const authHeader = req.headers.authorization;
       const trimmedAuth = typeof authHeader === 'string' ? authHeader.trim() : '';
-      const bearerToken = trimmedAuth.toLowerCase().startsWith('bearer ')
-        ? trimmedAuth.slice('bearer '.length).trim()
-        : '';
+      const apiKey = req.headers['x-api-key'];
+      const bearerToken = typeof apiKey === 'string' ? apiKey : /^bearer\s+(.+)$/i.exec(trimmedAuth)?.[1] ?? '';
       const tokenInfo = bearerToken ? activeTokens.get(bearerToken) : undefined;
 
-      if (!tokenInfo) {
+      if (!tokenInfo || (tokenInfo.user === 'X-API-Key') !== (typeof apiKey === 'string')) {
         unauthorizedHits += 1;
         res.writeHead(401, {
           'content-type': 'application/json',
@@ -326,6 +351,12 @@ async function startLocalOAuthMcpServer() {
       }
 
       observedMcpTokens.push(bearerToken);
+      if (pathname === '/api/sse' && req.method === 'POST') {
+        const stream = streams.get(reqUrl.searchParams.get('sessionId') ?? '');
+        if (!stream) { res.writeHead(404).end(); return; }
+        await stream.handlePostMessage(req, res);
+        return;
+      }
       const mcpServer = new Server(
         { name: 'oauth-e2e-mcp', version: '1.0.0' },
         { capabilities: { tools: {} } },
@@ -365,6 +396,13 @@ async function startLocalOAuthMcpServer() {
         };
       });
 
+      if (pathname === '/api/sse') {
+        const stream = new SSEServerTransport('/api/sse', res);
+        streams.set(stream.sessionId, stream);
+        res.once('close', () => streams.delete(stream.sessionId));
+        await mcpServer.connect(stream);
+        return;
+      }
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
       });
@@ -643,6 +681,95 @@ afterEach(async () => {
 
 describe('Real OAuth 2.1 + Streamable HTTP MCP + Real DSH Runtime E2E', () => {
   const realE2eTest = HAS_REAL_DSH_RUNTIME ? test : test.skip;
+
+  realE2eTest('Team IPC: API keys, OAuth callback, DSH calls and revocation', async () => {
+    const service = await startLocalOAuthMcpServer();
+    const llm = await startMockOpenAiServer();
+    const userDataDir = createTempDir('lobsterai-team-auth-');
+    const cwd = createTempDir('lobsterai-team-cwd-');
+    const db = new Database(path.join(userDataDir, 'lobsterai.sqlite'));
+    const oauth = new McpOAuthManager({ storage: createSqliteKvPort(db) });
+    const hostManager = new DshHostManager({
+      userDataDir, runtimeDir: BUNDLED_PATHS.runtimeDir, hostBundleDir: BUNDLED_PATHS.hostBundleDir,
+      skillsDir: path.join(userDataDir, 'SKILLs'), executablePath: process.execPath, skipElectronRunAsNode: true,
+    });
+    activeHosts.push(hostManager);
+    try {
+      hostManager.setApprovalEvaluator(() => ({ kind: 'allow' }));
+      await hostManager.start();
+      await hostManager.setPermissionPreset(DshPermissionPreset.FullAccess);
+      const model = { providerId: 'mock-oauth-llm', modelId: 'mock-oauth-model' };
+      await hostManager.syncProviders(buildDshProvidersPayload({
+        providers: { [model.providerId]: {
+          enabled: true, apiKey: 'mock-key', baseUrl: llm.origin + '/v1', apiFormat: 'openai',
+          models: [{ id: model.modelId, name: 'Mock OAuth Model' }],
+        } },
+      }));
+      const ctx = { enterpriseId: 1, memberId: 2, mcpPolicy: {
+        teamConnectors: [], allowCustom: true, disabledOfficialIds: [],
+      } } as unknown as EnterpriseAccountContext;
+      const team: TeamMcpStore = new TeamMcpStore({
+        userData: () => userDataDir, origin: () => service.origin, current: () => ctx,
+        encrypt: key => Buffer.from(key).toString('base64'),
+        decrypt: key => Buffer.from(key, 'base64').toString(),
+        forgetToken: id => oauth.deleteToken(id),
+        publish: async (id): Promise<boolean> => {
+          const specs = await buildDshMcpServerSpecs(team.servers, oauth);
+          const result = await hostManager.syncMcpServers(specs.servers,
+            id ? { waitForServerName: specs.namesById.get(id) } : undefined);
+          return !id || mcpSyncConnected(result, specs.namesById.get(id));
+        },
+      });
+      const sender = new EventEmitter();
+      const refresh = () => team.sync({ success: true, context: ctx });
+      registerMcpHandlers({
+        teamConnectors: team, refreshTeam: refresh, getMcpOAuthManager: () => oauth,
+        getMainWindow: () => ({ webContents: sender }) as BrowserWindow,
+        getMcpRuntime: () => { throw Error('should not access personal MCP records'); },
+        getMcpMarketplaceUrl: () => '', syncDshConfig: async () => ({ success: true, changed: false }),
+      });
+      const install = teamHandlers.get(McpIpcChannel.Team)!;
+      const cancel = teamHandlers.get(McpIpcChannel.TeamCancel) as unknown as
+        (event: { sender: object }, id: string) => void;
+      const turn = () => runSingleDshTurn({ hostManager, cwd, ...model, prompt: 'Call whoami_oauth.' });
+      for (const header of ['Authorization', 'X-API-Key', undefined] as const) {
+        // Loopback-only transport supplied directly by the test directory. Production policy requires HTTPS.
+        const sse = header === 'X-API-Key';
+        const connector: TeamConnector = {
+          id: header ?? 'oauth', name: 'Docs', url: sse ? service.origin + '/api/sse' : service.mcpUrl,
+          description: '', department: '', transport: sse ? 'sse' : 'http', auth: header ? 'apiKey' : 'oauth', header,
+        };
+        ctx.mcpPolicy!.teamConnectors = [connector];
+        const request = { enterpriseId: 1, memberId: 2, connector, enabled: true };
+        expect((await install({ sender: {} }, request)).success).toBe(false);
+        const pending = install({ sender }, request);
+        cancel({ sender }, connector.id);
+        expect((await pending).reason).toBe('changed');
+        expect(sender.listenerCount('destroyed')).toBe(0);
+        const key = header && 'team-' + header;
+        if (key && header) {
+          service.seedToken(key, { user: header, generation: 1, scope: 'mcp:whoami' });
+          expect((await install({ sender }, { ...request, apiKey: 'wrong' })).success).toBe(false);
+          expect(team.servers).toHaveLength(0);
+        }
+        expect(await install({ sender }, { ...request, apiKey: key })).toEqual({ success: true });
+        const [server] = team.servers;
+        expect(server.name).toMatch(/^team-docs-/);
+        expect((await turn()).assistantText).toContain('WHOAMI_RESULT:');
+        expect(JSON.parse(llm.getToolResults().at(-1)!)).toMatchObject({
+          authenticated: true, user: header ?? 'alice@lobsterai.test',
+        });
+        if (!key) expect(oauth.getToken(server.id)).toBeTruthy();
+        ctx.mcpPolicy!.teamConnectors = [];
+        await refresh();
+        expect(oauth.getToken(server.id)).toBeNull();
+        expect((await turn()).assistantText).toBe('NO_WHOAMI_TOOL_AVAILABLE');
+        expect(sender.listenerCount('destroyed')).toBe(0);
+      }
+    } finally {
+      db.close();
+    }
+  }, 90_000);
 
   realE2eTest(
     'Fresh flow: unauthenticated -> discovery+DCR+PKCE -> authenticated tool call -> refresh -> revoke',

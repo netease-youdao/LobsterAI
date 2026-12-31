@@ -793,6 +793,7 @@ import { type LoopbackFirewallRepairResult, repairWindowsLoopbackFirewall } from
 import { getLogFilePath, initLogger } from './logger';
 import { McpRuntime } from './mcp/mcpRuntime';
 import { createNeteaseMailDesktop } from './mcp/neteaseMail/desktop';
+import { TeamMcpStore } from './mcp/teamMcpStore';
 import { WecomRecoveryStore } from './mcp/wecomRecovery';
 import {
   type AccountBoundValue,
@@ -2444,6 +2445,7 @@ let browserCredentialService: BrowserCredentialService | null = null;
 let browserCredentialApprovalService: BrowserCredentialApprovalService | null = null;
 let skillManager: SkillManager | null = null;
 let mcpRuntime: McpRuntime | null = null;
+let teamMcp: TeamMcpStore | undefined;
 const officeEditing = new OfficeEditing(MAIN_OFFICE_FORMATS);
 let pdfPanelBridge: PdfPanelBridge | null = null;
 let dshPdfPluginClient: DshPdfPluginClient | null = null;
@@ -2572,6 +2574,7 @@ const getDshBootstrap = (): DshBootstrap => {
     const userDataDir = app.getPath('userData');
     const storeInstance = getCoworkStore();
     dshBootstrap = new DshBootstrap({
+      onMcpOAuthNeedsReauth: ids => teamMcp?.needsReauth(ids),
       cuaAccount: () => getBrowserAccountScope(),
       resolvePopoScheduleGroup: (sessionId, group) => imInboundHandler?.resolvePopoScheduleGroup(sessionId, group),
       resolveActiveImScheduleDelivery: (sessionId) => imInboundHandler?.resolveActiveImScheduleDelivery(sessionId),
@@ -3650,12 +3653,13 @@ const syncOpenClawConfig = async (options: {
     if (!currentAccount() || !remoteCredentialsAllowed) {
       return { success: false, changed: false, error: t('authAccountChanged') };
     }
+    const teamRevision = teamMcp?.revision;
     const result = await bootstrap.syncAllConfig({
       providers,
       modelAuthProxyUrl: proxyUrl,
       modelAuthProxySecret: proxySecret,
       ...(Object.keys(virtualAliases).length > 0 ? { virtualAliases } : {}),
-      mcpServers,
+      mcpServers: [...mcpServers, ...(teamMcp?.servers ?? [])],
       skillsPolicy: {
         enabledIds,
         disabledIds,
@@ -3676,7 +3680,7 @@ const syncOpenClawConfig = async (options: {
       imInstances,
     }, {
       reason: options.reason,
-      isCurrent: () => currentAccount() && remoteCredentialsAllowed && !isQuitting,
+      isCurrent: () => currentAccount() && remoteCredentialsAllowed && !isQuitting && teamRevision === teamMcp?.revision,
       deferExternalSync: options.deferExternalSync,
       skipHostToolsSync: options.skipHostToolsSync,
       waitForMcpServerId: options.waitForMcpServerId,
@@ -5694,6 +5698,7 @@ if (!gotTheLock) {
         }
       }
       refreshEndpointsTestMode(getStore());
+      if (previousAppConfig?.app?.testMode !== nextAppConfig?.app?.testMode) teamMcp?.reset();
       if (dshBootstrap && previousAppConfig?.app?.testMode !== nextAppConfig?.app?.testMode) {
         syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
         syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager, true);
@@ -6116,6 +6121,7 @@ if (!gotTheLock) {
     activeAuthExchangeIntent = null;
     authAccountGeneration += 1;
     skillManager?.team?.reset();
+    teamMcp?.reset();
     const quotaGateChanged = (
       cachedSubscriptionStatus !== AuthSubscriptionStatus.Free
       || cachedMediaGenerationEntitled
@@ -7420,6 +7426,26 @@ if (!gotTheLock) {
     promise: ReturnType<typeof fetchEnterpriseAccountContext>;
   } | null = null;
 
+  const teamConnectors = new TeamMcpStore({
+    userData: () => app.getPath('userData'),
+    origin: getServerApiBaseUrl,
+    current: () => getAuthTokens() ? getPersistedEnterpriseAccountContext(getStore()) : null,
+    encrypt: key => {
+      if (!safeStorage.isEncryptionAvailable()
+        || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
+        throw new Error('Secure credential storage unavailable');
+      }
+      return safeStorage.encryptString(key).toString('base64');
+    },
+    decrypt: sealed => safeStorage.decryptString(Buffer.from(sealed, 'base64')),
+    waitForTools: ids => getDshBootstrap().waitForRestoredMcp(ids),
+    forgetToken: id => getDshBootstrap().mcpOAuthManager.deleteToken(id),
+    publish: async id => {
+      const result = await syncOpenClawConfig({ reason: 'team-mcp-change', waitForMcpServerId: id });
+      return result.success && (!id || (result.mcpServerConnected === true && !result.needsReauthMcpIds?.includes(id)));
+    },
+  });
+  teamMcp = teamConnectors;
   const teamSkills = new TeamSkillStore({
     userData: () => app.getPath('userData'),
     origin: getServerApiBaseUrl,
@@ -7457,7 +7483,8 @@ if (!gotTheLock) {
         });
       },
     }).then(result => generation === authAccountGeneration
-      ? teamSkills.sync(result)
+      ? teamConnectors.sync(result).then(updated => generation === authAccountGeneration
+        ? teamSkills.sync(updated) : { success: false, context: null as typeof result.context })
       : { success: false, context: null as typeof result.context }).finally(() => {
       if (pendingEnterpriseAccountContextRefresh?.promise === promise) {
         pendingEnterpriseAccountContextRefresh = null;
@@ -9181,6 +9208,7 @@ if (!gotTheLock) {
     activeAuthExchangeIntent = null;
     authAccountGeneration += 1;
     skillManager?.team?.reset();
+    teamMcp?.reset();
     mediaSelectionBySession.clear();
     mediaTurnAccountScopeBySession.clear();
     clearAllSessionMediaReferences();
@@ -9394,6 +9422,7 @@ if (!gotTheLock) {
       activeAuthExchangeIntent = null;
       authAccountGeneration += 1;
       skillManager?.team?.reset();
+      teamMcp?.reset();
       messageSpeechController?.stop();
       desktopCompanionManager?.resetLanguageTools();
       const exchangeAccountGeneration = authAccountGeneration;
@@ -9477,6 +9506,7 @@ if (!gotTheLock) {
       ) {
         authAccountGeneration += 1;
         skillManager?.team?.reset();
+        teamMcp?.reset();
         getStore().transactionWithChanges(() => {
           if (startingTokens) {
             saveAuthTokens(startingTokens.accessToken, startingTokens.refreshToken);
@@ -11344,6 +11374,8 @@ if (!gotTheLock) {
   );
 
   registerMcpHandlers({
+    teamConnectors,
+    refreshTeam: refreshEnterpriseAccountContext,
     wecomRecovery,
     canViewSession: canViewCoworkSession,
     getToolStatus: id => getDshBootstrap().getMcpToolStatus(id),
@@ -11594,7 +11626,12 @@ if (!gotTheLock) {
         if (options.modelPresetId !== undefined && !parseModelPresetId(options.modelPresetId)) {
           return { success: false, error: t('modelPresetInvalidSession') };
         }
-        if (!await teamSkills.canRunSelection(options.runtimeSkillIds ?? options.activeSkillIds, refreshEnterpriseAccountContext)) {
+        const [mcpReady, skillsReady] = await Promise.all([
+          teamConnectors.readyForTurn(refreshEnterpriseAccountContext),
+          teamSkills.canRunSelection(options.runtimeSkillIds ?? options.activeSkillIds, refreshEnterpriseAccountContext),
+        ]);
+        if (!mcpReady) return { success: false, error: t('teamMcpSyncFailed') };
+        if (!skillsReady) {
           return { success: false, error: t('teamSkillNoLongerAvailable') };
         }
         const selectedTaskDirectory = resolveSessionWorkingDirectory({
@@ -12001,7 +12038,12 @@ if (!gotTheLock) {
           `Prompt length ${options.prompt.length}.`,
           `Image attachments ${options.imageAttachments?.length ?? 0}.`,
         );
-        if (!await teamSkills.canRunSelection(options.runtimeSkillIds ?? options.activeSkillIds, refreshEnterpriseAccountContext)) {
+        const [mcpReady, skillsReady] = await Promise.all([
+          teamConnectors.readyForTurn(refreshEnterpriseAccountContext),
+          teamSkills.canRunSelection(options.runtimeSkillIds ?? options.activeSkillIds, refreshEnterpriseAccountContext),
+        ]);
+        if (!mcpReady) return { success: false, error: t('teamMcpSyncFailed') };
+        if (!skillsReady) {
           return { success: false, error: t('teamSkillNoLongerAvailable') };
         }
         const continueSession = getCoworkStore().getSession(options.sessionId);

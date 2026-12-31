@@ -884,6 +884,9 @@ interface IElectronAPI {
     onChanged: (callback: () => void) => () => void;
   };
   mcp: {
+    team: (request: import('../../shared/enterpriseAccount/mcpPolicy').TeamMcpRequest) =>
+      Promise<import('../../shared/enterpriseAccount/mcpPolicy').TeamMcpResult>,
+    cancelTeam: (id: string) => Promise<void>,
     neteaseMail: NeteaseMailBridge;
     list: () => Promise<{ success: boolean; servers?: McpServerConfigIPC[]; error?: string }>;
     create: (

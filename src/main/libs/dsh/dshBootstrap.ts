@@ -50,7 +50,7 @@ import {
   SessionExtensionIpc,
 } from '../../../shared/dshEngine/sessionExtensions';
 import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
-import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
+import { McpIpcChannel, McpToolStatus, TEAM_MCP_SERVER_PREFIX } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
@@ -162,7 +162,7 @@ import {
   type DshWorkspaceSessionRef,
   resolveBundledDshPaths,
 } from './dshHostManager';
-import { classifyMcpTools, type DshMcpToolHealth } from './dshMcpToolStatus';
+import { classifyMcpTools, type DshMcpToolHealth, mcpSyncConnected, waitForRestoredMcpTools } from './dshMcpToolStatus';
 import { resolveInitialDshPermissionPreset } from './dshPermissionPresetStorage';
 import type { DshNodeToolchain } from './dshProfileManager';
 import { profileRecoveryDirectory } from './dshProfileRecovery';
@@ -483,11 +483,19 @@ function createSqliteKvStoragePort(db: Database.Database): {
 }
 
 function createSafeStorageCipher(): {
-  encrypt(plain: string): string;
+  encrypt(plain: string, serverId?: string): string;
   decrypt(encoded: string): string;
 } {
   return {
-    encrypt(plain: string): string {
+    encrypt(plain: string, serverId?: string): string {
+      // New team records must never fall back to the legacy base64 representation.
+      if (serverId?.startsWith(TEAM_MCP_SERVER_PREFIX) && /^[a-f0-9]{32}$/.test(serverId.slice(TEAM_MCP_SERVER_PREFIX.length))) {
+        if (!safeStorage.isEncryptionAvailable()
+          || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
+          throw new Error('Secure credential storage unavailable');
+        }
+        return `safe:${safeStorage.encryptString(plain).toString('base64')}`;
+      }
       try {
         if (safeStorage.isEncryptionAvailable()) {
           return `safe:${safeStorage.encryptString(plain).toString('base64')}`;
@@ -1585,6 +1593,12 @@ export class DshBootstrap {
     return this.mcpNamesById.values();
   }
 
+  async waitForRestoredMcp(serverIds: string[]) {
+    const names = serverIds.map(id => this.mcpNamesById.get(id)).filter((name): name is string => !!name);
+    await waitForRestoredMcpTools(names, signal =>
+      this.hostManager.getClient().callOps(DshOpsAction.Health, undefined, signal));
+  }
+
   async getMcpToolStatus(serverId: string): Promise<McpToolStatus> {
     const name = this.mcpNamesById.get(serverId);
     if (!name || !this.hostManager.isReady()) return McpToolStatus.Unavailable;
@@ -1605,12 +1619,15 @@ export class DshBootstrap {
     error?: string;
   }> {
     try {
-      const { servers, needsReauthIds, namesById } = await buildDshMcpServerSpecs(
-        this.lastMcpServerRecords,
-        this.mcpOAuthManager,
-      );
+      const records = this.lastMcpServerRecords;
+      const generation = this.lifecycleGeneration;
+      const stale = () => records !== this.lastMcpServerRecords || generation !== this.lifecycleGeneration;
+      const { servers, needsReauthIds, namesById } = await buildDshMcpServerSpecs(records, this.mcpOAuthManager);
+      // A refresh may finish after logout or revocation. Do not republish old credentials.
+      if (stale()) return { success: false, needsReauthIds: [] };
       this.mcpNamesById = namesById;
       const mcpSyncResult = await this.hostManager.syncMcpServers(servers);
+      if (stale()) return { success: false, needsReauthIds: [] };
       if (mcpSyncResult && typeof mcpSyncResult === 'object') {
         if (mcpSyncResult.available === false) {
           console.warn(`[DshBootstrap] syncMcpServers (${reason}) reported mcpManager unavailable`);
@@ -2099,6 +2116,9 @@ export class DshBootstrap {
     const revision = ++this.configRevision;
     const reason = options.reason && /^[a-z0-9:_-]{1,80}$/i.test(options.reason) ? options.reason : 'unspecified';
     try {
+      const superseded = () => generation !== this.lifecycleGeneration || revision !== this.configRevision
+        || options.isCurrent?.() === false;
+      const stale = { success: false, changed: false, needsReauthMcpIds: [] as string[] };
       const deferExternalSync = options.deferExternalSync === true;
       const manager = this.hostManager;
       const owner = manager.isReady() ? manager.getClient() : null;
@@ -2154,6 +2174,7 @@ export class DshBootstrap {
           immediateMcpRecords,
           this.mcpOAuthManager,
         );
+        if (superseded()) return stale;
         this.mcpNamesById = namesById;
         batch.add(() =>
           manager.syncMcpServers(immediateMcpServers, { deferSseWait: true }).then((mcpSyncResult) => {
@@ -2171,7 +2192,7 @@ export class DshBootstrap {
 
         await batch.wait();
 
-        if (generation !== this.lifecycleGeneration) return { success: false, changed: false, needsReauthMcpIds: [] };
+        if (superseded()) return stale;
         if (this.hostManager.isReady()) {
           this.initialConfigSynced = true;
         }
@@ -2202,6 +2223,7 @@ export class DshBootstrap {
         input.mcpServers,
         this.mcpOAuthManager,
       );
+      if (superseded()) return stale;
       this.mcpNamesById = mcpSpecResult.namesById;
       needsReauthIds = mcpSpecResult.needsReauthIds;
       const waitForServerName = options.waitForMcpServerId !== undefined
@@ -2214,7 +2236,10 @@ export class DshBootstrap {
           waitForServerName ? { waitForServerName } : undefined,
         ).then((mcpSyncResult) => {
           if (mcpSyncResult && typeof mcpSyncResult === 'object') {
-            mcpServerConnected = mcpSyncResult.serverConnected === true;
+            mcpServerConnected = mcpSyncConnected(mcpSyncResult, waitForServerName);
+            if (reason === 'team-mcp-change' && mcpSyncResult.available === false) {
+              throw new Error('Team MCP host unavailable');
+            }
             if (mcpSyncResult.available === false) {
               console.warn('[DshBootstrap] syncMcpServers reported mcpManager unavailable');
             }
@@ -2228,7 +2253,7 @@ export class DshBootstrap {
 
       await batch.wait();
 
-      if (generation !== this.lifecycleGeneration) return { success: false, changed: false, needsReauthMcpIds: [] };
+      if (superseded()) return stale;
       this.mcpOAuthRefreshScheduler.updateTrackedServers(
         input.mcpServers.filter((s) => s.enabled && s.oauthEnabled).map((s) => s.id),
         needsReauthIds,

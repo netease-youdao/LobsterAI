@@ -71,7 +71,7 @@ export interface McpOAuthPkceStart {
 }
 
 export interface McpOAuthCipher {
-  encrypt(plain: string): string;
+  encrypt(plain: string, serverId?: string): string;
   decrypt(encoded: string): string;
 }
 
@@ -681,7 +681,7 @@ export class McpOAuthManager {
   }
 
   saveToken(record: McpOAuthTokenRecord): void {
-    const encrypted = this.cipher.encrypt(JSON.stringify(record));
+    const encrypted = this.cipher.encrypt(JSON.stringify(record), record.serverId);
     this.storage.set(`${MCP_OAUTH_TOKEN_KV_PREFIX}${record.serverId}`, encrypted);
   }
 
@@ -698,7 +698,7 @@ export class McpOAuthManager {
       // OS-keychain `safe:` encryption once safeStorage is available.
       if (!raw.startsWith('safe:')) {
         try {
-          const upgraded = this.cipher.encrypt(JSON.stringify(parsed));
+          const upgraded = this.cipher.encrypt(JSON.stringify(parsed), serverId);
           if (upgraded.startsWith('safe:')) {
             this.storage.set(key, upgraded);
           }

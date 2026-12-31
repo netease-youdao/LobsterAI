@@ -56,3 +56,27 @@ export function normalizeMcpPolicy(raw: unknown): McpPolicy | undefined {
     allowCustom: raw.allowCustom !== false,
   };
 }
+
+export interface TeamMcpInstall {
+  connector: TeamConnector;
+  enabled: boolean;
+  toolCount: number;
+}
+
+export interface TeamMcpRequest {
+  enterpriseId: number;
+  memberId: number;
+  connector: TeamConnector;
+  enabled: boolean | null;
+  apiKey?: string;
+}
+
+export interface TeamMcpResult {
+  success: boolean;
+  reason?: 'changed' | 'auth' | 'connection' | 'sync' | 'busy';
+}
+
+export function sameConnection(a: TeamConnector, b: TeamConnector) {
+  return a.id === b.id && a.url === b.url && a.transport === b.transport &&
+    a.auth === b.auth && a.header === b.header;
+}

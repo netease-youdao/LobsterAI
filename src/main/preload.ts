@@ -477,6 +477,9 @@ const desktopApi = {
     },
   },
   mcp: {
+    team: (request: import('../shared/enterpriseAccount/mcpPolicy').TeamMcpRequest) =>
+      ipcRenderer.invoke(McpIpcChannel.Team, request),
+    cancelTeam: (id: string) => ipcRenderer.invoke(McpIpcChannel.TeamCancel, id),
     neteaseMail: {
       getAvailability: (reference?: NeteaseMailConfirmationReference) => ipcRenderer.invoke(NeteaseMailIpc.Availability, reference),
       authorize: (options?: NeteaseMailAuthorizationOptions) => ipcRenderer.invoke(NeteaseMailIpc.Authorize, options),

@@ -1,20 +1,10 @@
-import type { TeamConnector } from '../../../shared/enterpriseAccount/mcpPolicy';
-
-export interface TeamMcpInstall {
-  connector: TeamConnector;
-  enabled: boolean;
-}
+import { sameConnection, type TeamConnector, type TeamMcpInstall } from '../../../shared/enterpriseAccount/mcpPolicy';
 
 export interface TeamMcpCard {
   connector: TeamConnector;
   install?: TeamMcpInstall;
   unavailable: boolean;
   reconnect: boolean;
-}
-
-export function sameConnection(a: TeamConnector, b: TeamConnector) {
-  return a.id === b.id && a.url === b.url && a.transport === b.transport &&
-    a.auth === b.auth && a.header === b.header;
 }
 
 export function teamMcpCards(
@@ -34,14 +24,4 @@ export function teamMcpCards(
         reconnect: !unavailable && !!previous && !sameConnection(connector, previous),
       };
     });
-}
-
-export function updateTeamMcpInstall(
-  installs: TeamMcpInstall[], connector: TeamConnector, enabled: boolean | null,
-) {
-  const other = installs.filter(i => i.connector.id !== connector.id);
-  if (enabled === null) return other;
-  const next = { connector, enabled };
-  return other.length === installs.length ? [next, ...other]
-    : installs.map(i => i.connector.id === connector.id ? next : i);
 }

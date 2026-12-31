@@ -413,6 +413,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       '当前团队身份与登录凭证不一致。相关图片和视频任务已停止轮询，请重新登录或重新选择团队身份后再试。',
     enterpriseAccountContextMismatchConfirm: '知道了',
+    teamMcpSyncFailed: '团队连接器权限同步失败，请稍后重试。',
     teamSkillNoLongerAvailable: '无法确认团队技能当前可用，请刷新技能列表后重试。',
     authAccountChanged: '登录账号已发生变化，请重试。',
     authLoginRequired: '请先登录后再试。',
@@ -1099,6 +1100,7 @@ const translations: Record<LanguageType, Record<string, string>> = {
     enterpriseAccountContextMismatchMessage:
       'Your team identity no longer matches the login credentials. Related image and video polling has stopped. Sign in again or choose a team identity before retrying.',
     enterpriseAccountContextMismatchConfirm: 'OK',
+    teamMcpSyncFailed: 'Could not sync team connector permissions. Try again shortly.',
     teamSkillNoLongerAvailable: 'Could not verify access to the team skill. Refresh the skill list and try again.',
     authAccountChanged: 'The signed-in account changed. Try again.',
     authLoginRequired: 'Sign in and try again.',

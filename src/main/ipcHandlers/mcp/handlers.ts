@@ -4,6 +4,8 @@ import fs from 'fs';
 import http from 'http';
 import https from 'https';
 
+import type { TeamMcpRequest } from '../../../shared/enterpriseAccount/mcpPolicy';
+import type { EnterpriseAccountContextResult } from '../../../shared/enterpriseAccount/types';
 import {
   McpAuthMode,
   type McpOAuthActionResult,
@@ -49,10 +51,13 @@ import type { NeteaseMailConnection } from '../../mcp/neteaseMailConnection';
 import { NeteaseMailIntegration } from '../../mcp/neteaseMailIntegration';
 import { renderNotionOAuthCallbackPage } from '../../mcp/notionOAuthCallbackPage';
 import { authorizeQichachaBundle } from '../../mcp/qichachaAuthWindow';
+import type { TeamMcpStore } from '../../mcp/teamMcpStore';
 import type { WecomRecoveryStore } from '../../mcp/wecomRecovery';
 import { registerNeteaseMailHandlers } from './neteaseMail';
 
 export interface McpHandlerDeps {
+  teamConnectors?: TeamMcpStore;
+  refreshTeam?: () => Promise<EnterpriseAccountContextResult>;
   wecomRecovery?: WecomRecoveryStore;
   canViewSession?: (id: string) => boolean;
   getAuthTokens?: () => { accessToken: string } | null;
@@ -393,6 +398,75 @@ export function registerMcpHandlers(deps: McpHandlerDeps): void {
   const getToolStatus = (id: string) => deps.getToolStatus?.(id) ?? McpToolStatus.Unavailable;
   ipcMain.handle(McpIpcChannel.ToolStatus, (_, id: string) => getToolStatus(id));
   ipcMain.handle(McpIpcChannel.ToolsReady, async (_, id: string) => await getToolStatus(id) === McpToolStatus.Ready);
+
+  // Only one interactive authorization may be in flight for the main window.
+  let teamLogin: { id: string; controller: AbortController } | undefined;
+  ipcMain.handle(McpIpcChannel.TeamCancel, (event, id: string) => {
+    if (event.sender && event.sender === deps.getMainWindow?.()?.webContents && teamLogin && teamLogin.id === id) {
+      teamLogin.controller.abort();
+    }
+  });
+  ipcMain.handle(McpIpcChannel.Team, async (event, request: TeamMcpRequest) => {
+    const { teamConnectors, refreshTeam } = deps;
+    const denied = { success: false, reason: 'changed' };
+    if (!teamConnectors || !refreshTeam || deps.isAuthGateBlocked?.()
+      || !event.sender || event.sender !== deps.getMainWindow?.()?.webContents) return denied;
+    const account = deps.getAuthSessionKey?.();
+    const login = request?.enabled === true && request.connector?.id
+      ? { id: request.connector.id, controller: new AbortController() } : undefined;
+    const cancel = () => login?.controller.abort();
+    if (login) {
+      if (teamLogin) return { success: false, reason: 'busy' };
+      teamLogin = login;
+      event.sender.once('destroyed', cancel);
+    }
+    const current = () => !login?.controller.signal.aborted && !deps.isAuthGateBlocked?.() && deps.getAuthSessionKey?.() === account
+      && event.sender === deps.getMainWindow?.()?.webContents;
+    try {
+      if (request?.enabled === true && (!(await refreshTeam()).success || !current())) return denied;
+      const started = Date.now();
+      const result = await teamConnectors.change(request, refreshTeam, async (server, signal) => {
+        const url = server.url;
+        if (!url) throw new Error('Missing team endpoint');
+        let headers = server.headers;
+        if (server.oauthEnabled) {
+          const oauthManager = getMcpOAuthManager();
+          if (!oauthManager) throw new Error('OAuth unavailable');
+          await runNativeMcpOAuthLogin({ oauthManager, serverId: server.id, serverUrl: url, signal });
+          headers = await oauthManager.resolveAuthorizationHeaders(server.id) ?? undefined;
+          if (!headers) throw new Error('OAuth unavailable');
+        }
+        signal.throwIfAborted();
+        const tools = await discoverMcpTools({
+          name: server.name, url, headers, transportType: server.transportType === 'sse' ? 'sse' : 'http',
+        }, {
+          timeoutMs: McpToolDiscoveryTimeoutMs.Remote,
+          fetch: (input, init) => {
+            // Legacy SSE servers may advertise a different POST endpoint.
+            const target = new URL(input instanceof Request ? input.url : input, url);
+            if (target.origin !== new URL(url).origin) throw new Error('Unexpected MCP origin');
+            return sessionFetch(input, {
+              ...init, credentials: 'omit', redirect: 'error',
+              signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal,
+            });
+          },
+          clientVersion: app.getVersion(),
+        });
+        return tools.length;
+      }, login?.controller.signal);
+      const action = request?.enabled === null ? 'remove' : request?.enabled ? 'enable' : 'disable';
+      console.log(`[TeamMcp] Action=${action} result=${result.reason ?? 'ok'} ms=${Date.now() - started}`);
+      return result;
+    } catch {
+      console.warn('[TeamMcp] Installation IPC failed');
+      return { success: false, reason: 'sync' };
+    } finally {
+      if (login) {
+        event.sender.removeListener('destroyed', cancel);
+        if (teamLogin === login) teamLogin = undefined;
+      }
+    }
+  });
 
   ipcMain.handle(McpIpcChannel.List, () => {
     try {

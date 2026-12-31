@@ -58,9 +58,9 @@ const McpDetailModal: React.FC<McpDetailModalProps> = ({
     onClose={onClose}
     onEscape={onClose}
     overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
-    className="mx-4 flex max-h-[85vh] w-full max-w-md flex-col rounded-2xl border border-border bg-surface shadow-2xl"
+    className="mx-4 flex max-h-[85vh] min-w-0 w-full overflow-y-auto [@media(max-height:480px)]:max-h-[96vh] max-w-md flex-col rounded-2xl border border-border bg-surface shadow-2xl"
   >
-    <div className="relative flex-shrink-0 px-6 pb-4 pt-6">
+    <div className="relative flex-shrink-0 px-6 pb-4 pt-6 [@media(max-height:480px)]:py-2">
       <button
         type="button"
         onClick={onClose}
@@ -88,9 +88,9 @@ const McpDetailModal: React.FC<McpDetailModalProps> = ({
         {stats.map((stat, index) => (
           <div
             key={stat.label}
-            className={`flex-1 px-6 py-3 text-center ${index > 0 ? 'border-l border-border' : ''}`}
+            className={`min-w-0 flex-1 px-2 py-3 text-center sm:px-4 [@media(max-height:480px)]:py-1 ${index > 0 ? 'border-l border-border' : ''}`}
           >
-            <div className={`${MANAGEMENT_META_TEXT} font-medium uppercase tracking-wide text-muted`}>
+            <div className={`${MANAGEMENT_META_TEXT} break-words font-medium uppercase tracking-wide text-muted`}>
               {stat.label}
             </div>
             <div className={`mt-1 truncate ${MANAGEMENT_BODY_TEXT} font-semibold text-foreground`}>
@@ -101,7 +101,7 @@ const McpDetailModal: React.FC<McpDetailModalProps> = ({
       </div>
     )}
 
-    <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+    <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [@media(max-height:480px)]:py-1">
       {description && (
         <>
           <h3 className={`mb-2 ${MANAGEMENT_BODY_TEXT} font-semibold text-foreground`}>
@@ -162,7 +162,7 @@ const McpDetailModal: React.FC<McpDetailModalProps> = ({
     </div>
 
     {footer && (
-      <div className="flex flex-shrink-0 items-center justify-between gap-3 border-t border-border px-6 py-3">
+      <div className="flex max-h-[45vh] flex-shrink-0 items-start justify-between gap-3 overflow-y-auto border-t border-border px-6 py-3 [@media(max-height:480px)]:py-1">
         {footer}
       </div>
     )}

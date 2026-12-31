@@ -9,7 +9,6 @@ import { cliConnectorIds, type CliConnectProgress, CliConnectStage, isCliConnect
 import { getQichachaServiceUrl, McpManagedConnection, McpManagedProvider, McpToolStatus, QICHACHA_SERVICES } from '../../../shared/mcp/constants';
 import { NeteaseMail } from '../../../shared/neteaseMail/constants';
 import { mcpCategories, neteaseMailEntry, selectMarketplaceRegistry, supportedMarketplaceEntries } from '../../data/mcpRegistry';
-import { setTeamMcpInstall } from '../../features/enterpriseAccount/enterpriseAccountSlice';
 import { teamMcpCards } from '../../features/enterpriseAccount/teamMcp';
 import { isTestModeEnabled } from '../../services/endpoints';
 import { i18nService } from '../../services/i18n';
@@ -25,6 +24,7 @@ import {
   pickMcpConnectorText,
 } from '../../services/mcpRegistryPresentation';
 import { skillService } from '../../services/skill';
+import { changeTeamMcp } from '../../services/teamMcp';
 import { type AppDispatch, RootState } from '../../store';
 import { checkCliConnection, cliLoginVerified, readWecomRecovery, setMcpServers } from '../../store/slices/mcpSlice';
 import { setSkills } from '../../store/slices/skillSlice';
@@ -585,11 +585,13 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
     : teamMcpCards(policy?.teamConnectors ?? [], teamInstalls, activeTab === McpTab.Installed, searchQuery),
   [activeTab, policy?.teamConnectors, teamInstalls, searchQuery]);
   const installedResultCount = filteredInstalled.length + filteredCli.length + (activeTab === McpTab.Installed ? teamCards.length : 0);
-  const teamGrid = (
+  const teamGrid = context && (
     <TeamMcpCards
-      key={`${context?.enterpriseId}:${context?.memberId}:${activeTab}`}
+      key={`${accountGeneration}:${context.enterpriseId}:${context.memberId}:${activeTab}`}
       cards={teamCards}
-      update={(connector, enabled) => dispatch(setTeamMcpInstall({ connector, enabled }))}
+      update={(connector, enabled, apiKey, signal) => changeTeamMcp({
+        enterpriseId: context.enterpriseId, memberId: context.memberId, connector, enabled, apiKey,
+      }, signal)}
     />
   );
 
@@ -1980,7 +1982,7 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
         </ManagementSearchHeader>
         <ContextCleanupBanner className="mb-3" />
 
-        <div className="flex items-center border-b border-border">
+        <div className="flex min-w-0 items-center overflow-x-auto whitespace-nowrap border-b border-border">
           {mcpTabsForTeam(teamCount).map(tab => {
             const selected = activeTab === tab;
             const count = tab === McpTab.Marketplace ? dynamicRegistry.length

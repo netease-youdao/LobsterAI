@@ -779,6 +779,34 @@ describe('DshBootstrap.syncAllConfig', () => {
     return { bootstrap, health, reset, providers, skills, mcp, sync };
   }
 
+  test('fails closed for team credentials without secure storage and preserves personal fallback', () => {
+    const { bootstrap } = runtimeConfig();
+    const oauth = bootstrap.mcpOAuthManager;
+    const token = { accessToken: 'test', tokenType: 'Bearer', updatedAt: 1 };
+    const teamId = 'team-' + '0'.repeat(32);
+    expect(() => oauth.saveToken({ ...token, serverId: teamId })).toThrow('Secure credential storage unavailable');
+    expect(oauth.getToken(teamId)).toBeNull();
+    oauth.saveToken({ ...token, serverId: 'personal' });
+    expect(oauth.getToken('personal')?.accessToken).toBe('test');
+  });
+
+  test('cannot restore revoked tools when an older OAuth sync resolves late', async () => {
+    const { bootstrap, providers, mcp, sync } = runtimeConfig();
+    providers.mockReset().mockResolvedValue({});
+    const gate = deferred<Record<string, string>>();
+    vi.spyOn(bootstrap.mcpOAuthManager, 'resolveAuthorizationHeaders').mockReturnValueOnce(gate.promise);
+    const old = bootstrap.syncAllConfig({
+      providers: {}, skillsPolicy: {},
+      mcpServers: [{ name: 'team-docs', id: 'old', transportType: 'http', url: 'https://example.test/mcp',
+        oauthEnabled: true, enabled: true }],
+    }, { skipHostToolsSync: true });
+    expect((await sync()).success).toBe(true);
+    gate.resolve({ Authorization: 'Bearer stale' });
+    expect((await old).success).toBe(false);
+    expect(mcp).toHaveBeenCalledTimes(1);
+    expect(mcp.mock.calls[0][0]).toEqual([]);
+  });
+
   test('recovers a hot refresh without replaying successful writes or requiring a turn', async () => {
     const { health, reset, providers, skills, mcp, sync } = runtimeConfig();
     providers.mockRejectedValueOnce(reset);
