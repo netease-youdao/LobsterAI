@@ -12,7 +12,28 @@ import ArtifactPreviewTabItem from '../cowork/ArtifactPreviewTabItem';
 import { type ArtifactTabActionTarget, artifactTabMenuActions } from '../cowork/artifactTabActions';
 import { useTerminalShortcut } from './useTerminalShortcut';
 
-const TerminalScreen = lazy(() => import('./TerminalScreen'));
+type TerminalScreenModule = typeof import('./TerminalScreen');
+type TerminalScreenComponent = TerminalScreenModule['default'];
+
+let loadedTerminalScreen: TerminalScreenComponent | null = null;
+let terminalScreenPromise: Promise<TerminalScreenModule> | null = null;
+
+export function preloadTerminalScreen(): Promise<TerminalScreenModule> {
+  if (!terminalScreenPromise) {
+    terminalScreenPromise = import('./TerminalScreen')
+      .then(module => {
+        loadedTerminalScreen = module.default;
+        return module;
+      })
+      .catch(error => {
+        terminalScreenPromise = null;
+        throw error;
+      });
+  }
+  return terminalScreenPromise;
+}
+
+const LazyTerminalScreen = lazy(preloadTerminalScreen);
 const notify = (error: TerminalError) => window.dispatchEvent(
   new CustomEvent('app:showToast', { detail: terminalMessage(error) }),
 );
@@ -71,6 +92,9 @@ export function useTerminalTabs({ sessionId, selected, select, showNewTab }: Tab
     const key = request.current;
     creating.current = true;
     setBusy(true);
+    // Overlap xterm chunk loading with main-process PTY creation so the terminal
+    // renders synchronously on activation without flashing a loading fallback.
+    void preloadTerminalScreen().catch(() => undefined);
     const result = await terminalService.create(sessionId, shell);
     if (key !== request.current) return;
     creating.current = false;
@@ -161,11 +185,28 @@ export function useTerminalTabs({ sessionId, selected, select, showNewTab }: Tab
     empty: !sessionId || (ready && !busy && !current),
     launcher: sessionId ? { sessionId, create, busy } : undefined,
     surface: sessionId && current ? { sessionId, id: current.id, title: current.title, onUpdate: update, onCreate: create } : undefined,
-    panel: sessionId && current && selected ? (
-      <Suspense fallback={<div className="m-auto text-sm text-muted">{i18nService.t('loading')}</div>}>
-        <TerminalScreen key={current.id} id={current.id} sessionId={sessionId} onUpdate={update}
-          scroll={scroll.current} onCreate={create} />
-      </Suspense>
-    ) : null,
+    panel: sessionId && current && selected ? (() => {
+      const screenProps = {
+        id: current.id,
+        sessionId,
+        onUpdate: update,
+        scroll: scroll.current,
+        onCreate: create,
+      };
+      if (loadedTerminalScreen) {
+        const ResolvedTerminalScreen = loadedTerminalScreen;
+        return <ResolvedTerminalScreen key={current.id} {...screenProps} />;
+      }
+      return (
+        <Suspense fallback={(
+          <div className="m-auto flex items-center gap-2 text-sm text-secondary" role="status">
+            <span className="size-4 animate-spin rounded-full border-2 border-muted border-t-action" aria-hidden="true" />
+            <span>{i18nService.t('loading')}</span>
+          </div>
+        )}>
+          <LazyTerminalScreen key={current.id} {...screenProps} />
+        </Suspense>
+      );
+    })() : null,
   };
 }

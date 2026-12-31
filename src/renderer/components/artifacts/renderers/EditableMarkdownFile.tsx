@@ -9,7 +9,28 @@ import type { Artifact } from '@/types/artifact';
 
 import { MarkdownFileError } from '../../../../shared/artifactPreview/markdownEditing';
 
-const MarkdownEditor = lazy(() => import('./MarkdownEditor'));
+type MarkdownEditorModule = typeof import('./MarkdownEditor');
+type MarkdownEditorComponent = MarkdownEditorModule['default'];
+
+let loadedMarkdownEditor: MarkdownEditorComponent | null = null;
+let markdownEditorPromise: Promise<MarkdownEditorModule> | null = null;
+
+const loadMarkdownEditor = (): Promise<MarkdownEditorModule> => {
+  if (!markdownEditorPromise) {
+    markdownEditorPromise = import('./MarkdownEditor')
+      .then((module) => {
+        loadedMarkdownEditor = module.default;
+        return module;
+      })
+      .catch((error) => {
+        markdownEditorPromise = null;
+        throw error;
+      });
+  }
+  return markdownEditorPromise;
+};
+
+const LazyMarkdownEditor = lazy(loadMarkdownEditor);
 const t = (key: string) => i18nService.t(key);
 
 /** Only an abnormally slow save is announced; normal autosave stays completely silent. */
@@ -121,20 +142,28 @@ const EditableMarkdownFile: React.FC<EditableMarkdownFileProps> = ({ artifact, s
           void document.flush();
         }
       }}>
-        {loadFailed ? renderPreview(artifact.content) : (
-          // Until the file is read, the editor shows the last known content read-only,
-          // so opening a document never swaps one layout for another.
-          <Suspense fallback={null}>
-            <MarkdownEditor
-              content={state.ready ? state.content : artifact.content}
-              readOnly={!state.ready}
-              sourceView={sourceView}
-              onChange={document.setContent}
-              onBlur={() => { void document.flush(); }}
-              resolveLocalFilePath={resolveLocalFilePath}
-            />
-          </Suspense>
-        )}
+        {loadFailed ? renderPreview(artifact.content) : (() => {
+          const editorContent = state.ready ? state.content : artifact.content;
+          const editorProps = {
+            content: editorContent,
+            readOnly: !state.ready,
+            sourceView,
+            onChange: document.setContent,
+            onBlur: () => { void document.flush(); },
+            resolveLocalFilePath,
+          };
+          if (loadedMarkdownEditor) {
+            const ResolvedEditor = loadedMarkdownEditor;
+            return <ResolvedEditor {...editorProps} />;
+          }
+          // Render the read-only Markdown preview while the editor chunk loads so
+          // opening a document never flashes an empty blank panel.
+          return (
+            <Suspense fallback={renderPreview(editorContent)}>
+              <LazyMarkdownEditor {...editorProps} />
+            </Suspense>
+          );
+        })()}
         {showSlowSaving && (
           <div
             role="status"

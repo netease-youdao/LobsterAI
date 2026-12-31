@@ -1,6 +1,6 @@
 import { DeliveryMode } from '../../scheduledTask/constants';
 import type { ScheduledTaskDelivery } from '../../scheduledTask/types';
-import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
+import { DshScheduleTool, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { isPopoMentionUid } from '../../shared/im/popoMentions';
 import { ImPeerKind, PlatformRegistry } from '../../shared/platform';
 import { t } from '../i18n';
@@ -27,7 +27,7 @@ export function popoScheduleInstruction(event: DshImInboundEvent): string {
   const mentions = event.replyContext?.popoMentionUids;
   const ids = Array.isArray(mentions) ? mentions.filter(isPopoMentionUid) : [];
   return [
-    'For a requested scheduled POPO group reminder, call lobster_schedule with popoGroup and the requested popoAtUids. The scheduler sends the result. Keep the task prompt about the reminder content.',
+    `For a requested scheduled POPO group reminder, call ${DshScheduleTool.Create} (or ${DshScheduleTool.Edit} for an existing task) with popoGroup and the requested popoAtUids. The scheduler sends the result. Keep the task prompt about the reminder content.`,
     event.chatType === ImPeerKind.Group ? 'Use popoGroup="current" for this group.' : 'For a group named by ID use that group number.',
     isPopoMentionUid(event.senderId) ? `The sender ("me") has POPO UID ${event.senderId}.` : '',
     ids.length ? `Native mentions in this message (excluding this bot): ${ids.join(', ')}.` : '',

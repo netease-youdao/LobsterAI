@@ -3819,6 +3819,7 @@ describe('DshRuntimeAdapter', () => {
 
     const bindSessionContext = vi.fn(async () => ({ ok: true }));
     const consumeApprovalCallContext = vi.fn(() => null);
+    let taskExists = true;
     const adapter = new DshRuntimeAdapter({
       hostManager: {
         start: vi.fn(async () => undefined),
@@ -3830,6 +3831,7 @@ describe('DshRuntimeAdapter', () => {
       },
       store,
       resolveDefaultPermissionPreset: () => DshPermissionPreset.WorkspaceWrite,
+      hasScheduledTask: () => taskExists,
     });
     adapter.on('permissionRequest', (_sid, req) => {
       permissionRequests.push(req);
@@ -3861,6 +3863,19 @@ describe('DshRuntimeAdapter', () => {
         sessionId: 'dsh-auto-1',
         permissionPreset: DshPermissionPreset.WorkspaceWrite,
         scheduleFollowUpId: 'daily-brief',
+      }),
+    );
+
+    // Once the linked task is deleted, continuations omit scheduleFollowUpId.
+    taskExists = false;
+    (fakeClient.followSession as ReturnType<typeof vi.fn>).mockImplementationOnce(async function* () {
+      yield { type: 'event', event: { type: 'turn/end', seq: 4, data: {} } };
+    });
+    await adapter.continueSession('cw-scheduled-auto', 'Follow up after task deletion');
+    expect(bindSessionContext).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sessionId: 'dsh-auto-1',
+        scheduleFollowUpId: null,
       }),
     );
   });

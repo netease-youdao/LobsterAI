@@ -4,8 +4,14 @@ import { useSelector } from 'react-redux';
 
 import { i18nService } from '../../services/i18n';
 import type { RootState } from '../../store';
-import type { CoworkMessage, SubagentSessionSummary } from '../../types/cowork';
+import {
+  type CoworkMessage,
+  CoworkSessionStatusValue,
+  SubagentSessionStatus,
+  type SubagentSessionSummary,
+} from '../../types/cowork';
 import { getSubagentDisplayName } from '../../utils/subagentDisplay';
+import { useTranscriptView } from '../dsh/useTranscriptView';
 import ComposeIcon from '../icons/ComposeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
 import { MAC_TRAFFIC_LIGHT_INSET_CLASS } from '../window/windowZoom';
@@ -29,6 +35,7 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
   const contentRef = useRef<HTMLDivElement>(null);
   const prevMessageCountRef = useRef(0);
   const agents = useSelector((state: RootState) => state.agent.agents);
+  const transcriptView = useTranscriptView();
 
   // Auto-scroll to bottom when new messages arrive
   useEffect(() => {
@@ -174,7 +181,13 @@ const SubagentSessionDetail: React.FC<SubagentSessionDetailProps> = ({ subagent,
             scrollContainerRef={contentRef}
             messages={effectiveMessages}
             isStreaming={status === 'running'}
+            sessionStatus={status === SubagentSessionStatus.Running
+              ? CoworkSessionStatusValue.Running
+              : status === SubagentSessionStatus.Error
+                ? CoworkSessionStatusValue.Error
+                : CoworkSessionStatusValue.Completed}
             readOnly={true}
+            transcriptView={transcriptView}
           />
         )}
       </div>

@@ -8,20 +8,23 @@ import {
 } from '../../../shared/dshEngine/hostConstants';
 import { t } from '../../i18n';
 import { formatScheduleCreateDeliveryNote, formatScheduleDeliverySummary } from '../../im/imScheduledDelivery';
-import type { executeLobsterScheduleTool, LobsterSchedulerBridgePort } from './dshHostBridgeWiring';
+import { hasPopoScheduleArgs } from '../../im/popoScheduledDelivery';
+import {
+  type executeLobsterScheduleTool,
+  hasScheduleTimingArgs,
+  type LobsterSchedulerBridgePort,
+} from './dshHostBridgeWiring';
 
-const scheduleTools = new Set<string>(Object.values(DshScheduleTool));
 const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 500;
 
-export function isScheduleWrite(tool: string, args: unknown): boolean {
-  if (!scheduleTools.has(tool) || tool === DshScheduleTool.List || tool === DshScheduleTool.View) return false;
-  return tool !== DshScheduleTool.Legacy || (args as { action?: unknown } | null)?.action !== LobsterScheduleAction.List;
+export function isScheduleWrite(tool: string): boolean {
+  return tool === DshScheduleTool.Create || tool === DshScheduleTool.Edit;
 }
 
-export function isRemoteScheduleDenied(tool: string, args: unknown): boolean {
+export function isRemoteScheduleDenied(tool: string): boolean {
   // Remote clients can discover summaries, but cannot fetch a full instruction or mutate a task.
-  return tool === DshScheduleTool.View || isScheduleWrite(tool, args);
+  return tool === DshScheduleTool.View || isScheduleWrite(tool);
 }
 
 function summary(task: ScheduledTask) {
@@ -30,7 +33,9 @@ function summary(task: ScheduledTask) {
     title: task.name,
     active: task.enabled,
     schedule: task.schedule,
-    scheduledAt: task.state.nextRunAtMs === null ? null : new Date(task.state.nextRunAtMs).toISOString(),
+    scheduledAt: typeof task.state.nextRunAtMs === 'number' && Number.isFinite(task.state.nextRunAtMs)
+      ? new Date(task.state.nextRunAtMs).toISOString()
+      : null,
     updatedAt: task.updatedAt,
     delivery: formatScheduleDeliverySummary(task.delivery),
   };
@@ -75,22 +80,13 @@ export function executeDshScheduleTool(
   args: Record<string, unknown>,
   scheduler: LobsterSchedulerBridgePort,
   execute: (args: Record<string, unknown>) => ReturnType<typeof executeLobsterScheduleTool>,
-  context: { remote: boolean; sessionTaskId?: string | null },
+  context: { sessionTaskId?: string | null },
 ): { mutated: boolean; value: unknown } {
-  if (tool === DshScheduleTool.Legacy) {
-    if (context.remote) {
-      // The normal legacy response includes raw tasks and a preview with local paths.
-      return { mutated: false, value: { ok: true, mutated: false, tasks: scheduler.listTasks().map(summary) } };
-    }
-    const value = execute(args);
-    return { mutated: value.mutated, value };
-  }
   if (tool === DshScheduleTool.List) {
     return { mutated: false, value: listTasks(scheduler, args, context.sessionTaskId) };
   }
   if (tool === DshScheduleTool.Create) {
-    // The DSH parameter root is open. Route explicit desktop / IM settings
-    // through the existing validator, even when a model supplies extra keys.
+    // The DSH parameter root is open; reject undeclared keys such as upstream rrule/target.
     const { title, prompt, scheduleKind, cronExpr, tz, everyMinutes, at,
       deliveryTarget, popoGroup, popoAtUids, enabled, ...unsupported } = args;
     if (Object.keys(unsupported).length || (enabled !== undefined && typeof enabled !== 'boolean')) {
@@ -119,24 +115,44 @@ export function executeDshScheduleTool(
     return { mutated: true, value: { id, deleted: true } };
   }
   // Some providers fill every optional property. Only this action can unconditionally
-  // discard all placeholders (including a valid-looking title or active=true).
+  // discard all placeholders (including a valid-looking title, active=true, timing, or delivery).
   const promptOnly = action === ScheduleEditAction.UpdatePrompt;
-  const { title, prompt, active, ...unsupported } = patch;
+  const {
+    title, prompt, active,
+    scheduleKind, cronExpr, tz, everyMinutes, at,
+    deliveryTarget, popoGroup, popoAtUids,
+    ...unsupported
+  } = patch;
   if (!promptOnly && Object.keys(unsupported).length) throw new Error(t('scheduleUnsupportedFields'));
+  const hasTimingChange = !promptOnly && hasScheduleTimingArgs(patch);
+  const hasDeliveryChange = !promptOnly && (deliveryTarget !== undefined || hasPopoScheduleArgs(patch));
   if ((!promptOnly && action !== ScheduleEditAction.Update)
     || ((promptOnly || prompt !== undefined) && (typeof prompt !== 'string' || !prompt.trim()))
     || (!promptOnly && title !== undefined && (typeof title !== 'string' || !title.trim()))
     || (!promptOnly && active !== undefined && typeof active !== 'boolean')
-    || (title === undefined && prompt === undefined && active === undefined)) {
+    || (title === undefined && prompt === undefined && active === undefined && !hasTimingChange && !hasDeliveryChange)) {
     throw new Error(t('scheduleInvalidEdit'));
   }
-  if (!promptOnly && active === true && !task.enabled && task.schedule.kind === ScheduleKind.At
+  if (!promptOnly && !hasTimingChange && active === true && !task.enabled && task.schedule.kind === ScheduleKind.At
     && !(Date.parse(task.schedule.at) > Date.now())) {
     throw new Error(t('scheduleExpiredTime'));
   }
   const result = execute({
-    action: LobsterScheduleAction.Update, taskId: id, prompt,
-    ...(!promptOnly ? { name: title, enabled: active } : {}),
+    action: LobsterScheduleAction.Update,
+    taskId: id,
+    prompt,
+    ...(!promptOnly ? {
+      name: title,
+      enabled: active,
+      scheduleKind,
+      cronExpr,
+      tz,
+      everyMinutes,
+      at,
+      deliveryTarget,
+      popoGroup,
+      popoAtUids,
+    } : {}),
   });
   return { mutated: true, value: detail(result.task) };
 }

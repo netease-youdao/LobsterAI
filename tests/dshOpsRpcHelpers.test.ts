@@ -6,7 +6,7 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { DshSessionOrigin } from '../src/main/libs/agentEngine/dshExternalEventTranslator';
 import { AgentId } from '../src/shared/agent/constants';
-import { DshPermissionPreset, DshScheduleTool, LobsterScheduleAction } from '../src/shared/dshEngine/hostConstants';
+import { DshPermissionPreset, DshScheduleTool } from '../src/shared/dshEngine/hostConstants';
 
 const HELPERS_URL = pathToFileURL(
   path.resolve('dsh-bundles/lobsterai-host/plugins/ops-rpc-helpers.mjs'),
@@ -301,21 +301,13 @@ test.each([
   const { remoteToolDenied } = await import(
     pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-tool-scope.mjs')).href
   );
-  const { Legacy, List, View, Create, Edit } = DshScheduleTool;
-  const list = { action: LobsterScheduleAction.List };
-  const create = { action: LobsterScheduleAction.Create };
-  for (const name of [Legacy, List]) {
-    expect(remoteToolDenied(context, name)).toBe(false);
-    expect(remoteToolDenied(context, name, list)).toBe(false);
-    expect(remoteToolDenied(context, name, create)).toBe(true);
-    expect(remoteToolDenied({}, name, create)).toBe(false);
-  }
-  expect(remoteToolDenied(context, Legacy, {})).toBe(true);
+  const { List, View, Create, Edit } = DshScheduleTool;
+  expect(remoteToolDenied(context, List)).toBe(false);
   expect(remoteToolDenied(context, List, {})).toBe(false);
+  expect(remoteToolDenied({}, List, {})).toBe(false);
   for (const name of [View, Create, Edit]) {
     expect(remoteToolDenied(context, name)).toBe(true);
     expect(remoteToolDenied(context, name, {})).toBe(true);
-    expect(remoteToolDenied(context, name, list)).toBe(true);
     expect(remoteToolDenied({}, name, {})).toBe(false);
   }
 });

@@ -4731,9 +4731,9 @@ export class CoworkStore {
   }
 
   prepareScheduledTaskSession(options: {
-    taskId: string; agentId: string; title: string; cwd: string; modelOverride?: string;
+    taskId: string; agentId: string; title: string; cwd: string; modelOverride?: string; systemPrompt?: string;
   }): string {
-    const { taskId, agentId, title, cwd, modelOverride } = options;
+    const { taskId, agentId, title, cwd, modelOverride, systemPrompt } = options;
     return this.runSessionTransaction(() => {
       const sourceId = scheduledAutomationSourceId(taskId);
       const ownership = automationSessionOptions(this, sourceId);
@@ -4745,10 +4745,15 @@ export class CoworkStore {
         if (session?.status === CoworkSessionStatusValue.Running) {
           throw new ScheduledConversationBusy(existing);
         }
-        this.updateSession(existing, { cwd, modelOverride: modelOverride ?? '', modelPresetId: null });
+        this.updateSession(existing, {
+          cwd,
+          modelOverride: modelOverride ?? '',
+          modelPresetId: null,
+          ...(systemPrompt !== undefined ? { systemPrompt } : {}),
+        });
         return existing;
       }
-      return this.createSession(title, cwd, undefined, 'auto', undefined, agentId, modelOverride, {
+      return this.createSession(title, cwd, systemPrompt, 'auto', undefined, agentId, modelOverride, {
         scheduledTaskId: taskId, ...ownership,
       }).id;
     });

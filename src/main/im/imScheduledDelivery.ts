@@ -187,7 +187,7 @@ export function resolveScheduleToolDelivery(params: {
 
 export function imScheduleInstruction(event: DshImInboundEvent): string {
   const base = [
-    `When the user asks to create a scheduled reminder or recurring task in this chat, call ${DshScheduleTool.Legacy}.`,
+    `When the user asks to create a scheduled reminder or recurring task in this chat, call ${DshScheduleTool.Create}.`,
     `Before editing an existing task, call ${DshScheduleTool.View} first.`,
     `For instruction-only changes, always use ${DshScheduleTool.Edit} with action="${ScheduleEditAction.UpdatePrompt}", id, prompt, and expectedUpdatedAt set to the returned updatedAt. Do not change delivery or recreate the task.`,
     'By default, scheduled results are automatically delivered back to this chat — no webhook, recipient lookup, or send tool is needed.',

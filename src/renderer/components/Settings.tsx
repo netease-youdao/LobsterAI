@@ -1086,6 +1086,7 @@ const SendShortcutSelect: React.FC<{ value: string; onChange: (v: string) => voi
 };
 
 const skipCloudSyncSubscription = () => () => undefined;
+let cachedAutoLaunchEnabled: boolean | undefined;
 
 const Settings: React.FC<SettingsProps> = ({
   onClose,
@@ -1125,7 +1126,7 @@ const Settings: React.FC<SettingsProps> = ({
   const [codeFontSize, setCodeFontSize] = useState<number>(FontPreferences.CodeFontSizeDefault);
   const [language, setLanguage] = useState<LanguageType>('zh');
   const [artifactAutoPreviewEnabled, setArtifactAutoPreviewEnabled] = useState(false);
-  const [autoLaunch, setAutoLaunchState] = useState(false);
+  const [autoLaunch, setAutoLaunchState] = useState<boolean>(() => cachedAutoLaunchEnabled ?? false);
   const [useSystemProxy, setUseSystemProxy] = useState(false);
   const [usageAnalyticsEnabled, setUsageAnalyticsEnabled] = useState(true);
   const [taskCompletionNotificationMode, setTaskCompletionNotificationMode] =
@@ -1718,20 +1719,9 @@ const Settings: React.FC<SettingsProps> = ({
   }, []);
 
   useEffect(() => {
-    let active = true;
-    void coworkService.getOpenClawEngineStatus().then((status) => {
-      if (!active || !status) return;
-      setOpenClawEngineStatus(status);
-    });
-    const unsubscribe = coworkService.onOpenClawEngineStatus((status) => {
-      if (!active) return;
-      setOpenClawEngineStatus(status);
-    });
-    return () => {
-      active = false;
-      unsubscribe();
-    };
-  }, []);
+    if (activeTab !== SettingsTabId.CoworkAgentEngine) return;
+    return coworkService.onOpenClawEngineStatus(setOpenClawEngineStatus);
+  }, [activeTab]);
 
   useEffect(() => {
     try {
@@ -1774,10 +1764,10 @@ const Settings: React.FC<SettingsProps> = ({
 
       // Load auto-launch setting
       window.electron.autoLaunch.get().then(({ enabled }) => {
-        console.log(`[Renderer][Settings] loaded auto-launch setting: enabled=${enabled}`);
-        setAutoLaunchState(enabled);
+        cachedAutoLaunchEnabled = enabled;
+        if (mountedRef.current) setAutoLaunchState(enabled);
       }).catch(err => {
-        console.error('Failed to load auto-launch setting:', err);
+        console.error('[Settings] Failed to load auto-launch setting:', err);
       });
 
       // Load quit-confirmation setting
@@ -2482,12 +2472,11 @@ const Settings: React.FC<SettingsProps> = ({
     setMinimaxOAuthPhase({ kind: 'idle' });
   };
 
-  // Sync the persisted ChatGPT login state into local UI state on mount and
-  // whenever the OpenAI provider tab becomes active. Also reconciles stale
-  // providers config (e.g. auth.json deleted externally).
+  // Sync the persisted ChatGPT login state when the OpenAI provider is visible.
+  // Reconcile stale provider config if auth.json was deleted externally.
   useEffect(() => {
     let cancelled = false;
-    if (activeProvider !== 'openai') return;
+    if (activeTab !== SettingsTabId.Model || activeProvider !== ProviderName.OpenAI) return;
     void window.electron.openaiCodexOAuth.status().then((status) => {
       if (cancelled) return;
       if (status.loggedIn) {
@@ -2509,7 +2498,7 @@ const Settings: React.FC<SettingsProps> = ({
       if (!cancelled) setOpenaiOAuthStatus({ loggedIn: false });
     });
     return () => { cancelled = true; };
-  }, [activeProvider]);
+  }, [activeProvider, activeTab]);
 
   const persistProviderAuthConfigInBackground = useCallback((
     nextProviders: ProvidersConfig,
@@ -2592,7 +2581,7 @@ const Settings: React.FC<SettingsProps> = ({
   // reconciles stale providers config (e.g. credential removed externally).
   useEffect(() => {
     let cancelled = false;
-    if (activeProvider !== 'xai') return;
+    if (activeTab !== SettingsTabId.Model || activeProvider !== ProviderName.Xai) return;
     void window.electron.xaiOAuth.status().then((status) => {
       if (cancelled) return;
       if (status.loggedIn) {
@@ -2614,7 +2603,7 @@ const Settings: React.FC<SettingsProps> = ({
       if (!cancelled) setXaiOAuthStatus({ loggedIn: false });
     });
     return () => { cancelled = true; };
-  }, [activeProvider]);
+  }, [activeProvider, activeTab]);
 
   const handleXaiOAuthLogin = async () => {
     setXaiOAuthPhase({ kind: 'pending' });
@@ -4467,10 +4456,12 @@ const Settings: React.FC<SettingsProps> = ({
       if (result.success) {
         const previous = autoLaunch;
         const actualEnabled = result.enabled ?? next;
+        cachedAutoLaunchEnabled = actualEnabled;
         setAutoLaunchState(actualEnabled);
         reportGeneralSettingChanged('autoLaunch', actualEnabled, previous);
       } else {
         if (typeof result.enabled === 'boolean') {
+          cachedAutoLaunchEnabled = result.enabled;
           setAutoLaunchState(result.enabled);
         }
         setError(getAutoLaunchErrorMessage(result.errorCode));
@@ -4638,7 +4629,7 @@ const Settings: React.FC<SettingsProps> = ({
       case SettingsTabId.Email:
         return <EmailSkillConfig onRegisterDirtyGuard={registerDirtyGuard} />;
 
-      case 'coworkAgentEngine':
+      case SettingsTabId.CoworkAgentEngine:
         return (
           <div className="space-y-8 pb-2">
             {isOpenClawAgentEngine && (

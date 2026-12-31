@@ -358,6 +358,7 @@ export interface DshRuntimeAdapterDeps {
   ) => Promise<void> | void;
   readBrowserAnnotationAsset?: DshReadBrowserAnnotationAsset;
   attachmentStageService?: CoworkAttachmentStageService;
+  hasScheduledTask?: (taskId: string, coworkSessionId: string) => boolean;
 }
 
 export {
@@ -1019,6 +1020,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
   private readonly onPermissionPresetChanged?: DshRuntimeAdapterDeps['onPermissionPresetChanged'];
   private readonly readBrowserAnnotationAsset?: DshReadBrowserAnnotationAsset;
   private readonly attachmentStageService?: CoworkAttachmentStageService;
+  private readonly hasScheduledTask?: DshRuntimeAdapterDeps['hasScheduledTask'];
   private readonly messageEditing?: DshMessageEditCoordinator;
   private readonly streamUpdateThrottler: DshStreamUpdateThrottler<{
     sessionId: string;
@@ -1175,6 +1177,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     this.onPermissionPresetChanged = deps.onPermissionPresetChanged;
     this.readBrowserAnnotationAsset = deps.readBrowserAnnotationAsset;
     this.attachmentStageService = deps.attachmentStageService;
+    this.hasScheduledTask = deps.hasScheduledTask;
     this.streamUpdateThrottler = new DshStreamUpdateThrottler({
       onPersist: ({ sessionId, messageId, content, metadata }) => {
         this.store.updateMessageContent(sessionId, messageId, content, metadata);
@@ -4424,6 +4427,11 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
 
       const goalToolsEnabled = Boolean(session.goal || latestSessionMeta?.goal || goalPrompt);
       const desktopTitle = latestSessionMeta?.title ?? session.title;
+      const scheduledTaskId = session.scheduledTaskId?.trim() || null;
+      const scheduleFollowUpId = params.isContinue && !params.remoteTurn && !session.imPlatform
+        && !params.imDeliveryInstruction && scheduledTaskId
+        && (!this.hasScheduledTask || this.hasScheduledTask(scheduledTaskId, sessionId))
+        ? scheduledTaskId : null;
       const contextPayload: DshHostSessionContext = {
         sessionId: dshSessionId,
         agentId,
@@ -4444,8 +4452,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
         mediaTurnInstruction: params.mediaInstruction ?? '',
         imDeliveryInstruction: params.imDeliveryInstruction ?? '',
         // Both automatic and manual task executions start a fresh turn via startSession.
-        scheduleFollowUpId: params.isContinue && !params.remoteTurn && !session.imPlatform && !params.imDeliveryInstruction
-          ? session.scheduledTaskId?.trim() || null : null,
+        scheduleFollowUpId,
         ...(session.executionMode ? { executionMode: session.executionMode } : {}),
         permissionPreset: effectivePermissionPreset,
         ...(!params.autoApprove && explicitPermissionPreset ? { permissionPresetExplicit: true } : {}),

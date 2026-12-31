@@ -20,8 +20,6 @@ import { DELIVER_FILE_TOOL } from './delivery-witness-helpers.mjs';
 import {
   assertScheduleToolAllowedForCaller,
   isScheduleTool,
-  SCHEDULE_DELIVERY_TARGET_ENUM,
-  SCHEDULE_TOOL_NAME,
 } from './host-tools-helpers.mjs';
 import { desktopScheduleTools } from './schedule-tools.mjs';
 import {
@@ -254,40 +252,6 @@ const BUILTIN_HOST_TOOL_SPECS = [
     },
     isConcurrencySafe: false,
   },
-  {
-    name: SCHEDULE_TOOL_NAME,
-    description: 'Manage tasks with explicit delivery or timing edits. Prefer schedule_list/view/create and schedule_edit(update_prompt). Do not repeat unchanged failed calls.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['list', 'create', 'update', 'toggle', 'delete'],
-        },
-        taskId: { type: 'string', description: 'Required for update/toggle/delete.' },
-        name: { type: 'string', description: 'Task name (create).' },
-        prompt: { type: 'string', description: 'Task instruction (create).' },
-        deliveryTarget: {
-          type: 'string',
-          enum: [...SCHEDULE_DELIVERY_TARGET_ENUM],
-          description: 'IM create defaults to current_chat; pass desktop for desktop-only. Omit on update to keep.',
-        },
-        popoGroup: { type: 'string', description: 'POPO group: current in-group, or known group ID in DM.' },
-        popoAtUids: { type: 'array', items: { type: 'string' }, description: 'Explicit POPO account/AppIDs to @mention.' },
-        scheduleKind: {
-          type: 'string',
-          enum: ['cron', 'every', 'at'],
-        },
-        cronExpr: { type: 'string', description: '5-field cron (e.g. "0 9 * * *").' },
-        tz: { type: 'string', description: 'IANA timezone (e.g. "Asia/Shanghai").' },
-        everyMinutes: { type: 'number', description: 'Interval minutes (>=1).' },
-        at: { type: 'string', description: 'Future ISO timestamp with timezone.' },
-        enabled: { type: 'boolean', description: 'Default true.' },
-      },
-      required: ['action'],
-    },
-    isConcurrencySafe: false,
-  },
 ];
 
 function createBridgeTool(ctx, state, spec) {
@@ -321,7 +285,7 @@ function createBridgeTool(ctx, state, spec) {
       const sessionId = resolveSessionId(exec);
       const bound = resolveSessionContext(ctx, state, sessionId);
       if (isScheduleTool(toolName)) {
-        assertScheduleToolAllowedForCaller(exec.agent, delegationDepthOf, toolName, args,
+        assertScheduleToolAllowedForCaller(exec.agent, delegationDepthOf, toolName,
           bound?.permissionPreset ?? state.defaultPermissionPreset);
       }
       const workspaceDir = resolveSessionWorkspaceDir(ctx, state, sessionId, bound, exec.agent);
@@ -411,8 +375,7 @@ export function apply(ctx) {
     const disposer = ctx.tools.register(createBridgeTool(ctx, state, spec));
     builtinDisposers.set(spec.name, disposer);
   }
-  const schedule = BUILTIN_HOST_TOOL_SPECS.find(spec => spec.name === SCHEDULE_TOOL_NAME);
-  for (const tool of desktopScheduleTools(schedule.inputSchema, spec => createBridgeTool(ctx, state, spec))) {
+  for (const tool of desktopScheduleTools(spec => createBridgeTool(ctx, state, spec))) {
     builtinDisposers.set(tool.name, ctx.tools.register(tool));
   }
 

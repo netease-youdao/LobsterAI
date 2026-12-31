@@ -32,6 +32,14 @@ function textContent(value: unknown): string {
     .map(block => block.text).join('\n');
 }
 
+// DSH records the transport-level relay attribution in the user message text.
+// The delegated detail view already shows the source agent in its header, so
+// keep the transcript focused on the task itself.
+function stripRelayAttribution(content: string, source: Record<string, unknown>): string {
+  if (source.kind !== DshChildEvent.Relay || source.form !== 'relay') return content;
+  return content.replace(/^Agent [^\r\n:]+ sent a message:\s*/, '');
+}
+
 // dsh appends this block to a parent's delegation prompt in its durable journal.
 const deliveryGuidance = 'Your final answer is delivered automatically if your parent is still online. '
   + 'Include the result and relevant evidence in that answer; the parent does not receive your full transcript, '
@@ -53,10 +61,13 @@ export function readDshJournalMessage(runId: string, event: Record<string, unkno
   switch (event.type) {
     case DshChildEvent.User: {
       // dsh also journals system context as user messages. Show the actual delegation and follow-ups.
-      if (!['user', DshChildEvent.Relay].includes(String(record(data.source).kind)) || !content) return;
+      const source = record(data.source);
+      if (!['user', DshChildEvent.Relay].includes(String(source.kind)) || !content) return;
       const blocks = data.content;
-      const prompt = Array.isArray(blocks) && blocks.length > 1 && record(blocks.at(-1)).text === deliveryGuidance
+      const promptContent = Array.isArray(blocks) && blocks.length > 1 && record(blocks.at(-1)).text === deliveryGuidance
         ? textContent(blocks.slice(0, -1)) : content;
+      const prompt = stripRelayAttribution(promptContent, source);
+      if (!prompt) return;
       return { id, timestamp, type: 'user', content: prompt };
     }
     case DshChildEvent.Assistant:

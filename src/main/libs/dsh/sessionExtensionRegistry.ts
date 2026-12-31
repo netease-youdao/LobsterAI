@@ -446,6 +446,9 @@ export class SessionExtensionRegistry {
     // conversation views can be toggled independently in dsh-context.
     const contextPlugin = activePlugins.find(plugin => plugin.name === DSH_CONTEXT_PLUGIN
       && !this.provisional && plugin.activeRowCount !== 0 && plugin.health !== DshPluginHealth.Disabled);
+    const hasUncalibratedClientPlugin = activePlugins.some(plugin => Boolean(plugin.modules?.length)
+      && !this.provisional && plugin.activeRowCount !== 0
+      && plugin.health !== DshPluginHealth.Disabled && plugin.health !== DshPluginHealth.Starting);
 
     const viewById = new Map<string, {
       plugin: RegistryPluginInput;
@@ -645,7 +648,7 @@ export class SessionExtensionRegistry {
       items,
       hasWorkbenchFeatures,
       runtimeCalibrated,
-      ...(contextPlugin?.modules && !runtimeCalibrated && this.needsPluginCatalog
+      ...(hasUncalibratedClientPlugin && !runtimeCalibrated && this.needsPluginCatalog
         ? { needsSessionViewDiscovery: true } : {}),
       ...(this.provisional ? { provisional: true } : {}),
     };

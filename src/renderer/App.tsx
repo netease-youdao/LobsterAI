@@ -74,7 +74,7 @@ import LegacyHistorySyncModal from './components/ownership/LegacyHistorySyncModa
 import OwnershipHost from './components/ownership/OwnershipHost';
 import { ScheduledTasksView } from './components/scheduledTasks';
 import { OpenRunConversation } from './components/scheduledTasks/RunFollowUp';
-import type { SettingsOpenOptions } from './components/Settings';
+import Settings, { type SettingsOpenOptions } from './components/Settings';
 import { SettingsTabId } from './components/settings/settingsTabs';
 import Sidebar from './components/Sidebar';
 import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/skillsAndConnectors';
@@ -179,22 +179,6 @@ import { setActiveSkillIds } from './store/slices/skillSlice';
 import type { Agent } from './types/agent';
 import { CoworkCollaborationMode, type CoworkPermissionResult } from './types/cowork';
 import { MainView } from './types/navigation';
-
-// The settings tree includes the plugin catalog, provider setup and permission
-// management. Neither a restored transcript nor the composer needs it at boot.
-const SettingsDialog = React.lazy(() => import('./components/Settings'));
-
-function Settings(props: React.ComponentProps<typeof SettingsDialog>) {
-  return (
-    <React.Suspense fallback={(
-      <div className="fixed inset-0 z-50 grid cursor-progress place-items-center" role="status" aria-label={i18nService.t('loading')}>
-        <span className="size-6 animate-spin rounded-full border-2 border-muted border-t-action" />
-      </div>
-    )}>
-      <SettingsDialog {...props} />
-    </React.Suspense>
-  );
-}
 
 // Only the explicit WebUI fallback needs the transcript takeover and dock observers.
 const WorkbenchPreview = React.lazy(() => import('./components/dsh/WorkbenchPreview')

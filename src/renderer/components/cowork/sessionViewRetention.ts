@@ -7,7 +7,7 @@ import {
 } from '../../../shared/dshEngine/sessionExtensions';
 import { isRegisteredSessionView } from './sessionExtensionViewModel';
 
-export const SESSION_VIEW_RETAIN_MS = 30_000;
+export const SESSION_VIEW_RETAIN_MS = 180_000;
 export const SessionGuestKind = {
   Trajectory: BuiltinSessionViewId.Trajectory,
   Context: DSH_CONTEXT_PLUGIN,

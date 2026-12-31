@@ -7,7 +7,7 @@ const {
   DeliveryMode, PayloadKind, RunDeliveryStatus, ScheduleKind, SessionTarget, TaskStatus, WakeMode,
 } = require('../../dist-electron/scheduledTask/constants.js');
 const {
-  DshScheduleTool, LobsterScheduleAction, ScheduleEditAction, ScheduleToolError,
+  DshScheduleTool, ScheduleEditAction, ScheduleToolError,
 } = require('../../dist-electron/shared/dshEngine/hostConstants.js');
 
 // Exercise the original desktop task and its run conversation, including persistence
@@ -50,7 +50,7 @@ async function verifySchedule({ desktop, profile, model, step }, relaunch) {
     return run.sessionId;
   };
 
-  await step('普通对话首轮和追问均不带定时任务提示', async () => {
+  await step('普通对话首轮和追问均不带定时任务提示且仅暴露 schedule_* 工具', async () => {
     for (const text of ['WB 普通会话', '以后都用内置浏览器']) {
       const start = model.calls.length;
       const reply = '普通消息已收到 ' + start;
@@ -59,6 +59,9 @@ async function verifySchedule({ desktop, profile, model, step }, relaunch) {
       await desktop.page.getByText(reply, { exact: true }).first().waitFor();
       assert.equal(model.calls.length, start + 1);
       assert(!requestText(start).includes(contextMarker));
+      const toolNames = model.calls[start].tools.map(t => t.name);
+      for (const name of Object.values(DshScheduleTool)) assert(toolNames.includes(name), name + ' not registered');
+      assert(!toolNames.includes('lobster_schedule'), 'legacy lobster_schedule should not be registered');
     }
   });
 
@@ -80,9 +83,13 @@ async function verifySchedule({ desktop, profile, model, step }, relaunch) {
     assert(duplicate.success, duplicate.error);
     other = duplicate.task;
     desktop = await relaunch();
-    const [session] = desktop.rows('SELECT title, cwd, scheduled_task_id FROM cowork_sessions WHERE id=?', sessionId);
+    const [session] = desktop.rows(
+      'SELECT title, cwd, scheduled_task_id, system_prompt FROM cowork_sessions WHERE id=?',
+      sessionId,
+    );
     assert.equal(session.scheduled_task_id, id);
     assert.equal(session.cwd, cwd);
+    assert(session.system_prompt.includes('# 回复风格'), 'scheduled session should persist normalized systemPrompt');
     await desktop.page.getByRole('tree').getByText(session.title, { exact: true }).first().click();
     await desktop.page.getByText(summary, { exact: true }).first().waitFor();
   });
@@ -101,10 +108,12 @@ async function verifySchedule({ desktop, profile, model, step }, relaunch) {
     assert.equal(user.content, request);
     const definition = model.calls[start].tools.find(tool => tool.name === name);
     assert(definition, name + ' not registered');
+    assert(!model.calls[start].tools.some(t => t.name === 'lobster_schedule'));
     if (name === DshScheduleTool.Edit) {
       const fields = definition.parameters.properties;
       assert(fields.action.enum.includes(ScheduleEditAction.UpdatePrompt));
-      assert(fields.expectedUpdatedAt && !fields.popoGroup && !fields.deliveryTarget && !fields.rrule);
+      assert(fields.expectedUpdatedAt && fields.scheduleKind && fields.deliveryTarget && fields.popoGroup);
+      assert(!fields.rrule && !fields.target);
     }
     const [last] = desktop.rows("SELECT content,metadata FROM cowork_messages WHERE session_id=? AND type='tool_result' " +
       'ORDER BY sequence DESC LIMIT 1', sessionId);
@@ -156,22 +165,24 @@ async function verifySchedule({ desktop, profile, model, step }, relaunch) {
     assert.deepEqual(await get(), saved);
   });
 
-  await step('旧工具兼容桌面投递携带空 POPO 参数', async () => {
+  await step('schedule_edit 兼容桌面投递与空 POPO / 定时占位参数', async () => {
     const before = await get();
-    const prompt = 'WB 旧工具更新指令';
-    await tool('用旧版接口修改这条定时任务', DshScheduleTool.Legacy, {
-      action: LobsterScheduleAction.Update, taskId: id, prompt, deliveryTarget: 'desktop', popoGroup: '', popoAtUids: [],
+    const prompt = 'WB 统一接口更新指令与定时兼容';
+    await tool('用统一编辑接口修改这条定时任务', DshScheduleTool.Edit, {
+      id, action: ScheduleEditAction.Update, prompt, expectedUpdatedAt: before.updatedAt,
+      deliveryTarget: 'desktop', popoGroup: '', popoAtUids: [],
       scheduleKind: schedule.kind, cronExpr: schedule.expr, tz: schedule.tz, everyMinutes: 1, at: '',
     });
     await checkEdit(before, prompt);
   });
 
   const final = 'WB 使用内置浏览器检查登录状态后处理本地样例';
-  await step('仅改指令时忽略模型补齐的名称和启用状态', async () => {
+  await step('仅改指令时忽略模型补齐的名称、启用状态及投递字段', async () => {
     const before = await get();
     const updated = JSON.parse(await tool('以后都用内置浏览器', DshScheduleTool.Edit, {
       id, action: ScheduleEditAction.UpdatePrompt, prompt: final,
       expectedUpdatedAt: before.updatedAt, title: '勿改名', active: true,
+      scheduleKind: ScheduleKind.Cron, cronExpr: '0 7 * * *', deliveryTarget: 'desktop',
     }));
     assert.deepEqual(updated, await checkEdit(before, final));
   });
@@ -212,7 +223,33 @@ async function verifySchedule({ desktop, profile, model, step }, relaunch) {
     assert.equal(finished.state.nextRunAtMs, null);
     assert.equal(model.calls.length, start + 1);
     assert(!requestText(start).includes(contextMarker));
+
+    // Completed/expired one-shot task accepts non-timing edits with empty timing placeholders.
+    const revised = JSON.parse(await tool('修改已结束一次性任务的文案并附带空时间占位', DshScheduleTool.Edit, {
+      id: created.id, action: ScheduleEditAction.Update, prompt: 'WB 过期任务已修订文案',
+      expectedUpdatedAt: finished.updatedAt, cronExpr: '', tz: '', at: '', popoGroup: '', popoAtUids: [],
+    }));
+    assert.equal(revised.prompt, 'WB 过期任务已修订文案');
+    assert.equal(revised.active, false);
+
     return { runs: 1, delivery: run.deliveryStatus, delayMs: Date.parse(run.startedAt) - due };
+  });
+
+  await step('删除关联任务后在原历史会话追问不再注入定时任务提示', async () => {
+    const deleted = await desktop.page.evaluate(
+      taskId => window.electron.scheduledTasks.delete(taskId, { deleteSessions: false }),
+      id,
+    );
+    assert(deleted.success, deleted.error);
+    const prevCount = model.calls[model.calls.length - 1].messages.length;
+    const start = model.calls.length;
+    const reply = '任务删除后普通回复';
+    model.reply(call => JSON.stringify(call.messages).includes('任务已删除后的追问'), { text: reply });
+    await desktop.send('任务已删除后的追问');
+    await desktop.page.getByText(reply, { exact: true }).first().waitFor();
+    assert.equal(model.calls.length, start + 1);
+    const newTurnText = JSON.stringify(model.calls[start].messages.slice(prevCount));
+    assert(!newTurnText.includes(contextMarker), 'deleted task follow-up must not inject Scheduled Task Follow-up');
   });
 }
 

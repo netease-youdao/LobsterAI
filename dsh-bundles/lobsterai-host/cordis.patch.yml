@@ -60,7 +60,7 @@
   disabled: true
 
 # LobsterAI owns scheduled tasks via SQLite `LobsterScheduler` (+ IM delivery &
-# sidebar UI). The host bundle adapts the DSH tools and keeps lobster_schedule.
+# sidebar UI). The host bundle adapts the DSH schedule tools onto LobsterScheduler.
 - id: schedule
   disabled: true
 

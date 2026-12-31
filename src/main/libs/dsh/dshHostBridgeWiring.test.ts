@@ -11,8 +11,10 @@ import {
   DSH_SKILL_INSTALL_TOOL,
   DshAgentRulesAction,
   DshPermissionPreset,
+  DshScheduleTool,
   DshSkillInstallAction,
   RetainedImPlatform,
+  ScheduleEditAction,
 } from '../../../shared/dshEngine/hostConstants';
 import { PlatformRegistry } from '../../../shared/platform';
 import { LobsterMemoryService, WorkspaceFileName } from '../../memory/lobsterMemoryService';
@@ -24,9 +26,7 @@ import { createDshDecisionToolProvider } from './dshDecisionTool';
 import {
   buildApprovalScopeKey,
   BUILTIN_MEMORY_TOOL_NAMES,
-  BUILTIN_SCHEDULE_TOOL_NAME,
   evaluateDshToolApproval,
-  LobsterScheduleAction,
   wireDshHostBridge,
 } from './dshHostBridgeWiring';
 import type {
@@ -374,7 +374,7 @@ describe('wireDshHostBridge', () => {
     wired.dispose();
   });
 
-  test('executes lobster_schedule CRUD via LobsterScheduler and triggers onScheduleMutated', async () => {
+  test('executes schedule_* CRUD via LobsterScheduler and triggers onScheduleMutated', async () => {
     const workspacesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-bridge-sched-'));
     cleanupPaths.push(workspacesDir);
     const memoryService = new LobsterMemoryService(workspacesDir);
@@ -410,32 +410,36 @@ describe('wireDshHostBridge', () => {
       onScheduleMutated,
     });
 
-    const schedHandler = handlers.get(BUILTIN_SCHEDULE_TOOL_NAME)!;
-    expect(schedHandler).toBeDefined();
+    const listHandler = handlers.get(DshScheduleTool.List)!;
+    const createHandler = handlers.get(DshScheduleTool.Create)!;
+    const editHandler = handlers.get(DshScheduleTool.Edit)!;
+    expect(listHandler).toBeDefined();
+    expect(createHandler).toBeDefined();
+    expect(editHandler).toBeDefined();
+    expect(handlers.has('lobster_schedule')).toBe(false);
 
-    for (const action of [LobsterScheduleAction.Create, LobsterScheduleAction.Update, LobsterScheduleAction.Toggle, LobsterScheduleAction.Delete]) {
-      const request = { toolName: BUILTIN_SCHEDULE_TOOL_NAME, agentId: 'main', coworkSessionId: 'phone-session',
-        remoteRequestId: 'phone-request', args: { action }, permissionPreset: DshPermissionPreset.FullAccess };
+    for (const toolName of [DshScheduleTool.View, DshScheduleTool.Create, DshScheduleTool.Edit]) {
+      const request = { toolName, agentId: 'main', coworkSessionId: 'phone-session',
+        remoteRequestId: 'phone-request', args: {}, permissionPreset: DshPermissionPreset.FullAccess };
       expect(evaluateDshToolApproval(request).kind).toBe('deny');
-      expect(() => schedHandler(request)).toThrow();
+      expect(() => handlers.get(toolName)!(request)).toThrow();
     }
     expect(scheduler.listTasks()).toHaveLength(0);
     // Empty list does not trigger mutation broadcast.
-    const emptyList = await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
-      args: { action: LobsterScheduleAction.List },
+    const emptyList = await listHandler({
+      toolName: DshScheduleTool.List,
+      args: {},
       agentId: 'main',
-    }) as { ok: boolean; tasks: unknown[]; text: string };
-    expect(emptyList.ok).toBe(true);
-    expect(emptyList.tasks).toHaveLength(0);
+    }) as { items: unknown[]; total: number };
+    expect(emptyList.total).toBe(0);
+    expect(emptyList.items).toHaveLength(0);
     expect(onScheduleMutated).toHaveBeenCalledTimes(0);
 
-    // Create a cron task: binds trusted session workspaceDir and ignores model-supplied workingDirectory.
-    const created = await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    // Create a cron task: binds trusted session workspaceDir and rejects undeclared model-supplied workingDirectory.
+    expect(() => createHandler({
+      toolName: DshScheduleTool.Create,
       args: {
-        action: LobsterScheduleAction.Create,
-        name: '每日早报',
+        title: '每日早报',
         prompt: '汇总今日科技新闻',
         scheduleKind: 'cron',
         cronExpr: '0 9 * * *',
@@ -444,13 +448,24 @@ describe('wireDshHostBridge', () => {
       },
       agentId: 'main',
       workspaceDir: `  ${workspacesDir}  `,
-    }) as { ok: boolean; task: { id: string; name: string; enabled: boolean }; text: string };
-    expect(created.ok).toBe(true);
-    expect(created.task.name).toBe('每日早报');
-    expect(created.task.enabled).toBe(true);
-    expect(scheduler.getTask(created.task.id)?.delivery).toEqual({ mode: DeliveryMode.None });
-    expect(created.text).toContain(workspacesDir);
-    expect(scheduler.getTask(created.task.id)?.payload).toEqual({
+    })).toThrow();
+    const created = await createHandler({
+      toolName: DshScheduleTool.Create,
+      args: {
+        title: '每日早报',
+        prompt: '汇总今日科技新闻',
+        scheduleKind: 'cron',
+        cronExpr: '0 9 * * *',
+        tz: 'Asia/Shanghai',
+      },
+      agentId: 'main',
+      workspaceDir: `  ${workspacesDir}  `,
+    }) as { id: string; title: string; active: boolean; workingDirectory?: string };
+    expect(created.title).toBe('每日早报');
+    expect(created.active).toBe(true);
+    expect(created.workingDirectory).toBe(workspacesDir);
+    expect(scheduler.getTask(created.id)?.delivery).toEqual({ mode: DeliveryMode.None });
+    expect(scheduler.getTask(created.id)?.payload).toEqual({
       kind: PayloadKind.AgentTurn,
       message: '汇总今日科技新闻',
       workingDirectory: workspacesDir,
@@ -458,7 +473,7 @@ describe('wireDshHostBridge', () => {
     expect(onScheduleMutated).toHaveBeenCalledTimes(1);
 
     // Simulate UI setting model + timeoutSeconds on the task, then updating prompt from another workspace.
-    scheduler.updateTask(created.task.id, {
+    scheduler.updateTask(created.id, {
       payload: {
         kind: PayloadKind.AgentTurn,
         message: '汇总今日科技新闻',
@@ -466,7 +481,7 @@ describe('wireDshHostBridge', () => {
         timeoutSeconds: 180,
       },
     });
-    expect(scheduler.getTask(created.task.id)?.payload).toEqual({
+    expect(scheduler.getTask(created.id)?.payload).toEqual({
       kind: PayloadKind.AgentTurn,
       message: '汇总今日科技新闻',
       model: 'lobsterai-server/deepseek-flash',
@@ -475,21 +490,21 @@ describe('wireDshHostBridge', () => {
     });
 
     // Replacing prompt + timezone from another workspace retains workingDirectory, model, and timeoutSeconds.
-    const updated = await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    const updated = await editHandler({
+      toolName: DshScheduleTool.Edit,
       coworkSessionId: 'private-session',
       args: {
-        action: LobsterScheduleAction.Update,
-        taskId: created.task.id,
+        id: created.id,
+        action: ScheduleEditAction.Update,
         prompt: '汇总今日科技新闻并附上出处',
         tz: 'UTC',
       },
       agentId: 'main',
       workspaceDir: path.join(workspacesDir, 'other-workspace'),
-    }) as { ok: boolean; task: { schedule: { kind: string; expr: string; tz?: string } } };
-    expect(updated.task.schedule).toEqual({ kind: 'cron', expr: '0 9 * * *', tz: 'UTC' });
-    expect(scheduler.getTask(created.task.id)?.delivery).toEqual({ mode: DeliveryMode.None });
-    expect(scheduler.getTask(created.task.id)?.payload).toEqual({
+    }) as { schedule: { kind: string; expr: string; tz?: string } };
+    expect(updated.schedule).toEqual({ kind: 'cron', expr: '0 9 * * *', tz: 'UTC' });
+    expect(scheduler.getTask(created.id)?.delivery).toEqual({ mode: DeliveryMode.None });
+    expect(scheduler.getTask(created.id)?.payload).toEqual({
       kind: PayloadKind.AgentTurn,
       message: '汇总今日科技新闻并附上出处',
       model: 'lobsterai-server/deepseek-flash',
@@ -498,42 +513,38 @@ describe('wireDshHostBridge', () => {
     });
     expect(onScheduleMutated).toHaveBeenCalledTimes(2);
 
-    // Toggle pause.
-    const paused = await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    // Pause task via schedule_edit.
+    const paused = await editHandler({
+      toolName: DshScheduleTool.Edit,
       args: {
-        action: LobsterScheduleAction.Toggle,
-        taskId: created.task.id,
-        enabled: false,
+        id: created.id,
+        action: ScheduleEditAction.Update,
+        active: false,
       },
       agentId: 'main',
-    }) as { ok: boolean; task: { enabled: boolean } };
-    expect(paused.task.enabled).toBe(false);
+    }) as { active: boolean };
+    expect(paused.active).toBe(false);
     expect(onScheduleMutated).toHaveBeenCalledTimes(3);
 
     // Create an every task and validate past one-shot `at` rejection.
-    const everyRes = await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    const everyRes = await createHandler({
+      toolName: DshScheduleTool.Create,
       coworkSessionId: 'private-session',
       args: {
-        action: LobsterScheduleAction.Create,
-        delivery: { mode: DeliveryMode.None },
-        name: '巡检',
+        title: '巡检',
         prompt: '检查服务状态',
         scheduleKind: 'every',
         everyMinutes: 15,
       },
       agentId: 'main',
-    }) as { ok: boolean; task: { id: string } };
-    expect(everyRes.ok).toBe(true);
-    expect(scheduler.getTask(everyRes.task.id)?.delivery).toEqual(directDelivery);
+    }) as { id: string };
+    expect(scheduler.getTask(everyRes.id)?.delivery).toEqual(directDelivery);
     expect(onScheduleMutated).toHaveBeenCalledTimes(4);
 
-    expect(() => schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    expect(() => createHandler({
+      toolName: DshScheduleTool.Create,
       args: {
-        action: LobsterScheduleAction.Create,
-        name: '过期提醒',
+        title: '过期提醒',
         prompt: '测试',
         scheduleKind: 'at',
         at: '2020-01-01T00:00:00Z',
@@ -542,14 +553,14 @@ describe('wireDshHostBridge', () => {
     })).toThrow(/晚于当前时间/);
 
     // Delete both tasks.
-    await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
-      args: { action: LobsterScheduleAction.Delete, taskId: created.task.id },
+    await editHandler({
+      toolName: DshScheduleTool.Edit,
+      args: { id: created.id, action: ScheduleEditAction.Delete },
       agentId: 'main',
     });
-    await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
-      args: { action: LobsterScheduleAction.Delete, taskId: everyRes.task.id },
+    await editHandler({
+      toolName: DshScheduleTool.Edit,
+      args: { id: everyRes.id, action: ScheduleEditAction.Delete },
       agentId: 'main',
     });
     expect(scheduler.listTasks()).toHaveLength(0);
@@ -558,7 +569,7 @@ describe('wireDshHostBridge', () => {
     wired.dispose();
   });
 
-  test('defaults lobster_schedule create to active IM origin, allows desktop opt-out, and preserves delivery on update', async () => {
+  test('defaults schedule_create to active IM origin, allows desktop opt-out, and preserves delivery on schedule_edit', async () => {
     const workspacesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobsterai-bridge-im-sched-'));
     cleanupPaths.push(workspacesDir);
     const memoryService = new LobsterMemoryService(workspacesDir);
@@ -598,66 +609,68 @@ describe('wireDshHostBridge', () => {
       },
     });
 
-    const schedHandler = handlers.get(BUILTIN_SCHEDULE_TOOL_NAME)!;
+    const createHandler = handlers.get(DshScheduleTool.Create)!;
+    const editHandler = handlers.get(DshScheduleTool.Edit)!;
 
     // 1. Created from IM session without deliveryTarget -> auto-binds IM origin + shows delivery summary & WeChat note.
-    const imCreated = await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    const imCreated = await createHandler({
+      toolName: DshScheduleTool.Create,
       coworkSessionId: 'im-weixin-session',
       agentId: 'main',
       args: {
-        action: LobsterScheduleAction.Create,
-        name: '早间新闻',
+        title: '早间新闻',
         prompt: '整理三条 AI 新闻',
         scheduleKind: 'cron',
         cronExpr: '0 9 * * *',
       },
-    }) as { ok: boolean; task: { id: string; delivery: Record<string, unknown> }; text: string };
-    expect(imCreated.task.delivery).toEqual({
+    }) as { id: string; delivery: string; deliveryNote?: string };
+    expect(scheduler.getTask(imCreated.id)?.delivery).toEqual({
       mode: DeliveryMode.Announce,
       channel: 'openclaw-weixin',
       to: 'WxId_Alice@im.wechat',
     });
-    expect(imCreated.text).toContain('投递:');
-    expect(imCreated.text).toContain('微信');
+    expect(imCreated.delivery).toContain('微信');
+    expect(imCreated.deliveryNote).toBeTruthy();
 
     // 2. Updating timing from desktop without deliveryTarget retains the IM delivery route.
-    const imUpdated = await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    await editHandler({
+      toolName: DshScheduleTool.Edit,
       coworkSessionId: 'desktop-session',
       agentId: 'main',
       args: {
-        action: LobsterScheduleAction.Update,
-        taskId: imCreated.task.id,
+        id: imCreated.id,
+        action: ScheduleEditAction.Update,
         cronExpr: '30 8 * * *',
       },
-    }) as { ok: boolean; task: { delivery: Record<string, unknown> } };
-    expect(imUpdated.task.delivery).toEqual(imCreated.task.delivery);
+    });
+    expect(scheduler.getTask(imCreated.id)?.delivery).toEqual({
+      mode: DeliveryMode.Announce,
+      channel: 'openclaw-weixin',
+      to: 'WxId_Alice@im.wechat',
+    });
 
     // 3. Explicit deliveryTarget="desktop" during create in IM keeps the task local.
-    const desktopOptOut = await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    const desktopOptOut = await createHandler({
+      toolName: DshScheduleTool.Create,
       coworkSessionId: 'im-weixin-session',
       agentId: 'main',
       args: {
-        action: LobsterScheduleAction.Create,
-        name: '本地汇总',
+        title: '本地汇总',
         prompt: '仅在客户端记录',
         scheduleKind: 'every',
         everyMinutes: 60,
         deliveryTarget: 'desktop',
       },
-    }) as { ok: boolean; task: { delivery: Record<string, unknown> } };
-    expect(desktopOptOut.task.delivery).toEqual({ mode: DeliveryMode.None });
+    }) as { id: string };
+    expect(scheduler.getTask(desktopOptOut.id)?.delivery).toEqual({ mode: DeliveryMode.None });
 
     // 4. Explicit deliveryTarget="current_chat" outside an active IM turn throws.
-    expect(() => schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    expect(() => createHandler({
+      toolName: DshScheduleTool.Create,
       coworkSessionId: 'desktop-session',
       agentId: 'main',
       args: {
-        action: LobsterScheduleAction.Create,
-        name: '无效路由',
+        title: '无效路由',
         prompt: '测试',
         scheduleKind: 'every',
         everyMinutes: 60,
@@ -665,18 +678,18 @@ describe('wireDshHostBridge', () => {
       },
     })).toThrow();
 
-    // 5. Explicit deliveryTarget="desktop" on update clears previous IM delivery.
-    const switchedToDesktop = await schedHandler({
-      toolName: BUILTIN_SCHEDULE_TOOL_NAME,
+    // 5. Explicit deliveryTarget="desktop" on edit clears previous IM delivery.
+    await editHandler({
+      toolName: DshScheduleTool.Edit,
       coworkSessionId: 'im-weixin-session',
       agentId: 'main',
       args: {
-        action: LobsterScheduleAction.Update,
-        taskId: imCreated.task.id,
+        id: imCreated.id,
+        action: ScheduleEditAction.Update,
         deliveryTarget: 'desktop',
       },
-    }) as { ok: boolean; task: { delivery: Record<string, unknown> } };
-    expect(switchedToDesktop.task.delivery).toEqual({ mode: DeliveryMode.None });
+    });
+    expect(scheduler.getTask(imCreated.id)?.delivery).toEqual({ mode: DeliveryMode.None });
 
     wired.dispose();
   });
