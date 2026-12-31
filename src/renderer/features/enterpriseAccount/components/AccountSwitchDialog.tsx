@@ -24,6 +24,10 @@ export function AccountSwitchDialog({ target, onClose }: { target: SwitchChoice;
   const opening = web && (!session || session.status === BrowserLoginStatus.Opening);
   const busy = step === SwitchStep.Checking || step === SwitchStep.Stopping ||
     step === SwitchStep.Switching || step === SwitchStep.Done || (web && verifying);
+  // Block input immediately, but avoid flashing the full-window surface before a task confirmation.
+  const backdrop = step === SwitchStep.Checking
+    ? 'bg-surface motion-safe:animate-[fade-in_80ms_ease-out_120ms_backwards]'
+    : busy ? 'bg-surface' : 'modal-backdrop';
   const t = i18nService.t.bind(i18nService);
   const progress = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -74,7 +78,7 @@ export function AccountSwitchDialog({ target, onClose }: { target: SwitchChoice;
     <Modal
       onClose={cancel}
       onEscape={cancel}
-      overlayClassName={`fixed inset-0 z-[9999] flex items-center justify-center px-4 ${busy ? 'bg-surface' : 'modal-backdrop'}`}
+      overlayClassName={`fixed inset-0 z-[9999] flex items-center justify-center px-4 ${backdrop}`}
       className={busy ? '' : 'modal-content w-full max-w-sm overflow-hidden rounded-2xl border border-border bg-surface shadow-modal'}
     >
       {busy ? (
@@ -92,7 +96,7 @@ export function AccountSwitchDialog({ target, onClose }: { target: SwitchChoice;
           role="alertdialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={titleId + '-body'}
           onKeyDown={event => {
             if (event.key !== 'Tab') return;
-            const buttons = event.currentTarget.querySelectorAll('button');
+            const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled');
             const first = buttons[0];
             const last = buttons[buttons.length - 1];
             if (event.target === (event.shiftKey ? first : last)) {
@@ -114,15 +118,16 @@ export function AccountSwitchDialog({ target, onClose }: { target: SwitchChoice;
             <button type="button" autoFocus onClick={cancel} className="rounded-lg px-4 py-2 text-sm font-medium text-secondary hover:bg-surface-raised">
               {t(confirm || waiting || opening ? 'cancel' : 'back')}
             </button>
-            {!opening && !unavailable && (
+            {!unavailable && (
               <button
                 type="button"
+                disabled={opening}
                 onClick={retry}
-                className={`rounded-lg px-4 py-2 text-sm font-medium transition-opacity hover:opacity-90 ${
+                className={`${opening ? 'invisible' : ''} rounded-lg px-4 py-2 text-sm font-medium transition-opacity hover:opacity-90 ${
                   interrupt ? 'bg-destructive text-destructive-foreground' : 'bg-action text-action-foreground'
                 }`}
               >
-                {t(interrupt ? 'accountSwitchInterrupt' : waiting ? 'firstRunReopenLogin' : 'retry')}
+                {t(interrupt ? 'accountSwitchInterrupt' : waiting || opening ? 'firstRunReopenLogin' : 'retry')}
               </button>
             )}
           </div>

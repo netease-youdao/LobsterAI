@@ -56,6 +56,7 @@ export function useAnchoredFlyout(contentKey: string, alignMenuBottom = false) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const flyoutRef = useRef<HTMLDivElement>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const keyboardOpen = useRef(false);
 
   const clearCloseTimer = useCallback(() => {
     if (closeTimerRef.current === null) return;
@@ -67,6 +68,25 @@ export function useAnchoredFlyout(contentKey: string, alignMenuBottom = false) {
     clearCloseTimer();
     setOpen(true);
   }, [clearCloseTimer]);
+
+  const focusSelection = () => {
+    const panel = flyoutRef.current;
+    (panel?.querySelector<HTMLButtonElement>('[aria-checked="true"]') ?? panel?.querySelector('button'))?.focus();
+  };
+
+  const showAndFocus = () => {
+    show();
+    if (position) focusSelection();
+    else keyboardOpen.current = true;
+  };
+
+  useLayoutEffect(() => {
+    if (!open) keyboardOpen.current = false;
+    if (position && keyboardOpen.current) {
+      keyboardOpen.current = false;
+      focusSelection();
+    }
+  }, [open, position]);
 
   const hide = useCallback(() => {
     clearCloseTimer();
@@ -106,6 +126,16 @@ export function useAnchoredFlyout(contentKey: string, alignMenuBottom = false) {
 
   useEffect(() => {
     if (!open) return;
+    const trigger = triggerRef.current;
+    const menu = trigger?.closest('[data-account-menu]');
+    // Keep the grace period across the gap, but never overlap two sibling menus.
+    const onSibling = (event: Event) => {
+      const other = event.target instanceof Element && event.target.closest('button[aria-haspopup="menu"]');
+      if (other && other !== trigger) hide();
+    };
+    menu?.addEventListener('mouseover', onSibling);
+    menu?.addEventListener('focusin', onSibling);
+    menu?.addEventListener('animationend', updatePosition);
     const onScroll = (event: Event) => {
       if (alignMenuBottom && event.target instanceof Node && flyoutRef.current?.contains(event.target)) return;
       updatePosition();
@@ -113,10 +143,13 @@ export function useAnchoredFlyout(contentKey: string, alignMenuBottom = false) {
     window.addEventListener('resize', updatePosition);
     window.addEventListener('scroll', onScroll, true);
     return () => {
+      menu?.removeEventListener('mouseover', onSibling);
+      menu?.removeEventListener('focusin', onSibling);
+      menu?.removeEventListener('animationend', updatePosition);
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', onScroll, true);
     };
-  }, [alignMenuBottom, open, updatePosition]);
+  }, [alignMenuBottom, hide, open, updatePosition]);
 
   useEffect(() => clearCloseTimer, [clearCloseTimer]);
 
@@ -131,7 +164,7 @@ export function useAnchoredFlyout(contentKey: string, alignMenuBottom = false) {
     scheduleHide();
   }, [scheduleHide]);
 
-  return { open, position, triggerRef, flyoutRef, show, hide, scheduleHide, handleBlur };
+  return { open, position, triggerRef, flyoutRef, show, showAndFocus, hide, scheduleHide, handleBlur };
 }
 
 type AnchoredFlyout = ReturnType<typeof useAnchoredFlyout>;

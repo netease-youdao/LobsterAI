@@ -7,7 +7,7 @@ import {
   PuzzlePieceIcon,
   XMarkIcon,
 } from '@heroicons/react/24/outline';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useDispatch, useSelector } from 'react-redux';
 
@@ -168,7 +168,8 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
   const policy = useSelector(selectEnterpriseAccountContext)?.skillPolicy;
   const installs = useSelector((state: RootState) => state.enterpriseAccount.teamInstalls);
   const teamCount = policy?.teamSkills.length ?? 0;
-  useEffect(() => {
+  // Switch before paint when a policy refresh removes the active team tab.
+  useLayoutEffect(() => {
     if (!teamCount && activeTab === SkillTab.Team) setActiveTab(SKILL_TAB_ORDER[0]);
   }, [teamCount, activeTab]);
   const canAdd = !readOnly;
@@ -179,7 +180,7 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
   ), [policy, installs, activeTab, skillSearchQuery]);
   const [marketTags, setMarketTags] = useState<MarketTag[]>([]);
   const [activeMarketTag, setActiveMarketTag] = useState('all');
-  const [isLoadingMarketplace, setIsLoadingMarketplace] = useState(false);
+  const [isLoadingMarketplace, setIsLoadingMarketplace] = useState(true);
   const [installingSkillId, setInstallingSkillId] = useState<string | null>(null);
   const [selectedMarketplaceSkill, setSelectedMarketplaceSkill] = useState<MarketplaceSkill | null>(null);
   useEffect(() => {
@@ -240,7 +241,6 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
 
   useEffect(() => {
     let isActive = true;
-    setIsLoadingMarketplace(true);
     skillService.fetchMarketplaceSkills().then((data) => {
       if (!isActive) return;
       setMarketplaceSkills(data.skills);
@@ -1401,14 +1401,16 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
         {!readOnly && <ContextCleanupBanner className="mb-3" />}
 
         {/* Tabs */}
-        <div className="flex items-center border-b border-border">
+        <div className="flex min-w-0 items-center overflow-x-auto overflow-y-hidden whitespace-nowrap border-b border-border">
           {skillTabsForTeam(teamCount).map((tab) => {
             const count = getSkillTabCount(tab);
             return (
               <button
                 key={tab}
                 type="button"
+                aria-pressed={activeTab === tab}
                 onClick={() => {
+                  if (activeTab === tab) return;
                   reportSkillAction('tab_change', {
                     source: 'skills_manager',
                     activeTab,
@@ -1428,14 +1430,14 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
                     {count}
                   </span>
                 )}
-                <div className={`absolute bottom-[-1px] left-0 right-0 h-0.5 rounded-full transition-colors ${
+                <div className={`absolute bottom-0 left-0 right-0 h-0.5 rounded-full transition-colors ${
                   activeTab === tab ? 'bg-foreground' : 'bg-transparent'
                 }`} />
               </button>
             );
           })}
           {!readOnly && updatableSkills.length > 0 && (
-            <div className="ml-auto pr-1 pb-1">
+            <div className="ml-auto shrink-0 pr-1 pb-1">
               <button
                 type="button"
                 onClick={handleUpgradeAll}
@@ -1517,7 +1519,7 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
       )}
 
       {installedSkillsLayout.showSearchRegularGrid && (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] gap-4">
           {filteredSkills.map((skill) => renderInstalledSkillCard(skill, true))}
         </div>
       )}
@@ -1586,7 +1588,7 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
       )}
 
       {activeTab === SkillTab.Mine && !isSkillSearchActive && mySkills.length > 0 && (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] gap-4">
           {mySkills.map((skill) => renderInstalledSkillCard(skill, false))}
         </div>
       )}
@@ -1605,7 +1607,7 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
               </p>
             </div>
           </div>
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] gap-4">
             {filteredDshPluginSkills.map((skill) => (
               <div
                 key={`${skill.provider}::${skill.name}`}
@@ -1634,14 +1636,14 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
       )}
 
       {activeTab === SkillTab.BuiltIn && !isSkillSearchActive && (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] gap-4">
           {builtInSkills.map((skill) => renderInstalledSkillCard(skill, false))}
         </div>
       )}
 
       {activeTab === SkillTab.Marketplace && (
         isLoadingMarketplace ? (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4" aria-hidden="true">
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] gap-4" aria-hidden="true">
             {Array.from({ length: 6 }).map((_, idx) => (
               <div key={idx} className="animate-pulse rounded-2xl border border-border bg-surface p-4">
                 <div className="mb-3 flex items-center gap-2">
@@ -1666,7 +1668,7 @@ const SkillsPanel: React.FC<SkillsManagerProps> = ({ readOnly, onCreateByChat, o
                 {i18nService.t('skillMarketplaceEmpty')}
               </div>
             ) : (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] gap-4">
                 {filteredMarketplaceSkills.map((skill) => {
                   const openMarketplaceDetail = () => {
                     reportSkillAction('open_marketplace_detail', {

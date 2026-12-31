@@ -1,6 +1,6 @@
 import { XCircleIcon as XCircleIconSolid } from '@heroicons/react/20/solid';
 import { ArrowPathIcon, ArrowRightStartOnRectangleIcon, CheckIcon, PlusIcon } from '@heroicons/react/24/outline';
-import React, { useCallback,useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
@@ -181,7 +181,8 @@ const McpManager: React.FC<{ onReturnToTask?: (sessionId: string) => Promise<voi
   const allowCustom = policy?.allowCustom !== false;
   const disabledOfficial = useMemo(() => new Set(policy?.disabledOfficialIds), [policy]);
   const teamCount = policy?.teamConnectors.length ?? 0;
-  useEffect(() => {
+  // Switch before paint when a policy refresh removes the active team tab.
+  useLayoutEffect(() => {
     if (!teamCount && activeTab === McpTab.Team) setActiveTab(McpTab.Marketplace);
   }, [activeTab, teamCount]);
   const [selectedCategory, setSelectedCategory] = useState('all');

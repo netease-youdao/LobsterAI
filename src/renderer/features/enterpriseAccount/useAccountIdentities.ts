@@ -11,7 +11,9 @@ interface Snapshot {
   failed?: boolean;
 }
 
-// Reopen and StrictMode remounts share only pending work, never cached results.
+// Reuse only the row count for layout while reopening. Never show cached identities or permissions.
+let lastLayout: { scope: string; count: number } | undefined;
+
 let pending: { scope: string; promise: ReturnType<typeof window.electron.enterpriseAccount.getIdentities> } | undefined;
 
 function loadIdentities(scope: string) {
@@ -39,6 +41,7 @@ export function useAccountIdentities() {
         if (!active) return;
         if (result.success) {
           logEnterpriseAccountDiagnostic('debug', 'Loaded account menu identities: ' + result.identities.length);
+          lastLayout = { scope, count: result.identities.length };
           setSnapshot({ scope, identities: result.identities });
           return;
         }
@@ -56,6 +59,7 @@ export function useAccountIdentities() {
   return {
     identities: current?.identities ?? [],
     loading: !current,
+    pendingRows: !current && lastLayout?.scope === scope ? lastLayout.count : 0,
     failed: !!current?.failed,
     retry: () => { setSnapshot(undefined); setAttempt(value => value + 1); },
   };

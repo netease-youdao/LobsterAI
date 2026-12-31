@@ -1,5 +1,5 @@
 import { XMarkIcon } from '@heroicons/react/24/outline';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { sameRelease, TeamSkillAction, type TeamSkillRequest, type TeamSkillResult } from '../../../shared/enterpriseAccount/skillPolicy';
@@ -13,8 +13,11 @@ import { store } from '../../store';
 import { setSkills } from '../../store/slices/skillSlice';
 import CardToggle from '../common/CardToggle';
 import Modal from '../common/Modal';
+import PendingActionLabel from '../common/PendingActionLabel';
 import SkillIconTile from './SkillIconTile';
 import SkillSecurityReport from './SkillSecurityReport';
+
+const SkillAction = { ...TeamSkillAction, Use: 'use' } as const;
 
 interface Props {
   cards: TeamCard[];
@@ -33,12 +36,19 @@ function captureAccount({ enterpriseId, memberId }: Pick<TeamSkillRequest, 'ente
 export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
   const account = useSelector(selectEnterpriseAccountContext);
   const available = useSelector((state: ReturnType<typeof store.getState>) => state.skill.skills);
-  const [busy, setBusy] = useState<{ id: string; toggling: boolean }>();
+  const [busy, setBusy] = useState<{ id: string; action: typeof SkillAction[keyof typeof SkillAction] }>();
   const [error, setError] = useState('');
   const [review, setReview] = useState<{ request: TeamSkillRequest; result: TeamSkillResult }>();
   const [selected, setSelected] = useState<string>();
   const [confirm, setConfirm] = useState(false);
   const detail = cards.find(card => card.skill.id === selected);
+  useEffect(() => {
+    // A policy refresh can remove a skill while its confirmation dialog is open.
+    if (selected && !detail) {
+      setSelected(undefined);
+      setConfirm(false);
+    }
+  }, [selected, detail]);
   const close = () => {
     setSelected(undefined);
     setConfirm(false);
@@ -51,10 +61,7 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
     if (!current()) return;
     const started = Date.now();
     logEnterpriseAccountDiagnostic('debug', `[TeamSkills] Request action=${request.action}`);
-    setBusy({
-      id: request.id,
-      toggling: request.action === TeamSkillAction.Enable || request.action === TeamSkillAction.Disable,
-    });
+    setBusy({ id: request.id, action: request.action });
     setError('');
     try {
       const result = await window.electron.skills.team(request);
@@ -85,7 +92,7 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
     if (busy || !onUseSkill || !account || readOnly) return;
     const current = captureAccount(account);
     if (!current()) return;
-    setBusy({ id: card.skill.id, toggling: false });
+    setBusy({ id: card.skill.id, action: SkillAction.Use });
     setError('');
     try {
       const updated = await refreshEnterpriseAccountContext({ shouldApply: current });
@@ -118,12 +125,12 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
 
   const actions = (card: TeamCard) => {
     const { skill, installed, unavailable } = card;
-    if (busy?.id === skill.id && !busy.toggling) return <span className="text-xs text-muted">{t('loading')}</span>;
+    const pending = busy?.id === skill.id ? busy.action : undefined;
     if (unavailable)
       return <span className="text-xs text-secondary">{t('skillTeamUnavailable')}</span>;
     const upgrade = installed && !sameRelease(skill, installed.skill);
     const repair = installed?.enabled && !installed.runtimeId;
-    const usable = installed?.runtimeId && available.find(item =>
+    const usable = installed?.enabled && installed.runtimeId && available.find(item =>
       item.isTeam && item.id === installed.runtimeId && item.userInvocable !== false && item.enabled);
     if (readOnly)
       return installed ? (
@@ -138,18 +145,20 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
             disabled={!!busy}
             onClick={() => change(card, TeamSkillAction.Install)}
           >
-            {t(upgrade ? 'skillUpgrade' : 'skillInstall')}
+            <PendingActionLabel pending={pending === SkillAction.Install} progress={t('loading')}
+              label={t(upgrade ? 'skillUpgrade' : 'skillInstall')} />
           </button>
         )}
-        {usable && onUseSkill && !upgrade && (
-          <button type="button" className="text-xs font-semibold text-action" disabled={!!busy}
-            onClick={() => void handleUseInstalled(card, usable.id)}>
-            {t('skillUse')}
+        {installed && onUseSkill && !upgrade && !repair && (
+          <button type="button" className={`text-xs font-semibold text-action ${usable ? '' : 'invisible'}`}
+            disabled={!usable || !!busy}
+            onClick={() => { if (usable) void handleUseInstalled(card, usable.id); }}>
+            <PendingActionLabel pending={pending === SkillAction.Use} progress={t('loading')} label={t('skillUse')} />
           </button>
         )}
         {installed && !upgrade && !repair && (
           <CardToggle
-            disabled={busy?.id === skill.id}
+            disabled={pending === SkillAction.Enable || pending === SkillAction.Disable}
             locked={!!busy}
             isOn={installed.enabled}
             label={t(installed.enabled ? 'disable' : 'enable')}
@@ -165,11 +174,11 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
   if (!cards.length) return null;
   return (
     <>
-      <div className="grid grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4">
+      <div className="grid grid-cols-[repeat(auto-fill,minmax(min(280px,100%),1fr))] gap-4">
         {cards.map(card => (
           <div
             key={card.skill.id}
-            className="group relative rounded-2xl border border-border bg-surface p-4 hover:bg-surface-raised/70"
+            className="group relative min-w-0 rounded-2xl border border-border bg-surface p-4 hover:bg-surface-raised/70"
           >
             <div className="mb-3 flex items-center gap-2.5">
               <SkillIconTile />
@@ -185,13 +194,13 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
               </button>
               <div className="relative">{actions(card)}</div>
             </div>
-            <p className="mb-3 line-clamp-2 min-h-[2.6em] break-words text-xs leading-relaxed text-secondary">
+            <p className="mb-3 line-clamp-2 h-[3.25em] break-words text-xs leading-relaxed text-secondary">
               {card.skill.description}
             </p>
             <div className="flex gap-2 text-xs text-muted">
-              <span className="rounded bg-surface-raised px-1.5">{t('skillGroupTeam')}</span>
+              <span className="shrink-0 rounded bg-surface-raised px-1.5">{t('skillGroupTeam')}</span>
               <span className="min-w-0 flex-1 truncate">{card.skill.department}</span>
-              <span>{card.installed?.skill.version ?? card.skill.version}</span>
+              <span className="max-w-[45%] truncate">{card.installed?.skill.version ?? card.skill.version}</span>
             </div>
           </div>
         ))}
@@ -205,17 +214,17 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
           });
         }} />
       )}
-      {detail && (
+      {detail && !review && (
         <Modal
           onClose={close}
           onEscape={close}
-          className="mx-4 max-h-[85vh] w-full max-w-md overflow-y-auto rounded-2xl border border-border bg-surface p-6"
+          className="mx-4 flex max-h-[85vh] min-w-0 w-full max-w-md flex-col overflow-y-auto rounded-2xl border border-border bg-surface p-6"
         >
-          <div className="flex items-center gap-3">
+          <div className="flex shrink-0 items-center gap-3">
             <SkillIconTile />
             <div className="min-w-0 flex-1">
-              <h3 className="break-words font-semibold">{detail.skill.name}</h3>
-              <div className="text-xs text-secondary">
+              <h3 className="line-clamp-2 break-words font-semibold" title={detail.skill.name}>{detail.skill.name}</h3>
+              <div className="truncate text-xs text-secondary">
                 {[detail.skill.department, detail.skill.version].filter(Boolean).join(' · ')}
               </div>
             </div>
@@ -229,14 +238,14 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
               {t('skillAlreadyInstalled')} · {detail.installed.skill.version}
             </p>
           )}
-          <p className="my-5 whitespace-pre-wrap break-words text-sm text-secondary">
+          <p className="my-5 min-h-[2.5rem] overflow-y-auto whitespace-pre-wrap break-words text-sm text-secondary">
             {detail.skill.description}
           </p>
-          <div className="flex items-center justify-between gap-3 border-t border-border pt-4">
+          <div className="flex min-h-[45px] shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
             {confirm ? (
               <>
-                <span className="text-sm">{t('skillTeamRemoveConfirm')}</span>
-                <button type="button" onClick={() => setConfirm(false)}>
+                <span className="mr-auto min-w-0 break-words text-sm">{t('skillTeamRemoveConfirm')}</span>
+                <button type="button" disabled={!!busy} onClick={() => setConfirm(false)}>
                   {t('cancel')}
                 </button>
                 <button
@@ -245,7 +254,8 @@ export default function TeamSkillCards({ cards, readOnly, onUseSkill }: Props) {
                   disabled={!!busy}
                   onClick={() => change(detail, TeamSkillAction.Remove)}
                 >
-                  {t('skillTeamUninstall')}
+                  <PendingActionLabel pending={busy?.action === SkillAction.Remove} progress={t('loading')}
+                    label={t('skillTeamUninstall')} />
                 </button>
               </>
             ) : (

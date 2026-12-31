@@ -5,6 +5,7 @@ import { sameConnection, type TeamConnector, type TeamMcpResult } from '../../..
 import type { TeamMcpCard } from '../../features/enterpriseAccount/teamMcp';
 import { i18nService } from '../../services/i18n';
 import CardToggle from '../common/CardToggle';
+import PendingActionLabel from '../common/PendingActionLabel';
 import McpCard from './McpCard';
 import McpDetailModal from './McpDetailModal';
 
@@ -107,7 +108,7 @@ export default function TeamMcpCards({ cards, update }: Props) {
     const footer = removing ? (
       <div className="flex w-full flex-wrap items-center justify-end gap-3 text-sm">
         <span className="mr-auto min-w-0 break-all">{i18nService.t('mcpTeamRemove').replace('{name}', c.name)}</span>
-        <button type="button" onClick={() => setRemoving(false)}>{i18nService.t('cancel')}</button>
+        <button type="button" disabled={busy} onClick={() => setRemoving(false)}>{i18nService.t('cancel')}</button>
         <button type="button" className="text-red-500" disabled={busy} onClick={() => void change(card, null)}>
           {i18nService.t('mcpUninstall')}
         </button>
@@ -136,8 +137,9 @@ export default function TeamMcpCards({ cards, update }: Props) {
           {!unavailable && (install && !reconnect && !needsAuth ? control(card) : (
             <button type="button" className={primary + ' disabled:opacity-50'}
               disabled={busy || (c.auth === 'apiKey' && !apiKey.trim())} onClick={() => void change(card, true)}>
-              {i18nService.t(busy ? 'mcpCheckingConnection' : c.auth === 'oauth' ? 'mcpOAuthSignIn'
-                : reconnect ? 'mcpTeamReconnect' : install ? 'enable' : 'add')}
+              <PendingActionLabel pending={busy} progress={i18nService.t('mcpCheckingConnection')}
+                label={i18nService.t(c.auth === 'oauth' ? 'mcpOAuthSignIn'
+                  : reconnect ? 'mcpTeamReconnect' : install ? 'enable' : 'add')} />
             </button>
           ))}
         </div>

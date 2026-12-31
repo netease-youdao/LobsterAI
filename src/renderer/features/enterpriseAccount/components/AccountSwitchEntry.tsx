@@ -3,7 +3,6 @@ import {
 } from '@heroicons/react/24/outline';
 import { EnterpriseMemberRole } from '@shared/enterpriseAccount/constants';
 import type { AccountSwitchRequest } from '@shared/enterpriseAccount/types';
-import { useLayoutEffect, useRef } from 'react';
 import { useSelector } from 'react-redux';
 
 import { FlyoutPanel, useAnchoredFlyout } from '../../../components/AccountMenuMoreEntry';
@@ -25,31 +24,15 @@ interface Props {
 
 const row = 'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm text-foreground transition-colors hover:bg-surface-raised';
 
-function focusSelection(panel: HTMLDivElement | null) {
-  (panel?.querySelector<HTMLButtonElement>('[aria-checked="true"]') ?? panel?.querySelector('button'))?.focus();
-}
-
 export function AccountSwitchEntry({ data, onSelect, onClose }: Props) {
   const context = useSelector(selectEnterpriseAccountContext);
   const enterprise = useSelector(selectIsEnterpriseAccount);
   const user = useSelector((state: RootState) => state.auth.user);
   const teams = switchIdentities(data.identities, context);
   const flyout = useAnchoredFlyout([teams.length, data.loading, data.failed].join(':'), true);
-  const keyboardOpen = useRef(false);
-  const openWithKeyboard = () => {
-    flyout.show();
-    if (flyout.position) focusSelection(flyout.flyoutRef.current);
-    else keyboardOpen.current = true;
-  };
-  useLayoutEffect(() => {
-    if (!flyout.open) keyboardOpen.current = false;
-    if (flyout.position && keyboardOpen.current) {
-      keyboardOpen.current = false;
-      focusSelection(flyout.flyoutRef.current);
-    }
-  }, [flyout.open, flyout.position, flyout.flyoutRef]);
-
-  if (!enterprise && !teams.length && !data.failed && !(flyout.open && data.loading)) return null;
+  const keepEntry = data.loading && (data.pendingRows > 0 || flyout.open);
+  if (!enterprise && !teams.length && !data.failed && !keepEntry) return null;
+  const missingRows = Math.max(0, data.pendingRows - teams.length);
   const t = i18nService.t.bind(i18nService);
   const title = t('accountSwitchMenu');
   const personalName = getAccountMenuDisplayName({
@@ -80,14 +63,14 @@ export function AccountSwitchEntry({ data, onSelect, onClose }: Props) {
         onMouseLeave={flyout.scheduleHide}
         onBlur={flyout.handleBlur}
         onClick={event => {
-          if (event.detail === 0) openWithKeyboard();
+          if (event.detail === 0) flyout.showAndFocus();
           else flyout.show();
         }}
         onKeyDown={event => {
           if (event.key === 'Escape') flyout.hide();
           if (event.key === 'ArrowRight') {
             event.preventDefault();
-            openWithKeyboard();
+            flyout.showAndFocus();
           }
         }}
         className={`flex cursor-pointer items-center gap-2 py-2 text-left text-foreground transition-colors hover:bg-surface-raised ${
@@ -135,10 +118,20 @@ export function AccountSwitchEntry({ data, onSelect, onClose }: Props) {
                     <span className="block truncate font-medium" title={option.name}>{option.name}</span>
                     <span className="block truncate text-xs text-secondary" title={option.subtitle}>{option.subtitle}</span>
                   </span>
-                  {option.checked && <CheckIcon className="h-4 w-4 shrink-0 text-primary" strokeWidth={2.2} aria-hidden />}
+                  {option.checked && (data.loading && !missingRows
+                    ? <ArrowPathIcon className="h-4 w-4 shrink-0 motion-safe:animate-spin text-secondary" aria-hidden />
+                    : <CheckIcon className="h-4 w-4 shrink-0 text-primary" strokeWidth={2.2} aria-hidden />)}
                 </button>
               ))}
-              {data.loading && <ArrowPathIcon className="mx-auto my-2 h-4 w-4 animate-spin text-secondary" aria-hidden />}
+              {Array.from({ length: Math.min(7, missingRows) }, (_, index) => (
+                <div key={index} className="flex items-center gap-2.5 px-2.5 py-2" aria-hidden>
+                  <span className="h-8 w-8 rounded-full bg-surface-raised" />
+                  <span className="flex h-[calc(var(--lobster-leading-sm)+var(--lobster-leading-xs))] flex-col justify-center gap-1.5">
+                    <span className="h-3 w-24 rounded bg-surface-raised" />
+                    <span className="h-2.5 w-16 rounded bg-surface-raised" />
+                  </span>
+                </div>
+              ))}
               {data.failed && (
                 <button role="menuitem" type="button" onClick={data.retry} className={row}>
                   <ArrowPathIcon className="h-4 w-4 text-secondary" aria-hidden />

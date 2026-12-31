@@ -949,8 +949,6 @@ const LoginButton: React.FC<LoginButtonProps> = ({
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       const target = event.target;
-      const isEnterpriseAccountFlyout = target instanceof Element
-        && target.closest('[data-enterprise-account-flyout="true"]') !== null;
       const isAccountMenuFlyout = target instanceof Element
         && target.closest('[data-account-menu-flyout="true"]') !== null;
       // Dialogs opened from the menu (e.g. the logout confirmation) are portaled
@@ -960,7 +958,6 @@ const LoginButton: React.FC<LoginButtonProps> = ({
       if (
         containerRef.current
         && !containerRef.current.contains(target as Node)
-        && !isEnterpriseAccountFlyout
         && !isAccountMenuFlyout
         && !isInsideModal
       ) {

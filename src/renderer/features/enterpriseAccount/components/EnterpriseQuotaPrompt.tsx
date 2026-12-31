@@ -46,8 +46,9 @@ export const EnterpriseQuotaPrompt = ({
   enterpriseIdRef.current = enterpriseId;
   const signalMessageId = signal?.messageId;
 
-  useEffect(() => () => {
-    mountedRef.current = false;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
   }, []);
 
   useEffect(() => {
@@ -57,6 +58,7 @@ export const EnterpriseQuotaPrompt = ({
   const checkQuota = useCallback(async (showResultToast: boolean) => {
     if (quotaCheckInFlightRef.current) return;
     quotaCheckInFlightRef.current = true;
+    const checkedEnterprise = enterpriseIdRef.current;
     setIsCheckingQuota(true);
     logEnterpriseAccountDiagnostic(
       'debug',
@@ -68,7 +70,7 @@ export const EnterpriseQuotaPrompt = ({
         'debug',
         `quota check completed (success: ${result.success}, available: ${result.enterpriseQuotaAvailable})`,
       );
-      if (mountedRef.current && showResultToast) {
+      if (mountedRef.current && showResultToast && checkedEnterprise === enterpriseIdRef.current) {
         const toastKey = !result.success
           ? 'enterpriseQuotaCheckFailed'
           : result.enterpriseQuotaAvailable
@@ -80,7 +82,7 @@ export const EnterpriseQuotaPrompt = ({
       }
     } catch (error) {
       logEnterpriseAccountDiagnostic('warn', 'quota check failed unexpectedly', error);
-      if (mountedRef.current && showResultToast) {
+      if (mountedRef.current && showResultToast && checkedEnterprise === enterpriseIdRef.current) {
         window.dispatchEvent(new CustomEvent('app:showToast', {
           detail: i18nService.t('enterpriseQuotaCheckFailed'),
         }));
@@ -214,11 +216,8 @@ export const EnterpriseQuotaPrompt = ({
     }
   };
 
-  const actionLabel = requestState === 'submitted'
-    ? i18nService.t('enterpriseQuotaRequestSubmittedButton')
-    : requestState === 'submitting'
-      ? i18nService.t('enterpriseQuotaRequestSubmitting')
-      : presentation.button;
+  // Overlay alternative labels in one grid cell so a pending request cannot wrap the toolbar.
+  const labelClass = (visible: boolean) => `col-start-1 row-start-1 ${visible ? '' : 'invisible'}`;
 
   return (
     <div className={surface === 'task' ? 'mb-3' : 'mt-4'} role="alert" aria-live="assertive">
@@ -247,9 +246,10 @@ export const EnterpriseQuotaPrompt = ({
             disabled={isCheckingQuota}
             className="inline-flex max-w-full shrink-0 items-center justify-center whitespace-normal rounded-full border border-border bg-background px-3.5 py-2 text-center text-xs font-medium text-foreground transition-colors hover:bg-surface-raised disabled:cursor-default disabled:opacity-60"
           >
-            {i18nService.t(isCheckingQuota
-              ? 'enterpriseQuotaChecking'
-              : 'enterpriseQuotaCheckAction')}
+            <span className="grid place-items-center" aria-live="polite">
+              <span className={labelClass(!isCheckingQuota)}>{i18nService.t('enterpriseQuotaCheckAction')}</span>
+              <span className={labelClass(isCheckingQuota)}>{i18nService.t('enterpriseQuotaChecking')}</span>
+            </span>
           </button>
           <button
             type="button"
@@ -257,10 +257,22 @@ export const EnterpriseQuotaPrompt = ({
             disabled={requestState !== 'idle'}
             className="inline-flex max-w-full shrink-0 items-center justify-center gap-1.5 whitespace-normal rounded-full bg-action px-3.5 py-2 text-center text-xs font-medium text-action-foreground transition-colors hover:bg-action-hover disabled:cursor-default disabled:opacity-60"
           >
-            {requestState === 'submitted' ? (
-              <CheckCircleIcon className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : null}
-            {actionLabel}
+            <span className="grid place-items-center" aria-live="polite">
+              <span className={labelClass(requestState === 'idle')}>
+                {presentation.button}
+              </span>
+              {!isSuperAdmin && (
+                <>
+                  <span className={labelClass(requestState === 'submitting')}>
+                    {i18nService.t('enterpriseQuotaRequestSubmitting')}
+                  </span>
+                  <span className={`${labelClass(requestState === 'submitted')} inline-flex items-center gap-1.5`}>
+                    <CheckCircleIcon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    {i18nService.t('enterpriseQuotaRequestSubmittedButton')}
+                  </span>
+                </>
+              )}
+            </span>
             {presentation.portalUrl && requestState === 'idle' ? (
               <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" aria-hidden="true" />
             ) : null}

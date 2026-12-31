@@ -92,9 +92,14 @@ const SkillSecurityReport: React.FC<SkillSecurityReportProps> = ({
   }
 
   return createPortal(
-    <Modal onClose={() => onAction('cancel')} overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60" className="w-full max-w-xl mx-4 rounded-2xl bg-surface shadow-xl border border-border overflow-hidden">
+    <Modal
+      onClose={() => onAction('cancel')}
+      onEscape={() => { if (!isLoading) onAction('cancel'); }}
+      overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
+      className="mx-4 flex max-h-[calc(100vh-2rem)] min-w-0 w-full max-w-xl flex-col overflow-y-auto rounded-2xl border border-border bg-surface shadow-xl"
+    >
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-border">
+        <div className="flex shrink-0 items-center justify-between px-5 py-4 border-b border-border">
           <div className="flex items-center gap-2.5">
             <ShieldCheckIcon className="h-5 w-5 text-green-600 dark:text-green-400" />
             <h3 className="text-base font-semibold text-foreground">
@@ -111,14 +116,14 @@ const SkillSecurityReport: React.FC<SkillSecurityReportProps> = ({
         </div>
 
         {/* Summary - outside scroll area */}
-        <div className="px-5 pt-4 pb-3">
+        <div className="shrink-0 break-words px-5 pt-4 pb-3">
           <p className="text-sm text-secondary">
             {i18nService.t('securityIssuesFound').replace('{name}', report.skillName)}
           </p>
         </div>
 
         {/* Findings - scrollable area */}
-        <div className="px-5 pb-4 max-h-[50vh] overflow-y-auto">
+        <div className="min-h-16 max-h-[50vh] overflow-y-auto break-words px-5 pb-4">
           <div className="space-y-1.5">
             {Array.from(findingsByDimension.entries()).map(([dimension, findings]) => {
               const isExpanded = expandedDimensions.has(dimension);
@@ -154,7 +159,7 @@ const SkillSecurityReport: React.FC<SkillSecurityReportProps> = ({
                         <div key={`${finding.ruleId}-${idx}`} className="pl-6 text-xs">
                           <div className="flex items-start gap-1.5">
                             <span className={`mt-1.5 w-1.5 h-1.5 rounded-full flex-shrink-0 ${SEVERITY_DOTS[finding.severity] || SEVERITY_DOTS.warning}`} />
-                            <div>
+                            <div className="min-w-0">
                               <p className="text-foreground">
                                 {i18nService.t(finding.description) || finding.description}
                               </p>
@@ -179,7 +184,7 @@ const SkillSecurityReport: React.FC<SkillSecurityReportProps> = ({
         </div>
 
         {/* Actions */}
-        <div className="flex items-center justify-between px-5 py-4 border-t border-border">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-4 border-t border-border">
           <button
             type="button"
             onClick={() => onAction('cancel')}
@@ -188,7 +193,7 @@ const SkillSecurityReport: React.FC<SkillSecurityReportProps> = ({
           >
             {i18nService.t('cancel')}
           </button>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               type="button"
               onClick={() => onAction('installDisabled')}
