@@ -191,7 +191,7 @@ export class TelegramChannelDriver extends BaseChannelDriver {
     void this.pollLoop(signal);
   }
 
-  async handleMessage(msg, signal) {
+  async handleMessage(msg, signal, updateId) {
     const senderId = String(msg.from?.id ?? '').trim();
     const chatId = String(msg.chat?.id ?? '').trim();
     const isGroup = msg.chat?.type !== 'private';
@@ -235,7 +235,7 @@ export class TelegramChannelDriver extends BaseChannelDriver {
       ...(botUsername ? { botUsername } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       // Telegram allocates message numbers independently in each chat.
-      messageId: msg.message_id == null ? undefined : `${chatId}:${msg.message_id}`,
+      messageId: msg.message_id ? `${chatId}:${msg.message_id}` : updateId == null ? undefined : `update:${updateId}`,
       chatType: isGroup ? 'group' : 'direct',
       replyContext: { replyToMessageId: msg.message_id },
     });
@@ -259,11 +259,15 @@ export class TelegramChannelDriver extends BaseChannelDriver {
           await sleepAbortable(3_000, signal);
           continue;
         }
+        if (signal.aborted) return;
+        if (this.state !== 'connected') this.setState('connected');
         for (const update of data.result) {
+          if (signal.aborted) return;
+          if (update.message) await this.handleMessage(update.message, signal, update.update_id);
+          // The next poll acknowledges all updates below its offset.
           if (typeof update.update_id === 'number') {
             this.offset = Math.max(this.offset, update.update_id + 1);
           }
-          if (update.message) await this.handleMessage(update.message, signal);
         }
       } catch (error) {
         if (signal.aborted) return;

@@ -22,6 +22,7 @@ import { RESTORED_IM_CLAIM_SOURCE } from '../remote/remoteCloudSyncPolicy';
 import type { AutomationSessionFilter } from '../remote/remotePublicationOrigins';
 import { isRetainedImPlatform } from './dshChannelsBridge';
 import type { FeishuGroupSessionRoute } from './feishuGroupSessionMapping';
+import { inboundBot } from './imInboundInbox';
 import type { DirectSessionRoute } from './legacyDirectSessionMapping';
 import { findLegacyPopoMapping } from './popoSessionMapping';
 import type { IMSessionMapping, IMSettings, Platform } from './types';
@@ -204,9 +205,7 @@ export function groupConversationId(event: ImConversationRouteEvent): string | n
   return `${kind}:${event.chatId.trim()}`;
 }
 
-export function inboundBot(event: Pick<ImConversationRouteEvent, 'instanceId'>): string {
-  return event.instanceId?.trim() || 'default';
-}
+export { inboundBot };
 
 export function sharedGroupId(
   event: Pick<ImConversationRouteEvent, 'platform' | 'replyContext'>,

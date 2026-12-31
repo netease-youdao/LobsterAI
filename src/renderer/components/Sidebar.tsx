@@ -404,7 +404,10 @@ const Sidebar: React.FC<SidebarProps> = ({
     const loadPlugins = async (broadcastToApp = false) => {
       const current = ++requestId;
       try {
-        const res = await dshHostService.listPlugins({ extensionsOnly: dshHostService.nativeChat || !broadcastToApp });
+        // A WebUI slot announcement also triggers this refresh during startup.
+        // Resolving managed bundles blocks the Host while the chat connects.
+        // Neither sidebar panels nor the active panel can belong to those bundles.
+        const res = await dshHostService.listPlugins({ extensionsOnly: true });
         if (!active || current !== requestId) return;
         if (res?.ok) {
           const nextPlugins = res.plugins ?? [];

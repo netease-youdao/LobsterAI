@@ -241,6 +241,15 @@ async function verifyCua({ desktop, profile, model, step, capture, blocked, reco
       const cast = await liveCast(0, 0, 'native frames');
       await capture(client, 'cast');
       if (nativeChat) {
+        const panel = page.locator('[data-native-cast]');
+        const normal = await panel.boundingBox();
+        await button(panel, '放大画面').click();
+        await until(async () => (await panel.boundingBox())?.width > normal.width, 'larger cast viewport');
+        await checkPixels();
+        await capture(client, 'cast-large');
+        await button(panel, '恢复画面大小').click();
+        await until(async () => (await panel.boundingBox())?.width === normal.width, 'restored cast viewport');
+        await checkPixels();
         // DSH permits a single frame-forwarding subscriber. A plugin workspace
         // opened during a live cast must not take over or detach that stream.
         // CountLab has no plugin result card. Open the same session preview

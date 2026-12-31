@@ -32,6 +32,19 @@ describe('scheduled POPO group reminders', () => {
     expect(readPopoScheduleDelivery({ popoAtUids: [uid, '123', uid] }, () => route)).toEqual({ ...route, popoAtUids: [uid, '123'] });
   });
 
+  test('resolves a blank group only for real mentions and keeps group access checks', () => {
+    const resolve = vi.fn((id: string) => popoScheduleGroupRoute(group, id, () => false));
+    expect(readPopoScheduleDelivery({ popoGroup: ' ', popoAtUids: [] }, resolve)).toBeUndefined();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(readPopoScheduleDelivery({ popoGroup: ' ', popoAtUids: [uid] }, resolve)).toEqual({ ...route, popoAtUids: [uid] });
+    expect(resolve).toHaveBeenCalledWith('current');
+    expect(() => readPopoScheduleDelivery({ popoGroup: '43', popoAtUids: [] }, resolve)).toThrow();
+    for (const invalid of [null, 0, false, {}]) {
+      expect(() => readPopoScheduleDelivery({ popoGroup: invalid }, resolve)).toThrow();
+      expect(() => readPopoScheduleDelivery({ popoAtUids: invalid }, resolve)).toThrow();
+    }
+  });
+
   test('reads task-authored legacy mentions and never promotes generated addresses to recipients', () => {
     expect(isPopoGroupDelivery(route.channel, route.to)).toBe(true);
     expect(isPopoGroupDelivery(route.channel, 'direct:42')).toBe(false);

@@ -2,7 +2,13 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { DeliveryMode } from '../../scheduledTask/constants';
 import type { ScheduledTaskDelivery } from '../../scheduledTask/types';
-import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
+import {
+  DshPermissionPreset,
+  DshScheduleTool,
+  LobsterScheduleAction,
+  RetainedImPlatform,
+  ScheduleEditAction,
+} from '../../shared/dshEngine/hostConstants';
 import { ImPeerKind } from '../../shared/platform';
 import {
   buildImOriginScheduleDelivery,
@@ -271,19 +277,19 @@ describe('resolveScheduleToolDelivery', () => {
 
   test('defaults to active IM origin on create, desktop when no active IM, and allows desktop opt-out', () => {
     expect(resolveScheduleToolDelivery({
-      action: 'create',
+      action: LobsterScheduleAction.Create,
       args: {},
       resolveActiveIm: () => activeFeishu,
     }).delivery).toEqual(activeFeishu.delivery);
 
     expect(resolveScheduleToolDelivery({
-      action: 'create',
+      action: LobsterScheduleAction.Create,
       args: {},
       resolveActiveIm: () => undefined,
     }).delivery).toEqual({ mode: DeliveryMode.None });
 
     expect(resolveScheduleToolDelivery({
-      action: 'create',
+      action: LobsterScheduleAction.Create,
       args: { deliveryTarget: LobsterScheduleDeliveryTarget.Desktop },
       resolveActiveIm: () => activeFeishu,
     }).delivery).toEqual({ mode: DeliveryMode.None });
@@ -291,20 +297,71 @@ describe('resolveScheduleToolDelivery', () => {
 
   test('rejects invalid deliveryTarget, desktop/POPO conflicts, and current_chat outside IM', () => {
     expect(() => resolveScheduleToolDelivery({
-      action: 'create',
+      action: LobsterScheduleAction.Create,
       args: { deliveryTarget: 'email' },
     })).toThrow(/current_chat/);
 
     expect(() => resolveScheduleToolDelivery({
-      action: 'create',
+      action: LobsterScheduleAction.Create,
       args: { deliveryTarget: LobsterScheduleDeliveryTarget.Desktop, popoGroup: 'current' },
     })).toThrow(/popoGroup/);
 
     expect(() => resolveScheduleToolDelivery({
-      action: 'create',
+      action: LobsterScheduleAction.Create,
       args: { deliveryTarget: LobsterScheduleDeliveryTarget.CurrentChat },
       resolveActiveIm: () => undefined,
     })).toThrow();
+  });
+
+  test.each([
+    { popoGroup: '', popoAtUids: [] },
+    { popoGroup: '  ' },
+    { popoAtUids: [] },
+  ])('ignores empty POPO placeholders %j for desktop, IM, and prompt-only edits', args => {
+    const resolvePopoGroup = vi.fn(() => activePopoGroup.delivery);
+    const context = { resolvePopoGroup, resolveActiveIm: () => activeFeishu };
+    for (const action of [LobsterScheduleAction.Create, LobsterScheduleAction.Update] as const) {
+      expect(resolveScheduleToolDelivery({
+        ...context, action, args: { ...args, deliveryTarget: LobsterScheduleDeliveryTarget.Desktop },
+      }).delivery).toEqual({ mode: DeliveryMode.None });
+    }
+    expect(resolveScheduleToolDelivery({ ...context, action: LobsterScheduleAction.Create, args }).delivery).toEqual(activeFeishu.delivery);
+    expect(resolveScheduleToolDelivery({
+      ...context, action: LobsterScheduleAction.Update, args: { ...args, deliveryTarget: LobsterScheduleDeliveryTarget.CurrentChat },
+    }).delivery).toEqual(activeFeishu.delivery);
+    expect(resolveScheduleToolDelivery({
+      ...context, action: LobsterScheduleAction.Update, args: { ...args, prompt: 'Use the built-in browser' },
+      existingDelivery: { ...activePopoGroup.delivery, popoAtUids: ['123'] },
+    })).toEqual({});
+    expect(resolvePopoGroup).not.toHaveBeenCalled();
+  });
+
+  test('preserves POPO mentions on the same route unless an explicit group clears them', () => {
+    const existingDelivery = { ...activePopoGroup.delivery, popoAtUids: ['123'] };
+    const context = {
+      action: LobsterScheduleAction.Update, existingDelivery, resolvePopoGroup: () => activePopoGroup.delivery,
+      resolveActiveIm: () => activePopoGroup,
+    };
+    const popoGroup = activePopoGroup.delivery.to;
+    expect(resolveScheduleToolDelivery({ ...context, args: { popoGroup } }).delivery).toEqual(existingDelivery);
+    expect(resolveScheduleToolDelivery({
+      ...context, args: { deliveryTarget: LobsterScheduleDeliveryTarget.CurrentChat, popoGroup: '', popoAtUids: [] },
+    }).delivery).toEqual(existingDelivery);
+    expect(resolveScheduleToolDelivery({
+      ...context, args: { popoGroup, popoAtUids: [] },
+    }).delivery).toEqual(activePopoGroup.delivery);
+  });
+
+  test.each([
+    { popoGroup: '8054099', popoAtUids: [] },
+    { popoGroup: ' ', popoAtUids: ['123'] },
+    { popoAtUids: [' '] },
+    { popoAtUids: '123' },
+    { popoGroup: 42 },
+  ])('still rejects conflicting desktop delivery with POPO arguments %j', args => {
+    expect(() => resolveScheduleToolDelivery({
+      action: LobsterScheduleAction.Update, args: { ...args, deliveryTarget: LobsterScheduleDeliveryTarget.Desktop },
+    })).toThrow(/popoGroup/);
   });
 
   test('preserves existing delivery on update unless explicitly changed', () => {
@@ -314,28 +371,28 @@ describe('resolveScheduleToolDelivery', () => {
     };
 
     expect(resolveScheduleToolDelivery({
-      action: 'update',
+      action: LobsterScheduleAction.Update,
       args: {},
       existingDelivery: existing,
       resolveActiveIm: () => activeFeishu,
     })).toEqual({});
 
     expect(resolveScheduleToolDelivery({
-      action: 'update',
+      action: LobsterScheduleAction.Update,
       args: { deliveryTarget: LobsterScheduleDeliveryTarget.Desktop },
       existingDelivery: existing,
       resolveActiveIm: () => activeFeishu,
     }).delivery).toEqual({ mode: DeliveryMode.None });
 
     expect(resolveScheduleToolDelivery({
-      action: 'update',
+      action: LobsterScheduleAction.Update,
       args: { deliveryTarget: LobsterScheduleDeliveryTarget.CurrentChat },
       existingDelivery: existing,
       resolveActiveIm: () => activePopoGroup,
     }).delivery).toEqual(existing);
 
     expect(resolveScheduleToolDelivery({
-      action: 'update',
+      action: LobsterScheduleAction.Update,
       args: { deliveryTarget: LobsterScheduleDeliveryTarget.CurrentChat },
       existingDelivery: existing,
       resolveActiveIm: () => activeFeishu,
@@ -350,7 +407,9 @@ describe('instructions, summaries, and subagent guard', () => {
       chatId: 'oc_1',
       text: 'hi',
     });
-    expect(feishuInstr).toContain('lobster_schedule');
+    expect(feishuInstr).toContain(DshScheduleTool.Legacy);
+    expect(feishuInstr).toContain(DshScheduleTool.View);
+    expect(feishuInstr).toContain(`${DshScheduleTool.Edit} with action="${ScheduleEditAction.UpdatePrompt}", id, prompt, and expectedUpdatedAt`);
     expect(feishuInstr).toContain('deliveryTarget="desktop"');
     expect(feishuInstr).toContain('Do not write or run a script');
     expect(feishuInstr).not.toContain('popoGroup');
@@ -361,7 +420,9 @@ describe('instructions, summaries, and subagent guard', () => {
       chatType: 'group',
       text: 'hi',
     });
-    expect(popoInstr).toContain('lobster_schedule');
+    expect(popoInstr).toContain(DshScheduleTool.Legacy);
+    expect(popoInstr).toContain(DshScheduleTool.View);
+    expect(popoInstr).toContain(ScheduleEditAction.UpdatePrompt);
     expect(popoInstr).toContain('popoGroup="current"');
   });
 
@@ -424,6 +485,15 @@ describe('instructions, summaries, and subagent guard', () => {
     const { assertScheduleToolAllowedForCaller } = await import(helperPath);
 
     expect(() => assertScheduleToolAllowedForCaller(undefined, () => 0)).not.toThrow();
+    expect(() => assertScheduleToolAllowedForCaller(undefined, () => 0, DshScheduleTool.View)).toThrow();
+    const readOnly = (tool: DshScheduleTool, action?: LobsterScheduleAction) =>
+      assertScheduleToolAllowedForCaller({}, () => 0, tool, { action }, DshPermissionPreset.ReadOnly);
+    expect(() => readOnly(DshScheduleTool.List)).not.toThrow();
+    expect(() => readOnly(DshScheduleTool.View)).not.toThrow();
+    expect(() => readOnly(DshScheduleTool.Legacy, LobsterScheduleAction.List)).not.toThrow();
+    expect(() => readOnly(DshScheduleTool.Edit, LobsterScheduleAction.List)).toThrow();
+    expect(() => readOnly(DshScheduleTool.Create)).toThrow();
+    expect(() => readOnly(DshScheduleTool.Legacy, LobsterScheduleAction.Update)).toThrow();
     expect(() => assertScheduleToolAllowedForCaller({ session: { header: {} } }, () => 0)).not.toThrow();
     expect(() => assertScheduleToolAllowedForCaller({ session: { header: {} } }, () => 1)).toThrow(/subagent/i);
     expect(() => assertScheduleToolAllowedForCaller(

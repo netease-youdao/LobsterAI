@@ -3,8 +3,50 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const asar = require('@electron/asar');
-const { CUA_MANIFEST, CUA_RESOURCE, CuaTarget, cuaTrialPatch, verifyCuaTransport } =
+const { CUA_DESKTOP_NATIVE, CUA_MANIFEST, CUA_RESOURCE, CuaTarget, cuaTrialPatch,
+  pinnedCuaDirectory, verifyCuaTransport, verifyPinnedCuaTransport } =
   require('../../src/main/libs/dsh/cuaExperiment.ts');
+const root = path.resolve(__dirname, '../..');
+const version = require('../../package.json').dsh.version;
+
+// A local development copy never opts a release into redistribution. The
+// packager still requires LOBSTERAI_DSH_CUA_TRANSPORT as an explicit input.
+function stageMacCua(source = CUA_DESKTOP_NATIVE) {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+    throw new Error('[DshCua] Staging is supported on Apple Silicon only');
+  }
+  const destination = pinnedCuaDirectory(root);
+  if (fs.existsSync(destination)) {
+    verifyPinnedCuaTransport(destination, version);
+    return destination;
+  }
+  const { files } = verifyPinnedCuaTransport(source, version);
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  const staging = fs.mkdtempSync(destination + '.tmp-');
+  try {
+    const names = Object.keys(files);
+    for (const name of names) fs.copyFileSync(path.join(source, name), path.join(staging, name));
+    const manifest = verifyPinnedCuaTransport(staging, version);
+    verifyMacCuaSignatures(names.filter(name => name.endsWith('.node')).map(name => path.join(staging, name)));
+    fs.writeFileSync(path.join(staging, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+    fs.renameSync(staging, destination);
+    return destination;
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+function prepareDevCua() {
+  if (process.platform !== 'darwin' || process.arch !== 'arm64' || process.env.LOBSTERAI_DSH_CUA_TRANSPORT
+    || process.env.LOBSTERAI_DSH_CUA === '0' || process.env.LOBSTERAI_DSH_CAST === '0'
+    || fs.existsSync(pinnedCuaDirectory(root)) || !fs.existsSync(CUA_DESKTOP_NATIVE)) return;
+  try {
+    console.log('[DshCua] Staged signed preview addons at', stageMacCua());
+  } catch (error) {
+    // Allow older approved Desktop inputs and helper-only development builds.
+    console.warn('[DshCua] Could not stage optional preview addons:', error.message);
+  }
+}
 
 // Only an explicitly supplied build input can add the Desktop preview transport.
 // Put its hashes in the application archive, separate from the native files.
@@ -12,7 +54,7 @@ function configureCuaPackage(config, directory = process.env.LOBSTERAI_DSH_CUA_T
   if (!directory) return;
   const source = fs.realpathSync(directory);
   const manifest = JSON.parse(fs.readFileSync(path.join(source, 'manifest.json'), 'utf8'));
-  const version = require('../../package.json').dsh.version;
+  if (source === pinnedCuaDirectory(root)) verifyPinnedCuaTransport(source, version);
   const files = verifyCuaTransport(source, manifest, manifest.target, version);
   config.extraMetadata = {
     ...config.extraMetadata,
@@ -60,4 +102,6 @@ function verifyMacCuaSignatures(addons) {
   ]);
 }
 
-module.exports = { configureCuaPackage, preparePackagedCua, verifyMacCuaSignatures };
+if (require.main === module) console.log(stageMacCua(process.argv[2]));
+
+module.exports = { configureCuaPackage, preparePackagedCua, verifyMacCuaSignatures, prepareDevCua };

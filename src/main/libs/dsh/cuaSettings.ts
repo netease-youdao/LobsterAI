@@ -1,10 +1,11 @@
-import type { BuiltinComputerUse } from '../../../shared/computerUse/constants';
+import { type BuiltinComputerUse, CuaPreviewIssue } from '../../../shared/computerUse/constants';
 import { KitStoreKey } from '../../../shared/kit/constants';
 import { SKILL_STATE_KEY } from '../../../shared/skills/constants';
 import {
   CUA_PREFERENCE_KEY,
   legacyComputerUseEnabled,
 } from '../../computerUse/legacyPreference';
+import type { CuaPaths } from './cuaExperiment';
 import type { DshTypertClient } from './dshTypertClient';
 
 interface Storage {
@@ -31,9 +32,15 @@ export class CuaSettings {
 
   private readonly account?: () => string;
 
-  constructor(kv: Storage, account?: () => string) {
+  private readonly previewIssue?: CuaPreviewIssue;
+
+  constructor(kv: Storage, account?: () => string, transport?: CuaPaths, castDisabled = false) {
     this.kv = kv;
     this.account = account;
+    if (castDisabled) this.previewIssue = CuaPreviewIssue.Disabled;
+    else if (transport && !transport.native) {
+      this.previewIssue = transport.invalidTransport ? CuaPreviewIssue.Invalid : CuaPreviewIssue.Missing;
+    }
   }
 
   // Used only as the managed bundle default. DSH's saved user layer wins.
@@ -96,6 +103,6 @@ export class CuaSettings {
       }
       this.kv.set(CUA_PREFERENCE_KEY, JSON.stringify(enabled));
     }
-    return { enabled: row.value.enabled, writable };
+    return { enabled: row.value.enabled, writable, previewIssue: this.previewIssue };
   }
 }

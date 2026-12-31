@@ -28,6 +28,7 @@ const prefix = [queue([input]), start(2), queue([], 1), row('step/start', { turn
 const returns = [queue([relay], 0, 'next-step'), queue([notice], 0, 'next-step', 1)];
 const stepEnd = row('step/end', { turn: 2, step: 1 });
 const stopped = [start(1), end(1), ...prefix, catalog, ...returns, stepEnd, abort];
+export const stoppedWithoutReply = [start(1), end(1), ...prefix, catalog, queue([notice], 0, 'next-step'), stepEnd, abort];
 const delayed = [start(1), catalog, end(1), ...prefix, ...returns, queue([], 2, 'next-step'), user(relay), user(notice), stepEnd, end(2)];
 const child = [row('subagent/descriptor', { version: 3, provider: 'spawn', mode: 'continuable', name: 'expert', label: 'Expert' }),
   queue([task]), start(1), queue([], 1), row('step/start', { turn: 1, step: 1 }), user(task), row('step/end', { turn: 1, step: 1 }), end(1)];
@@ -46,7 +47,7 @@ function fixture(rows = stopped, live = false, childRows = child) {
   const handle = { ...childHandle, id: sessionId, state: {} as Record<string, unknown>, append, flush,
     read: vi.fn(async () => ({ events: events.slice() })), close: vi.fn() };
   const open = vi.fn(async (id: string) => id === sessionId ? handle : childHandle);
-  const nextStep: object[] = rows.includes(abort) ? [relay, notice] : [];
+  const nextStep: object[] = rows === stoppedWithoutReply ? [notice] : rows.includes(abort) ? [relay, notice] : [];
   const splice = vi.fn((target: string, start: number, removedCount: number, inserted: object[]) => {
     events.push(stamp(row('agent/inbox/spliced', { target, start, inserted, removedCount, outcome: 'canceled' }), events.length));
     nextStep.splice(start, removedCount);

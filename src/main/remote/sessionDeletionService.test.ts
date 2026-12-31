@@ -1,11 +1,16 @@
 import Database from 'better-sqlite3';
 import { afterEach, expect, test, vi } from 'vitest';
 
-import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../../shared/dshEngine/hostConstants';
+import { RemoteCommandKind, type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import type { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
-import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
+import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
+import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
+import { mobileRequestId, payloadHash } from './canonical';
+import { RemoteInboxState } from './legacyRunEvidence';
 import { recordRemoteSessionDeletion } from './remoteLocalGc';
+import { RemoteRunRecovery } from './remoteRunRecovery';
 import { RemoteStore } from './remoteStore';
 import { SessionDeletionService } from './sessionDeletionService';
 
@@ -18,7 +23,8 @@ afterEach(() => {
   for (const db of databases.splice(0)) db.close();
 });
 
-function fixture(ids = ['first'], reconcileSession?: (sessionId: string) => Promise<boolean>) {
+function fixture(ids = ['first'], reconcileSession?: (sessionId: string) => Promise<boolean>,
+  requestMobileStop?: (sessionId: string) => Promise<boolean>) {
   vi.useFakeTimers();
   const db = new Database(':memory:');
   databases.push(db);
@@ -47,9 +53,10 @@ function fixture(ids = ['first'], reconcileSession?: (sessionId: string) => Prom
   });
   const core = { remote, runSessionTransaction: <T>(operation: () => T) => remote.transaction(operation), deleteSession } as unknown as CoworkStore;
   const cleanup = vi.fn();
-  const service = new SessionDeletionService(core, runtime as unknown as CoworkRuntime, cleanup, () => actor, () => accountEpoch, reconcileSession);
+  const service = new SessionDeletionService(core, runtime as unknown as CoworkRuntime, cleanup, () => actor, () => accountEpoch,
+    reconcileSession, requestMobileStop);
   const updateRun = vi.spyOn(remote, 'updateRun');
-  return { db, remote, runtime, service, cleanup, updateRun, deleteSession, deletedRuns,
+  return { db, remote, runtime, service, cleanup, updateRun, deleteSession, deletedRuns, core,
     exists: (id = 'first') => Boolean(db.prepare('SELECT 1 FROM cowork_sessions WHERE id=?').get(id)),
     switchAccount: (owner: RemoteOwner | null) => { actor = owner; accountEpoch++; },
   };
@@ -265,7 +272,7 @@ test('uses stopDesktopSession for local ActiveDshBinding runs, keeps cancelSessi
       localSteerIds: ['desktop-steer-1'],
     });
   }
-  f.runtime.isSessionActive.mockReturnValue(true);
+  f.runtime.isSessionActive.mockReturnValueOnce(true);
 
   await f.service.deleteLocal('first');
   expect(stopDesktopSession).toHaveBeenCalledExactlyOnceWith('first', expect.any(Function));
@@ -276,6 +283,7 @@ test('uses stopDesktopSession for local ActiveDshBinding runs, keeps cancelSessi
   // Mobile-originated DSH run still goes through cancelSessionConfirmed, never stopDesktopSession.
   stopDesktopSession.mockClear();
   f.remote.put('runCommand:second', 'mobile-cmd-2');
+  f.runtime.isSessionActive.mockReturnValueOnce(true);
   await f.service.deleteLocal('second');
   expect(stopDesktopSession).not.toHaveBeenCalled();
   expect(f.runtime.cancelSessionConfirmed).toHaveBeenCalledExactlyOnceWith('second');
@@ -309,6 +317,137 @@ test('uses stopDesktopSession for local ActiveDshBinding runs, keeps cancelSessi
   expect(fBatch.exists('second')).toBe(true);
 });
 
+function mobileDeletion() {
+  const id = 'first', runId = 'mobile-run', commandId = 'phone', sessionKey = 'session-mobile';
+  const requestId = mobileRequestId(runId);
+  const stop = vi.fn((sessionId: string): Promise<boolean> => recovery.requestStop(sessionId));
+  const f = fixture([id, 'second'], undefined, stop);
+  const { remote, core, runtime } = f;
+  remote.updateRun(id, RemoteRunStatus.Cancelled);
+  remote.bindRemote(id, 'remote', 'device');
+  remote.beginRun(id, runId, commandId);
+  const request = { commandId, type: RemoteCommandKind.SendMessage, payload: { text: 'phone prompt' } };
+  const operation = { owner: originalOwner, commandId, sessionId: id, runId, phase: RemoteInboxState.Executing,
+    requestHash: payloadHash(request), inboxKey: 'inbox:phone' };
+  remote.put(operation.inboxKey, {
+    owner: originalOwner, localSessionId: id, remoteSessionId: 'remote', runId, state: operation.phase,
+    command: { commandId, runId, type: request.type, request, requestHash: operation.requestHash,
+      claimId: 'claim', claimToken: 'permit', claimUntil: '2099-01-01T00:00:00Z' },
+  });
+  remote.recordCommittedExecution(commandId, operation, {
+    version: 1, sequence: 1, operationId: commandId, operationDigest: payloadHash(operation),
+    previousDigest: '0'.repeat(64), recordDigest: 'a'.repeat(64), identityDigest: 'b'.repeat(64),
+  });
+  remote.markExecutionDispatch(id, runId);
+  remote.markRunDispatched(id);
+  remote.put('gatewayRun:first', { runId: requestId, remoteRunId: runId, sessionKey, gatewayBootId: DSH_REMOTE_BINDING_VERSION });
+  remote.updateRun(id, RemoteRunStatus.Running);
+  Object.assign(core, { getSession: () => ({ claudeSessionId: DSH_SESSION_ID_PREFIX + sessionKey }), updateSession: vi.fn() });
+  const callOps = vi.fn().mockResolvedValue({ status: DshRemoteTurnStatus.Cancelled, turn: 1, hasActiveRun: false });
+  const client = { callOps } as unknown as DshTypertClient;
+  const evidence = new DshRemoteTurnEvidence(() => core, () => client);
+  const cancel = vi.fn<NonNullable<CoworkRuntime['cancelSessionConfirmed']>>((key, timeout, check, authorize) =>
+    evidence.cancel(key, timeout, undefined, check, authorize).catch(() => false));
+  Object.assign(runtime, { cancelSessionConfirmed: cancel });
+  const recovery = new RemoteRunRecovery(core, runtime as unknown as CoworkRuntime, {
+    owner: () => originalOwner, generation: () => 1, targetId: () => 'test', canRecover: () => false, reconcile: async () => false,
+  });
+  const returned = { status: DshRemoteTurnStatus.Cancelled, turn: 1, pendingItem: 'returned-item', hasActiveRun: true,
+    activity: { nextTurn: 1, nextStep: 0, children: 0 } };
+  return { ...f, id, runId, stop, cancel, callOps, returned };
+}
+
+test('local deletion persists a phone stop before cancelling a verified mobile run and waits for the fresh idle receipt', async () => {
+  const f = mobileDeletion();
+  f.runtime.isSessionActive.mockReturnValueOnce(true);
+  f.callOps.mockResolvedValueOnce({ status: DshRemoteTurnStatus.Running }).mockResolvedValueOnce(f.returned);
+  const deleting = f.service.deleteLocal(f.id);
+  expect(f.remote.get('pendingRunStop:first')).toMatchObject({ runId: f.runId, owner: originalOwner });
+  await deleting;
+  expect(f.stop).toHaveBeenCalledExactlyOnceWith(f.id);
+  expect(f.callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.InspectRemoteTurn, DshOpsAction.CancelRemoteTurn, DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectRemoteTurn,
+  ]);
+  expect(f.deletedRuns.get(f.id)?.status).toBe(RemoteRunStatus.Cancelled);
+  expect(f.exists()).toBe(false);
+});
+
+test('a refused mobile withdrawal leaves the local task and durable stop intact without falling back to generic cancel', async () => {
+  const f = mobileDeletion();
+  f.callOps.mockResolvedValueOnce(f.returned).mockResolvedValueOnce({ status: DshRemoteTurnStatus.Unknown });
+  await expect(f.service.deleteLocal(f.id)).rejects.toThrow();
+  expect(f.cancel).toHaveBeenCalledOnce();
+  expect(f.remote.get('pendingRunStop:first')).toMatchObject({ runId: f.runId });
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(f.exists()).toBe(true);
+});
+
+test('desktop deletion joins the existing desktop stop for a mobile turn without creating a second stop', async () => {
+  const f = mobileDeletion();
+  f.remote.put('desktopStop:first', { runId: f.runId, requestId: mobileRequestId(f.runId) });
+  const stopDesktopSession = vi.fn(async (id: string, check: () => void) => {
+    check();
+    f.remote.updateRun(id, RemoteRunStatus.Cancelled);
+    f.remote.remove('desktopStop:first');
+    return true;
+  });
+  Object.assign(f.runtime, { stopDesktopSession });
+  await f.service.deleteLocal(f.id);
+  expect(stopDesktopSession).toHaveBeenCalledExactlyOnceWith(f.id, expect.any(Function));
+  expect(f.stop).not.toHaveBeenCalled();
+  expect(f.cancel).not.toHaveBeenCalled();
+  expect(f.exists()).toBe(false);
+});
+
+test('repeated deletion after a withdrawal never deletes an active local stream', async () => {
+  const f = mobileDeletion();
+  f.runtime.isSessionActive.mockReturnValue(true);
+  f.callOps.mockResolvedValueOnce(f.returned);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await expect(f.service.deleteLocal(f.id)).rejects.toThrow();
+    expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Reconciling);
+    expect(f.remote.get('pendingRunStop:first')).toMatchObject({ runId: f.runId });
+  }
+  expect(f.deleteSession).not.toHaveBeenCalled();
+  expect(f.callOps.mock.calls.filter(([action]) => action === DshOpsAction.CancelDesktopTurn)).toHaveLength(1);
+  f.runtime.isSessionActive.mockReturnValue(false);
+  await f.service.deleteLocal(f.id);
+  expect(f.deleteSession).toHaveBeenCalledExactlyOnceWith(f.id);
+});
+
+test('checks all local streams again at the deletion transaction boundary', async () => {
+  const f = fixture(['first', 'second']);
+  f.remote.updateRun('first', RemoteRunStatus.Succeeded);
+  const confirm = deferStop(f);
+  const pending = f.service.deleteLocalBatch(['first', 'second']);
+  f.runtime.isSessionActive.mockReturnValueOnce(false).mockReturnValue(true);
+  confirm();
+  await expect(pending).rejects.toThrow();
+  expect(f.deleteSession).not.toHaveBeenCalled();
+});
+
+test('missing mobile execution evidence grants no withdrawal authority to local deletion', async () => {
+  const f = mobileDeletion();
+  f.remote.remove('inbox:phone');
+  f.callOps.mockResolvedValueOnce(f.returned);
+  await expect(f.service.deleteLocal(f.id)).rejects.toThrow();
+  expect(f.stop).not.toHaveBeenCalled();
+  expect(f.cancel).toHaveBeenCalledExactlyOnceWith(f.id);
+  expect(f.callOps).toHaveBeenCalledOnce();
+  expect(f.remote.get('pendingRunStop:first')).toBeNull();
+  expect(f.exists()).toBe(true);
+});
+
+test('a mobile stop cannot authorize deleting a changed batch target', async () => {
+  const f = mobileDeletion();
+  f.callOps.mockResolvedValueOnce(f.returned);
+  const operation = f.service.deleteLocalBatch([f.id, 'second']);
+  f.remote.advanceDeletionGuard('second');
+  await expect(operation).rejects.toThrow();
+  expect(f.stop).toHaveBeenCalledOnce();
+  expect(f.deleteSession).not.toHaveBeenCalled();
+});
+
 test('allows local deletion of same-owner restored_readonly history without remote tombstones while rejecting foreign, quarantined, and remote deletion', async () => {
   const f = fixture(['readonly', 'live', 'foreign-readonly', 'quarantined']);
   f.db.prepare("UPDATE cowork_session_ownership SET ownership_status='restored_readonly' WHERE session_id='readonly'").run();
@@ -319,7 +458,7 @@ test('allows local deletion of same-owner restored_readonly history without remo
   f.remote.remove('deletionGuard:readonly');
 
   // Remote mobile deletion must still reject local restored_readonly history.
-  expect(() => f.service.deleteRemote('readonly', owner, vi.fn())).toThrow();
+  expect(() => f.service.deleteRemote('readonly', originalOwner, vi.fn())).toThrow();
   expect(f.exists('readonly')).toBe(true);
 
   // Foreign restored_readonly and quarantined sessions remain undeletable.

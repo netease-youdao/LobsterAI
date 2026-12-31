@@ -682,7 +682,8 @@ export class DshBootstrap {
     });
     const trial = officialCuaEnabled(app.isPackaged, app.getAppPath())
       ? prepareCuaExperiment(app.getAppPath(), bundled.hostBundleDir) : undefined;
-    const presentation = trial?.native && process.env.LOBSTERAI_DSH_CAST !== '0' ? new CuaPresentation(
+    const castDisabled = process.env.LOBSTERAI_DSH_CAST === '0';
+    const presentation = trial?.native && !castDisabled ? new CuaPresentation(
       trial.native, sharedTexture, () => app.getGPUFeatureStatus().gpu_compositing?.startsWith('enabled') === true,
       undefined, process.platform === 'win32' ? probeWindowsAdapter : undefined,
     ) : undefined;
@@ -778,7 +779,7 @@ export class DshBootstrap {
     });
 
     this.hostManager = new DshHostManager({
-      cuaSettings: trial ? new CuaSettings(this.kvStorage, options.cuaAccount) : undefined,
+      cuaSettings: trial ? new CuaSettings(this.kvStorage, options.cuaAccount, trial, castDisabled) : undefined,
       presentation,
       userDataDir: options.userDataDir,
       runtimeDir: this.runtimeDir,
@@ -1114,6 +1115,7 @@ export class DshBootstrap {
       memoryService: this.memoryService,
       isMemoryEnabled: options.getMemoryEnabled,
       scheduler: this.scheduler,
+      resolveSessionScheduleId: id => options.coworkStore.getSession(id, 0)?.scheduledTaskId,
       onScheduleMutated: () => {
         this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
       },

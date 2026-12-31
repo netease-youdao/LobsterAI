@@ -10,7 +10,9 @@ import {
   LegacyRunClassification,
   type PersistedGatewayRunBinding,
 } from './legacyRunEvidence';
+import { LocalDispatchOrigin, LocalDispatchPhase } from './remoteStore';
 import { captureRemoteTelemetry } from './remoteTelemetry';
+import { assertStopTarget, canRecoverDispatchedTurn, settleConfirmedStop } from './stopRecovery';
 
 /** Shared local record deletion; remote authorization belongs to the deletion control lane. */
 const CleanupPrefix = 'deletionCleanup:';
@@ -22,7 +24,8 @@ export class SessionDeletionService {
   constructor(private readonly store: CoworkStore, private readonly runtime: CoworkRuntime,
     private readonly cleanup: (sessionId: string) => void, private readonly getOwner: () => RemoteOwner | null,
     private readonly getAccountEpoch?: () => string | number,
-    private readonly reconcileSession?: (sessionId: string) => Promise<boolean>) {
+    private readonly reconcileSession?: (sessionId: string) => Promise<boolean>,
+    private readonly requestMobileStop?: (sessionId: string) => Promise<boolean>) {
     const timer = setInterval(() => {
       try {
         const rows = this.store.remote.entries<{ sessionId: string }>(CleanupPrefix, this.cleanupCursor, 10);
@@ -35,6 +38,17 @@ export class SessionDeletionService {
   }
 
   async deleteLocal(sessionId: string): Promise<void> { await this.deleteLocalBatch([sessionId]); }
+
+  private hasMobileDispatch(id: string, runId: string): boolean {
+    const { remote } = this.store;
+    const dispatch = remote.getDispatchSummary(id, runId);
+    if (dispatch?.origin !== LocalDispatchOrigin.Mobile || dispatch.phase !== LocalDispatchPhase.Dispatching) return false;
+    const binding = remote.get<PersistedGatewayRunBinding>(`gatewayRun:${id}`);
+    return typeof binding?.runId === 'string'
+      && classifyPersistedRunBinding(binding, runId, this.store.getSession(id, 0)?.claudeSessionId, true)
+        === LegacyRunClassification.ActiveDshBinding
+      && remote.matchesReturnedInputOrigin(id, runId, binding.runId, dispatch.origin);
+  }
 
   async deleteLocalBatch(sessionIds: string[]): Promise<void> {
     const ids = [...new Set(sessionIds)], actor = this.getOwner();
@@ -87,9 +101,25 @@ export class SessionDeletionService {
         }
       }
       if (this.runtime.isSessionActive?.(sessionId) === true || run && !terminal.has(run.status)) {
+        const command = this.store.remote.get(`runCommand:${sessionId}`);
+        // A pre-step cancellation can return the input to DSH. Persist the same
+        // explicit stop as the phone before cancelling a verified mobile run.
+        if (command !== null && this.requestMobileStop && run && !terminal.has(run.status) && this.hasMobileDispatch(sessionId, run.runId)) {
+          const desktop = this.store.remote.get<{ runId: string; requestId: string }>(`desktopStop:${sessionId}`);
+          const confirmed = desktop === null ? await this.requestMobileStop(sessionId)
+            : desktop.runId === run.runId
+              && desktop.requestId === this.store.remote.get<PersistedGatewayRunBinding>(`gatewayRun:${sessionId}`)?.runId
+              && await this.runtime.stopDesktopSession?.(sessionId, assertCurrentTargets);
+          assertCurrentTargets();
+          const stopped = this.store.remote.run(sessionId);
+          if (!confirmed || !stopped || !terminal.has(stopped.status) || this.runtime.isSessionActive(sessionId) !== false) {
+            throw new Error(t('sessionDeletionStopUnconfirmed'));
+          }
+          continue;
+        }
         const useDesktopStop = Boolean(
           this.runtime.stopDesktopSession
-          && this.store.remote.get(`runCommand:${sessionId}`) === null
+          && command === null
           && bindingKindFor(run) === LegacyRunClassification.ActiveDshBinding,
         );
         const confirmed = useDesktopStop
@@ -98,7 +128,7 @@ export class SessionDeletionService {
         // A stop response must not mutate a replaced run or a later account generation.
         assertCurrentTargets();
         const currentRun = this.store.remote.run(sessionId);
-        if (!confirmed) {
+        if (!confirmed || this.runtime.isSessionActive?.(sessionId) === true) {
           // A retired pre-DSH OpenClaw reconciling run cannot be queried or stopped on DSH.
           // When not active in this runtime, allow user-initiated deletion without forging a
           // synthetic Cancelled status on the historical run record.
@@ -133,6 +163,45 @@ export class SessionDeletionService {
     for (const localSessionId of ids) telemetry.emit(TelemetryEvent.SyncStage, { stage: 'local_commit', outcome: 'succeeded', local_session_id: localSessionId, origin: 'desktop' });
   }
 
+  /** Stop-and-delete has its own short lease. Never persist it as a reusable phone stop. */
+  async stopForRemoteDeletion(id: string, runId: string | null, checkPermit: () => void, checkIdentity: () => void): Promise<boolean> {
+    const { remote } = this.store;
+    const binding = remote.get<PersistedGatewayRunBinding>(`gatewayRun:${id}`);
+    const dsh = !!runId && classifyPersistedRunBinding(binding, runId) === LegacyRunClassification.ActiveDshBinding;
+    const check = () => {
+      checkIdentity();
+      checkPermit();
+    };
+    let targeted: string | undefined;
+    const authorize = (requestId: string) => {
+      check();
+      if (!runId || !dsh || !canRecoverDispatchedTurn(remote, id, runId, requestId)) throw new Error('Deletion stop target changed');
+      assertStopTarget(this.store, this.runtime, id, runId, requestId);
+      targeted = requestId;
+    };
+    check();
+    // The Host may already have admitted the prompt before the first running
+    // event. Record this permit's stop before checking that exact native input.
+    if (dsh && remote.run(id)?.status === RemoteRunStatus.Starting) remote.updateRun(id, RemoteRunStatus.Cancelling);
+    let confirmed = await this.runtime.cancelSessionConfirmed?.(id, undefined, check, authorize);
+    // A failed flush or a dropped receipt can be recovered within the original lease.
+    // The adapter inspects the same request first, and never resends the prompt.
+    if (!confirmed && dsh && remote.activeDecisionRun(id)?.runId === runId) {
+      check();
+      confirmed = await this.runtime.cancelSessionConfirmed?.(id, 5000, check, authorize);
+    }
+    checkIdentity();
+    if (!confirmed || this.runtime.isSessionActive(id) !== false) return false;
+    if (!runId || !remote.activeDecisionRun(id)) return true;
+    return settleConfirmedStop(this.store, this.runtime, id, runId, () => targeted ? authorize(targeted) : checkIdentity(),
+      () => {
+        if (!targeted) return;
+        // authorize just verified both intents against this deletion's target.
+        remote.remove(`pendingRunStop:${id}`);
+        remote.remove(`desktopStop:${id}`);
+      });
+  }
+
   deleteRemote(sessionId: string, owner: RemoteOwner, recordReceipt: () => void): void {
     this.store.remote.assertActor(sessionId, owner);
     this.commit([sessionId], recordReceipt);
@@ -140,6 +209,7 @@ export class SessionDeletionService {
 
   private commit(sessionIds: string[], recordReceipt?: () => void): void {
     this.store.runSessionTransaction(() => {
+      if (sessionIds.some(id => this.runtime.isSessionActive?.(id) === true)) throw new Error(t('sessionDeletionStopUnconfirmed'));
       recordReceipt?.();
       for (const sessionId of sessionIds) {
         this.store.deleteSession(sessionId);

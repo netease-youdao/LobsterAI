@@ -68,6 +68,30 @@ describe('session view readiness', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  test('a warmed context guest accepts only the selected live view after activation', async () => {
+    const options = { sessionId, view: DshContextViewId.Context, theme: 'light', language: 'zh', contextPlugin: true } as const;
+    const initialHash = buildDshSessionViewHash({ ...options, prewarm: true });
+    const activeHash = buildDshSessionViewHash(options);
+    expect(new URLSearchParams(initialHash).get('prewarm')).toBe('1');
+    expect(new URLSearchParams(activeHash).has('prewarm')).toBe(false);
+    expect(new URLSearchParams(activeHash).get('contextPlugin')).toBe('1');
+    const initialUrl = `http://127.0.0.1:3145/#${initialHash}`;
+    const node = Object.assign(new EventTarget(), { isConnected: true, getURL: vi.fn(() => initialUrl) });
+    const context = buildDshSessionViewTargetKey(sessionId, options.view);
+    const publish = vi.fn();
+    const signal = (key: string) => node.dispatchEvent(Object.assign(new Event('ipc-message'), {
+      channel: WorkbenchIpc.EmbeddedReady, args: [key],
+    }));
+    watchSessionView(context, activeHash, () => new Promise(() => {}), publish, undefined, { node, initialUrl });
+    signal(context);
+    node.getURL.mockReturnValue(`http://127.0.0.1:3145/#${activeHash}`);
+    signal(other);
+    expect(publish).not.toHaveBeenCalled();
+    signal(context);
+    expect(publish).toHaveBeenCalledExactlyOnceWith({ target: context, status: SessionViewReadyState.Ready });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   test('a slow session automatically becomes visible, then stops polling', async () => {
     const execute = vi.fn().mockResolvedValue({ ready: 'false' });
     const publish = vi.fn();

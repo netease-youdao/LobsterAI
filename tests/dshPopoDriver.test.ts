@@ -42,7 +42,7 @@ describe('DSH POPO', () => {
     const event = { ...group, eventData: { ...group.eventData, notify: `@${self}@${other} 定时提醒 TA`, robotIds: ['123'], atList: [self, other] } };
     expect(popoMessage(event, self)).toMatchObject({ text: `@${other} 定时提醒 TA`, mentionUids: [other] });
   });
-  test('subscribes after STOMP CONNECTED, decrypts and deduplicates messages, and sends to the original peer', async () => {
+  test.each(['1.0', '1.1', '1.2'])('STOMP %s acknowledges only after admission and replies to the original peer', async version => {
     const { PopoChannelDriver } = await import(driverPath);
     const { stompFrame } = await import(protocolPath);
     const send = vi.fn();
@@ -67,7 +67,8 @@ describe('DSH POPO', () => {
       else { payloads.push(JSON.parse(String(opts.body))); data = { msgId: 'receipt' }; }
       return Response.json({ errcode: 0, data });
     }));
-    const onInbound = vi.fn().mockResolvedValue(undefined);
+    const accepted = Promise.withResolvers<void>();
+    const onInbound = vi.fn(() => accepted.promise);
     const driver = new PopoChannelDriver({ instanceId: 'a', config: account, onInbound });
     const start = driver.start();
     try {
@@ -76,12 +77,18 @@ describe('DSH POPO', () => {
       expect(ws.url.searchParams.get('auth_token')).toBe('once');
       ws.onopen?.();
       expect(driver.getStatus().state).toBe('connecting');
-      ws.onmessage?.({ data: stompFrame('CONNECTED') });
+      ws.onmessage?.({ data: stompFrame('CONNECTED', { version }) });
       await start;
       expect(send).toHaveBeenCalledWith(expect.stringContaining('destination:/robots/msg/OpenClaw/my-bot'));
-      const frame = 'MESSAGE\n\n' + JSON.stringify({ messageType: 'ROBOT_EVENT', data: { encrypt: encrypt(direct) } }) + '\0';
+      expect(send).toHaveBeenCalledWith(expect.stringContaining('ack:' + (version === '1.0' ? 'client\n' : 'client-individual\n')));
+      const frame = 'MESSAGE\nack:ack-token\nmessage-id:msg-token\n\n' + JSON.stringify({ messageType: 'ROBOT_EVENT', data: { encrypt: encrypt(direct) } }) + '\0';
       ws.onmessage?.({ data: frame.slice(0, 12) });
       ws.onmessage?.({ data: frame.slice(12) + frame });
+      await vi.waitFor(() => expect(onInbound).toHaveBeenCalledTimes(1));
+      expect(send).not.toHaveBeenCalledWith(expect.stringMatching(/^ACK\n/));
+      accepted.resolve();
+      await vi.waitFor(() => expect(send.mock.calls.filter(args => args[0].startsWith('ACK\n'))).toHaveLength(2));
+      expect(send).toHaveBeenCalledWith(expect.stringContaining(version === '1.2' ? 'id:ack-token' : 'message-id:msg-token'));
       expect(onInbound).toHaveBeenCalledTimes(1);
       expect(onInbound).toHaveBeenCalledWith(expect.objectContaining({ platform: 'popo', instanceId: 'a', chatId: 'alice', text: 'hello' }));
       await expect(driver.sendMessage({ chatId: 'user:alice', text: '中🌞文123' })).resolves.toMatchObject({ delivered: true, messageId: 'receipt' });
@@ -662,4 +669,37 @@ describe('DSH POPO', () => {
       await driver.stop();
     }
   });
+});
+
+test('retries a failed POPO bridge receipt and coalesces simultaneous deliveries', async () => {
+  const { PopoChannelDriver } = await import(driverPath);
+  const onInbound = vi.fn().mockRejectedValueOnce(new Error('missing receipt')).mockResolvedValue(undefined);
+  const driver = new PopoChannelDriver({ instanceId: 'bot', config: account, onInbound });
+  driver.abortController = new AbortController();
+  driver.robotUid = 'my-bot';
+  const first = await Promise.allSettled([driver.handleEvent(direct), driver.handleEvent(direct)]);
+  expect(first.every(result => result.status === 'rejected')).toBe(true);
+  await driver.handleEvent(direct);
+  await driver.handleEvent(direct);
+  expect(onInbound).toHaveBeenCalledTimes(2);
+});
+
+test('does not let a command overtake a pending attachment and isolates other peers', async () => {
+  const { PopoChannelDriver } = await import(driverPath);
+  const first = Promise.withResolvers<void>();
+  const onInbound = vi.fn().mockReturnValueOnce(first.promise);
+  const driver = new PopoChannelDriver({ instanceId: 'bot', config: account, onInbound });
+  driver.abortController = new AbortController();
+  driver.robotUid = 'my-bot';
+  const message = (from: string, notify: string, uuid: string) =>
+    ({ ...direct, eventData: { from, notify, uuid } });
+  const a = driver.handleEvent(message('alice', 'file', ''));
+  const b = driver.handleEvent(message('alice', '/stop', 'm2'));
+  await driver.handleEvent(message('bob', 'alert', ''), 'delivery-1');
+  await driver.handleEvent(message('bob', 'alert', ''), 'delivery-1');
+  expect(onInbound.mock.calls.map(([msg]) => msg.text)).toEqual(['file', 'alert']);
+  expect(onInbound.mock.calls[1][0]).toMatchObject({ messageId: 'stomp:delivery-1', replyContext: { replyToMessageId: '' } });
+  first.resolve();
+  await Promise.all([a, b]);
+  expect(onInbound.mock.calls.map(([msg]) => msg.text)).toEqual(['file', 'alert', '/stop']);
 });

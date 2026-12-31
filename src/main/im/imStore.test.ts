@@ -23,6 +23,10 @@ class FakeDb {
   private deletedPlatforms: string[] = [];
   writeCount = 0;
 
+  transaction<T>(operation: () => T) {
+    return operation;
+  }
+
   pragma(_name: string) {
     // Report migrated columns as already present to skip ALTER TABLE migrations.
     return [

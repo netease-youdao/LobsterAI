@@ -116,16 +116,23 @@ async function setEmergencyDisabled({ app, page, native }, disabled) {
 function findWorkbenchPage(pages, mainOrigin) {
   return pages.find(page => {
     const url = URL.parse(page.url());
+    // Retained session tabs share the Host origin but never own the workbench.
+    const params = new URLSearchParams(url?.hash.slice(1));
+    if (params.get('lobster-embed') === '1' && params.get('panelKind') === 'session-view') return false;
     return url?.protocol === 'http:' && url.hostname === '127.0.0.1' && url.port !== ''
       && !url.username && !url.password && url.origin !== mainOrigin;
   });
+}
+
+function isWindowsFixture() {
+  return process.platform === 'win32' && !!process.env.WORKBENCH_CI_SHARD;
 }
 
 // The Windows runner can clamp a restored 1280x800 window to 976x720.
 // Resize the actual Electron content before probing either client's layout.
 // This leaves the narrow-window and splitter interactions in the suites intact.
 async function sizeWindowsFixture(app, page) {
-  if (process.platform !== 'win32' || !process.env.WORKBENCH_CI_SHARD) return;
+  if (!isWindowsFixture()) return;
   const win = await app.browserWindow(page);
   try {
     await win.evaluate(window => window.setContentSize(1280, 800));
@@ -155,6 +162,8 @@ async function launch(profile, model, options = {}) {
   const app = await _electron.launch({
     executablePath: require('electron'), env, timeout: 60_000,
     args: ['-r', require.resolve('./isolate.cjs'), root, '--lang=zh-CN',
+      // At 200% Windows scaling, setContentSize(1280, 800) can yield 1279 CSS pixels.
+      ...(isWindowsFixture() ? ['--force-device-scale-factor=1'] : []),
       '--host-resolver-rules=MAP api-overmind.youdao.com ~NOTFOUND'],
   });
   const errors = [];

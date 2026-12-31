@@ -160,6 +160,11 @@ jobs:
         if: runner.os == 'Linux'
       - run: npm run dsh:e2e
         if: runner.os == 'Linux'
+      - name: Check returned input recovery across desktop, IM, scheduled and mobile runs
+        if: matrix.shard == 'linux' || matrix.shard == 'windows_recovery' || matrix.shard == 'windows_history'
+        run: |
+          test -s vendor/dsh-runtime/current/lib/bin.js
+          npm test -- tests/dshReturnedInputRecoveryE2e.test.ts
       - name: Check Linux child recovery and workspace isolation on the actual runtime
         if: runner.os == 'Linux'
         id: linux

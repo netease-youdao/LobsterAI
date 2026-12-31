@@ -7,7 +7,7 @@ import {
 } from '../../../shared/dshEngine/hostConstants';
 import { OpenClawEngineErrorCode } from '../../../shared/openclawEngine/constants';
 import { isSocketBufferError } from '../loopbackSelfTest';
-import { DshExtensionBootError } from './dshProfileRecovery';
+import { DshExtensionBootError, type ExtensionBootDiagnostics } from './dshProfileRecovery';
 import type { DshTypertClient } from './dshTypertClient';
 
 export class DshStartupError extends Error {
@@ -43,8 +43,14 @@ export function checkBundle(dir: string, name: string, installation?: string): v
   try {
     if (installation) {
       file = 'link';
-      if (path.relative(fs.realpathSync.native(dir), fs.realpathSync.native(installation)) !== '') {
-        throw new Error('Unexpected bundle link target');
+      // DSH records the native directory and matches Node's resolved importer
+      // with a case-sensitive prefix, even for Windows junctions.
+      const target = fs.realpathSync.native(installation);
+      const sameTarget = fs.realpathSync.native(dir) === target;
+      const sameImportPath = fs.realpathSync(dir) === target;
+      if (!sameTarget || !sameImportPath) {
+        console.warn('[DshStartup] Managed bundle path mismatch', { name, sameTarget, sameImportPath });
+        throw new DshStartupError(OpenClawEngineErrorCode.HostBundlePathMismatch, `${name} (bundle path mismatch)`);
       }
       file = 'package.json';
     }
@@ -61,6 +67,7 @@ export function checkBundle(dir: string, name: string, installation?: string): v
       fs.accessSync(target, fs.constants.R_OK);
     }
   } catch (error) {
+    if (error instanceof DshStartupError) throw error;
     const code = (error as NodeJS.ErrnoException).code ?? 'invalid';
     console.warn('[DshStartup] Bundle check failed', { name, source, file, code });
     throw new DshStartupError(OpenClawEngineErrorCode.RuntimeFilesMissing,
@@ -74,7 +81,9 @@ interface HostHealth {
   sessionServicesReady?: boolean;
 }
 
-export async function checkHostHealth(client: DshTypertClient, installation: string, profileBundle: string): Promise<void> {
+export async function checkHostHealth(
+  client: DshTypertClient, installation: string, profileBundle: string, diagnostics?: ExtensionBootDiagnostics,
+): Promise<void> {
   for (let attempt = 0; attempt < 2; attempt++) {
     let health: HostHealth;
     try {
@@ -93,8 +102,15 @@ export async function checkHostHealth(client: DshTypertClient, installation: str
           }
         }
         checkBundle(profileBundle, DSH_HOST_BUNDLE_NAME, installation);
+        const failure = diagnostics?.hostImportFailure;
+        const message = 'DSH host ops unavailable (HTTP 404)';
+        if (failure) {
+          console.warn('[DshStartup] Health returned HTTP 404 after ERR_MODULE_NOT_FOUND', failure);
+          throw new DshStartupError(OpenClawEngineErrorCode.HostPluginImportFailed,
+            `${message} · ERR_MODULE_NOT_FOUND (${failure.plugin}, ${failure.dependency})`, error);
+        }
         console.warn('[DshStartup] Health returned HTTP 404 with readable host files and matching profile link');
-        throw new DshStartupError(OpenClawEngineErrorCode.RuntimeFilesMissing, 'DSH host ops unavailable (HTTP 404)', error);
+        throw new DshStartupError(OpenClawEngineErrorCode.HostOpsUnavailable, message, error);
       }
       throw error;
     }

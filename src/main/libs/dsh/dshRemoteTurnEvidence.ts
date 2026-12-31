@@ -3,24 +3,23 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { TaskStatus } from '../../../scheduledTask/constants';
 import { CoworkSessionStatusValue } from '../../../shared/cowork/constants';
-import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshStepContextSource } from '../../../shared/dshEngine/hostConstants';
+import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnStatus, DshRemoteTurnUnknownReason, DshStepContextSource } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import type { RemoteStore } from '../../remote/remoteStore';
 import type { CoworkSessionRecoverySnapshot } from '../agentEngine/types';
 import { isIdleChildCandidate } from './dshDesktopChildRecovery';
 import { recoverDesktopSteers, type SteerEvidence } from './dshRecoveredSteers';
+import { observingDeletionStop, returnedInputTarget, withdrawReturnedInput } from './dshReturnedInput';
 import type { DshTypertClient } from './dshTypertClient';
 
 /** Discriminator on persisted gatewayRun records. Older OpenClaw records have a boot UUID. */
 export const DSH_REMOTE_BINDING_VERSION = 'dsh-v1';
 
-export const DshRemoteTurnStatus = {
-  Unknown: 'unknown', Queued: 'queued', Running: 'running',
-  Succeeded: 'succeeded', Failed: 'failed', Cancelled: 'cancelled', Interrupted: 'interrupted',
-} as const;
-type DshRemoteTurnStatus = typeof DshRemoteTurnStatus[keyof typeof DshRemoteTurnStatus];
-type Evidence = { status: DshRemoteTurnStatus; accepted?: boolean; turn?: number | null; canCancel?: boolean; hasActiveRun?: boolean; records?: Record<string, unknown>[]; hasMore?: boolean; mayRepairInterruptedTurn?: boolean; overflowRollbackSession?: string; unknownReason?: DshRemoteTurnUnknownReason; foreignSourceKinds?: string[] };
+export { DshRemoteTurnStatus };
+type Evidence = { status: DshRemoteTurnStatus; accepted?: boolean; turn?: number | null; canCancel?: boolean; hasActiveRun?: boolean;
+  activity?: CoworkSessionRecoverySnapshot['activity']; pendingItem?: string; pendingReturnedInputFlush?: { turn: number | null; itemId: string };
+  records?: Record<string, unknown>[]; hasMore?: boolean; mayRepairInterruptedTurn?: boolean; overflowRollbackSession?: string; unknownReason?: DshRemoteTurnUnknownReason; foreignSourceKinds?: string[] };
 interface Binding {
   gatewayBootId: string;
   sessionKey: string;
@@ -254,12 +253,13 @@ export class DshRemoteTurnEvidence {
     const cowork = this.getStore();
     const store = cowork.remote;
     const cursorKey = `dshReplayCursor:${sessionId}:${binding.runId}`;
-    let evidence: Evidence & SteerEvidence & Pick<CoworkSessionRecoverySnapshot, 'activity'>;
+    let evidence: Evidence & SteerEvidence;
     let recovered = false;
     for (;;) {
       const afterSeq = beforeApply && store ? store.get<number>(cursorKey) ?? -1 : undefined;
       evidence = await client.callOps<Evidence>(DshOpsAction.InspectRemoteTurn, {
         sessionId: binding.sessionKey, requestId: binding.runId, afterSeq,
+        ...(afterSeq === undefined && observingDeletionStop(store, sessionId) ? { flushPendingDiscard: true } : {}),
         ...(binding.localSteerIds?.length && store?.get(`runCommand:${sessionId}`) === null ? { localSteerIds: binding.localSteerIds } : {}),
       }, AbortSignal.timeout(4_000));
       const current = this.binding(sessionId, binding.runId);
@@ -347,7 +347,7 @@ export class DshRemoteTurnEvidence {
     if (repairInterrupted && store && !binding.localSteerIds?.length
       && evidence.status === DshRemoteTurnStatus.Unknown && isIdleChildCandidate(evidence) && canInspectChildren()
       && store.get(`desktopStop:${sessionId}`) === null
-      && store.get(`runCommand:${sessionId}`) === null && store.get(`inputFence:${sessionId}`) === null) {
+      && store.get(`inputFence:${sessionId}`) === null) {
       const check = () => {
         beforeApply?.();
         const current = this.binding(sessionId, binding.runId);
@@ -406,7 +406,8 @@ export class DshRemoteTurnEvidence {
     return proof.interactionOwned === true && this.binding(sessionId, requestId)?.sessionKey === binding.sessionKey;
   }
 
-  async cancel(sessionId: string, timeoutMs = 17_000, originalRequestId?: string, checkAccess?: () => void): Promise<boolean> {
+  async cancel(sessionId: string, timeoutMs = 17_000, originalRequestId?: string, checkAccess?: () => void,
+    checkReturnedInput?: (requestId: string) => void): Promise<boolean> {
     const binding = this.binding(sessionId, originalRequestId);
     const client = this.getClient();
     if (!binding || !client) return false;
@@ -421,19 +422,44 @@ export class DshRemoteTurnEvidence {
       checkAccess?.();
       if (!stillBound()) throw new Error('Original DSH run changed');
     };
+    const checkWithdrawal = () => {
+      check();
+      if (!checkReturnedInput) throw new Error('Stop authority required');
+      checkReturnedInput(binding.runId);
+    };
     const cancel = () => {
       check();
       // The transport can await a peer cookie and retry one rejected cookie. Fence each actual POST.
       return client.callOps<Evidence>(DshOpsAction.CancelRemoteTurn, params, signal, check);
     };
     // Inspect first, so a late recovery request never cancels a different input.
-    const initial = await client.callOps<Evidence>(DshOpsAction.InspectRemoteTurn, params, signal);
+    let evidence = await client.callOps<Evidence>(DshOpsAction.InspectRemoteTurn, params, signal);
     if (!stillBound()) return false;
-    if (initial.status === DshRemoteTurnStatus.Cancelled) return initial.hasActiveRun === false;
-    if (initial.status !== DshRemoteTurnStatus.Queued && initial.status !== DshRemoteTurnStatus.Running) return false;
-    let evidence = await cancel();
+    if (evidence.status === DshRemoteTurnStatus.Queued || evidence.status === DshRemoteTurnStatus.Running) {
+      evidence = await cancel();
+    }
     let attemptedTurn = evidence.turn;
-    while (evidence.status === DshRemoteTurnStatus.Queued || evidence.status === DshRemoteTurnStatus.Running) {
+    for (;;) {
+      if (checkReturnedInput && evidence.activity?.nextStep && !evidence.activity.nextTurn
+        && !evidence.activity.agentRunning && Number.isSafeInteger(evidence.turn)) {
+        // Only an authorized stop may discard notices for verified, terminated children.
+        type ChildProof = Evidence & { canFinalizeChildren?: boolean; childDiscardConfirmed?: boolean };
+        checkWithdrawal();
+        const proof = await client.callOps<ChildProof>(DshOpsAction.InspectDesktopTurn, params, signal, checkWithdrawal);
+        checkWithdrawal();
+        if (proof.canFinalizeChildren && proof.status === DshRemoteTurnStatus.Running && proof.turn === evidence.turn) {
+          const discarded = await client.callOps<ChildProof>(DshOpsAction.CancelDesktopTurn,
+            { ...params, confirmChildren: { turn: proof.turn } }, signal, checkWithdrawal);
+          checkWithdrawal();
+          const valid = (receipt: ChildProof) => receipt.status === DshRemoteTurnStatus.Cancelled
+            && receipt.turn === proof.turn && receipt.childDiscardConfirmed === true && receipt.hasActiveRun === false;
+          if (!valid(discarded)) return false;
+          const fresh = await client.callOps<ChildProof>(DshOpsAction.InspectDesktopTurn, params, signal, checkWithdrawal);
+          checkWithdrawal();
+          return valid(fresh);
+        }
+      }
+      if (evidence.status !== DshRemoteTurnStatus.Queued && evidence.status !== DshRemoteTurnStatus.Running) break;
       if (!stillBound()) return false;
       await delay(200, undefined, { signal });
       evidence = await client.callOps<Evidence>(DshOpsAction.InspectRemoteTurn, params, signal);
@@ -443,6 +469,15 @@ export class DshRemoteTurnEvidence {
         evidence = await cancel();
       }
     }
-    return stillBound() && evidence.status === DshRemoteTurnStatus.Cancelled && evidence.hasActiveRun === false;
+    if (!stillBound()) return false;
+    if (evidence.status === DshRemoteTurnStatus.Cancelled && evidence.hasActiveRun === false) return true;
+    // An ordinary cancellation (including deletion) has no authority to discard
+    // an input. Only an explicit, still-bound stop may target the returned claim.
+    const target = returnedInputTarget(evidence);
+    if (!target || !checkReturnedInput) return false;
+    if (!await withdrawReturnedInput(client, params, target, signal, checkWithdrawal)) return false;
+    const fresh = await client.callOps<Evidence>(DshOpsAction.InspectRemoteTurn, params, signal, checkWithdrawal);
+    checkWithdrawal();
+    return fresh.status === DshRemoteTurnStatus.Cancelled && fresh.turn === target.turn && fresh.hasActiveRun === false;
   }
 }

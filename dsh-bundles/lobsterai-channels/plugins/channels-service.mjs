@@ -63,6 +63,7 @@ function postJsonOverIpcSocket(socketPath, pathname, payload, secret, signal) {
 }
 
 async function notifyElectronBridge(payload, signal) {
+  if (!signal && payload.type === 'inbound') signal = AbortSignal.timeout(15_000);
   const hostIpcSocket = (process.env.LOBSTERAI_HOST_IPC_SOCKET || '').trim();
   const bridgeSecret = process.env.LOBSTERAI_HOST_IPC_SECRET || process.env.LOBSTERAI_DSH_BRIDGE_SECRET || '';
   if (hostIpcSocket) {
@@ -96,6 +97,7 @@ export function apply(ctx) {
   const manager = new ChannelManager({
     ctx,
     bridgeNotify: notifyElectronBridge,
+    requireBridge: Boolean(process.env.LOBSTERAI_HOST_IPC_SOCKET?.trim() || process.env.LOBSTERAI_DSH_BRIDGE_URL?.trim()),
   });
 
   // Cordis can remount this service without restarting the host. Ask Electron for

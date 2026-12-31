@@ -280,10 +280,38 @@ async function measure(desktop, enabled) {
   };
 }
 
+// Reproduce the Host's slot announcement before timed launches. A full
+// inventory here makes the Host resolve every bundled plugin synchronously.
+async function checkSidebarRefresh({ app, page }) {
+  const { DshHostIpc } = require('../../dist-electron/shared/dshEngine/hostConstants.js');
+  const result = await page.evaluateHandle(() => {
+    const state = { plugins: null };
+    window.addEventListener('dsh:pluginsChanged', event => {
+      state.plugins = event.detail.plugins;
+    }, { once: true });
+    return state;
+  });
+  const owner = await app.browserWindow(page);
+  try {
+    await owner.evaluate((win, channel) => win.webContents.send(channel, {}), DshHostIpc.PluginsChanged);
+    const refreshed = await until(() => result.evaluate(({ plugins }) => plugins && ({
+      extensions: plugins.length, managed: plugins.filter(plugin => plugin.managed).map(plugin => plugin.name),
+    })), 'sidebar plugin refresh', 10_000);
+    assert.deepEqual(refreshed.managed, [], 'Sidebar refresh requested managed bundles');
+    return refreshed;
+  } finally {
+    await owner.dispose();
+    await result.dispose();
+  }
+}
+
 // Alternate full launches on the same database. Only the control process
 // disables the workbench at startup. Neither mode changes saved preferences.
 async function verifyPerformance({ desktop, profile, model, step }) {
-  await step('A9 · 生成两条长对话', () => seed({ desktop, model }));
+  await step('A9 · 生成两条长对话', async () => {
+    await seed({ desktop, model });
+    return { sidebarRefresh: await checkSidebarRefresh(desktop) };
+  });
   const expected = model.calls.length;
   const samples = { [original]: [], [preview]: [] };
   const rounds = Number(process.env.WORKBENCH_ROUNDS || 3);

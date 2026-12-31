@@ -24,7 +24,7 @@ async function main() {
   // Most existing suites intentionally exercise the legacy full-page WebUI.
   // Native chat and Computer Use must exercise the actual product default.
   const nativeChat = process.argv[2] === 'native-chat';
-  if (!nativeChat && !['cua', 'full', 'ci'].includes(process.argv[2])) {
+  if (!nativeChat && !['cua', 'schedule', 'full', 'ci'].includes(process.argv[2])) {
     process.env.LOBSTERAI_DSH_CHAT ??= 'webui';
   }
   if (process.argv[2] === 'home-tools') return require('./home-tools.cjs').run();
@@ -214,6 +214,7 @@ async function main() {
       await require('./conversation.cjs').verifyConversation(context(), !standard);
     }
     if (only === 'work-details') await require('./work-details.cjs').verifyWorkDetails(context(), relaunch);
+    if (only === 'schedule') await require('./schedule.cjs').verifySchedule(context(), relaunch);
     if (only === 'todos') await require('./todos.cjs').verifyTodos(context(), relaunch);
     if (firstSend) await require('./history-pages.cjs').verifyFirstSend(context(), relaunch);
     if (only === 'history-recovery') await require('./history-recovery.cjs').verifyHistoryRecovery(context(), relaunch);

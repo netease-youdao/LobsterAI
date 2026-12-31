@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from 'vitest';
 
-import { LEGACY_COMPUTER_USE_ID } from '../../../shared/computerUse/constants';
+import { CuaPreviewIssue, LEGACY_COMPUTER_USE_ID } from '../../../shared/computerUse/constants';
 import { KitStoreKey } from '../../../shared/kit/constants';
 import { SKILL_STATE_KEY } from '../../../shared/skills/constants';
 import { CUA_PREFERENCE_KEY } from '../../computerUse/legacyPreference';
@@ -25,6 +25,20 @@ function fixture(state?: unknown, alias: string = kit) {
 }
 
 describe('built-in Computer Use', () => {
+  test.each([
+    { transport: {}, disabled: false, issue: CuaPreviewIssue.Missing },
+    { transport: { invalidTransport: true }, disabled: false, issue: CuaPreviewIssue.Invalid },
+    { transport: { native: '/private/transport' }, disabled: true, issue: CuaPreviewIssue.Disabled },
+    { transport: { native: '/private/transport' }, disabled: false, issue: undefined },
+  ])('reports preview status separately from tool availability ($issue)', async ({ transport, disabled, issue }) => {
+    const settings = new CuaSettings({ get: () => null, set: vi.fn() }, undefined, transport, disabled);
+    const { client, row } = fixture();
+    row.value.enabled = true;
+    const state = await settings.access(client, () => true);
+    expect(state).toEqual({ enabled: true, writable: true, previewIssue: issue });
+    expect(JSON.stringify(state)).not.toContain('/private/transport');
+  });
+
   test('defaults on without a kit and keeps the original choice independently of old skill files', () => {
     expect(fixture().settings.initialEnabled()).toBe(true);
     expect(fixture({}).settings.initialEnabled()).toBe(true);

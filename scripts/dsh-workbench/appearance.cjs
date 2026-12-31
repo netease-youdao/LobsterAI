@@ -10,6 +10,16 @@ const palette = {
   foreground: '#f7eee8', muted: '#c7aaa5', border: '#745126',
 };
 
+function readAppearance() {
+  const root = document.documentElement;
+  const style = getComputedStyle(root);
+  return {
+    lang: root.lang, theme: root.dataset.theme, dark: root.classList.contains('dark'),
+    base: style.getPropertyValue('--lobster-background').trim(),
+    text: style.getPropertyValue('--lobster-text-primary').trim(),
+  };
+}
+
 async function prepareSkin(profile) {
   const path = require('node:path');
   const outfile = path.join(profile.dir, 'skin-store.cjs');
@@ -32,6 +42,15 @@ async function verifyAppearance({ desktop, model, step, capture }) {
   const draft = '保留中文输入草稿';
   const settings = page.locator('[data-skin-settings]');
   const tiles = settings.locator('button:has(svg[viewBox="0 0 80 48"])');
+  const selectTheme = async index => {
+    const tile = tiles.nth(index);
+    await tile.click();
+    // Skin deactivation can publish aria-pressed=false before the queued
+    // theme selection finishes. Tiles stay disabled through both operations.
+    // Use the normal settings deadline for persistence. The 5s rendering
+    // checks start once we know which theme was actually saved.
+    await until(() => tile.isEnabled(), 'theme saved');
+  };
   const zoom = value => app.evaluate(({ BrowserWindow }, { url, value }) => {
     const owner = BrowserWindow.getAllWindows().find(win => win.webContents.getURL() === url);
     owner.webContents.setZoomFactor(value);
@@ -39,15 +58,8 @@ async function verifyAppearance({ desktop, model, step, capture }) {
   const check = async (english, factor, custom = false) => {
     await zoom(factor);
     const client = await waitMounted(desktop, title);
-    const expected = await page.evaluate(() => {
-      const style = getComputedStyle(document.documentElement);
-      return {
-        theme: document.documentElement.dataset.theme,
-        dark: document.documentElement.classList.contains('dark'),
-        base: style.getPropertyValue('--lobster-background').trim(),
-        text: style.getPropertyValue('--lobster-text-primary').trim(),
-      };
-    });
+    const expected = await page.evaluate(readAppearance);
+    expected.lang = english ? 'en' : 'zh';
     if (custom) {
       assert.equal(expected.dark, true);
       expected.base = palette.canvas;
@@ -82,7 +94,11 @@ async function verifyAppearance({ desktop, model, step, capture }) {
         return root.lang === lang && root.dataset.theme === theme && root.classList.contains('dark') === dark
           && style.getPropertyValue('--lobster-background').trim() === base
           && style.getPropertyValue('--lobster-text-primary').trim() === text;
-      }, { ...expected, lang: english ? 'en' : 'zh' }, { timeout: 5000 });
+      }, expected, { timeout: 5000 }).catch(async error => {
+        const actual = await guest.evaluate(readAppearance);
+        const desktop = await page.evaluate(readAppearance);
+        throw new Error('Guide appearance mismatch ' + JSON.stringify({ expected, actual, desktop }), { cause: error });
+      });
       await until(() => app.evaluate(({ BrowserWindow }, zoom) => BrowserWindow.getAllWindows().some(win =>
         win.contentView.children.some(v => v.getVisible() && v.webContents?.getURL().includes('artifact-surface.html')
           && Math.abs(v.webContents.getZoomFactor() - zoom) < 0.005)), factor), 'guide zoom ' + factor, 5000);
@@ -100,6 +116,7 @@ async function verifyAppearance({ desktop, model, step, capture }) {
   await waitMounted(desktop, title);
   await input().fill(draft);
   for (const english of [false, true]) {
+    let firstTheme;
     await step('A1 · ' + (english ? '英文' : '中文') + '全部内置主题、缩放和输入焦点', async () => {
       const visited = new Set();
       const scales = [0.9, 1.2, 1];
@@ -119,11 +136,11 @@ async function verifyAppearance({ desktop, model, step, capture }) {
         await tiles.first().waitFor();
         count = await tiles.count();
         assert(count >= 14);
-        await tiles.nth(index).click();
-        await until(() => tiles.nth(index).isEnabled(), 'theme saved');
+        await selectTheme(index);
         await page.keyboard.press('Escape');
         await settings.waitFor({ state: 'hidden' });
         const theme = await check(english, scales[0]);
+        if (index === 0) firstTheme = theme;
         for (const factor of scales.slice(1)) assert.equal(await check(english, factor), theme);
         visited.add(theme);
         if (theme === 'ocean' || theme === 'paper') await capture(native(), theme + (english ? '-en' : '-zh'));
@@ -143,21 +160,26 @@ async function verifyAppearance({ desktop, model, step, capture }) {
       await openAppearance();
       const activate = settings.locator('article button[aria-pressed]').filter({ visible: true }).first();
       assert((await activate.getAttribute('aria-label')).includes(skinName));
+      const applyStart = performance.now();
       await activate.click();
       await until(() => activate.getAttribute('aria-pressed').then(v => v === 'true'), 'skin applied');
+      await until(() => activate.isEnabled(), 'skin saved');
+      const applyMs = Math.round(performance.now() - applyStart);
       await page.keyboard.press('Escape');
       await settings.waitFor({ state: 'hidden' });
       const scales = [0.9, 1.2, 1];
       for (const factor of scales) await check(english, factor, true);
       await capture(native(), 'custom-' + (english ? 'en' : 'zh'));
       await openAppearance();
-      await tiles.first().click();
+      const restoreStart = performance.now();
+      await selectTheme(0);
       await until(() => activate.getAttribute('aria-pressed').then(v => v === 'false'), 'skin cleared');
+      const restoreMs = Math.round(performance.now() - restoreStart);
       await page.keyboard.press('Escape');
       await settings.waitFor({ state: 'hidden' });
-      await check(english, 1);
+      assert.equal(await check(english, 1), firstTheme, 'restored the selected built-in theme');
       assert.equal(model.calls.length, 1);
-      return { name: skinName, scales, combinations: scales.length };
+      return { name: skinName, scales, combinations: scales.length, applyMs, restoreMs };
     });
   }
 }

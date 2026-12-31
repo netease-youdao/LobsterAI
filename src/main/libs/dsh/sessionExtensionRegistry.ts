@@ -503,16 +503,21 @@ export class SessionExtensionRegistry {
       for (const view of primaryRuntime.views) {
         if (RESERVED_VIEW_IDS.has(view.id)) continue;
         const attribution = viewById.get(view.id);
-        if (isDshContextView(view.id) && (!contextPlugin || (this.slots && !attribution))) continue;
+        const contextView = isDshContextView(view.id);
+        if (contextView && (!contextPlugin || (this.slots && !attribution))) continue;
+        // The cached catalog stores view IDs, not slot owners. Only these two
+        // reserved IDs can be attributed before a full client reports slots.
+        const owner = attribution?.plugin ?? (contextView && contextPlugin?.modules?.includes(DSH_CONTEXT_PLUGIN)
+          ? contextPlugin : undefined);
         const localized = localizedViews.get(view.id) ?? attribution?.label;
         items.push({
           id: view.id,
           kind: SessionExtensionKind.ConversationView,
           label: view.label || pickDefaultLabel(localized, view.id),
           ...(localized ? { localizedLabel: localized } : {}),
-          ...(attribution ? {
-            pluginName: attribution.plugin.name,
-            ...(attribution.plugin.title ? { pluginTitle: attribution.plugin.title } : {}),
+          ...(owner ? {
+            pluginName: owner.name,
+            ...(owner.title ? { pluginTitle: owner.title } : {}),
           } : {}),
           builtin: false,
           order: view.order,

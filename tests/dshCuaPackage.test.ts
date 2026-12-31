@@ -7,7 +7,9 @@ import { finished } from 'node:stream/promises';
 
 import { expect, test } from 'vitest';
 
-import { CUA_MANIFEST, CUA_RESOURCE, CuaTarget, cuaTrialPatch, verifyCuaTransport } from '../src/main/libs/dsh/cuaExperiment';
+import {
+  CUA_MANIFEST, CUA_RESOURCE, CuaTarget, cuaTrialPatch, pinnedCuaDirectory, verifyCuaTransport, verifyPinnedCuaTransport,
+} from '../src/main/libs/dsh/cuaExperiment';
 import { managedBundlePaths, prepareManagedBundles } from '../src/main/libs/dsh/dshManagedBundles';
 
 const require = createRequire(import.meta.url);
@@ -32,6 +34,15 @@ test.each([CuaTarget.AppleSilicon, CuaTarget.Windows])('checks Computer Use in t
     }
     const manifest = { version, target, files };
     write('staging/manifest.json', JSON.stringify(manifest));
+    if (target === CuaTarget.AppleSilicon) {
+      // An explicit build input can be self-consistent without being an
+      // approved Desktop release. Never trust such a directory automatically.
+      const pinned = pinnedCuaDirectory(resources);
+      expect(pinned).toBe(path.join(resources, 'vendor', CUA_RESOURCE, version, target));
+      fs.cpSync(source, pinned, { recursive: true });
+      expect(() => verifyPinnedCuaTransport(pinned, version)).toThrow(/Invalid transport/);
+      expect(() => verifyPinnedCuaTransport(pinned, version, true)).toThrow(/Invalid transport/);
+    }
     const config = {
       extraResources: [] as { from: string; to: string; filter: string[] }[],
       extraMetadata: {},

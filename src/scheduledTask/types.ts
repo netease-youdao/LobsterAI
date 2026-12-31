@@ -56,6 +56,8 @@ export interface ScheduledTaskDelivery {
 export type TaskLastStatus = TaskStatus | null;
 
 export interface TaskState {
+  /** Only for a scheduled one-shot whose executor explicitly declined before submission. */
+  waitingRun?: { id: string; expiresAtMs: number; scope: string };
   nextRunAtMs: number | null;
   lastRunAtMs: number | null;
   lastStatus: TaskLastStatus;

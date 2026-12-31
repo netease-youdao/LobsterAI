@@ -1,9 +1,7 @@
-import { createHash } from 'node:crypto';
-
 import { SubagentCollaborationMode } from '../../../shared/agent/constants';
 import { RemoteCommandKind, type RemoteOwner } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
-import { sameOwner } from '../../remote/canonical';
+import { mobileRequestId, sameOwner } from '../../remote/canonical';
 import { assertDesktopInputDispatchCurrent, desktopInputCaptureEnabled, waitForDesktopInputCapture } from '../../remote/desktopInputMetadata';
 import { RemoteInputError } from '../../remote/remoteModelCatalog';
 import {
@@ -77,7 +75,7 @@ export function prepareCoworkSubmission(store: CoworkStore, sessionId: string,
     throw new Error('Execution reservation changed');
   }
   const runId = reserved.runId;
-  const requestId = mobile ? 'mobile-' + createHash('sha256').update(runId).digest('hex') : localRequestId;
+  const requestId = mobile ? mobileRequestId(runId) : localRequestId;
   const session = store.getSession(sessionId, 0);
   if (!session || (mobile && session.parentSessionId)) throw new Error('Session unavailable');
   const agent = store.getAgent(session.agentId);

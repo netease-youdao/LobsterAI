@@ -1,6 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron';
 
-import { BuiltinSessionViewId, DSH_SESSION_VIEW_PANEL_KIND, SessionExtensionIpc } from '../shared/dshEngine/sessionExtensions';
+import {
+  BuiltinSessionViewId,
+  DSH_SESSION_VIEW_PANEL_KIND,
+  isDshContextView,
+  SessionExtensionIpc,
+} from '../shared/dshEngine/sessionExtensions';
 import { validPluginDraft, WorkbenchIpc } from '../shared/dshEngine/workbench';
 import { restoreDshDesktopLayout } from './libs/dsh/desktopLayout';
 
@@ -10,15 +15,19 @@ import { restoreDshDesktopLayout } from './libs/dsh/desktopLayout';
 if (process.isMainFrame) {
   const params = new URLSearchParams(window.location.hash.slice(1));
   const embedded = params.get('lobster-embed') === '1';
-  const trajectory = embedded && params.get('panelKind') === DSH_SESSION_VIEW_PANEL_KIND
-    && params.get('view') === BuiltinSessionViewId.Trajectory && params.get('sessionId');
+  const sessionId = params.get('sessionId');
+  const view = params.get('view') ?? '';
+  const scoped = embedded && !params.has('full') && params.get('panelKind') === DSH_SESSION_VIEW_PANEL_KIND
+    && sessionId && sessionId.length <= 256;
+  const trajectory = scoped && view === BuiltinSessionViewId.Trajectory;
+  const context = scoped && params.get('contextPlugin') === '1' && isDshContextView(view);
   if (embedded) {
     restoreDshDesktopLayout();
   }
   // The guest has its own lifetime per session. This hint narrows the
   // controller's normal authorized list, and grants no access to Electron.
-  if (trajectory && trajectory.length <= 256) {
-    contextBridge.exposeInMainWorld('lobsterTrajectorySessionId', trajectory);
+  if (trajectory || context) {
+    contextBridge.exposeInMainWorld(trajectory ? 'lobsterTrajectorySessionId' : 'lobsterContextSessionId', sessionId);
   }
   // Webview.executeJavaScript can wait for every subresource. The DSH shell
   // marks the requested panel ready earlier, even with an image still loading.
@@ -47,8 +56,8 @@ if (process.isMainFrame) {
       }
       return;
     }
-    // A trajectory-only client cannot advertise the full plugin inventory.
-    if (trajectory || data?.type !== SessionExtensionIpc.RuntimeCatalog) return;
+    // Neither scoped client can advertise the full plugin inventory.
+    if (trajectory || context || data?.type !== SessionExtensionIpc.RuntimeCatalog) return;
     const views = Array.isArray(data.views) ? data.views.slice(0, 24).map((entry: unknown) => {
       const item = entry as { id?: unknown; label?: unknown; order?: unknown } | null;
       return {

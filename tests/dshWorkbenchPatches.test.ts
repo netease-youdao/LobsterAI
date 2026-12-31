@@ -28,6 +28,8 @@ function patched(patch: string, target: string, source: string, codec?: string):
       const schema = fs.readFileSync(codecFile, 'utf8');
       expect(schema.match(/'lobsterSessionId': z.string/g)).toHaveLength(2);
       expect(schema.match(/"lobsterSessionId":/g)).toHaveLength(2);
+      expect(schema.match(/'lobsterIncludeSubagents': z.boolean/g)).toHaveLength(2);
+      expect(schema.match(/"lobsterIncludeSubagents":/g)).toHaveLength(2);
     }
     expect(apply(runtime)).toBe('already applied');
     return fs.readFileSync(file, 'utf8');
@@ -59,10 +61,11 @@ test('a fractional upward move detaches only in the preview, while layout clampi
   expect(follows(119.5, 120, 120, false)).toBe(true);
 });
 
-test('single-row list skips unrelated projections and still checks remote access', async () => {
-  const source = patched('34-workbench-session-list', 'dsh-api-session-controller/lib/index.js', `
+function sessionListSource() {
+  return patched('34-workbench-session-list', 'dsh-api-session-controller/lib/index.js', `
     const listState = {
-      ctx, summaryFor,
+      // The Host helper has no invocation. Only the Remote receiver sees the caller.
+      ctx: { ...ctx, remoteAccess: { allows: () => true } }, summaryFor,
       async list(signal) {
 \t\tsignal?.throwIfAborted();
 \t\tconst records = await this.ctx.sessionQuery.listSessions(signal);
@@ -75,9 +78,9 @@ test('single-row list skips unrelated projections and still checks remote access
       }
     };
     async function list(_request, signal) {
-      return (await this.listState.list(signal)).filter(item => ctx.remoteAccess.allows(item.sessionId));
+      return (await this.listState.list(signal)).filter(item => this.ctx.remoteAccess.allows({ kind: 'session', id: item.sessionId }));
     }
-    list.bind({listState})
+    list.bind({listState, ctx})
   `, [
     'let _deepseek_ai_dsh_api_session_controller_session_list_parameter_0$schema$value',
     "  'cursor': z.string().readonly().optional(),",
@@ -86,6 +89,10 @@ test('single-row list skips unrelated projections and still checks remote access
     '"cursor":{"type":"string"}',
     "    'session/observeEvent':",
   ].join('\n'));
+}
+
+test('single-row list skips unrelated projections and still checks remote access', async () => {
+  const source = sessionListSource();
   const ids = ['live', 'hidden', 'persisted', 'other'];
   const summaryFor = vi.fn(({ id }) => ({ sessionId: id }));
   const listSessions = vi.fn(async () => ids.map(id => ({ header: { id } })));
@@ -93,7 +100,7 @@ test('single-row list skips unrelated projections and still checks remote access
     ids.filter(id => filter.values.includes(id)).map(id => ({ header: { id } })));
   const ctx = {
     sessions: { get: (id: string) => ids.slice(0, 2).includes(id) ? { id } : undefined },
-    remoteAccess: { allows: (id: string) => id !== 'hidden' },
+    remoteAccess: { allows: ({ id }: { id: string }) => id !== 'hidden' },
     sessionQuery: { listSessions, filterSessions },
   };
   const list = runInNewContext(source, { ctx, summaryFor });
@@ -114,7 +121,51 @@ test('single-row list skips unrelated projections and still checks remote access
   await expect(list({ lobsterSessionId: 'live' }, AbortSignal.abort())).rejects.toThrow();
 });
 
-test('a trajectory guest requests only its binding, other clients use the regular list', async () => {
+test('context walks only permitted parent and subagent links, even for a cold child', async () => {
+  const selected = 'selected';
+  const root = 'root';
+  const hidden = 'hidden';
+  const sibling = 'sibling';
+  const denied = new Set([hidden]);
+  const catalog = [
+    { id: selected }, { id: hidden }, { id: sibling }, { id: 'remote', mode: 'external' },
+  ];
+  const summaryFor = vi.fn(({ id }: { id: string }) => ({
+    sessionId: id,
+    ...(id === root
+      ? { projections: { values: { subagentCatalog: catalog } } }
+      : { origin: 'subagent', parentSessionId: root }),
+    ...(id === hidden ? { projections: { values: { subagentCatalog: [{ id: 'unreachable' }] } } } : {}),
+  }));
+  const listSessions = vi.fn();
+  const filterSessions = vi.fn(async ([filter]: [{ values: string[] }]) =>
+    filter.values.map(id => ({ header: { id } })));
+  const ctx = {
+    sessions: { get: (id: string) => id === root ? { id } : undefined },
+    remoteAccess: { allows: ({ id }: { id: string }) => !denied.has(id) },
+    sessionQuery: { listSessions, filterSessions },
+  };
+  const list = runInNewContext(sessionListSource(), { ctx, summaryFor });
+  const family = { lobsterSessionId: selected, lobsterIncludeSubagents: true };
+  const rows = await list(family);
+  expect(rows.map((row: { sessionId: string }) => row.sessionId)).toEqual([selected, root, sibling]);
+  expect(rows[1].projections.values.subagentCatalog).toEqual(catalog.filter(child => child.id !== hidden));
+  expect(catalog).toHaveLength(4);
+  expect(summaryFor).toHaveBeenCalledTimes(3);
+  expect(filterSessions).toHaveBeenCalledTimes(2);
+  denied.add(root);
+  summaryFor.mockClear();
+  expect(await list(family)).toEqual([rows[0]]);
+  expect(summaryFor).toHaveBeenCalledOnce();
+  expect(await list({ ...family, lobsterSessionId: hidden })).toEqual([]);
+  expect(await list({ lobsterIncludeSubagents: true })).toEqual([]);
+  expect(summaryFor).toHaveBeenCalledOnce();
+  expect(await list({ lobsterSessionId: selected })).toHaveLength(1);
+  await expect(list(family, AbortSignal.abort())).rejects.toThrow();
+  expect(listSessions).not.toHaveBeenCalled();
+});
+
+test('trajectory and context scope refreshes to their binding, other clients keep the regular list', async () => {
   const source = patched('44-trajectory-list', 'dsh-api-session-controller/lib/client.js',
     '(async function refresh() { return await this.remote.session.list({}); })');
   const list = vi.fn();
@@ -125,11 +176,19 @@ test('a trajectory guest requests only its binding, other clients use the regula
     await refresh.call({ remote });
     expect(list).toHaveBeenLastCalledWith(window?.lobsterTrajectorySessionId ? { lobsterSessionId: sessionId } : {});
   }
+  const refresh = runInNewContext(source, { window: { lobsterContextSessionId: sessionId } });
+  list.mockClear();
+  await refresh.call({ remote });
+  await refresh.call({ remote });
+  expect(list.mock.calls).toEqual(Array(2).fill([{ lobsterSessionId: sessionId, lobsterIncludeSubagents: true }]));
 });
 
-const clients = [{ lobsterWorkbenchPreview: true }, { lobsterTrajectorySessionId: 'session-trajectory' }, {}];
+const clients = [
+  { lobsterWorkbenchPreview: true }, { lobsterTrajectorySessionId: 'session-trajectory' },
+  { lobsterContextSessionId: 'session-context' }, {},
+];
 
-test('defers grammar initialization in a workbench or trajectory and tokenizes real code on demand', () => {
+test('defers grammar initialization in a workbench or session view and tokenizes real code on demand', () => {
   const source = patched('35-workbench-highlighting', 'dsh-client-ui-primitives/lib/client.js', [
     'const BOOT_GRAMMAR_WARMUPS = [{code:"sample"}];',
     'let singleton;',
@@ -143,7 +202,7 @@ test('defers grammar initialization in a workbench or trajectory and tokenizes r
     'code => highlighter().codeToTokens(code, {})',
   ].join('\n'));
   for (const window of clients) {
-    const preview = window.lobsterWorkbenchPreview || window.lobsterTrajectorySessionId;
+    const preview = window.lobsterWorkbenchPreview || window.lobsterTrajectorySessionId || window.lobsterContextSessionId;
     const tokenize = vi.fn();
     const createHighlighter = vi.fn(() => ({ codeToTokens: tokenize }));
     const requestIdleCallback = vi.fn((run: () => void) => run());
@@ -161,7 +220,7 @@ test('defers grammar initialization in a workbench or trajectory and tokenizes r
   }
 });
 
-test('trajectory and preview wait for the host selection and still handle archives and explicit navigation', () => {
+test('session views and previews wait for the host selection and still handle archives and explicit navigation', () => {
   const source = patched('36-workbench-navigation', 'dsh-client-ui-workspace/lib/client.js', [
     'const workspace = { clearArchivedCurrent, openSession,',
     '  watchNavigation(){let initial=`waiting`;const reconcile=()=>{',
@@ -171,7 +230,7 @@ test('trajectory and preview wait for the host selection and still handle archiv
     '};workspace',
   ].join('\n'));
   for (const window of clients) {
-    const preview = window.lobsterWorkbenchPreview || window.lobsterTrajectorySessionId;
+    const preview = window.lobsterWorkbenchPreview || window.lobsterTrajectorySessionId || window.lobsterContextSessionId;
     const clearArchivedCurrent = vi.fn(() => false);
     const restoreSelection = vi.fn();
     const openSession = vi.fn();
