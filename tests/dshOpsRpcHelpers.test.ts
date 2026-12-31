@@ -6,7 +6,7 @@ import { describe, expect, test, vi } from 'vitest';
 
 import { DshSessionOrigin } from '../src/main/libs/agentEngine/dshExternalEventTranslator';
 import { AgentId } from '../src/shared/agent/constants';
-import { DshPermissionPreset } from '../src/shared/dshEngine/hostConstants';
+import { DshPermissionPreset, DshScheduleTool, LobsterScheduleAction } from '../src/shared/dshEngine/hostConstants';
 
 const HELPERS_URL = pathToFileURL(
   path.resolve('dsh-bundles/lobsterai-host/plugins/ops-rpc-helpers.mjs'),
@@ -203,6 +203,18 @@ describe('ops-rpc-helpers mergeBoundSessionContext', () => {
     expect(reset.context.permissionPresetExplicit).toBe(false);
   });
 
+  test('only retains the scheduled task binding for the current follow-up and its steer or settings updates', async () => {
+    const { mergeBoundSessionContext } = await loadHelpers();
+    const { context } = mergeBoundSessionContext({}, {
+      coworkSessionId: 'run', traceId: 'follow-up', scheduleFollowUpId: 'daily',
+    });
+    expect(context.scheduleFollowUpId).toBe('daily');
+    const steer = mergeBoundSessionContext(context, { requestId: 'steer' }).context;
+    expect(mergeBoundSessionContext(steer, { workspaceDir: '/tmp/task' }).context.scheduleFollowUpId).toBe('daily');
+    expect(mergeBoundSessionContext(steer, { scheduleFollowUpId: null }).context).not.toHaveProperty('scheduleFollowUpId');
+    expect(mergeBoundSessionContext(steer, { traceId: 'new-turn' }).context).not.toHaveProperty('scheduleFollowUpId');
+  });
+
   test('sets, preserves, and clears mediaTurnInstruction across turns', async () => {
     const { mergeBoundSessionContext } = await loadHelpers();
 
@@ -278,8 +290,34 @@ test('a remote request without a delegation list has no authorized collaborators
   expect(scope.remoteToolDenied(context, browserTool, {}, false)).toBe(true);
   expect(scope.remoteToolDenied(context, browserTool, {}, true)).toBe(false);
   expect(scope.remoteToolDenied({}, browserTool, {}, false)).toBe(false);
-  expect(scope.remoteToolDenied(context, 'lobster_schedule', { action: 'list' })).toBe(false);
-  expect(scope.remoteToolDenied(context, 'lobster_schedule', { action: 'create' })).toBe(true);
+});
+
+test.each([
+  { remoteAllowedAgentIds: undefined },
+  { remoteAllowedAgentIds: ['main', 'dev'] },
+])('remote sessions can only list schedules with collaborator scope $remoteAllowedAgentIds', async (binding) => {
+  const { mergeBoundSessionContext } = await loadHelpers();
+  const { context } = mergeBoundSessionContext({}, { remoteRequestId: 'phone-request', ...binding });
+  const { remoteToolDenied } = await import(
+    pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-tool-scope.mjs')).href
+  );
+  const { Legacy, List, View, Create, Edit } = DshScheduleTool;
+  const list = { action: LobsterScheduleAction.List };
+  const create = { action: LobsterScheduleAction.Create };
+  for (const name of [Legacy, List]) {
+    expect(remoteToolDenied(context, name)).toBe(false);
+    expect(remoteToolDenied(context, name, list)).toBe(false);
+    expect(remoteToolDenied(context, name, create)).toBe(true);
+    expect(remoteToolDenied({}, name, create)).toBe(false);
+  }
+  expect(remoteToolDenied(context, Legacy, {})).toBe(true);
+  expect(remoteToolDenied(context, List, {})).toBe(false);
+  for (const name of [View, Create, Edit]) {
+    expect(remoteToolDenied(context, name)).toBe(true);
+    expect(remoteToolDenied(context, name, {})).toBe(true);
+    expect(remoteToolDenied(context, name, list)).toBe(true);
+    expect(remoteToolDenied({}, name, {})).toBe(false);
+  }
 });
 
 describe('ops-rpc-helpers resolveFallbackAgentContextForExternalSession', () => {

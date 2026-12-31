@@ -1,7 +1,7 @@
 // Wires Electron Main's local callback bridge inside `DshHostManager` to:
 // 1. Built-in `LobsterMemoryService` tools (`lobster_memory_search`,
 //    `lobster_memory_get`, `lobster_memory_save`) and `LobsterScheduler`
-//    (`lobster_schedule`)
+//    (DSH schedule tools and the legacy `lobster_schedule`)
 // 2. Pluggable native host tool providers (Office, In-App Browser, Credentials,
 //    Media Generation, Decision)
 // 3. `tools/pre-execute` approval policy evaluation combining `commandSafety.ts`,
@@ -24,7 +24,9 @@ import {
   DSH_SKILL_INSTALL_TOOL,
   DshAgentRulesAction,
   DshPermissionPreset,
+  DshScheduleTool,
   DshSkillInstallAction,
+  LobsterScheduleAction,
 } from '../../../shared/dshEngine/hostConstants';
 import { t } from '../../i18n';
 import {
@@ -55,6 +57,7 @@ import type {
   DshHostManager,
   DshHostToolDescriptor,
 } from './dshHostManager';
+import { executeDshScheduleTool, isRemoteScheduleDenied, isScheduleWrite } from './dshScheduleTools';
 
 export const BUILTIN_MEMORY_TOOL_NAMES = {
   Search: 'lobster_memory_search',
@@ -62,16 +65,8 @@ export const BUILTIN_MEMORY_TOOL_NAMES = {
   Save: 'lobster_memory_save',
 } as const;
 
-export const BUILTIN_SCHEDULE_TOOL_NAME = 'lobster_schedule' as const;
-
-export const LobsterScheduleAction = {
-  List: 'list',
-  Create: 'create',
-  Update: 'update',
-  Toggle: 'toggle',
-  Delete: 'delete',
-} as const;
-export type LobsterScheduleAction = typeof LobsterScheduleAction[keyof typeof LobsterScheduleAction];
+export const BUILTIN_SCHEDULE_TOOL_NAME = DshScheduleTool.Legacy;
+export { LobsterScheduleAction };
 
 export type LobsterSchedulerBridgePort = Pick<
   LobsterScheduler,
@@ -147,9 +142,11 @@ export function evaluateDshToolApproval(
     return { kind: 'ask', reason: t('dshPluginConfirmOperation') };
   }
 
-  if (request.remoteRequestId && toolName === BUILTIN_SCHEDULE_TOOL_NAME
-    && (!request.args || typeof request.args !== 'object' || !('action' in request.args) || request.args.action !== LobsterScheduleAction.List)) {
+  if (request.remoteRequestId && isRemoteScheduleDenied(toolName, request.args)) {
     return { kind: 'deny', reason: t('remoteScheduleReadOnly') };
+  }
+  if (request.permissionPreset === DshPermissionPreset.ReadOnly && isScheduleWrite(toolName, request.args)) {
+    return { kind: 'deny', reason: t('scheduleReadOnly') };
   }
 
   // Never allow shell commands to pop up desktop Office GUI applications
@@ -533,7 +530,7 @@ export function executeLobsterScheduleTool(
       if (typeof args.prompt === 'string' && args.prompt.trim().length > 0) {
         patch.payload = existing.payload.kind === PayloadKind.AgentTurn
           ? { ...existing.payload, message: args.prompt.trim() }
-          : { kind: PayloadKind.AgentTurn, message: args.prompt.trim() };
+          : { ...existing.payload, text: args.prompt.trim() };
       }
       if (typeof args.enabled === 'boolean') {
         patch.enabled = args.enabled;
@@ -546,7 +543,8 @@ export function executeLobsterScheduleTool(
         || typeof args.at === 'string'
       );
       if (hasScheduleChange) {
-        patch.schedule = parseScheduleFromArgs(args, existing.schedule);
+        const schedule = parseScheduleFromArgs(args, existing.schedule);
+        patch.schedule = schedule.kind === existing.schedule.kind ? { ...existing.schedule, ...schedule } : schedule;
       }
 
       const updated = scheduler.updateTask(taskId, patch);
@@ -605,6 +603,7 @@ export function wireDshHostBridge(options: {
   memoryService: LobsterMemoryService;
   isMemoryEnabled?: () => boolean;
   scheduler?: LobsterSchedulerBridgePort;
+  resolveSessionScheduleId?: (sessionId: string) => string | null | undefined;
   resolvePopoScheduleGroup?: ResolvePopoScheduleGroup;
   resolveActiveImScheduleDelivery?: ResolveActiveImScheduleDelivery;
   onScheduleMutated?: () => void;
@@ -723,27 +722,30 @@ export function wireDshHostBridge(options: {
     };
   });
 
-  registerBuiltin(BUILTIN_SCHEDULE_TOOL_NAME, (req) => {
-    if (!scheduler) {
-      throw new Error('当前环境未启用 LobsterScheduler 定时任务服务');
-    }
-    if (req.remoteRequestId && (req.args.action !== LobsterScheduleAction.List || !req.coworkSessionId || !scheduler.withSessionAccess)) {
-      throw new Error(t('remoteScheduleReadOnly'));
-    }
-    const execute = () => executeLobsterScheduleTool(
-      scheduler,
-      req.args,
-      req.agentId,
-      req.workspaceDir,
-      group => req.coworkSessionId ? options.resolvePopoScheduleGroup?.(req.coworkSessionId, group) : undefined,
-      () => req.coworkSessionId ? options.resolveActiveImScheduleDelivery?.(req.coworkSessionId) : undefined,
-    );
-    const result = scheduler.withSessionAccess ? scheduler.withSessionAccess(req.coworkSessionId, execute) : execute();
-    if (result.mutated) {
-      onScheduleMutated?.();
-    }
-    return result;
-  });
+  for (const tool of Object.values(DshScheduleTool)) {
+    registerBuiltin(tool, (req) => {
+      if (!scheduler) throw new Error(t('scheduleUnavailable'));
+      if (req.remoteRequestId && (isRemoteScheduleDenied(tool, req.args) || !req.coworkSessionId || !scheduler.withSessionAccess)) {
+        throw new Error(t('remoteScheduleReadOnly'));
+      }
+      const runLegacy = (args: Record<string, unknown>) => executeLobsterScheduleTool(
+        scheduler,
+        args,
+        req.agentId,
+        req.workspaceDir,
+        group => req.coworkSessionId ? options.resolvePopoScheduleGroup?.(req.coworkSessionId, group) : undefined,
+        () => req.coworkSessionId ? options.resolveActiveImScheduleDelivery?.(req.coworkSessionId) : undefined,
+      );
+      const execute = () => executeDshScheduleTool(tool, req.args, scheduler, runLegacy, {
+        remote: Boolean(req.remoteRequestId),
+        sessionTaskId: tool === DshScheduleTool.List && req.coworkSessionId && !req.remoteRequestId
+          ? options.resolveSessionScheduleId?.(req.coworkSessionId) : undefined,
+      });
+      const result = scheduler.withSessionAccess ? scheduler.withSessionAccess(req.coworkSessionId, execute) : execute();
+      if (result.mutated) onScheduleMutated?.();
+      return result.value;
+    });
+  }
 
   // 2. Dynamic native host tool providers (Office, Browser, Credentials, CUA, Media, Decision).
   const providerByToolName = new Map<string, HostToolProvider>();

@@ -833,6 +833,7 @@ describe('DshRuntimeAdapter', () => {
       coworkSessionId: 'cw-fresh',
       traceId: llmTrace!.traceId,
       userQuestionsDisabled: true,
+      scheduleFollowUpId: null,
     }));
     if (!scheduled) {
       expect(bindSessionContext).toHaveBeenCalledWith(expect.objectContaining({ sessionTitle: { desktopTitle: 'Fresh chat' } }));
@@ -3780,6 +3781,8 @@ describe('DshRuntimeAdapter', () => {
       id: 'cw-scheduled-auto',
       cwd: '/tmp/work',
       agentId: 'main',
+      scheduledTaskId: 'daily-brief',
+      userQuestionsDisabled: true,
     });
 
     const waterfallMap = new Map<string, (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>>();
@@ -3841,6 +3844,7 @@ describe('DshRuntimeAdapter', () => {
       expect.objectContaining({
         sessionId: 'dsh-auto-1',
         permissionPreset: DshPermissionPreset.FullAccess,
+        scheduleFollowUpId: null,
       }),
     );
     expect(approvalOutcome).toEqual({ kind: 'result', value: 'allowed-once' });
@@ -3856,6 +3860,7 @@ describe('DshRuntimeAdapter', () => {
       expect.objectContaining({
         sessionId: 'dsh-auto-1',
         permissionPreset: DshPermissionPreset.WorkspaceWrite,
+        scheduleFollowUpId: 'daily-brief',
       }),
     );
   });
@@ -3919,6 +3924,7 @@ describe('DshRuntimeAdapter', () => {
       expect.objectContaining({
         sessionId: 'dsh-media-1',
         mediaTurnInstruction: '',
+        scheduleFollowUpId: null,
       }),
     );
   });

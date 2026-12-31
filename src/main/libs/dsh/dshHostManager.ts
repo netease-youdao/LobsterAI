@@ -300,6 +300,8 @@ export interface DshHostSessionContext {
   officeAgentPrompt?: string;
   mediaTurnInstruction?: string;
   imDeliveryInstruction?: string;
+  /** Only a local user continuation in a scheduled task's run conversation. */
+  scheduleFollowUpId?: string | null;
   executionMode?: string;
   memoryEnabled?: boolean;
   permissionPreset?: DshPermissionPreset;

@@ -544,6 +544,26 @@ export function computeNextRunAtMs(schedule: Schedule, nowMs: number): number | 
   return computeNextCronRunMs(schedule, nowMs);
 }
 
+function sameScheduleTiming(previous: Schedule, next: Schedule): boolean {
+  if (previous === next) return true;
+  switch (previous.kind) {
+    case ScheduleKind.At:
+      return next.kind === ScheduleKind.At && Date.parse(previous.at) === Date.parse(next.at);
+    case ScheduleKind.Every:
+      return next.kind === ScheduleKind.Every && previous.everyMs === next.everyMs && previous.anchorMs === next.anchorMs;
+    case ScheduleKind.Cron:
+      return next.kind === ScheduleKind.Cron && previous.expr === next.expr
+        && previous.tz === next.tz && previous.staggerMs === next.staggerMs;
+  }
+}
+
+// updatedAt doubles as the revision used by conversational edits. Keep it
+// increasing across same-millisecond writes and wall clock adjustments.
+function nextTaskUpdatedAt(task: ScheduledTask, nowMs: number): string {
+  const previous = Date.parse(task.updatedAt);
+  return new Date(Number.isFinite(previous) ? Math.max(nowMs, previous + 1) : nowMs).toISOString();
+}
+
 function defaultState(nextRunAtMs: number | null): TaskState {
   return {
     nextRunAtMs,
@@ -701,8 +721,7 @@ export class LobsterScheduler extends EventEmitter {
             lastError: null,
             runningAtMs: null,
           };
-          this.db.prepare('UPDATE lobster_scheduled_tasks SET enabled = ?, state_json = ?, updated_at = ? WHERE id = ?')
-            .run(enabled ? 1 : 0, JSON.stringify(state), finishedAt, task.id);
+          this.saveTaskState(task, state, now, enabled);
         }
       }
     })();
@@ -714,7 +733,6 @@ export class LobsterScheduler extends EventEmitter {
    */
   reconcileMissedJobs(): number {
     const nowMs = this.now();
-    const nowIso = new Date(nowMs).toISOString();
     let skipped = 0;
     for (const task of this.listTasks()) {
       if (!task.enabled || this.runningControllers.has(task.id)) continue;
@@ -723,13 +741,7 @@ export class LobsterScheduler extends EventEmitter {
         task.state.nextRunAtMs = nextRunAtMs;
         const keepEnabled =
           task.schedule.kind === ScheduleKind.At ? nextRunAtMs !== null : task.enabled;
-        if (keepEnabled !== task.enabled) {
-          this.db
-            .prepare('UPDATE lobster_scheduled_tasks SET enabled = ?, state_json = ?, updated_at = ? WHERE id = ?')
-            .run(keepEnabled ? 1 : 0, JSON.stringify(task.state), nowIso, task.id);
-        } else {
-          this.saveTaskState(task.id, task.state);
-        }
+        this.saveTaskState(task, task.state, nowMs, keepEnabled);
         this.emit('statusUpdate', { taskId: task.id, state: task.state, enabled: keepEnabled });
         skipped += 1;
       }
@@ -828,10 +840,13 @@ export class LobsterScheduler extends EventEmitter {
 
     const nextEnabled = patch.enabled !== undefined ? patch.enabled : existing.enabled;
     const nextSchedule = patch.schedule !== undefined ? patch.schedule : existing.schedule;
-    const nextState: TaskState = {
-      ...existing.state,
-      nextRunAtMs: nextEnabled ? computeNextRunAtMs(nextSchedule, this.now()) : null,
-    };
+    const nowMs = this.now();
+    // Re-arming an unchanged rule shifts unanchored intervals and skips a
+    // due occurrence when the user edits the prompt just before a tick.
+    const nextState = { ...existing.state };
+    if (nextEnabled !== existing.enabled || !sameScheduleTiming(existing.schedule, nextSchedule)) {
+      nextState.nextRunAtMs = nextEnabled ? computeNextRunAtMs(nextSchedule, nowMs) : null;
+    }
     const rawPayload = patch.payload ?? existing.payload;
     const nextPayload =
       rawPayload.kind === PayloadKind.AgentTurn && existing.payload.kind === PayloadKind.AgentTurn
@@ -848,7 +863,7 @@ export class LobsterScheduler extends EventEmitter {
 
     const agentId = patch.agentId !== undefined ? patch.agentId : existing.agentId;
     this.assertAgentAccess(agentId);
-    const nowIso = new Date(this.now()).toISOString();
+    const updatedAt = nextTaskUpdatedAt(existing, nowMs);
     this.db
       .prepare(`
         UPDATE lobster_scheduled_tasks
@@ -869,7 +884,7 @@ export class LobsterScheduler extends EventEmitter {
         agentId,
         patch.sessionKey !== undefined ? patch.sessionKey : existing.sessionKey,
         JSON.stringify(nextState),
-        nowIso,
+        updatedAt,
         taskId,
       );
 
@@ -1188,7 +1203,7 @@ export class LobsterScheduler extends EventEmitter {
           lastDurationMs: latest.run.durationMs ?? null,
           runningAtMs: null,
         };
-        this.saveTaskState(taskId, patchedState);
+        this.saveTaskState(task, patchedState, this.now());
       }
     });
     importTx();
@@ -1247,7 +1262,7 @@ export class LobsterScheduler extends EventEmitter {
       lastStatus: TaskStatus.Running,
     };
     this.db.transaction(() => {
-      this.saveTaskState(task.id, nextState);
+      this.saveTaskState(task, nextState, startedMs);
       this.db
         .prepare(`
           INSERT INTO lobster_scheduled_task_runs (
@@ -1400,8 +1415,7 @@ export class LobsterScheduler extends EventEmitter {
       if (shouldDeleteAfterRun) {
         this.db.prepare('DELETE FROM lobster_scheduled_tasks WHERE id = ?').run(task.id);
       } else {
-        this.db.prepare('UPDATE lobster_scheduled_tasks SET enabled = ?, state_json = ?, updated_at = ? WHERE id = ?')
-          .run(keepEnabled ? 1 : 0, JSON.stringify(updatedState), finishedIso, task.id);
+        this.saveTaskState(latestTask, updatedState, finishedMs, keepEnabled);
       }
     })();
     if (accessible) {
@@ -1415,10 +1429,10 @@ export class LobsterScheduler extends EventEmitter {
     return runRecord;
   }
 
-  private saveTaskState(taskId: string, state: TaskState): void {
+  private saveTaskState(task: ScheduledTask, state: TaskState, nowMs: number, enabled = task.enabled): void {
     this.db
-      .prepare('UPDATE lobster_scheduled_tasks SET state_json = ?, updated_at = ? WHERE id = ?')
-      .run(JSON.stringify(state), new Date(this.now()).toISOString(), taskId);
+      .prepare('UPDATE lobster_scheduled_tasks SET enabled = ?, state_json = ?, updated_at = ? WHERE id = ?')
+      .run(enabled ? 1 : 0, JSON.stringify(state), nextTaskUpdatedAt(task, nowMs), task.id);
   }
 
   private rowToTask(row: TaskRow): ScheduledTask {

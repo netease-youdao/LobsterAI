@@ -26,6 +26,31 @@ export function isDshApprovalRequestId(id: string): boolean {
   return id.startsWith(DSH_APPROVAL_REQUEST_ID_PREFIX) || id.startsWith('dsh-approval:');
 }
 export const DSH_SKILL_INSTALL_TOOL = 'lobster_skill_install';
+export const DshScheduleTool = {
+  List: 'schedule_list',
+  View: 'schedule_view',
+  Create: 'schedule_create',
+  Edit: 'schedule_edit',
+  Legacy: 'lobster_schedule',
+} as const;
+export type DshScheduleTool = typeof DshScheduleTool[keyof typeof DshScheduleTool];
+export const LobsterScheduleAction = {
+  List: 'list',
+  Create: 'create',
+  Update: 'update',
+  Toggle: 'toggle',
+  Delete: 'delete',
+} as const;
+export type LobsterScheduleAction = typeof LobsterScheduleAction[keyof typeof LobsterScheduleAction];
+export const ScheduleEditAction = {
+  Update: LobsterScheduleAction.Update,
+  UpdatePrompt: 'update_prompt',
+  Delete: LobsterScheduleAction.Delete,
+} as const;
+export const ScheduleToolError = {
+  NotFound: 'schedule_not_found',
+  Conflict: 'schedule_conflict',
+} as const;
 export const DshSkillInstallAction = { Inspect: 'inspect', Install: 'install' } as const;
 export const DSH_AGENT_RULES_TOOL = 'lobster_agent_rules' as const;
 export const DshAgentRulesAction = {

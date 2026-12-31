@@ -10,6 +10,7 @@
  */
 
 import { isSkillName } from '@deepseek-ai/dsh-skill';
+import { scheduleFollowUpInstruction } from './host-tools-helpers.mjs';
 import {
   AGENT_RULES_POLICY_PROMPT,
   assembleWorkspacePersona,
@@ -186,6 +187,25 @@ export function apply(ctx) {
     text: assembly => {
       const sessionId = resolveSessionId(assembly?.scope) ?? resolveSessionId(assembly?.agent);
       return state.sessionContexts.get(sessionId)?.imDeliveryInstruction || '';
+    },
+  });
+
+  // Only a directly bound session may receive its task id. Child agents
+  // normally inherit persona settings through resolveSessionContext.
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'turn/end') return;
+    // A direct DSH client can start another turn without a desktop binding.
+    const bound = state.sessionContexts.get(session.id);
+    if (bound?.scheduleFollowUpId) delete bound.scheduleFollowUpId;
+  });
+  ctx.systemPrompt.context({
+    name: 'lobsterai:schedule-follow-up',
+    order: ctx.systemPrompt.getContextOrder('APPROVAL_POLICY') + 1,
+    required: true,
+    interpolate: false,
+    text: assembly => {
+      const sessionId = resolveSessionId(assembly?.scope) ?? resolveSessionId(assembly?.agent);
+      return scheduleFollowUpInstruction(state.sessionContexts.get(sessionId));
     },
   });
 
