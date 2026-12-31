@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
 import { selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import { i18nService } from '../../services/i18n';
 import { skillService } from '../../services/skill';
 import {
@@ -49,6 +50,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
   const [i18nReady, setI18nReady] = useState(() => skillService.hasLocalizedSkillDescriptions());
   const popoverRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const showSkillsEntry = useClientFeature(ClientFeature.Skills);
   const skills = useSelector(selectAvailableSkills);
   const activeSkillIds = useSelector((state: RootState) => state.skill.activeSkillIds);
   const agents = useSelector((state: RootState) => state.agent.agents);
@@ -305,7 +307,7 @@ const SkillsPopover: React.FC<SkillsPopoverProps> = ({
         )}
       </div>
 
-      {!asSubmenu && (
+      {showSkillsEntry && !asSubmenu && (
         <div className="border-t border-border">
           <button
             onClick={handleManageSkills}

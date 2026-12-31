@@ -4,6 +4,7 @@ import { useSelector } from 'react-redux';
 
 import { ExpertUiEvent } from '../../../shared/agent/presets';
 import { ImageCreation, type ImageCreationExample, type ImageExampleReference } from '../../../shared/imageCreation/constants';
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import { i18nService } from '../../services/i18n';
 import { type ImageCreationDraftBackup, prepareImageCreationDraft, restoreImageCreationDraft } from '../../services/imageCreationDraft';
 import type { RootState } from '../../store';
@@ -26,6 +27,7 @@ interface Props {
 export default function HomeImageCreation({ actions, selectedActionId, onActionSelect, onDeselect, onDraftReady, children }: Props) {
   const t = (key: string) => i18nService.t(key);
   const { catalog, failed, retry } = useImageCreationCatalog();
+  const showExpertsEntry = useClientFeature(ClientFeature.Experts);
   const [expanded, setExpanded] = useState(false);
   const [selected, setSelected] = useState<ImageCreationExample | null>(null);
   const [backup, setBackup] = useState<ImageCreationDraftBackup | null>(null);
@@ -87,8 +89,10 @@ export default function HomeImageCreation({ actions, selectedActionId, onActionS
       <h2 id="image-creation-heading" className="sr-only">{t('imageCreationHeading')}</h2>
       <ImageExampleShelf catalog={catalog} onSelect={setSelected} />
       <div className="mt-4 flex items-center justify-between gap-4 px-0.5 text-xs leading-5 text-muted">
-        <button type="button" className="flex items-center gap-1 rounded transition-colors hover:text-foreground"
-          onClick={() => window.dispatchEvent(new CustomEvent(ExpertUiEvent.OpenPlaza, { detail: { presetId: catalog.expertPresetId } }))}>{t('imageCreationMore')}<ArrowRightIcon className="h-3.5 w-3.5" /></button>
+        {showExpertsEntry && (
+          <button type="button" className="flex items-center gap-1 rounded transition-colors hover:text-foreground"
+            onClick={() => window.dispatchEvent(new CustomEvent(ExpertUiEvent.OpenPlaza, { detail: { presetId: catalog.expertPresetId } }))}>{t('imageCreationMore')}<ArrowRightIcon className="h-3.5 w-3.5" /></button>
+        )}
         <button type="button" className="flex shrink-0 items-center gap-1 rounded transition-colors hover:text-foreground"
           onClick={() => setExpanded(false)}>{t('coworkQuickActionCollapse')}<ChevronUpIcon className="h-3.5 w-3.5" /></button>
       </div>

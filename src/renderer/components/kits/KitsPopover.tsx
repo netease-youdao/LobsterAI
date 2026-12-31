@@ -2,6 +2,7 @@ import { CheckIcon, Cog6ToothIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useDispatch, useSelector } from 'react-redux';
 
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import { i18nService } from '../../services/i18n';
 import { kitService } from '../../services/kit';
 import { resolveLocalizedText } from '../../services/skill';
@@ -52,6 +53,7 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
   const listRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
+  const showKitsEntry = useClientFeature(ClientFeature.Kits);
   const installedKits = useSelector((state: RootState) => state.kit.installedKits);
   const marketplaceKits = useSelector((state: RootState) => state.kit.marketplaceKits);
   const activeKitIds = useSelector((state: RootState) => state.kit.activeKitIds);
@@ -229,16 +231,20 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
             <div className="text-center text-[13px] font-medium text-foreground">
               {i18nService.t('noKitsInstalled')}
             </div>
-            <div className="mt-1 text-center text-[12px] text-secondary">
-              {i18nService.t('kitInstallGuideDescription')}
-            </div>
-            <button
-              type="button"
-              onClick={handleOpenMarketplace}
-              className="mt-3 w-full rounded-lg bg-action px-3 py-1.5 text-[12px] font-medium text-action-foreground transition-colors hover:bg-action-hover"
-            >
-              {i18nService.t('kitGoInstall')}
-            </button>
+            {showKitsEntry && (
+              <>
+                <div className="mt-1 text-center text-[12px] text-secondary">
+                  {i18nService.t('kitInstallGuideDescription')}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenMarketplace}
+                  className="mt-3 w-full rounded-lg bg-action px-3 py-1.5 text-[12px] font-medium text-action-foreground transition-colors hover:bg-action-hover"
+                >
+                  {i18nService.t('kitGoInstall')}
+                </button>
+              </>
+            )}
           </div>
         ) : filteredKits.length === 0 ? (
           <div className="my-auto px-3 py-5 text-center text-[13px] text-secondary">
@@ -289,7 +295,7 @@ const KitsPopover: React.FC<KitsPopoverProps> = ({
       </div>
 
       {/* Footer: marketplace entry */}
-      {!showLoading && !shouldShowInstallGuide && (
+      {showKitsEntry && !showLoading && !shouldShowInstallGuide && (
         <div className="border-t border-border p-1.5">
           <button
             type="button"

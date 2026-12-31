@@ -21,6 +21,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSelector } from 'react-redux';
 
 import { selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import { agentService } from '../../services/agent';
 import { applyImBindingChanges, getAgentImPlatforms, getBoundImKeys } from '../../services/agentImBindings';
 import { saveAgentOnboardingMeta } from '../../services/agentOnboarding';
@@ -132,6 +133,8 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
   const skills = useSelector(selectAvailableSkills);
   const mcpServers = useSelector((state: RootState) => state.mcp.servers);
 
+  const showSkillsEntry = useClientFeature(ClientFeature.Skills);
+  const showMemoryEntry = useClientFeature(ClientFeature.Memory);
   const [agent, setAgent] = useState<Agent | null>(null);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -1201,7 +1204,7 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
                   </div>
 
                   {isMainAgent ? (
-                    <button
+                    showSkillsEntry && <button
                       type="button"
                       onClick={handleOpenGlobalSkills}
                       className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised active:scale-[0.98]"
@@ -1273,14 +1276,16 @@ const AgentSettingsPanel: React.FC<AgentSettingsPanelProps> = ({ agentId, onClos
                     {memoryDescription}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleOpenMemorySettings}
-                  className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised active:scale-[0.98]"
-                >
-                  <span>{i18nService.t('agentSettingsMemoryManageButton')}</span>
-                  <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5 text-secondary" />
-                </button>
+                {showMemoryEntry && (
+                  <button
+                    type="button"
+                    onClick={handleOpenMemorySettings}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-border bg-surface px-3 text-xs font-medium text-foreground transition-colors hover:bg-surface-raised active:scale-[0.98]"
+                  >
+                    <span>{i18nService.t('agentSettingsMemoryManageButton')}</span>
+                    <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5 text-secondary" />
+                  </button>
+                )}
               </div>
             </div>
           </section>

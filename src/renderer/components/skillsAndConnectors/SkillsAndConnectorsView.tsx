@@ -21,6 +21,7 @@ import {
 } from './sections';
 
 interface SkillsAndConnectorsViewProps {
+  sections?: readonly SkillsConnectorsSection[];
   activeSection: SkillsConnectorsSection;
   onReturnToTask: (sessionId: string) => Promise<void>;
   onSectionChange: (section: SkillsConnectorsSection) => void;
@@ -42,6 +43,7 @@ const SECTION_ICONS: Record<SkillsConnectorsSection, React.FC<{ className?: stri
 };
 
 const SkillsAndConnectorsView: React.FC<SkillsAndConnectorsViewProps> = ({
+  sections = SKILLS_CONNECTORS_SECTION_ORDER,
   activeSection,
   onReturnToTask,
   onSectionChange,
@@ -108,10 +110,12 @@ const SkillsAndConnectorsView: React.FC<SkillsAndConnectorsViewProps> = ({
             managers below already own the underline language). */}
         <div
           role="tablist"
-          aria-label={i18nService.t('skillsAndConnectors')}
+          aria-label={sections.length === SKILLS_CONNECTORS_SECTION_ORDER.length
+            ? i18nService.t('skillsAndConnectors')
+            : sections.map(section => i18nService.t(SKILLS_CONNECTORS_SECTION_LABEL_KEYS[section])).join(' · ')}
           className="non-draggable flex items-center gap-1"
         >
-          {SKILLS_CONNECTORS_SECTION_ORDER.map((section) => {
+          {sections.map((section) => {
             const isActive = activeSection === section;
             const Icon = SECTION_ICONS[section];
             return (

@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useDispatch, useSelector } from 'react-redux';
 
 import { ShortcutAction } from '../config';
+import type { ClientVisibility } from '../features/enterpriseAccount/clientFeatures';
 import { agentService } from '../services/agent';
 import { coworkService } from '../services/cowork';
 import {
@@ -87,6 +88,7 @@ import { useSidebarPurchaseGuide } from './useSidebarPurchaseGuide';
 import { useIsWindowFullscreen } from './window/useIsWindowFullscreen';
 
 interface SidebarProps {
+  visibility: ClientVisibility;
   onShowSettings: (options?: SettingsOpenOptions) => void;
   onShowLogin: () => void;
   hideDeviceManagement?: boolean;
@@ -221,6 +223,7 @@ const logTaskSearchRequest = (
 };
 
 const Sidebar: React.FC<SidebarProps> = ({
+  visibility,
   onShowSettings,
   onShowLogin,
   hideDeviceManagement = false,
@@ -932,22 +935,24 @@ const Sidebar: React.FC<SidebarProps> = ({
               </span>
             )}
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              reportSidebarAction('open_scheduled_tasks', { activeView, isCollapsed });
-              setIsSearchOpen(false);
-              onShowScheduledTasks();
-            }}
-            className={activeView === MainView.ScheduledTasks ? activeSidebarNavItemClassName : sidebarNavItemClassName}
-            aria-current={activeView === MainView.ScheduledTasks ? 'page' : undefined}
-          >
-            <SidebarAutomationIcon
-              className={activeView === MainView.ScheduledTasks ? activeSidebarNavIconClassName : sidebarNavIconClassName}
-            />
-            <span className="min-w-0 truncate">{i18nService.t('scheduledTasks')}</span>
-          </button>
-          {ENABLE_EXPERT_PLAZA_UI && (
+          {visibility.allows(MainView.ScheduledTasks) && (
+            <button
+              type="button"
+              onClick={() => {
+                reportSidebarAction('open_scheduled_tasks', { activeView, isCollapsed });
+                setIsSearchOpen(false);
+                onShowScheduledTasks();
+              }}
+              className={activeView === MainView.ScheduledTasks ? activeSidebarNavItemClassName : sidebarNavItemClassName}
+              aria-current={activeView === MainView.ScheduledTasks ? 'page' : undefined}
+            >
+              <SidebarAutomationIcon
+                className={activeView === MainView.ScheduledTasks ? activeSidebarNavIconClassName : sidebarNavIconClassName}
+              />
+              <span className="min-w-0 truncate">{i18nService.t('scheduledTasks')}</span>
+            </button>
+          )}
+          {visibility.allows(MainView.Experts) && ENABLE_EXPERT_PLAZA_UI && (
             <button
               type="button"
               onClick={() => {
@@ -970,7 +975,9 @@ const Sidebar: React.FC<SidebarProps> = ({
               )}
             </button>
           )}
-          <SidebarCapabilitiesMenu
+          {visibility.sections.length > 0 && <SidebarCapabilitiesMenu
+            key={visibility.sections.join()}
+            visibility={visibility}
             activeView={activeView}
             isCollapsed={isCollapsed}
             className={sidebarNavItemClassName}
@@ -988,22 +995,24 @@ const Sidebar: React.FC<SidebarProps> = ({
               setIsSearchOpen(false);
               destination.navigate();
             }}
-          />
-          <button
-            type="button"
-            onClick={() => {
-              reportSidebarAction('open_library', { activeView, isCollapsed });
-              setIsSearchOpen(false);
-              onShowLibrary();
-            }}
-            className={activeView === MainView.Library ? activeSidebarNavItemClassName : sidebarNavItemClassName}
-            aria-current={activeView === MainView.Library ? 'page' : undefined}
-          >
-            <SidebarLibraryIcon
-              className={activeView === MainView.Library ? activeSidebarNavIconClassName : sidebarNavIconClassName}
-            />
-            <span className="min-w-0 truncate">{i18nService.t('librarySidebarTitle')}</span>
-          </button>
+          />}
+          {visibility.allows(MainView.Library) && (
+            <button
+              type="button"
+              onClick={() => {
+                reportSidebarAction('open_library', { activeView, isCollapsed });
+                setIsSearchOpen(false);
+                onShowLibrary();
+              }}
+              className={activeView === MainView.Library ? activeSidebarNavItemClassName : sidebarNavItemClassName}
+              aria-current={activeView === MainView.Library ? 'page' : undefined}
+            >
+              <SidebarLibraryIcon
+                className={activeView === MainView.Library ? activeSidebarNavIconClassName : sidebarNavIconClassName}
+              />
+              <span className="min-w-0 truncate">{i18nService.t('librarySidebarTitle')}</span>
+            </button>
+          )}
           {visiblePluginPanels.map((panel) => {
             const panelKey = getDshPluginPanelKey(panel);
             const isPanelActive =

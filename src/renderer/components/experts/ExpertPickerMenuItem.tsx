@@ -4,6 +4,7 @@ import { UsageEntry, UsageStage } from '@shared/analytics/usage';
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useSelector } from 'react-redux';
 
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import { i18nService } from '../../services/i18n';
 import { reportExpertJourney } from '../../services/usageAnalytics';
 import type { RootState } from '../../store';
@@ -22,6 +23,7 @@ interface ExpertPickerMenuItemProps {
 
 /** Kept inside the add-menu DOM so its existing outside-click handling applies. */
 const ExpertPickerMenuItem: React.FC<ExpertPickerMenuItemProps> = ({ disabled, menuItem, onSelect, onExplore }) => {
+  const showExpertsEntry = useClientFeature(ClientFeature.Experts);
   const [query, setQuery] = useState('');
   const [maxHeight, setMaxHeight] = useState<number>();
   const [maxListHeight, setMaxListHeight] = useState(180);
@@ -98,19 +100,21 @@ const ExpertPickerMenuItem: React.FC<ExpertPickerMenuItemProps> = ({ disabled, m
               </button>
             ))}
           </div>
-          <div className="shrink-0 border-t border-border px-2 py-1.5">
-            <button type="button" role="menuitem" onClick={() => { onExplore(); window.dispatchEvent(new Event(ExpertUiEvent.OpenPlaza)); }}
-              className="group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-surface-raised focus:bg-surface-raised focus:outline-none">
-              <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md border border-dashed border-border text-secondary transition-colors group-hover:border-primary/60 group-hover:text-primary group-focus:border-primary/60 group-focus:text-primary">
-                <PlusIcon className="h-3.5 w-3.5" strokeWidth={2} />
-              </span>
-              <span className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5 text-foreground">{t('expertExploreMore')}</span>
-              <span className="flex shrink-0 items-center gap-0.5 text-[12px] leading-4 text-secondary transition-colors group-hover:text-foreground group-focus:text-foreground">
-                {t('expertPlaza')}
-                <ChevronRightIcon className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5 group-focus:translate-x-0.5" />
-              </span>
-            </button>
-          </div>
+          {showExpertsEntry && (
+            <div className="shrink-0 border-t border-border px-2 py-1.5">
+              <button type="button" role="menuitem" onClick={() => { onExplore(); window.dispatchEvent(new Event(ExpertUiEvent.OpenPlaza)); }}
+                className="group flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-surface-raised focus:bg-surface-raised focus:outline-none">
+                <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-md border border-dashed border-border text-secondary transition-colors group-hover:border-primary/60 group-hover:text-primary group-focus:border-primary/60 group-focus:text-primary">
+                  <PlusIcon className="h-3.5 w-3.5" strokeWidth={2} />
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5 text-foreground">{t('expertExploreMore')}</span>
+                <span className="flex shrink-0 items-center gap-0.5 text-[12px] leading-4 text-secondary transition-colors group-hover:text-foreground group-focus:text-foreground">
+                  {t('expertPlaza')}
+                  <ChevronRightIcon className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5 group-focus:translate-x-0.5" />
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       )}
     </>

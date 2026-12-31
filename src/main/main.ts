@@ -7429,7 +7429,7 @@ if (!gotTheLock) {
   const teamConnectors = new TeamMcpStore({
     userData: () => app.getPath('userData'),
     origin: getServerApiBaseUrl,
-    current: () => getAuthTokens() ? getPersistedEnterpriseAccountContext(getStore()) : null,
+    current: () => getAuthTokens() ? getPersistedEnterpriseAccountContext(getStore(), getServerApiBaseUrl()) : null,
     encrypt: key => {
       if (!safeStorage.isEncryptionAvailable()
         || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) {
@@ -7499,9 +7499,9 @@ if (!gotTheLock) {
   ) => {
     const context = normalizeEnterpriseAccountContext(payload);
     if (context) {
-      persistEnterpriseAccountContext(getStore(), context);
+      const effectiveContext = persistEnterpriseAccountContext(getStore(), context, getServerApiBaseUrl());
       console.debug(`[EnterpriseAccount] applied context from auth payload for enterprise ${context.enterpriseId} with role ${context.role}`);
-      return context;
+      return effectiveContext;
     }
 
     if (readAccountMode(payload) === EnterpriseAccountMode.Personal) {
@@ -7525,7 +7525,7 @@ if (!gotTheLock) {
       });
     },
     requestQuotaIncrease: (enterpriseId, requestType) => {
-      const currentContext = getPersistedEnterpriseAccountContext(getStore());
+      const currentContext = getPersistedEnterpriseAccountContext(getStore(), getServerApiBaseUrl());
       if (!currentContext || currentContext.enterpriseId !== enterpriseId) {
         console.warn('[EnterpriseAccount] rejected quota request outside the current enterprise context');
         return Promise.resolve({
@@ -9370,7 +9370,7 @@ if (!gotTheLock) {
     const startingTokens = getAuthTokens();
     const startingScopePending = getStore().get<boolean>(remoteScopePendingKey) === true;
     const startingUser = getAuthUser();
-    const startingEnterpriseContext = getPersistedEnterpriseAccountContext(getStore());
+    const startingEnterpriseContext = getPersistedEnterpriseAccountContext(getStore(), getServerApiBaseUrl());
     const startingQuotaGateState = getAuthQuotaGateState();
     const startingServerModels = getAllServerModelMetadata();
     const exchangeIntent: AuthExchangeIntentSnapshot = {
@@ -9519,7 +9519,7 @@ if (!gotTheLock) {
             getStore().delete(LogReporterStoreKey.AuthUser);
           }
           if (startingEnterpriseContext) {
-            persistEnterpriseAccountContext(getStore(), startingEnterpriseContext);
+            persistEnterpriseAccountContext(getStore(), startingEnterpriseContext, getServerApiBaseUrl());
           } else {
             clearEnterpriseAccountContext(getStore());
           }
@@ -9559,7 +9559,7 @@ if (!gotTheLock) {
       const cachedUser = getAuthUser();
       const userId = extractAuthCacheUserId(cachedUser);
       const persisted = readStartupAuthCache(getStore(), userId);
-      const cachedEnterpriseContext = getPersistedEnterpriseAccountContext(getStore());
+      const cachedEnterpriseContext = getPersistedEnterpriseAccountContext(getStore(), getServerApiBaseUrl());
       return {
         success: true,
         hasCredentials: true,

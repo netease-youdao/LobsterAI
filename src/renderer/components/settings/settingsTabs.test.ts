@@ -8,6 +8,7 @@ import {
   SETTINGS_TAB_ORDER,
   type SettingsTab,
   SettingsTabId,
+  settingsTabTarget,
 } from './settingsTabs';
 
 describe('settings tab normalization', () => {
@@ -94,5 +95,17 @@ describe('settings sidebar tab order', () => {
       { 'settings.remoteDevices': 'hide' },
     );
     expect(hiddenByEnterprise.map((tab) => tab.key)).not.toContain(SettingsTabId.RemoteDevices);
+  });
+});
+
+describe('settings entry visibility', () => {
+  test('distinguishes default open, direct hidden links and a fully hidden settings window', () => {
+    const ui = { 'settings.general': 'hide', 'settings.appearance': 'readonly' };
+    expect(settingsTabTarget()).toBe(SettingsTabId.General);
+    expect(settingsTabTarget(undefined, ui)).toBe(SettingsTabId.Appearance);
+    expect(settingsTabTarget(SettingsTabId.General, ui)).toBeUndefined();
+    expect(settingsTabTarget(SettingsTabId.Help, ui)).toBe(SettingsTabId.Help);
+    const hidden = Object.fromEntries(SETTINGS_TAB_ORDER.map(tab => [`settings.${tab}`, 'hide']));
+    expect(settingsTabTarget(undefined, hidden)).toBeUndefined();
   });
 });

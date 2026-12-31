@@ -160,9 +160,9 @@ import { resolveSettingsEscapeAction, SettingsEscapeAction } from './settings/se
 import { SETTINGS_ACTION_BUTTON_CLASS, SETTINGS_PRIMARY_BUTTON_CLASS, SettingsSwitch } from './settings/SettingsLayout';
 import {
   filterVisibleSettingsTabs,
-  normalizeSettingsTab,
   type SettingsTab,
   SettingsTabId,
+  settingsTabTarget,
 } from './settings/settingsTabs';
 import {
   SETTINGS_DESCRIPTION_TEXT,
@@ -1117,7 +1117,12 @@ const Settings: React.FC<SettingsProps> = ({
     selectThemeMode,
   } = useSkin();
   // 状态
-  const [activeTab, setActiveTab] = useState<TabType>(() => normalizeSettingsTab(initialTab));
+  const [activeTab, setActiveTab] = useState<TabType>(() =>
+    settingsTabTarget(initialTab, enterpriseConfig?.ui)
+      ?? settingsTabTarget(undefined, enterpriseConfig?.ui)
+      ?? SettingsTabId.General);
+  const lastTabRequest = useRef({ initialTab, initialTabRequestId });
+  const promptedTab = useRef<SettingsTab | null>(null);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [theme, setTheme] = useState<'light' | 'dark' | 'system'>('system');
   const [themeId, setThemeId] = useState<string>(themeService.getDefaultThemeId());
@@ -1933,12 +1938,6 @@ const Settings: React.FC<SettingsProps> = ({
   useEffect(() => {
     setNoticeMessage(buildNoticeMessage());
   }, [buildNoticeMessage]);
-
-  useEffect(() => {
-    if (initialTab) {
-      setActiveTab(normalizeSettingsTab(initialTab));
-    }
-  }, [initialTab, initialTabRequestId]);
 
   // Subscribe to language changes
   useEffect(() => {
@@ -4106,6 +4105,27 @@ const Settings: React.FC<SettingsProps> = ({
     return filterVisibleSettingsTabs(tabsByKey, enterpriseConfig?.ui);
   })();
 
+  // A policy refresh or a second open request must respect the current form's dirty guard.
+  const activeVisible = sidebarTabs.some(tab => tab.key === activeTab);
+  const fallbackTab = sidebarTabs[0]?.key;
+  useEffect(() => {
+    const last = lastTabRequest.current;
+    const requested = initialTab !== last.initialTab || initialTabRequestId !== last.initialTabRequestId;
+    lastTabRequest.current = { initialTab, initialTabRequestId };
+    if (activeVisible) promptedTab.current = null;
+    if (dataMigration.isBusy || pendingGuardedAction) return;
+    const target = requested && initialTab && settingsTabTarget(initialTab, enterpriseConfig?.ui);
+    if (target) {
+      handleTabChange(target);
+    } else if (!activeVisible && promptedTab.current !== activeTab) {
+      // Cancel keeps the draft open. Parent renders must not reopen the same prompt.
+      promptedTab.current = activeTab;
+      if (fallbackTab) handleTabChange(fallbackTab);
+      else guardedClose();
+    }
+  }, [activeTab, activeVisible, fallbackTab, initialTab, initialTabRequestId, enterpriseConfig?.ui,
+    dataMigration.isBusy, pendingGuardedAction, handleTabChange, guardedClose]);
+
   const activeTabLabel = useMemo(() => {
     return sidebarTabs.find(t => t.key === activeTab)?.label ?? '';
   }, [activeTab, sidebarTabs]);
@@ -4589,7 +4609,8 @@ const Settings: React.FC<SettingsProps> = ({
             showCloudSync={showCloudSync}
             onLogin={onShowLogin}
             loginAllowed={enterpriseConfig?.ui?.login !== 'hide'}
-            onOpenDeviceManagement={() => setActiveTab(SettingsTabId.RemoteDevices)}
+            onOpenDeviceManagement={sidebarTabs.some(tab => tab.key === SettingsTabId.RemoteDevices)
+              ? () => handleTabChange(SettingsTabId.RemoteDevices) : undefined}
             tempStorageUsageBytes={tempStorageUsageBytes}
             tempStorageCleanableBytes={tempStorageCleanableBytes}
             tempStorageCleanResult={tempStorageCleanResult}

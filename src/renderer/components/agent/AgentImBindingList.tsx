@@ -4,6 +4,7 @@ import { RetainedImPlatform } from '@shared/dshEngine/hostConstants';
 import { PlatformRegistry } from '@shared/platform';
 import React, { useState } from 'react';
 
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import type { AgentImChannel, AgentImPlatform } from '../../services/agentImBindings';
 import { i18nService } from '../../services/i18n';
 import { getAgentDisplayNameById } from '../../utils/agentDisplay';
@@ -30,6 +31,7 @@ const AgentImBindingList: React.FC<AgentImBindingListProps> = ({
   onToggleBinding,
   onBeforeOpenImSettings,
 }) => {
+  const showImEntry = useClientFeature(ClientFeature.Im);
   const [showUnconfigured, setShowUnconfigured] = useState(false);
   const configuredPlatforms = platforms.filter(({ channels }) => channels.length > 0);
   const unconfiguredPlatforms = platforms.filter(({ channels }) => channels.length === 0);
@@ -91,14 +93,16 @@ const AgentImBindingList: React.FC<AgentImBindingListProps> = ({
           <p className="text-xs leading-5 text-secondary">
             {i18nService.t('agentSettingsImNoConfigured')}
           </p>
-          <button
-            type="button"
-            onClick={handleOpenImSettings}
-            className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-foreground hover:opacity-75 transition-opacity"
-          >
-            {i18nService.t('agentSettingsImOpenGlobalSettings')}
-            <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5 text-secondary" />
-          </button>
+          {showImEntry && (
+            <button
+              type="button"
+              onClick={handleOpenImSettings}
+              className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-foreground hover:opacity-75 transition-opacity"
+            >
+              {i18nService.t('agentSettingsImOpenGlobalSettings')}
+              <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5 text-secondary" />
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-1.5">
@@ -120,7 +124,7 @@ const AgentImBindingList: React.FC<AgentImBindingListProps> = ({
         </div>
       )}
 
-      {unconfiguredPlatforms.length > 0 && (
+      {showImEntry && unconfiguredPlatforms.length > 0 && (
         <div className="pt-1">
           <div className="flex items-center justify-between gap-2">
             <button

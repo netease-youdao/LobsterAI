@@ -2,13 +2,14 @@ import { CheckIcon, ChevronRightIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
+import type { ClientVisibility } from '../features/enterpriseAccount/clientFeatures';
 import { i18nService } from '../services/i18n';
 import { MainView } from '../types/navigation';
 import SidebarKitsIcon from './icons/SidebarKitsIcon';
 import SidebarMcpIcon from './icons/SidebarMcpIcon';
 import SkillIcon from './icons/SkillIcon';
 
-const menuItems = [
+const allItems = [
   { view: MainView.Kits, label: 'kits', Icon: SidebarKitsIcon },
   { view: MainView.Skills, label: 'skills', Icon: SkillIcon },
   { view: MainView.Connectors, label: 'connectors', Icon: SidebarMcpIcon },
@@ -21,9 +22,10 @@ const menuItemClassName =
   'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[length:var(--lobster-text-sidebarCompact)] text-foreground transition-colors duration-150 hover:bg-surface-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary/40';
 const selectedMenuItemClassName = `${menuItemClassName} bg-surface-raised font-medium`;
 
-type CapabilityView = typeof menuItems[number]['view'];
+type CapabilityView = typeof allItems[number]['view'];
 
 interface SidebarCapabilitiesMenuProps {
+  visibility: ClientVisibility;
   activeView: MainView;
   isCollapsed: boolean;
   onSelect: (view: CapabilityView) => void;
@@ -34,6 +36,7 @@ interface SidebarCapabilitiesMenuProps {
 }
 
 const SidebarCapabilitiesMenu: React.FC<SidebarCapabilitiesMenuProps> = ({
+  visibility,
   activeView,
   isCollapsed,
   onSelect,
@@ -42,6 +45,9 @@ const SidebarCapabilitiesMenu: React.FC<SidebarCapabilitiesMenuProps> = ({
   iconClassName,
   activeIconClassName,
 }) => {
+  const menuItems = allItems.filter(item => visibility.allows(item.view));
+  const multiple = menuItems.length > 1;
+  const first = menuItems[0];
   const [isOpen, setIsOpen] = useState(false);
   // Stays true briefly after closing so the menu can play its exit animation.
   const [isMenuMounted, setIsMenuMounted] = useState(false);
@@ -54,7 +60,6 @@ const SidebarCapabilitiesMenu: React.FC<SidebarCapabilitiesMenuProps> = ({
   const isActive = selectedIndex !== -1;
 
   useEffect(() => {
-    // Entering Kits from the sidebar should keep its newly opened menu visible.
     if (!isActive || isCollapsed) setIsOpen(false);
   }, [isActive, isCollapsed]);
 
@@ -138,8 +143,14 @@ const SidebarCapabilitiesMenu: React.FC<SidebarCapabilitiesMenuProps> = ({
     triggerRef.current?.focus();
   };
 
-  const openKitsMenu = () => {
-    onSelect(MainView.Kits);
+  if (!first) return null;
+  const TriggerIcon = first.Icon;
+  const title = menuItems.length === allItems.length
+    ? i18nService.t('skillsAndConnectors')
+    : menuItems.map(item => i18nService.t(item.label)).join(' · ');
+  const openMenu = () => {
+    onSelect(first.view);
+    if (!multiple) return;
     setIsOpen(true);
     itemRefs.current[0]?.focus();
   };
@@ -149,39 +160,39 @@ const SidebarCapabilitiesMenu: React.FC<SidebarCapabilitiesMenuProps> = ({
       <button
         ref={triggerRef}
         type="button"
-        aria-haspopup="menu"
-        aria-expanded={isOpen}
+        aria-haspopup={multiple ? 'menu' : undefined}
+        aria-expanded={multiple ? isOpen : undefined}
         aria-controls={isOpen ? menuId : undefined}
         aria-current={isActive ? 'page' : undefined}
-        title={i18nService.t('skillsAndConnectors')}
+        title={title}
         className={isActive || isOpen ? activeClassName : className}
-        onClick={openKitsMenu}
+        onClick={openMenu}
         onKeyDown={(event) => {
           if (event.key === 'ArrowDown' || event.key === 'ArrowUp' || event.key === 'ArrowRight') {
             event.preventDefault();
-            openKitsMenu();
+            openMenu();
           } else if (event.key === 'Escape') {
             setIsOpen(false);
           }
         }}
       >
-        <SidebarKitsIcon className={isActive || isOpen ? (activeIconClassName ?? iconClassName) : iconClassName} />
-        <span className="min-w-0 flex-1 truncate">{i18nService.t('skillsAndConnectors')}</span>
-        <ChevronRightIcon
+        <TriggerIcon className={isActive || isOpen ? (activeIconClassName ?? iconClassName) : iconClassName} />
+        <span className="min-w-0 flex-1 truncate">{title}</span>
+        {multiple && <ChevronRightIcon
           aria-hidden="true"
           className={`h-3.5 w-3.5 shrink-0 text-secondary transition-all duration-150 ${
             isOpen
               ? 'translate-x-0.5 opacity-100'
               : 'opacity-0 group-hover:translate-x-0.5 group-hover:opacity-100 group-focus-visible:translate-x-0.5 group-focus-visible:opacity-100'
           }`}
-        />
+        />}
       </button>
       {(isOpen || isMenuMounted) && !isCollapsed && createPortal(
         <div
           ref={menuRef}
           id={menuId}
           role="menu"
-          aria-label={i18nService.t('skillsAndConnectors')}
+          aria-label={title}
           aria-hidden={!isOpen}
           data-state={isOpen ? 'open' : 'closed'}
           className="sidebar-capabilities-menu non-draggable fixed z-[9999] w-44 max-w-[calc(100vw-16px)] space-y-0.5 rounded-xl border border-border bg-surface p-1 text-foreground shadow-popover"

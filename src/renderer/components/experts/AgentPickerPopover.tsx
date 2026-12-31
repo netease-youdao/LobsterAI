@@ -5,6 +5,7 @@ import { ENABLE_EXPERT_PLAZA_UI } from '@shared/featureFlags';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import { i18nService } from '../../services/i18n';
 import { reportExpertJourney } from '../../services/usageAnalytics';
 import type { RootState } from '../../store';
@@ -60,8 +61,9 @@ const AgentPickerPopover: React.FC<AgentPickerPopoverProps> = ({
   const shownRef = useRef(false);
 
   const t = (key: string) => i18nService.t(key);
+  const showExpertsEntry = useClientFeature(ClientFeature.Experts);
   const shouldShowSearch = !narrow;
-  const shouldShowExplore = !narrow && showExplorePlaza && ENABLE_EXPERT_PLAZA_UI;
+  const shouldShowExplore = !narrow && showExplorePlaza && ENABLE_EXPERT_PLAZA_UI && showExpertsEntry;
 
   const updatePosition = useCallback(() => {
     const rect = anchorRef.current?.getBoundingClientRect();

@@ -1,6 +1,6 @@
 import { ChatBubbleLeftRightIcon } from '@heroicons/react/24/outline';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { useDispatch,useSelector } from 'react-redux';
+import { shallowEqual, useDispatch, useSelector } from 'react-redux';
 
 import { AgentUiEvent } from '../shared/agent/constants';
 import { ExpertUiEvent } from '../shared/agent/presets';
@@ -75,7 +75,7 @@ import OwnershipHost from './components/ownership/OwnershipHost';
 import { ScheduledTasksView } from './components/scheduledTasks';
 import { OpenRunConversation } from './components/scheduledTasks/RunFollowUp';
 import type { SettingsOpenOptions } from './components/Settings';
-import { SettingsTabId } from './components/settings/settingsTabs';
+import { SettingsTabId, settingsTabTarget } from './components/settings/settingsTabs';
 import Sidebar from './components/Sidebar';
 import { SkillsAndConnectorsView, SkillsConnectorsSection } from './components/skillsAndConnectors';
 import SkinBackdrop, { SkinBackdropVariant } from './components/skin/SkinBackdrop';
@@ -110,6 +110,7 @@ import {
   isUnnamedCustomProvider,
   ShortcutAction,
 } from './config';
+import { clientVisibility } from './features/enterpriseAccount/clientFeatures';
 import { selectIsEnterpriseAccount } from './features/enterpriseAccount/selectors';
 import { useTeamSkillSync } from './features/enterpriseAccount/useTeamSkillSync';
 import { SkinProvider } from './providers/SkinProvider';
@@ -287,7 +288,7 @@ const App: React.FC = () => {
   const [showSettings, setShowSettings] = useState(false);
   const [showFeedback, setShowFeedback] = useState(false);
   const [settingsOptions, setSettingsOptions] = useState<SettingsOpenOptions & { requestId: number }>({ requestId: 0 });
-  const [mainView, setMainView] = useState<MainView>(MainView.Cowork);
+  const [requestedView, setMainView] = useState<MainView>(MainView.Cowork);
   const [activePluginPanel, setActivePluginPanel] = useState<DshEmbeddedPluginTarget | null>(null);
   const [expertRequest, setExpertRequest] = useState<{ presetId: string }>();
   const [libraryNavigationRequest, setLibraryNavigationRequest] = useState<{
@@ -366,6 +367,16 @@ const App: React.FC = () => {
   const authIsLoading = useSelector((state: RootState) => state.auth.isLoading);
   const authIsLoggedIn = useSelector((state: RootState) => state.auth.isLoggedIn);
   useTeamSkillSync(authIsLoggedIn);
+  const hiddenKeys = useSelector((state: RootState) => state.auth.isLoggedIn
+    ? state.enterpriseAccount.context?.clientFeaturePolicy?.hiddenKeys : undefined, shallowEqual);
+  const visibility = useMemo(() => clientVisibility(hiddenKeys ? { hiddenKeys } : undefined), [hiddenKeys]);
+  const mainView = visibility.resolve(requestedView);
+  useEffect(() => {
+    if (requestedView !== mainView) setMainView(mainView);
+  }, [mainView, requestedView]);
+  const settingsConfig = useMemo(() => ({
+    ...enterpriseConfig, ui: { ...enterpriseConfig?.ui, ...visibility.settings },
+  }), [enterpriseConfig, visibility]);
   const authSessionStatus = useSelector((state: RootState) => state.auth.sessionStatus);
   const authAccessState = useSelector((state: RootState) => state.auth.accessState);
   const isEnterpriseAccount = useSelector(selectIsEnterpriseAccount);
@@ -817,6 +828,7 @@ const App: React.FC = () => {
   }, [isInitialized, defaultSelectedModel?.id, defaultSelectedModel?.providerKey]);
 
   const handleShowSettings = useCallback((options?: SettingsOpenOptions) => {
+    if (!settingsTabTarget(options?.initialTab, settingsConfig.ui)) return;
     setRemoteControlGeneration(null);
     setPendingRemoteControl(null);
     setSettingsOptions((current) => ({
@@ -829,11 +841,12 @@ const App: React.FC = () => {
       requestId: current.requestId + 1,
     }));
     setShowSettings(true);
-  }, []);
+  }, [settingsConfig]);
 
   const handleShowSkills = useCallback(() => {
+    if (!visibility.allows(MainView.Skills)) return;
     setMainView(MainView.Skills);
-  }, []);
+  }, [visibility]);
 
   const handleShowCowork = useCallback(() => {
     setMainView(MainView.Cowork);
@@ -846,21 +859,24 @@ const App: React.FC = () => {
 
   const [runTarget, setRunTarget] = useState<{ generation: number; ids?: string[]; nonce: number }>();
   const handleShowScheduledTasks = useCallback((ids?: string[]) => {
+    if (!visibility.allows(MainView.ScheduledTasks)) return;
     setRunTarget(previous => ({ generation: accountGeneration, ids, nonce: (previous?.nonce ?? 0) + 1 }));
     setMainView(MainView.ScheduledTasks);
-  }, [accountGeneration]);
+  }, [accountGeneration, visibility]);
 
   const handleShowMcp = useCallback(() => {
+    if (!visibility.allows(MainView.Connectors)) return;
     setMainView(MainView.Connectors);
-  }, []);
+  }, [visibility]);
 
   const handleShowLibrary = useCallback(() => {
+    if (!visibility.allows(MainView.Library)) return;
     setLibraryNavigationRequest(current => ({
       source: LibrarySourceFilter.Local,
       requestId: current.requestId + 1,
     }));
     setMainView(MainView.Library);
-  }, []);
+  }, [visibility]);
 
   const handlePluginDraft = useCallback((text: string) => {
     const { auth, cowork } = store.getState();
@@ -963,6 +979,7 @@ const App: React.FC = () => {
 
   useEffect(() => {
     const handleOpenCloudLibrary = (): void => {
+      if (!visibility.allows(MainView.Library)) return;
       setLibraryNavigationRequest(current => ({
         source: LibrarySourceFilter.Cloud,
         requestId: current.requestId + 1,
@@ -973,7 +990,7 @@ const App: React.FC = () => {
     return () => {
       window.removeEventListener(LibraryNavigationEvent.OpenCloud, handleOpenCloudLibrary);
     };
-  }, []);
+  }, [visibility]);
 
   const handleOpenLibrarySession = useCallback((session: LibrarySessionRef) => {
     setMainView(MainView.Cowork);
@@ -987,15 +1004,16 @@ const App: React.FC = () => {
   }, [dispatch]);
 
   const handleShowKits = useCallback(() => {
+    if (!visibility.allows(MainView.Kits)) return;
     setMainView(MainView.Kits);
-  }, []);
+  }, [visibility]);
 
   const handleShowExperts = useCallback((event?: Event) => {
-    if (!ENABLE_EXPERT_PLAZA_UI) return;
+    if (!ENABLE_EXPERT_PLAZA_UI || !visibility.allows(MainView.Experts)) return;
     const presetId = (event as CustomEvent<{ presetId?: unknown }> | undefined)?.detail?.presetId;
     setExpertRequest(typeof presetId === 'string' ? { presetId } : undefined);
     setMainView(MainView.Experts);
-  }, []);
+  }, [visibility]);
 
   useEffect(() => {
     window.addEventListener(ExpertUiEvent.OpenPlaza, handleShowExperts);
@@ -1161,7 +1179,7 @@ const App: React.FC = () => {
         return;
       }
       setPendingRemoteControl(null);
-      if (target.kind === 'view' && target.view === MainView.Experts && !ENABLE_EXPERT_PLAZA_UI) return;
+      if (target.kind === 'view' && (!visibility.allows(target.view) || (target.view === MainView.Experts && !ENABLE_EXPERT_PLAZA_UI))) return;
       if (target.kind === 'settings') {
         handleShowSettings({ initialTab: target.tab });
         return;
@@ -1185,7 +1203,7 @@ const App: React.FC = () => {
     };
     window.addEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
     return () => window.removeEventListener(AppDeepLinkEvent.Navigate, handleDeepLink);
-  }, [accountGeneration, currentSessionId, handleNewChat, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted, mainView]);
+  }, [accountGeneration, currentSessionId, handleNewChat, handleShowExperts, handleShowLibrary, handleShowSettings, isAuthGateRestricted, mainView, visibility]);
 
   const handleCreateSkillByChat = useCallback(() => {
     dispatch(setDraftPrompt({ sessionId: '__home__', draft: i18nService.t('skillCreatorPrompt') }));
@@ -1946,6 +1964,7 @@ const App: React.FC = () => {
       });
     };
     const openGlobalSkills = () => {
+      if (!visibility.allows(MainView.Skills)) return;
       setShowSettings(false);
       setMainView(MainView.Skills);
     };
@@ -1962,7 +1981,7 @@ const App: React.FC = () => {
       window.removeEventListener(AgentUiEvent.OpenGlobalSkills, openGlobalSkills);
       window.removeEventListener(AgentUiEvent.OpenSkillsMarketplace, openGlobalSkills);
     };
-  }, [handleShowSettings]);
+  }, [handleShowSettings, visibility]);
 
   useEffect(() => {
     const openFeedback = () => setShowFeedback(true);
@@ -1986,15 +2005,17 @@ const App: React.FC = () => {
     const openRequestedPage = () => {
       void companion.consumeMainPage().then(page => {
         if (page === DesktopCompanionMainPage.Kits || page === DesktopCompanionMainPage.Skills) {
+          const view = page === DesktopCompanionMainPage.Kits ? MainView.Kits : MainView.Skills;
+          if (!visibility.allows(view)) return;
           setShowSettings(false);
-          setMainView(page === DesktopCompanionMainPage.Kits ? MainView.Kits : MainView.Skills);
+          setMainView(view);
         }
       }).catch(error => console.error('[DesktopCompanion] failed to open the requested page', error));
     };
     const unsubscribe = companion.onMainPageRequested(openRequestedPage);
     openRequestedPage();
     return unsubscribe;
-  }, [isAuthGateRestricted, isInitialized]);
+  }, [isAuthGateRestricted, isInitialized, visibility]);
 
   // 监听托盘菜单新建任务的 IPC 事件
   useEffect(() => {
@@ -2353,7 +2374,7 @@ const App: React.FC = () => {
                 initialTabRequestId={settingsOptions.requestId}
                 notice={settingsOptions.notice}
                 onUpdateFound={handleUpdateFound}
-                enterpriseConfig={enterpriseConfig}
+                enterpriseConfig={settingsConfig}
               />
             </SkinProvider>
           )}
@@ -2445,7 +2466,8 @@ const App: React.FC = () => {
         <Sidebar
           onShowLogin={handleShowLogin}
           onShowSettings={handleShowSettings}
-          hideDeviceManagement={enterpriseConfig?.ui?.['settings.remoteDevices'] === 'hide'}
+          visibility={visibility}
+          hideDeviceManagement={settingsConfig.ui['settings.remoteDevices'] === 'hide'}
           remoteControlOpen={remoteControlGeneration === accountGeneration}
           onRemoteControlOpenChange={handleRemoteControlOpen}
           onBatchModeChange={setSidebarBatchMode}
@@ -2485,6 +2507,7 @@ const App: React.FC = () => {
             )}
             {mainView === MainView.Skills || mainView === MainView.Connectors || mainView === MainView.Kits ? (
               <SkillsAndConnectorsView
+                sections={visibility.sections}
                 onReturnToTask={handleOpenOwnershipTask}
                 activeSection={mainView === MainView.Connectors ? SkillsConnectorsSection.Connectors : mainView === MainView.Kits ? SkillsConnectorsSection.Kits : SkillsConnectorsSection.Skills}
                 onSectionChange={handleSkillsConnectorsSectionChange}
@@ -2536,7 +2559,8 @@ const App: React.FC = () => {
                 isSidebarCollapsed={isSidebarCollapsed}
                 onToggleSidebar={handleToggleSidebar}
                 onNewChat={handleNewChat}
-                onManagePlugins={() => handleShowSettings({ initialTab: SettingsTabId.Plugins })}
+                onManagePlugins={settingsConfig.ui['settings.plugins'] === 'hide'
+                  ? undefined : () => handleShowSettings({ initialTab: SettingsTabId.Plugins })}
                 updateBadge={collapsedHeaderUpdateBadge}
               />
             ) : (
@@ -2590,7 +2614,7 @@ const App: React.FC = () => {
           initialTabRequestId={settingsOptions.requestId}
           notice={settingsOptions.notice}
           onUpdateFound={handleUpdateFound}
-          enterpriseConfig={enterpriseConfig}
+          enterpriseConfig={settingsConfig}
         />
       )}
       {showFeedback && <FeedbackDialog onClose={() => setShowFeedback(false)} />}

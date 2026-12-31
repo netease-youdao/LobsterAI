@@ -1,3 +1,4 @@
+import { normalizeClientFeaturePolicy } from '../../shared/enterpriseAccount/clientFeatures';
 import {
   EnterpriseAccountMode,
   EnterpriseAccountRequestHeader,
@@ -207,6 +208,7 @@ export function normalizeEnterpriseAccountContext(
   const candidate = findContextCandidate(value);
   if (!candidate) return null;
 
+  const clientFeaturePolicy = normalizeClientFeaturePolicy(candidate.clientFeaturePolicy);
   const enterpriseId = readEnterpriseId(candidate.enterpriseId);
   const memberId = readEnterpriseId(candidate.memberId);
   const enterpriseName = readString(candidate.enterpriseName);
@@ -222,6 +224,7 @@ export function normalizeEnterpriseAccountContext(
     enterpriseName,
     role,
     permissions: readPermissions(candidate.permissions, role),
+    ...(clientFeaturePolicy ? { clientFeaturePolicy } : {}),
     ...(candidate.mcpPolicy ? { mcpPolicy: normalizeMcpPolicy(candidate.mcpPolicy) } : {}),
     ...(candidate.skillPolicy ? { skillPolicy: normalizeSkillPolicy(candidate.skillPolicy) } : {}),
     memberQuota: readMemberQuota(candidate.memberQuota),
@@ -247,10 +250,15 @@ export function normalizeEnterpriseAccountIdentities(
 
 export function getPersistedEnterpriseAccountContext(
   store: SqliteStore,
+  origin?: string,
 ): EnterpriseAccountContext | null {
   try {
     const persisted = store.get<unknown>(EnterpriseAccountStoreKey.Context);
-    return normalizeEnterpriseAccountContext(persisted);
+    const context = normalizeEnterpriseAccountContext(persisted);
+    if (context?.clientFeaturePolicy && origin && isRecord(persisted) && persisted.clientFeatureOrigin !== origin) {
+      delete context.clientFeaturePolicy;
+    }
+    return context;
   } catch (error) {
     console.warn('[EnterpriseAccount] failed to read persisted account context', error);
     return null;
@@ -260,8 +268,15 @@ export function getPersistedEnterpriseAccountContext(
 export function persistEnterpriseAccountContext(
   store: SqliteStore,
   context: EnterpriseAccountContext,
-): void {
-  store.set(EnterpriseAccountStoreKey.Context, context);
+  origin?: string,
+): EnterpriseAccountContext {
+  const previous = !context.clientFeaturePolicy && origin ? getPersistedEnterpriseAccountContext(store, origin) : null;
+  const next = previous?.clientFeaturePolicy && previous.enterpriseId === context.enterpriseId
+    && previous.memberId === context.memberId
+    ? { ...context, clientFeaturePolicy: previous.clientFeaturePolicy } : context;
+  store.set(EnterpriseAccountStoreKey.Context, next.clientFeaturePolicy && origin
+    ? { ...next, clientFeatureOrigin: origin } : next);
+  return next;
 }
 
 export function clearEnterpriseAccountContext(store: SqliteStore): void {
@@ -281,7 +296,8 @@ export function buildEnterpriseAccountRequestHeaders(
 export async function fetchEnterpriseAccountContext(
   deps: EnterpriseAccountContextApiDeps,
 ): Promise<EnterpriseAccountContextResult> {
-  const url = `${deps.getServerBaseUrl()}/api/enterprise/context?includeSkills=true&includeMcp=true`;
+  const origin = deps.getServerBaseUrl();
+  const url = `${origin}/api/enterprise/context?includeSkills=true&includeMcp=true&includeClientFeatures=true`;
   const requestTimeoutMs = resolveRequestTimeoutMs(deps.requestTimeoutMs);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), requestTimeoutMs);
@@ -296,11 +312,11 @@ export async function fetchEnterpriseAccountContext(
     const code = readInteger(body.code);
     const message = readString(body.message);
 
-    if (deps.isRequestCurrent?.() === false) {
+    if (deps.isRequestCurrent?.() === false || origin !== deps.getServerBaseUrl()) {
       console.debug('[EnterpriseAccount] discarded context response after auth state changed');
       return {
         success: false,
-        context: getPersistedEnterpriseAccountContext(deps.store),
+        context: getPersistedEnterpriseAccountContext(deps.store, deps.getServerBaseUrl()),
         error: 'Authentication state changed during enterprise context refresh',
       };
     }
@@ -324,20 +340,20 @@ export async function fetchEnterpriseAccountContext(
       }
       return {
         success: false,
-        context: getPersistedEnterpriseAccountContext(deps.store),
+        context: getPersistedEnterpriseAccountContext(deps.store, deps.getServerBaseUrl()),
         error: message || `HTTP ${response.status}`,
       };
     }
 
-    const context = normalizeEnterpriseAccountContext(body.data);
+    let context = normalizeEnterpriseAccountContext(body.data);
     if (context) {
-      persistEnterpriseAccountContext(deps.store, context);
+      context = persistEnterpriseAccountContext(deps.store, context, origin);
       console.debug(`[EnterpriseAccount] refreshed context for enterprise ${context.enterpriseId} with role ${context.role}`);
     } else if (readAccountMode(body.data) === EnterpriseAccountMode.Enterprise) {
       console.warn('[EnterpriseAccount] rejected incomplete enterprise account context; preserving the last valid context');
       return {
         success: false,
-        context: getPersistedEnterpriseAccountContext(deps.store),
+        context: getPersistedEnterpriseAccountContext(deps.store, deps.getServerBaseUrl()),
         error: 'Enterprise account context response was incomplete',
       };
     } else {
@@ -355,7 +371,7 @@ export async function fetchEnterpriseAccountContext(
     );
     return {
       success: false,
-      context: getPersistedEnterpriseAccountContext(deps.store),
+      context: getPersistedEnterpriseAccountContext(deps.store, deps.getServerBaseUrl()),
       error: timedOut
         ? 'Enterprise account context request timed out'
         : error instanceof Error

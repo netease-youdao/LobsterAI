@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
+import { ClientFeature } from '../../shared/enterpriseAccount/clientFeatures';
 import {
   EnterpriseAccountMode,
   EnterpriseApiErrorCode,
@@ -171,7 +172,7 @@ describe('enterprise account context refresh', () => {
     const result = await fetchEnterpriseAccountContext({
       getServerBaseUrl: () => 'https://example.test',
       fetchWithAuth: async (url, options) => {
-        expect(url).toBe('https://example.test/api/enterprise/context?includeSkills=true&includeMcp=true');
+        expect(url).toBe('https://example.test/api/enterprise/context?includeSkills=true&includeMcp=true&includeClientFeatures=true');
         expect(options?.headers).toEqual({ Accept: 'application/json' });
         expect(options?.signal).toBeInstanceOf(AbortSignal);
         return jsonResponse({ code: 0, data: context });
@@ -434,5 +435,42 @@ describe('enterprise quota request', () => {
       reason: EnterpriseQuotaReason.EnterprisePoolExhausted,
       errorCode: EnterpriseApiErrorCode.EnterprisePoolExhausted,
     });
+  });
+});
+
+describe('enterprise entry policy cache', () => {
+  const origin = 'https://example.test';
+  const restricted = { ...createContext(), clientFeaturePolicy: { hiddenKeys: [ClientFeature.Skills] } };
+
+  test('only reuses a missing policy for the same server, team and member, respecting an explicit reset', () => {
+    const store = createStore();
+    for (const [context, server] of [
+      [createContext(1002), origin],
+      [{ ...createContext(), memberId: 2002 }, origin],
+      [createContext(), 'https://other.test'],
+    ] as const) {
+      persistEnterpriseAccountContext(store, restricted, origin);
+      expect(persistEnterpriseAccountContext(store, context, server).clientFeaturePolicy).toBeUndefined();
+    }
+    persistEnterpriseAccountContext(store, restricted, origin);
+    expect(persistEnterpriseAccountContext(store, createContext(), origin)).toEqual(restricted);
+    expect(getPersistedEnterpriseAccountContext(store, 'https://other.test')).toEqual(createContext());
+    persistEnterpriseAccountContext(store, { ...createContext(), clientFeaturePolicy: { hiddenKeys: [] } }, origin);
+    expect(getPersistedEnterpriseAccountContext(store, origin)?.clientFeaturePolicy?.hiddenKeys).toEqual([]);
+  });
+
+  test('rejects a late response after switching servers', async () => {
+    const store = createStore();
+    let server = origin;
+    const result = await fetchEnterpriseAccountContext({
+      store,
+      getServerBaseUrl: () => server,
+      fetchWithAuth: async () => {
+        server = 'https://other.test';
+        return jsonResponse({ code: 0, data: restricted });
+      },
+    });
+    expect(result.success).toBe(false);
+    expect(getPersistedEnterpriseAccountContext(store, server)).toBeNull();
   });
 });

@@ -9,6 +9,7 @@ import React, { useCallback, useEffect, useId, useMemo, useRef } from 'react';
 
 import { i18nService } from '@/services/i18n';
 
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import {
   createPublishingAnalyticsDialog,
   getPublishingDialogTypeForQuota,
@@ -40,6 +41,7 @@ const PublishingQuotaLimitDialog: React.FC<PublishingQuotaLimitDialogProps> = ({
   onLearnBenefits = onSubscribe,
   analyticsAttempt,
 }) => {
+  const showLibraryEntry = useClientFeature(ClientFeature.Library);
   const titleId = useId();
   const descriptionId = useId();
   const initialButtonRef = useRef<HTMLButtonElement>(null);
@@ -179,27 +181,30 @@ const PublishingQuotaLimitDialog: React.FC<PublishingQuotaLimitDialogProps> = ({
 
         <div className="mt-6 flex justify-end gap-3">
           <button
+            ref={!showLibraryEntry ? initialButtonRef : undefined}
             type="button"
             onClick={handleClose}
             className="h-9 rounded-lg border border-border px-4 text-sm text-secondary hover:bg-surface"
           >
             {t('cancel')}
           </button>
-          <button
-            ref={initialButtonRef}
-            type="button"
-            onClick={() => {
-              reportAction(
-                PublishingAnalyticsActionType.Click,
-                PublishingAnalyticsCtaId.Primary,
-                PublishingAnalyticsTarget.ManageCloud,
-              );
-              onManage();
-            }}
-            className="h-9 rounded-lg bg-action px-5 text-sm font-medium text-action-foreground transition-colors hover:bg-action-hover"
-          >
-            {t('publishingQuotaManage')}
-          </button>
+          {showLibraryEntry && (
+            <button
+              ref={initialButtonRef}
+              type="button"
+              onClick={() => {
+                reportAction(
+                  PublishingAnalyticsActionType.Click,
+                  PublishingAnalyticsCtaId.Primary,
+                  PublishingAnalyticsTarget.ManageCloud,
+                );
+                onManage();
+              }}
+              className="h-9 rounded-lg bg-action px-5 text-sm font-medium text-action-foreground transition-colors hover:bg-action-hover"
+            >
+              {t('publishingQuotaManage')}
+            </button>
+          )}
         </div>
       </div>
     </PublishingRestrictionDialogShell>

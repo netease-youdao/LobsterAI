@@ -52,6 +52,12 @@ export const normalizeSettingsTab = (tab?: SettingsTab): SettingsTab => (
   !tab || RETIRED_SETTINGS_TABS.has(tab) || (!ENABLE_MOBILE_REMOTE_AND_CLOUD_SYNC && tab === SettingsTabId.RemoteDevices) ? SettingsTabId.General : tab
 );
 
+// Opening settings may fall back to the first available tab. A link to a hidden tab is ignored.
+export function settingsTabTarget(tab?: SettingsTab, ui?: Record<string, string>): SettingsTab | undefined {
+  const target = tab && normalizeSettingsTab(tab);
+  return SETTINGS_TAB_ORDER.find(key => (!target || target === key) && ui?.[`settings.${key}`] !== 'hide');
+}
+
 export const filterVisibleSettingsTabs = <T extends { key: SettingsTab }>(
   tabsByKey: ReadonlyMap<SettingsTab, T>,
   enterpriseUi?: Record<string, string>,

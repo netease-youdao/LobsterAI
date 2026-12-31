@@ -1,3 +1,4 @@
+import type { ClientFeaturePolicy } from './clientFeatures';
 import type {
   EnterpriseMemberRole,
   EnterpriseQuotaReason,
@@ -29,6 +30,7 @@ export interface EnterpriseCreditPool {
 }
 
 export interface EnterpriseAccountContext {
+  clientFeaturePolicy?: ClientFeaturePolicy;
   mcpPolicy?: McpPolicy;
   mcpInstalls?: TeamMcpInstall[];
   skillPolicy?: SkillPolicy;

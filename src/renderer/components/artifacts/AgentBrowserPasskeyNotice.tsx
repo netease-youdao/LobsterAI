@@ -9,12 +9,15 @@ import React, { useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
+
 interface Props {
   notice: BrowserPasskeyNotice;
   onResolve: (action: BrowserPasskeyAction) => Promise<boolean>;
 }
 
 const AgentBrowserPasskeyNotice: React.FC<Props> = ({ notice, onResolve }) => {
+  const showBrowserEntry = useClientFeature(ClientFeature.Browser);
   const [busy, setBusy] = useState(false);
   const waiting = notice.status === BrowserPasskeyStatus.Waiting;
   const resolve = async (action: BrowserPasskeyAction, openSettings = false) => {
@@ -47,10 +50,12 @@ const AgentBrowserPasskeyNotice: React.FC<Props> = ({ notice, onResolve }) => {
                 {i18nService.t('agentBrowserPasskeyCancel')}
               </button>
             ) : null}
-            <button type="button" disabled={busy} onClick={() => void resolve(BrowserPasskeyAction.Cancel, true)}
-              className="rounded-md border border-border bg-surface px-2 py-1 text-foreground hover:bg-surface-raised disabled:opacity-50">
-              {i18nService.t('agentBrowserPasskeySettings')}
-            </button>
+            {showBrowserEntry && (
+              <button type="button" disabled={busy} onClick={() => void resolve(BrowserPasskeyAction.Cancel, true)}
+                className="rounded-md border border-border bg-surface px-2 py-1 text-foreground hover:bg-surface-raised disabled:opacity-50">
+                {i18nService.t('agentBrowserPasskeySettings')}
+              </button>
+            )}
           </div>
         </div>
         <button type="button" disabled={busy} onClick={() => void resolve(BrowserPasskeyAction.Dismiss)}

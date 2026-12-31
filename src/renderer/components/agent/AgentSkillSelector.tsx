@@ -6,6 +6,7 @@ import { useDispatch, useSelector } from 'react-redux';
 import type { SkillSecurityReport as SkillSecurityReportData } from '../../../main/libs/skillSecurity/skillSecurityTypes';
 import { AgentUiEvent } from '../../../shared/agent/constants';
 import { allowedMarket, selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import {
   installMissingSkillsFromMarketplace,
   resolveMissingAgentSkillIds,
@@ -24,6 +25,7 @@ interface AgentSkillSelectorProps {
 }
 
 const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillIds, onChange }) => {
+  const showSkillsEntry = useClientFeature(ClientFeature.Skills);
   const dispatch = useDispatch();
   const skills = useSelector(selectAvailableSkills);
   const policy = useSelector((state: RootState) => state.enterpriseAccount.context?.skillPolicy);
@@ -162,13 +164,15 @@ const AgentSkillSelector: React.FC<AgentSkillSelectorProps> = ({ selectedSkillId
                     : i18nService.t('agentMissingSkillsInstallAll')}
                 </span>
               </button>
-              <button
-                type="button"
-                onClick={handleOpenMarketplace}
-                className="rounded-md border border-amber-500/35 px-2 py-1 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/15 dark:text-amber-200"
-              >
-                {i18nService.t('agentMissingSkillsOpenMarket')}
-              </button>
+              {showSkillsEntry && (
+                <button
+                  type="button"
+                  onClick={handleOpenMarketplace}
+                  className="rounded-md border border-amber-500/35 px-2 py-1 text-[11px] font-medium text-amber-800 transition-colors hover:bg-amber-500/15 dark:text-amber-200"
+                >
+                  {i18nService.t('agentMissingSkillsOpenMarket')}
+                </button>
+              )}
             </div>
           </div>
           <p className="mt-1 text-[11px] leading-4 text-amber-800/80 dark:text-amber-200/80">

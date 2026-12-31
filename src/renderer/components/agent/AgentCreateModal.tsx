@@ -25,6 +25,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSelector } from 'react-redux';
 
 import { selectAvailableSkills } from '../../features/enterpriseAccount/teamSkills';
+import { ClientFeature, useClientFeature } from '../../features/enterpriseAccount/useClientFeature';
 import { agentService } from '../../services/agent';
 import { getAgentImPlatforms } from '../../services/agentImBindings';
 import { saveAgentOnboardingMeta } from '../../services/agentOnboarding';
@@ -129,6 +130,7 @@ const AgentCreateModal: React.FC<AgentCreateModalProps> = ({
   presentation = 'modal',
   source = AGENT_CREATE_ANALYTICS_DEFAULT_SOURCE,
 }) => {
+  const showExpertsEntry = useClientFeature(ClientFeature.Experts);
   const globalSelectedModel = useSelector((state: RootState) => state.model.defaultSelectedModel);
   const agents = useSelector((state: RootState) => state.agent.agents);
   const skills = useSelector(selectAvailableSkills);
@@ -1158,7 +1160,7 @@ const AgentCreateModal: React.FC<AgentCreateModalProps> = ({
       {/* Footer */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-border/70 px-6 py-3.5">
         <div className="min-w-0">
-          {ENABLE_EXPERT_PLAZA_UI && (
+          {ENABLE_EXPERT_PLAZA_UI && showExpertsEntry && (
             <button
               type="button"
               onClick={() => {
