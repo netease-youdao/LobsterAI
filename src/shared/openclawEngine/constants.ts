@@ -107,6 +107,12 @@ export const OpenClawEngineErrorCode = {
   RuntimeEntryMissing: 'runtime_entry_missing',
   /** The bundle exists, but required worker implementations are missing or unreadable. */
   RuntimeFilesMissing: 'runtime_files_missing',
+  /** Node and the runtime resolver must use the same managed bundle directory. */
+  HostBundlePathMismatch: 'host_bundle_path_mismatch',
+  /** The host bundle is readable, but a managed plugin could not import a runtime dependency. */
+  HostPluginImportFailed: 'host_plugin_import_failed',
+  /** The authenticated host route is unavailable without evidence of a missing file or dependency. */
+  HostOpsUnavailable: 'host_ops_unavailable',
   /** A targeted startup migration/recovery failed; retain its source during Quick Repair. */
   StartupCompatibilityFailed: 'startup_compatibility_failed',
   MemoryDreamingMigrationFailed: 'memory_dreaming_migration_failed',

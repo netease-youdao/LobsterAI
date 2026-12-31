@@ -193,6 +193,43 @@ describe('ensureAppOwnedProfile stale seeded link cleanup', () => {
 });
 
 describe('ensureAppOwnedProfile', () => {
+  test('repairs stale managed link spellings and keeps the native paths on subsequent launches', () => {
+    const root = fs.realpathSync.native(createTempDir());
+    const actual = path.join(root, 'TestUser');
+    const alias = path.join(root, 'testuser');
+    const profileDir = path.join(actual, 'profiles', DSH_PROFILE_NAME);
+    const scope = path.join(profileDir, 'node_modules', '@lobsterai');
+    const kind = process.platform === 'win32' ? 'junction' : 'dir';
+    fs.mkdirSync(scope, { recursive: true });
+    // Use an ancestor link on case-sensitive volumes to exercise the same upgrade.
+    if (!fs.existsSync(alias)) fs.symlinkSync(actual, alias, kind);
+    const hostBundleDir = path.join(alias, 'managed-bundles', 'host');
+    const channelsBundleDir = path.join(alias, 'managed-bundles', 'channels');
+    const bundles = [[DSH_HOST_BUNDLE_NAME, hostBundleDir], [DSH_CHANNELS_BUNDLE_NAME, channelsBundleDir]] as const;
+    for (const [name, target] of bundles) {
+      fs.mkdirSync(target, { recursive: true });
+      fs.symlinkSync(target, path.join(profileDir, 'node_modules', name), kind);
+    }
+    const options = { profileDir, hostBundleDir, channelsBundleDir };
+    const manifestPath = path.join(profileDir, 'package.json');
+    const { manifest } = mergeAppOwnedProfileManifest(null, options);
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+
+    ensureAppOwnedProfile(options);
+    const { dependencies } = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    for (const [name, target] of bundles) {
+      const link = path.join(profileDir, 'node_modules', name);
+      const canonical = fs.realpathSync.native(target);
+      expect(dependencies[name]).toBe(`file:${canonical.replace(/\\/g, '/')}`);
+      expect(fs.realpathSync(link)).toBe(canonical);
+      expect(path.resolve(path.dirname(link), fs.readlinkSync(link))).toBe(canonical);
+    }
+    const symlink = vi.spyOn(fs, 'symlinkSync');
+    syncBuiltinESMExports();
+    ensureAppOwnedProfile(options);
+    expect(symlink).not.toHaveBeenCalled();
+  });
+
   test('avoids unnecessary writes and does not race an active DSH manifest writer', () => {
     const root = createTempDir();
     const profileDir = path.join(root, 'profile');

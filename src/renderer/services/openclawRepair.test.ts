@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest';
 
 import { DshProfileRecoveryState } from '../../shared/dshEngine/pluginRecovery';
-import { OpenClawEnginePhase, OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
+import { OpenClawEngineErrorCode, OpenClawEnginePhase, OpenClawGatewayRepairErrorCode, OpenClawLoopbackRepairOutcome } from '../../shared/openclawEngine/constants';
 import { OpenClawRepairStage } from '../../shared/openclawEngine/repair';
 import { i18nService } from './i18n';
 import {
@@ -12,6 +12,18 @@ import {
 } from './openclawRepair';
 
 afterEach(() => vi.restoreAllMocks());
+
+test.each([
+  [OpenClawEngineErrorCode.HostBundlePathMismatch, 'dshHostRepairFailed'],
+  [OpenClawEngineErrorCode.HostPluginImportFailed, 'dshHostRepairFailed'],
+  [OpenClawEngineErrorCode.HostOpsUnavailable, 'dshHostRepairFailed'],
+  [OpenClawEngineErrorCode.RuntimeFilesMissing, 'dshBundleRepairFailed'],
+] as const)('uses the appropriate repair hint for %s', (errorCode, hint) => {
+  vi.spyOn(i18nService, 't').mockImplementation(key => key);
+  expect(resolveOpenClawRepairError({
+    success: false, status: { version: '1', phase: OpenClawEnginePhase.Error, errorCode, canRetry: true },
+  })).toBe(hint);
+});
 
 test('a failed repair distinguishes base mode from a stopped engine and prioritizes the idle and credential checks', () => {
   vi.spyOn(i18nService, 't').mockImplementation(key => key);
