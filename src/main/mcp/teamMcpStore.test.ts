@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { normalizeMcpPolicy, type TeamConnector } from '../../shared/enterpriseAccount/mcpPolicy';
 import type { EnterpriseAccountContext } from '../../shared/enterpriseAccount/types';
-import { type Probe, TeamMcpStore } from './teamMcpStore';
+import { createDshAccountConfigSync } from '../libs/dsh/dshAccountConfigSync';
+import { RemoteAccountTransition } from '../remote/remoteAccountTransition';
+import { createTeamMcpPublisher, type Probe, TeamMcpStore } from './teamMcpStore';
 
 const base: TeamConnector = {
   id: 'docs', name: 'Docs', department: 'Engineering', description: '',
@@ -108,6 +110,51 @@ describe('team MCP runtime', () => {
     ctx.mcpPolicy!.teamConnectors = [];
     expect(await store.readyForTurn(refresh)).toBe(true);
     expect(store.servers).toEqual([]);
+  });
+
+  it('withdraws tools immediately but waits for account isolation before publishing the reset', async () => {
+    const { store, deps, change, refresh } = await fixture();
+    const transition = new RemoteAccountTransition();
+    const apply = vi.fn(async () => ({ success: true }));
+    const sync = createDshAccountConfigSync(transition, apply);
+    const connect = vi.fn(async () => ({ success: true, mcpServerConnected: true }));
+    deps.publish.mockImplementation(createTeamMcpPublisher(sync, connect));
+    expect(await change()).toEqual({ success: true });
+    expect(connect).toHaveBeenCalledWith(expect.objectContaining({ waitForMcpServerId: store.servers[0].id }));
+
+    const ready = Promise.withResolvers<void>();
+    const warn = vi.spyOn(console, 'warn');
+    store.reset();
+    const switching = transition.run(() => ready.promise);
+    expect(store.servers).toEqual([]);
+    const nextTurn = store.readyForTurn(refresh);
+    await Promise.resolve();
+    expect(apply).not.toHaveBeenCalled();
+    const models = sync('server-models-updated');
+    ready.resolve();
+    await Promise.all([switching, models]);
+    expect(await nextTurn).toBe(true);
+    expect(apply).toHaveBeenCalledOnce();
+    expect(connect).toHaveBeenCalledOnce();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('keeps a failed reset blocked until a successful retry and checks connector authorization', async () => {
+    const { store, deps, change, refresh } = await fixture();
+    const apply = vi.fn().mockResolvedValue({ success: false, error: 'host unavailable' });
+    const sync = createDshAccountConfigSync(new RemoteAccountTransition(), apply);
+    const connect = vi.fn().mockResolvedValue({ success: true, mcpServerConnected: true });
+    deps.publish.mockImplementation(createTeamMcpPublisher(sync, connect));
+    expect(await change()).toEqual({ success: true });
+    const id = store.servers[0].id;
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    store.reset();
+    expect(await store.readyForTurn(refresh)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('[TeamMcp] Runtime sync failed'));
+    apply.mockResolvedValue({ success: true });
+    expect(await store.readyForTurn(refresh)).toBe(true);
+    connect.mockResolvedValue({ success: true, mcpServerConnected: true, needsReauthMcpIds: [id] });
+    expect(await deps.publish(id)).toBe(false);
   });
 
   it('isolates members, teams and server environments and cancels pending login on logout', async () => {

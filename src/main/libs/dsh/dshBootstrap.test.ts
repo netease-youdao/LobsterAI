@@ -802,7 +802,7 @@ describe('DshBootstrap.syncAllConfig', () => {
     }, { skipHostToolsSync: true });
     expect((await sync()).success).toBe(true);
     gate.resolve({ Authorization: 'Bearer stale' });
-    expect((await old).success).toBe(false);
+    expect(await old).toMatchObject({ success: false, superseded: true });
     expect(mcp).toHaveBeenCalledTimes(1);
     expect(mcp.mock.calls[0][0]).toEqual([]);
   });

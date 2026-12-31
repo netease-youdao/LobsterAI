@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { DesktopCompanionSurface } from '../../shared/desktopCompanion/constants';
 import { createCompanionWindow, dismissCompanionPanelOnBlur, onCompanionWindowReadyToShow } from './companionWindow';
 
-const { windowOptions, windowInstances } = vi.hoisted(() => ({
+const { windowOptions, windowInstances, loadFile } = vi.hoisted(() => ({
+  loadFile: vi.fn(() => Promise.resolve()),
   windowOptions: [] as BrowserWindowConstructorOptions[],
   windowInstances: [] as Array<{
     excludedFromShownWindowsMenu: boolean;
@@ -31,7 +32,8 @@ vi.mock('electron', () => ({
     setAlwaysOnTop = vi.fn();
     setVisibleOnAllWorkspaces = vi.fn();
     loadURL = vi.fn(() => Promise.resolve());
-    loadFile = vi.fn(() => Promise.resolve());
+    loadFile = loadFile;
+    isDestroyed = () => false;
     constructor(options: BrowserWindowConstructorOptions) {
       windowOptions.push(options);
       windowInstances.push(this);
@@ -245,6 +247,19 @@ describe('companion window creation', () => {
     createCompanionWindow(env, { surface, bounds, focusable: false });
     return windowOptions[0];
   };
+
+  test.each([true, false])('reports a failed load only for a live window (destroyed=%s)', async destroyed => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const error = new Error('Navigation failed');
+    loadFile.mockRejectedValueOnce(error);
+    const surface = DesktopCompanionSurface.Mascot;
+    const bounds = { x: 0, y: 0, width: 100, height: 100 };
+    const window = createCompanionWindow(env, { surface, bounds, focusable: false });
+    vi.spyOn(window, 'isDestroyed').mockReturnValue(destroyed);
+    await Promise.resolve();
+    if (destroyed) expect(log).not.toHaveBeenCalled();
+    else expect(log).toHaveBeenCalledWith(`[DesktopCompanion] ${surface} renderer failed to load`, error);
+  });
 
   test('hidden content-sized surfaces keep running animation frames, so they are measured before they open', () => {
     expect(create(DesktopCompanionSurface.Selection).webPreferences?.backgroundThrottling).toBe(false);

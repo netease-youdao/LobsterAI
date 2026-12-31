@@ -294,6 +294,16 @@ export function buildEnterpriseAccountRequestHeaders(
   };
 }
 
+// JSON parser messages can contain fragments of the response, including credentials.
+export async function readAccountResponse(response: Response): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (error) {
+    if (error instanceof SyntaxError) throw new Error('Invalid JSON in account response');
+    throw error;
+  }
+}
+
 export async function fetchEnterpriseAccountContext(
   deps: EnterpriseAccountContextApiDeps,
 ): Promise<EnterpriseAccountContextResult> {
@@ -308,7 +318,7 @@ export async function fetchEnterpriseAccountContext(
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
-    const rawBody = await response.json() as unknown;
+    const rawBody = await readAccountResponse(response);
     const body = isRecord(rawBody) ? rawBody : {};
     const code = readInteger(body.code);
     const message = readString(body.message);
@@ -397,7 +407,7 @@ export async function fetchEnterpriseAccountIdentities(
       headers: { Accept: 'application/json' },
       signal: controller.signal,
     });
-    const rawBody = await response.json() as unknown;
+    const rawBody = await readAccountResponse(response);
     const body = isRecord(rawBody) ? rawBody : {};
     const code = readInteger(body.code);
     const message = readString(body.message);

@@ -326,6 +326,7 @@ import {
   normalizeEnterpriseAccountContext,
   persistEnterpriseAccountContext,
   readAccountMode,
+  readAccountResponse,
   requestEnterpriseQuotaIncrease,
 } from './enterpriseAccount/context';
 import {
@@ -795,7 +796,7 @@ import { type LoopbackFirewallRepairResult, repairWindowsLoopbackFirewall } from
 import { getLogFilePath, initLogger } from './logger';
 import { McpRuntime } from './mcp/mcpRuntime';
 import { createNeteaseMailDesktop } from './mcp/neteaseMail/desktop';
-import { TeamMcpStore } from './mcp/teamMcpStore';
+import { createTeamMcpPublisher, TeamMcpStore } from './mcp/teamMcpStore';
 import { WecomRecoveryStore } from './mcp/wecomRecovery';
 import {
   type AccountBoundValue,
@@ -3408,6 +3409,7 @@ const syncOpenClawConfig = async (options: {
   changed: boolean;
   needsReauthMcpIds?: string[];
   mcpServerConnected?: boolean;
+  superseded?: boolean;
   status?: DshCompatEngineStatus;
   error?: string;
 }> => {
@@ -3711,6 +3713,7 @@ const syncOpenClawConfig = async (options: {
       changed: result.changed,
       needsReauthMcpIds: result.needsReauthMcpIds,
       mcpServerConnected: result.mcpServerConnected,
+      superseded: result.superseded,
       status: bootstrap.getEngineStatus(),
       error: result.error,
     };
@@ -7450,10 +7453,7 @@ if (!gotTheLock) {
     decrypt: sealed => safeStorage.decryptString(Buffer.from(sealed, 'base64')),
     waitForTools: ids => getDshBootstrap().waitForRestoredMcp(ids),
     forgetToken: id => getDshBootstrap().mcpOAuthManager.deleteToken(id),
-    publish: async id => {
-      const result = await syncOpenClawConfig({ reason: 'team-mcp-change', waitForMcpServerId: id });
-      return result.success && (!id || (result.mcpServerConnected === true && !result.needsReauthMcpIds?.includes(id)));
-    },
+    publish: createTeamMcpPublisher(syncAccountConfig, syncOpenClawConfig),
   });
   teamMcp = teamConnectors;
   const teamSkills = new TeamSkillStore({
@@ -9429,7 +9429,7 @@ if (!gotTheLock) {
       if (!resp.ok) {
         return { success: false, error: `Exchange failed: ${resp.status}` };
       }
-      const body = (await resp.json()) as {
+      const body = (await readAccountResponse(resp)) as {
         code: number;
         message?: string;
         data: {
@@ -9438,9 +9438,9 @@ if (!gotTheLock) {
           user: Record<string, unknown>;
           quota: Record<string, unknown>;
         };
-      };
-      if (body.code !== 0 || !body.data) {
-        return { success: false, error: body.message || 'Exchange failed' };
+      } | null;
+      if (body?.code !== 0 || !body.data) {
+        return { success: false, error: body?.message || 'Exchange failed' };
       }
       if (!isExchangeIntentCurrent() || !loginAttempt.isCurrent()) {
         return { success: false, error: t('authAccountChanged') };

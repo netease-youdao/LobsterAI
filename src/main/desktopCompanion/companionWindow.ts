@@ -220,6 +220,10 @@ export function createCompanionWindow(env: CompanionWindowEnvironment, options: 
   const loading = env.devServerUrl
     ? win.loadURL(new URL(`${page}?surface=${options.surface}`, env.devServerUrl).href)
     : win.loadFile(path.join(env.rendererDirectory, page), { query: { surface: options.surface } });
-  void loading.catch(error => console.error(`[DesktopCompanion] ${options.surface} renderer failed to load`, error));
+  void loading.catch(error => {
+    // An account switch can destroy the previous surface before navigation completes.
+    if (win.isDestroyed()) return;
+    console.error(`[DesktopCompanion] ${options.surface} renderer failed to load`, error);
+  });
   return win;
 }

@@ -23,6 +23,22 @@ interface Dependencies {
   publish: (id?: string) => Promise<boolean>;
 }
 
+// Policy changes and revocations are full refreshes. A manual enable must instead
+// confirm that its specific server connected, so it cannot share a queued refresh.
+export function createTeamMcpPublisher(
+  syncAccount: (reason: string) => Promise<{ success: boolean }>,
+  syncConnector: (options: { reason: string; waitForMcpServerId: string }) => Promise<{
+    success: boolean; mcpServerConnected?: boolean; needsReauthMcpIds?: string[];
+  }>,
+): Dependencies['publish'] {
+  const reason = 'team-mcp-change';
+  return async id => {
+    if (!id) return (await syncAccount(reason)).success;
+    const result = await syncConnector({ reason, waitForMcpServerId: id });
+    return result.success && result.mcpServerConnected === true && !result.needsReauthMcpIds?.includes(id);
+  };
+}
+
 export type Probe = (server: LobsterMcpServerRecord, signal: AbortSignal) => Promise<number>;
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 // Bound synchronous local IO. Credentials and installation metadata only, never tool schemas.

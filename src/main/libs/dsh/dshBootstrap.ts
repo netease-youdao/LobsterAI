@@ -2110,6 +2110,7 @@ export class DshBootstrap {
     changed: boolean;
     needsReauthMcpIds: string[];
     mcpServerConnected?: boolean;
+    superseded?: boolean;
     error?: string;
   }> {
     const generation = this.lifecycleGeneration;
@@ -2118,7 +2119,11 @@ export class DshBootstrap {
     try {
       const superseded = () => generation !== this.lifecycleGeneration || revision !== this.configRevision
         || options.isCurrent?.() === false;
-      const stale = { success: false, changed: false, needsReauthMcpIds: [] as string[] };
+      // A newer snapshot can replace a write. A stopped host must never be retried here.
+      const stale = () => ({
+        success: false, changed: false, needsReauthMcpIds: [] as string[],
+        superseded: generation === this.lifecycleGeneration,
+      });
       const deferExternalSync = options.deferExternalSync === true;
       const manager = this.hostManager;
       const owner = manager.isReady() ? manager.getClient() : null;
@@ -2174,7 +2179,7 @@ export class DshBootstrap {
           immediateMcpRecords,
           this.mcpOAuthManager,
         );
-        if (superseded()) return stale;
+        if (superseded()) return stale();
         this.mcpNamesById = namesById;
         batch.add(() =>
           manager.syncMcpServers(immediateMcpServers, { deferSseWait: true }).then((mcpSyncResult) => {
@@ -2192,7 +2197,7 @@ export class DshBootstrap {
 
         await batch.wait();
 
-        if (superseded()) return stale;
+        if (superseded()) return stale();
         if (this.hostManager.isReady()) {
           this.initialConfigSynced = true;
         }
@@ -2223,7 +2228,7 @@ export class DshBootstrap {
         input.mcpServers,
         this.mcpOAuthManager,
       );
-      if (superseded()) return stale;
+      if (superseded()) return stale();
       this.mcpNamesById = mcpSpecResult.namesById;
       needsReauthIds = mcpSpecResult.needsReauthIds;
       const waitForServerName = options.waitForMcpServerId !== undefined
@@ -2253,7 +2258,7 @@ export class DshBootstrap {
 
       await batch.wait();
 
-      if (superseded()) return stale;
+      if (superseded()) return stale();
       this.mcpOAuthRefreshScheduler.updateTrackedServers(
         input.mcpServers.filter((s) => s.enabled && s.oauthEnabled).map((s) => s.id),
         needsReauthIds,

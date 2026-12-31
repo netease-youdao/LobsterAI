@@ -18,6 +18,7 @@ import {
   normalizeEnterpriseAccountContext,
   normalizeEnterpriseAccountIdentities,
   persistEnterpriseAccountContext,
+  readAccountResponse,
   requestEnterpriseQuotaIncrease,
 } from './context';
 
@@ -293,6 +294,26 @@ describe('enterprise account context refresh', () => {
       context: cachedContext,
       error: 'Enterprise account context request timed out',
     });
+  });
+});
+
+describe('account response parsing', () => {
+  test('keeps malformed response content out of errors and logs', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const result = await fetchEnterpriseAccountIdentities({
+      getServerBaseUrl: () => 'https://example.test',
+      fetchWithAuth: async () => new Response('private-response-marker'),
+    });
+
+    expect(result).toEqual({ success: false, identities: [], error: 'Invalid JSON in account response' });
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('private-response-marker');
+  });
+
+  test('preserves transport errors while reading the response', async () => {
+    const response = jsonResponse({});
+    const aborted = new DOMException('Request cancelled', 'AbortError');
+    vi.spyOn(response, 'json').mockRejectedValue(aborted);
+    await expect(readAccountResponse(response)).rejects.toBe(aborted);
   });
 });
 
