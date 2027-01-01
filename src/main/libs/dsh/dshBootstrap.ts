@@ -177,7 +177,7 @@ import {
 import { executeDshScheduledTask } from './dshScheduledTurn';
 import { DshSideChatManager, type DshSideChatTurnFinishedEvent } from './dshSideChatManager';
 import { DshSubagentSessions } from './dshSubagentSessions';
-import { findExternalAssistant } from './dshTranscriptPageRows';
+import { findExternalAssistant, readExternalStreamRows } from './dshTranscriptPageRows';
 import { DshWorkbench } from './dshWorkbench';
 import { type ExternalUsageTicket, externalUserBefore, pendingExternalUsage } from './externalTurnUsage';
 import { LocalDshSessionBindingStore } from './localDshSessionBindingStore';
@@ -1043,6 +1043,8 @@ export class DshBootstrap {
         },
         hasStoredMessage: options.coworkStore.hasStoredMessage,
         findExternalAssistant: (...args) => findExternalAssistant(options.db, ...args),
+        readExternalStreamRows: (...args) => readExternalStreamRows(options.db, ...args),
+        deleteMessage: (sessionId, messageId) => options.coworkStore.deleteMessage?.(sessionId, messageId) ?? false,
         pendingExternalUsage: () => pendingExternalUsage(options.db),
         getUserBefore: (sessionId, dshSessionId, beforeSeq) => {
           const id = externalUserBefore(options.db, sessionId, dshSessionId, beforeSeq);

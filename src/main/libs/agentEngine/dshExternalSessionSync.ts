@@ -27,6 +27,8 @@ import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
 import { dshSessionTitle } from '../dsh/dshSessionTitle';
 import { record } from '../dsh/dshSubagentHistory';
+import type { ExternalStreamRow } from '../dsh/dshTranscriptPageRows';
+import { missingChunks } from '../dsh/dshTurnRecovery';
 import type { DshTypertClient } from '../dsh/dshTypertClient';
 import { type ExternalUsageTicket, externalUsageTicket } from '../dsh/externalTurnUsage';
 import {
@@ -45,6 +47,7 @@ import {
   type DshWireImageRef,
   externalAgentCandidates,
   type ExternalCwdAgentCandidate,
+  externalTurnStepKey,
   extractExternalStreamChunkDelta,
   extractSessionTitleFromSummary,
   findInheritedForkSeedEndSeq,
@@ -135,6 +138,8 @@ export interface DshExternalSyncCoworkStorePort {
   hasStoredMessage?(messageId: string): boolean;
   findExternalAssistant(sessionId: string, dshSessionId: string, seq: number, thinking: boolean):
     Pick<CoworkMessage, 'id' | 'content'> | undefined;
+  readExternalStreamRows(sessionId: string, dshSessionId: string): ExternalStreamRow[];
+  deleteMessage(sessionId: string, messageId: string): boolean;
   pendingExternalUsage?(): ExternalUsageTicket[];
   runSessionTransaction<T>(operation: () => T): T;
   suppressLegacyDshReimport?(dshSessionId: string, messageIds: readonly string[], coworkSessionId: string | null): boolean;
@@ -203,6 +208,9 @@ interface ReplayState {
 
 interface PassiveFollowState extends ReplayState {
   abortController: AbortController;
+  startedAfterSeq?: number;
+  turnStep?: string;
+  attemptId?: string;
   thinking?: StreamPart;
   assistant?: StreamPart;
 }
@@ -990,9 +998,11 @@ export class DshExternalSessionSync {
       : null;
 
     let ingestedAny = false;
+    const hasStreamRows = this.coworkStore.readExternalStreamRows(coworkSessionId, dshSessionId).length > 0;
     let latestTitle: Extract<TranslatedDshDurableEvent, { kind: 'title' }> | null = null;
     for (const item of translatedEvents) {
       if (item.seq <= syncedSeq) continue;
+      if (hasStreamRows) this.reconcileStreamRows(coworkSessionId, dshSessionId, item);
       if (item.kind === DshExternalRetry) {
         state.end = undefined;
         this.recordExternalRetry(dshSessionId, coworkSessionId, item);
@@ -1479,6 +1489,43 @@ export class DshExternalSessionSync {
     void this.consumePassiveFollow(client, state, stream);
   }
 
+  // Until the Host commits a sequence the row belongs to the first assistant
+  // event after its cursor, never to a later turn with coincidentally similar text.
+  private reconcileStreamRows(
+    sessionId: string,
+    dshSessionId: string,
+    event?: TranslatedDshDurableEvent,
+  ): void {
+    if (event?.kind === 'title' || (event?.kind === 'ignore' && !event.discardStream)) return;
+    // A concurrent follow may have committed a row while replay awaited an attachment.
+    const rows = this.coworkStore.readExternalStreamRows(sessionId, dshSessionId)
+      .filter(row => !event || row.afterSeq < event.seq);
+    if (!rows.length) return;
+    const messages = event?.kind === 'messages' ? event.messages : [];
+    const turnStep = event?.kind === 'messages' ? event.turnStep : undefined;
+    const cleared: Record<string, unknown> = { isStreaming: false, dshStreamAfterSeq: undefined, dshStreamTurnStep: undefined };
+    const changes = this.coworkStore.runSessionTransaction(() => rows.map(row => {
+      const msg = messages.find(m => (!row.turnStep || !turnStep || row.turnStep === turnStep)
+        && m.type === DshExternalMessagePartKind.Assistant
+        && (m.metadata.isThinking === true) === row.thinking);
+      if (msg && !this.coworkStore.hasStoredMessage?.(msg.id)
+        && !this.coworkStore.findExternalAssistant(sessionId, dshSessionId, msg.dshSeq, row.thinking)) {
+        const metadata = { ...msg.metadata, ...cleared };
+        this.coworkStore.updateMessageContent(sessionId, row.id, msg.content, metadata);
+        return { row, content: msg.content, metadata };
+      }
+      if (!this.coworkStore.deleteMessage(sessionId, row.id)) throw new Error('Failed to retire external stream row');
+      return { row, content: '', metadata: cleared };
+    }));
+    const state = this.passiveFollowers.get(dshSessionId);
+    for (const { row, content, metadata } of changes) {
+      const kind = row.thinking ? DshExternalMessagePartKind.Thinking : DshExternalMessagePartKind.Assistant;
+      if (state?.[kind]?.id === row.id) state[kind] = undefined;
+      this.runtimeBridge.emitMessageUpdate(sessionId, row.id, content, metadata);
+    }
+    if (changes.some(change => !change.content)) this.runtimeBridge.notifySessionsChanged([sessionId]);
+  }
+
   // Reasoning can finish before the first text delta, when there is no seq yet.
   // Keep both row IDs until the commit so a restart can match both parts.
   private finishPassiveStream(state: PassiveFollowState, seq?: number, keepPending = false): void {
@@ -1491,7 +1538,7 @@ export class DshExternalSessionSync {
         isStreaming: false,
         dshSessionId: state.dshSessionId,
         externalSource: CoworkSessionSource.DshExternal,
-        ...(seq !== undefined ? { seq } : {}),
+        ...(seq !== undefined ? { seq, dshStreamAfterSeq: undefined, dshStreamTurnStep: undefined } : {}),
       } }];
     });
     if (updates.length) {
@@ -1506,6 +1553,9 @@ export class DshExternalSessionSync {
       }
     }
     if (!keepPending) {
+      state.startedAfterSeq = undefined;
+      state.turnStep = undefined;
+      state.attemptId = undefined;
       state.thinking = undefined;
       state.assistant = undefined;
     }
@@ -1517,6 +1567,15 @@ export class DshExternalSessionSync {
     stream: AsyncGenerator<Record<string, unknown>, void, void>,
   ): Promise<void> {
     const { dshSessionId } = state;
+    const finish = () => {
+      try {
+        this.finishPassiveStream(state);
+      } catch (error) {
+        console.warn('[DshExternalSync] Failed to finalize external stream:', error);
+      }
+    };
+    // Stop the animation before a replacement connection can adopt these IDs.
+    state.abortController.signal.addEventListener('abort', finish, { once: true });
     let turnEnded = false;
     try {
       for await (const frame of stream) {
@@ -1533,6 +1592,11 @@ export class DshExternalSessionSync {
 
         if (frame.type === 'snapshot') {
           await this.handlePassiveSnapshot(client, state, frame);
+          const attempt = record(record(frame.assistantStream).activeAttempt);
+          if (attempt.attemptId && !state.abortController.signal.aborted && !this.disposed) {
+            this.handlePassiveAssistantStreamFrame(state, { frame: { ...attempt, type: 'start' } });
+            for (const chunk of missingChunks(attempt, 0)) this.handlePassiveAssistantStreamFrame(state, chunk);
+          }
           continue;
         }
 
@@ -1553,12 +1617,9 @@ export class DshExternalSessionSync {
         console.debug('[DshExternalSync] Passive follow stream ended:', error);
       }
     } finally {
-      try {
-        this.finishPassiveStream(state);
-      } catch (error) {
-        console.warn('[DshExternalSync] Failed to finalize external stream:', error);
-      }
+      state.abortController.signal.removeEventListener('abort', finish);
       if (this.passiveFollowers.get(dshSessionId) === state) {
+        finish();
         this.passiveFollowers.delete(dshSessionId);
         // An idle notification during follow was deferred to its terminal
         // frame. If the stream closed first, retry from the last durable row.
@@ -1640,8 +1701,16 @@ export class DshExternalSessionSync {
     if (!state.coworkSessionId) return;
     const inner = record(frame.frame);
     const innerType = typeof inner.type === 'string' ? inner.type : '';
+    if (innerType === 'start') {
+      state.startedAfterSeq = typeof inner.startedAfterSeq === 'number' ? inner.startedAfterSeq : undefined;
+      state.turnStep = externalTurnStepKey(inner);
+      state.attemptId = typeof inner.attemptId === 'string' ? inner.attemptId : undefined;
+      return;
+    }
+    if (inner.attemptId && state.attemptId && inner.attemptId !== state.attemptId) return;
     if (innerType === 'end') {
       if (isExternalFailedAssistantOutcome(inner.outcome)) {
+        this.reconcileStreamRows(state.coworkSessionId, state.dshSessionId);
         this.finishPassiveStream(state);
         return;
       }
@@ -1659,17 +1728,23 @@ export class DshExternalSessionSync {
     if (!thinking && state.thinking?.streaming) this.finishPassiveStream(state, undefined, true);
 
     const kind = thinking ? DshExternalMessagePartKind.Thinking : DshExternalMessagePartKind.Assistant;
+    state.startedAfterSeq ??= this.bindingStore.getByDshSessionId(state.dshSessionId)?.syncedSeq ?? -1;
     const metadata = {
       ...(thinking ? { isThinking: true } : {}),
       isStreaming: true,
+      dshStreamAfterSeq: state.startedAfterSeq,
+      dshStreamTurnStep: state.turnStep,
       dshSessionId: state.dshSessionId,
       externalSource: CoworkSessionSource.DshExternal,
     };
     let part = state[kind];
     if (!part) {
-      const msg = this.coworkStore.addMessage(state.coworkSessionId, { type: 'assistant', content: '', metadata });
+      const previous = this.coworkStore.readExternalStreamRows(state.coworkSessionId, state.dshSessionId)
+        .find(row => row.thinking === thinking && row.afterSeq === state.startedAfterSeq
+          && (!row.turnStep || !state.turnStep || row.turnStep === state.turnStep));
+      const msg = previous ?? this.coworkStore.addMessage(state.coworkSessionId, { type: 'assistant', content: '', metadata });
       part = state[kind] = { id: msg.id, text: '', streaming: true };
-      this.runtimeBridge.emitMessage(state.coworkSessionId, msg);
+      if ('content' in msg) this.runtimeBridge.emitMessage(state.coworkSessionId, msg);
     }
     part.streaming = true;
     part.text += delta;
@@ -1702,6 +1777,7 @@ export class DshExternalSessionSync {
 
     // A delayed control frame from an older turn must not terminate the active follow.
     if (translated.seq <= syncedSeq) return false;
+    this.reconcileStreamRows(state.coworkSessionId, state.dshSessionId, translated);
     if (translated.kind === DshExternalRetry) {
       this.recordExternalRetry(state.dshSessionId, state.coworkSessionId, translated);
       this.bindingStore.advanceSyncedSeq(state.dshSessionId, translated.seq);
