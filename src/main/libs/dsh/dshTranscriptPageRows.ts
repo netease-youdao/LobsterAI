@@ -1,6 +1,8 @@
 import type Database from 'better-sqlite3';
 
+import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import type { CoworkMessage } from '../../coworkStore';
+import { prepareCached } from '../../remote/sqliteStmtCache';
 
 const jsonField = (name: string): string => `CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.${name}') END`;
 const request = jsonField('requestId');
@@ -23,6 +25,18 @@ export function ensureTranscriptPageIndexes(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_cowork_replay_call ON cowork_messages(session_id, ${callId})
       WHERE ${callId} IS NOT NULL;
   `);
+}
+
+/** A streamed row keeps its original Cowork ID even after DSH commits its log sequence. */
+export function findExternalAssistant(
+  db: Database.Database, sessionId: string, dshSessionId: string, sequence: number, thinking: boolean,
+): Pick<CoworkMessage, 'id' | 'content'> | undefined {
+  return prepareCached(db, `SELECT id, content FROM cowork_messages
+    WHERE session_id=? AND ${seq} IS NOT NULL AND ${seq}=? AND type='assistant'
+      AND ${jsonField('externalSource')}=? AND ${jsonField('dshSessionId')}=?
+      AND COALESCE(${jsonField('isThinking')},0)=? LIMIT 1`)
+    .get(sessionId, sequence, CoworkSessionSource.DshExternal, dshSessionId, Number(thinking)) as
+      Pick<CoworkMessage, 'id' | 'content'> | undefined;
 }
 
 type Row = { id: string; type: CoworkMessage['type']; metadata: string | null; created_at: number };

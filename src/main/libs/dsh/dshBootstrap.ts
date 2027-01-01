@@ -177,6 +177,7 @@ import {
 import { executeDshScheduledTask } from './dshScheduledTurn';
 import { DshSideChatManager, type DshSideChatTurnFinishedEvent } from './dshSideChatManager';
 import { DshSubagentSessions } from './dshSubagentSessions';
+import { findExternalAssistant } from './dshTranscriptPageRows';
 import { DshWorkbench } from './dshWorkbench';
 import { LocalDshSessionBindingStore } from './localDshSessionBindingStore';
 import {
@@ -1040,6 +1041,8 @@ export class DshBootstrap {
           }
         },
         hasStoredMessage: options.coworkStore.hasStoredMessage,
+        findExternalAssistant: (...args) => findExternalAssistant(options.db, ...args),
+        runSessionTransaction: operation => options.coworkStore.runSessionTransaction(operation),
         getLatestUserMessage: options.coworkStore.getLatestUserMessage,
         suppressLegacyDshReimport: options.coworkStore.suppressLegacyDshReimport,
         getMaxMessageTimestamp: options.coworkStore.getMaxMessageTimestamp,

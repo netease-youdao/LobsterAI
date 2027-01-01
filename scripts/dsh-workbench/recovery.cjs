@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const sqlite = require('better-sqlite3');
 const { until, referenceClient } = require('./desktop.cjs');
 const { button, session, currentTask, waitMounted, transcript } = require('./sessions.cjs');
 
@@ -23,7 +24,7 @@ async function restartHost(desktop, sessionTitle) {
   return waitMounted(desktop, sessionTitle);
 }
 
-async function verifyRecovery({ desktop, profile, model, step, capture }) {
+async function verifyRecovery({ desktop, profile, model, step, capture }, relaunch) {
   const { page, input, send, rows, native } = desktop;
   const task = () => currentTask(desktop, title);
   const complete = () => until(() => task()?.status === 'completed', 'task completed');
@@ -126,13 +127,42 @@ async function verifyRecovery({ desktop, profile, model, step, capture }) {
     await capture(restored, 'restored');
   });
 
+  await step('A4 / A7 · 回复已入库但进度未保存，冷启动后复用原消息', async () => {
+    const id = task().id;
+    const reply = () => desktop.rows(`SELECT id, json_extract(metadata, '$.seq') seq,
+        json_extract(metadata, '$.dshSessionId') nativeId
+      FROM cowork_messages WHERE session_id=? AND type='assistant' AND content=?`, id, '跨客户端同步结束');
+    const [original] = reply();
+    assert(original?.nativeId && Number.isInteger(original.seq) && original.seq > 0);
+    const prompt = countMessage(desktop, external);
+    const before = model.calls.length;
+    desktop = await relaunch(p => {
+      // Only rewind the disposable profile's local watermark while Electron is closed.
+      const db = sqlite(p.dbPath, { fileMustExist: true });
+      try {
+        const result = db.prepare(`UPDATE local_dsh_session_bindings SET synced_seq=?
+          WHERE cowork_session_id=? AND dsh_session_id=? AND synced_seq>=?`)
+          .run(original.seq - 1, id, original.nativeId, original.seq);
+        assert.equal(result.changes, 1);
+      } finally {
+        db.close();
+      }
+    });
+    await until(() => desktop.rows('SELECT synced_seq FROM local_dsh_session_bindings WHERE cowork_session_id=?',
+      id)[0]?.synced_seq > original.seq, 'external journal replay');
+    assert.deepEqual(reply(), [original]);
+    assert.deepEqual(countMessage(desktop, external), prompt);
+    assert.equal(model.calls.length, before);
+    return { calls: 0, messages: 1, traces: 1, preservedId: true };
+  });
+
   await step('A7 · 删除历史后清理绑定', async () => {
     const target = task();
     const before = model.calls.length;
-    const deleted = await page.evaluate(id => window.electron.cowork.deleteSession(id), target.id);
+    const deleted = await desktop.page.evaluate(id => window.electron.cowork.deleteSession(id), target.id);
     assert.notEqual(deleted?.success, false);
     await until(() => !task(), 'removed session');
-    assert.equal(rows('select * from local_dsh_session_bindings where cowork_session_id=?', target.id).length, 0);
+    assert.equal(desktop.rows('select * from local_dsh_session_bindings where cowork_session_id=?', target.id).length, 0);
     assert.equal(model.calls.length, before);
   });
 }
