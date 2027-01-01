@@ -6232,6 +6232,83 @@ describe('DshRuntimeAdapter', () => {
     }
   });
 
+  test('host stop cancels one pending approval and a late abort cannot consume its replacement', async () => {
+    const { store, session, messages } = createInMemoryStore({
+      id: 'approval-restart', cwd: '/tmp/work', agentId: 'main', claudeSessionId: DSH_SESSION_ID_PREFIX + 'native',
+    });
+    let stopping = false;
+    let approval!: (event: DshWaterfallEvent) => Promise<DshWaterfallOutcome>;
+    const disconnect = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const admitted = Promise.withResolvers<{ accepted: boolean }>();
+    const client = {
+      onWaterfall(event: string, handler: typeof approval) {
+        if (event === 'approval/request') approval = handler;
+        return () => undefined;
+      },
+      promptSession: vi.fn().mockResolvedValueOnce({ accepted: true }).mockReturnValueOnce(admitted.promise),
+      async *followSession() {
+        yield { type: 'snapshot', cursor: 0, records: [] };
+        if (disconnecting) {
+          await disconnect.promise;
+          throw new DshRemoteError('gateway/closed', 'DSH client closed');
+        }
+        // The first token may arrive before the prompt RPC returns.
+        yield { type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'text-delta', text: 'after restart' } } };
+        await finish.promise;
+        yield { type: 'event', event: { seq: 1, type: 'assistant/message', data: { content: 'after restart' } } };
+        yield { type: 'event', event: { seq: 2, type: 'turn/end', data: { reason: { kind: 'completed' } } } };
+      },
+    };
+    let disconnecting = true;
+    const adapter = new DshRuntimeAdapter({
+      hostManager: {
+        start: vi.fn(), isReady: () => !stopping, isStopping: () => stopping,
+        getClient: () => client as unknown as DshTypertClient, bindSessionContext: vi.fn(), deleteSessionFiles: vi.fn(),
+      },
+      store,
+    });
+    const resolved = vi.fn();
+    const stopped = vi.fn();
+    const completed = vi.fn();
+    adapter.on('permissionResolved', resolved);
+    adapter.on('sessionStopped', stopped);
+    adapter.on('complete', completed);
+    const request = (signal: AbortSignal) => approval({
+      event: 'approval/request', eventId: 'same-event', agentId: 'native', request: { toolName: 'bash' }, signal,
+    });
+    const first = adapter.continueSession(session.id, 'first');
+    await vi.waitFor(() => expect(client.promptSession).toHaveBeenCalledOnce());
+    const previous = new AbortController();
+    const pending = request(previous.signal);
+    expect(adapter.getPendingQuestions()).toHaveLength(1);
+    stopping = true;
+    disconnect.resolve();
+    await first;
+    expect(await pending).toEqual({ kind: 'result', value: 'cancelled' });
+    expect(adapter.getPendingQuestions()).toHaveLength(0);
+    expect(stopped).toHaveBeenCalledOnce();
+    stopping = false;
+    disconnecting = false;
+    const second = adapter.continueSession(session.id, 'second');
+    await vi.waitFor(() => expect(messages.some(message => message.content === 'after restart')).toBe(true));
+    admitted.resolve({ accepted: true });
+    const next = request(new AbortController().signal);
+    previous.abort();
+    expect(resolved).toHaveBeenCalledOnce();
+    expect(adapter.getPendingQuestions()).toHaveLength(1);
+    await adapter.respondToPermission(adapter.getPendingQuestions()[0].requestId, { behavior: 'allow' });
+    expect(await next).toEqual({ kind: 'result', value: 'allowed-once' });
+    finish.resolve();
+    await second;
+    expect(adapter.getPendingQuestions()).toHaveLength(0);
+    expect(resolved).toHaveBeenCalledTimes(2);
+    expect(completed).toHaveBeenCalledOnce();
+    expect(stopped).toHaveBeenCalledOnce();
+    expect(messages.filter(message => message.type === 'assistant').map(message => message.content)).toEqual(['after restart']);
+    expect(adapter.isSessionActive(session.id)).toBe(false);
+  });
+
   test('interrupts an unbound active turn cleanly on DSH host stop and preserves finalized partial text', async () => {
     const { store, session, messages } = createInMemoryStore({
       id: 'host-stop-unbound',

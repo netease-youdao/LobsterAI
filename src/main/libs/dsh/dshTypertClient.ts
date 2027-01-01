@@ -1720,7 +1720,9 @@ export class DshTypertClient extends EventEmitter {
       };
     } finally {
       generationSignal.removeEventListener('abort', onGenAbort);
-      this.activeWaterfallControllers.delete(eventId);
+      if (this.activeWaterfallControllers.get(eventId) === controller) {
+        this.activeWaterfallControllers.delete(eventId);
+      }
     }
 
     if (controller.signal.aborted || this.disposed) {
