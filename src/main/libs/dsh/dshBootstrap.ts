@@ -179,6 +179,7 @@ import { DshSideChatManager, type DshSideChatTurnFinishedEvent } from './dshSide
 import { DshSubagentSessions } from './dshSubagentSessions';
 import { findExternalAssistant } from './dshTranscriptPageRows';
 import { DshWorkbench } from './dshWorkbench';
+import { type ExternalUsageTicket, externalUserBefore, pendingExternalUsage } from './externalTurnUsage';
 import { LocalDshSessionBindingStore } from './localDshSessionBindingStore';
 import {
   isPendingMessageEditDshSession,
@@ -309,7 +310,7 @@ export interface DshBootstrapOptions {
     userMessage: string;
     title?: string;
   }) => void;
-  onSettleExternalTurnUsage?: (coworkSessionId: string) => void;
+  onSettleExternalTurnUsage?: (ticket: ExternalUsageTicket) => Promise<void> | undefined;
   /** Optional runtime/bundle path override (useful in tests). */
   runtimePaths?: {
     runtimeDir: string;
@@ -1042,6 +1043,11 @@ export class DshBootstrap {
         },
         hasStoredMessage: options.coworkStore.hasStoredMessage,
         findExternalAssistant: (...args) => findExternalAssistant(options.db, ...args),
+        pendingExternalUsage: () => pendingExternalUsage(options.db),
+        getUserBefore: (sessionId, dshSessionId, beforeSeq) => {
+          const id = externalUserBefore(options.db, sessionId, dshSessionId, beforeSeq);
+          return id ? options.coworkStore.getMessage?.(sessionId, id) ?? null : null;
+        },
         runSessionTransaction: operation => options.coworkStore.runSessionTransaction(operation),
         getLatestUserMessage: options.coworkStore.getLatestUserMessage,
         suppressLegacyDshReimport: options.coworkStore.suppressLegacyDshReimport,
@@ -1074,10 +1080,10 @@ export class DshBootstrap {
             this.runtimeAdapter.emit('sessionStatus', sessionId, status);
           },
           emitComplete: (sessionId, claudeSessionId) => {
-            this.runtimeAdapter.emit('complete', sessionId, claudeSessionId);
+            this.runtimeAdapter.emit('complete', sessionId, claudeSessionId, { externalUsage: true });
           },
           emitError: (sessionId, error) => {
-            this.runtimeAdapter.emit('error', sessionId, error);
+            this.runtimeAdapter.emit('error', sessionId, error, { externalUsage: true });
           },
           emitExternalRunTerminated: (sessionId, status) => {
             this.runtimeAdapter.emit('runTermination', sessionId, '', status);
@@ -1088,9 +1094,7 @@ export class DshBootstrap {
           registerExternalTurnUsageContext: (params) => {
             options.onRegisterExternalTurnUsage?.(params);
           },
-          settleExternalTurnUsage: (coworkSessionId) => {
-            options.onSettleExternalTurnUsage?.(coworkSessionId);
-          },
+          settleExternalTurnUsage: (_sessionId, ticket) => options.onSettleExternalTurnUsage?.(ticket),
           deleteSessionFiles: (dshSessionId) => this.hostManager.deleteSessionFiles(dshSessionId),
         },
         getDefaultCwd: options.getDefaultCwd,

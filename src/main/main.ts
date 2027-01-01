@@ -2954,9 +2954,7 @@ const getDshBootstrap = (): DshBootstrap => {
           ...(title ? { title } : {}),
         });
       },
-      onSettleExternalTurnUsage: (coworkSessionId) => {
-        settleCoworkTurnUsage(coworkSessionId);
-      },
+      onSettleExternalTurnUsage: ticket => coworkTurnUsageService?.settleExternalTurn(ticket),
     });
     syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
     syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
@@ -3981,14 +3979,14 @@ const bindCoworkRuntimeForwarder = (): void => {
     }
   });
 
-  runtime.on('complete', (sessionId: string, claudeSessionId: string | null) => {
+  runtime.on('complete', (sessionId: string, claudeSessionId: string | null, options) => {
     mediaSelectionBySession.delete(sessionId);
     mediaTurnAccountScopeBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeComplete(sessionId);
     clearSessionMediaReferences(sessionId);
     if (!canViewCoworkSession(sessionId)) return;
     getDesktopNotificationManager().handleComplete(sessionId);
-    settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
+    if (!options?.externalUsage) settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
     const remoteRunId = remoteBridge?.sessionReads.completionRun(sessionId);
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
@@ -4009,14 +4007,14 @@ const bindCoworkRuntimeForwarder = (): void => {
     }
   });
 
-  runtime.on('error', (sessionId: string, error: string) => {
+  runtime.on('error', (sessionId: string, error: string, options) => {
     coworkTurnErrorFallback.recordRuntimeError(sessionId);
     mediaSelectionBySession.delete(sessionId);
     mediaTurnAccountScopeBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeError(sessionId);
     clearSessionMediaReferences(sessionId);
     // A failed turn may still have consumed credits before it stopped.
-    settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
+    if (!options?.externalUsage) settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
     // Persist the error status so reloads and recovery reflect the failed turn.
     try {
       getCoworkStore().updateSession(sessionId, { status: 'error' });

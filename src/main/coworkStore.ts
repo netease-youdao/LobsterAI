@@ -104,6 +104,7 @@ import { deriveForkToolUseId } from './libs/coworkForkToolUseIds';
 import { CoworkMessageEditStore } from './libs/coworkMessageEditStore';
 import { CoworkMessageVersionStore } from './libs/coworkMessageVersionStore';
 import { readTranscriptPageRows } from './libs/dsh/dshTranscriptPageRows';
+import type { ExternalUsageTicket } from './libs/dsh/externalTurnUsage';
 import { LocalDshSessionDeletions } from './libs/dsh/localDshSessionDeletions';
 import { compactMessageMetadataMedia } from './libs/mediaMetadataCompaction';
 import {
@@ -615,6 +616,9 @@ export interface CoworkMessageMetadata {
   };
   /** User messages: credits and tokens the turn consumed on LobsterAI models. */
   turnUsage?: CoworkTurnUsage;
+  /** Last closed external attempt and recoverable ledger work for this prompt. */
+  externalUsageAttempt?: string;
+  externalUsagePending?: ExternalUsageTicket;
   /** Server media task IDs created by this turn; prices are read from the server. */
   turnMediaTaskIds?: string[];
   [key: string]: unknown;

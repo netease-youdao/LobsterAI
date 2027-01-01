@@ -25,6 +25,7 @@ import { initializeLibraryTables } from './library/libraryMigrations';
 import { repairForkedSessionToolUseIds } from './libs/coworkForkToolUseIds';
 import { ensureRecoveredSteersTable } from './libs/dsh/dshRecoveredSteers';
 import { ensureTranscriptPageIndexes } from './libs/dsh/dshTranscriptPageRows';
+import { ensureExternalUsageIndex } from './libs/dsh/externalTurnUsage';
 import { ensureLocalDshSessionBindingsTable } from './libs/dsh/localDshSessionBindingStore';
 import { perfBaseline, PerfSqliteOp } from './libs/perfBaseline';
 import { migrateAgentCollaboration } from './migration/agentCollaborationMigration';
@@ -620,6 +621,7 @@ export class SqliteStore {
         ON cowork_messages(session_id, sequence DESC);
       `);
       ensureTranscriptPageIndexes(this.db);
+      ensureExternalUsageIndex(this.db);
       if (!existingIndex) {
         this.didRunMigration = true;
         console.log('[SqliteStore] created cowork message pagination index');
