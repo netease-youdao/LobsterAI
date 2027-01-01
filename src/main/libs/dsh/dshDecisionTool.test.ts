@@ -348,7 +348,7 @@ describe('createDshDecisionToolProvider', () => {
     );
     seedDb.close();
 
-    const migration = runLegacyOpenClawMigration({ userDataDir, sqlitePath });
+    const migration = await runLegacyOpenClawMigration({ userDataDir, sqlitePath });
     expect(migration.status).toBe(MigrationV2Status.Completed);
 
     const migratedDb = new Database(sqlitePath, { readonly: true });

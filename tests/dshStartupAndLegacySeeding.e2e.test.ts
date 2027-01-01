@@ -470,7 +470,7 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
       db.close();
 
       // Run offline migration BEFORE booting DSH!
-      const migResult = runLegacyOpenClawMigration({
+      const migResult = await runLegacyOpenClawMigration({
         userDataDir,
         sqlitePath,
         now: () => new Date('2026-11-21T01:00:00.000Z'),

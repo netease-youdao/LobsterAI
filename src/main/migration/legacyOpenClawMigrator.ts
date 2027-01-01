@@ -99,6 +99,12 @@ import {
 import { migrateLegacyConversationImages } from './legacyConversationImages';
 import { hasLocalExperimentalDshTraces } from './legacyExperimentalDshCleanup';
 import { legacyImBotIdentities, preserveLegacyImBotIdentities } from './legacyImBotIdentities';
+import {
+  exportLegacyMigrationReport,
+  REPORT_EXPORT_PENDING,
+  rollbackLegacyDatabase,
+  snapshotLegacyDatabase,
+} from './legacyMigrationSafety';
 import { readLegacyNeteaseMailToken } from './legacyNeteaseMail';
 import { seedLegacySessionsToDsh } from './legacySessionSeeder';
 import { migrateLegacySubagentHistory } from './legacySubagentHistory';
@@ -2856,31 +2862,45 @@ function rewriteLegacyMcpPackagePath(value: string): string {
 function relocateLegacyMcpPackagesDir(
   legacyDir: string,
   targetDir: string,
-): { movedWholeDir: boolean } {
-  if (!fs.existsSync(legacyDir)) {
-    return { movedWholeDir: false };
+  undo: Array<() => void>,
+): void {
+  if (!fs.existsSync(legacyDir)) return;
+  function move(from: string, to: string) {
+    fs.renameSync(from, to);
+    undo.push(() => {
+      if (fs.lstatSync(from, { throwIfNoEntry: false })) throw new Error('Legacy MCP path already exists');
+      fs.renameSync(to, from);
+    });
   }
   if (!fs.existsSync(targetDir)) {
     try {
-      fs.renameSync(legacyDir, targetDir);
-      return { movedWholeDir: true };
+      move(legacyDir, targetDir);
+      return;
     } catch {
       // Fall through to per-entry copy/move if atomic rename fails (e.g. EXDEV).
     }
+    fs.mkdirSync(targetDir);
+    undo.push(() => fs.rmdirSync(targetDir));
   }
-  fs.mkdirSync(targetDir, { recursive: true });
   for (const entry of fs.readdirSync(legacyDir, { withFileTypes: true })) {
     const from = path.join(legacyDir, entry.name);
     const to = path.join(targetDir, entry.name);
-    if (fs.existsSync(to)) continue;
+    if (fs.lstatSync(to, { throwIfNoEntry: false })) continue;
     try {
-      fs.renameSync(from, to);
+      move(from, to);
     } catch {
-      fs.cpSync(from, to, { recursive: true, force: false });
-      fs.rmSync(from, { recursive: true, force: true });
+      // Cross-device copies keep the original. Publish only complete packages.
+      const staging = fs.mkdtempSync(path.join(targetDir, '.migration-'));
+      const staged = path.join(staging, entry.name);
+      try {
+        fs.cpSync(from, staged, { recursive: true, verbatimSymlinks: true });
+        fs.renameSync(staged, to);
+        undo.push(() => fs.rmSync(to, { recursive: true, force: true }));
+      } finally {
+        fs.rmSync(staging, { recursive: true, force: true });
+      }
     }
   }
-  return { movedWholeDir: false };
 }
 
 function migrateLegacyMcpLaunchResolutions(db: Database.Database): {
@@ -3072,9 +3092,9 @@ function listTopLevelEntryNames(dirPath: string): string[] {
 /**
  * Run the 6-step pure offline atomic OpenClaw -> DSH migration.
  */
-export function runLegacyOpenClawMigration(
+export async function runLegacyOpenClawMigration(
   options: RunLegacyOpenClawMigrationOptions,
-): LegacyOpenClawMigrationResult {
+): Promise<LegacyOpenClawMigrationResult> {
   const { userDataDir, sqlitePath } = options;
   const now = options.now ?? (() => new Date());
 
@@ -3086,11 +3106,12 @@ export function runLegacyOpenClawMigration(
   const openclawStateDir = path.join(openclawRootDir, 'state');
   const workspacesDir = path.join(userDataDir, WORKSPACES_DIR_NAME);
 
-  let db = new Database(sqlitePath);
+  const db = new Database(sqlitePath, { fileMustExist: true });
   try {
     // Idempotency guard: already migrated -> instant return (after one-shot backfills).
     const completedRaw = getKv(db, MIGRATION_V2_COMPLETED_KV_KEY);
     if (completedRaw) {
+      exportLegacyMigrationReport(db, userDataDir);
       migrateLegacySubagentHistory(db, openclawStateDir);
       migrateLegacyConversationImages(db, userDataDir);
       backfillAgentPersonaFiles(db, workspacesDir);
@@ -3171,24 +3192,22 @@ export function runLegacyOpenClawMigration(
       LEGACY_OPENCLAW_BACKUP_DIR_NAME,
       formatBackupTimestamp(now()),
     );
-    fs.mkdirSync(backupDir, { recursive: true });
     const sqliteSnapshotPath = path.join(backupDir, 'lobsterai.pre-v2.sqlite');
-
-    // Flush WAL frames cleanly and create an exact point-in-time snapshot.
-    try {
-      db.pragma('wal_checkpoint(TRUNCATE)');
-    } catch {
-      // Non-WAL journal mode is also fine.
-    }
-    db.close();
-    fs.copyFileSync(sqlitePath, sqliteSnapshotPath);
-    db = new Database(sqlitePath);
-
+    let originalState: string | undefined;
     const createdSeededSessionDirs: string[] = [];
     const legacyMcpPackagesDir = path.join(openclawRootDir, 'mcp-packages');
     const targetMcpPackagesDir = path.join(userDataDir, 'mcp-packages');
-    let mcpPackagesMovedWholeDir = false;
+    const undoMcpMoves: Array<() => void> = [];
     try {
+      db.exec('BEGIN IMMEDIATE');
+      if (getKv(db, MIGRATION_V2_COMPLETED_KV_KEY)) {
+        db.exec('ROLLBACK');
+        return { status: MigrationV2Status.Skipped };
+      }
+      fs.mkdirSync(path.dirname(backupDir), { recursive: true });
+      fs.mkdirSync(backupDir, { mode: 0o700 });
+      originalState = await snapshotLegacyDatabase(db, sqliteSnapshotPath);
+
       const incompatibleEntries: TarEntryInput[] = [];
       const archivedModules: MigrationV2ArchivedItem[] = [];
       const reauthRequired: MigrationV2ReauthItem[] = [];
@@ -3274,11 +3293,7 @@ export function runLegacyOpenClawMigration(
       // `<userData>/mcp-packages` and rewrite valid `mcp_launch_resolutions`
       // paths in place so offline upgrades reuse installed binaries; delete
       // only broken rows whose target binary no longer exists.
-      const relocateMcpResult = relocateLegacyMcpPackagesDir(
-        legacyMcpPackagesDir,
-        targetMcpPackagesDir,
-      );
-      mcpPackagesMovedWholeDir = relocateMcpResult.movedWholeDir;
+      relocateLegacyMcpPackagesDir(legacyMcpPackagesDir, targetMcpPackagesDir, undoMcpMoves);
       const { cleared: mcpLaunchCachesCleared } = migrateLegacyMcpLaunchResolutions(db);
 
       // Migrate legacy plugin/search-based Tavily config into SQLite `mcp_servers`
@@ -3314,6 +3329,7 @@ export function runLegacyOpenClawMigration(
         nowMs: now().getTime(),
       });
       createdSeededSessionDirs.push(...sessionSeedResult.createdSessionDirs);
+      if (!db.inTransaction) throw new Error('Migration lost its SQLite transaction during session seeding');
       const { sessionsPreSeeded, sessionsPreservedForLazyBridge } = sessionSeedResult;
 
       // ── Step 3: Archive Incompatible & Retired Modules ───────────────────
@@ -3485,9 +3501,11 @@ export function runLegacyOpenClawMigration(
         reauthRequired,
       };
 
-      const commitTx = db.transaction(() => {
+      if (!db.inTransaction) throw new Error('Migration lost its SQLite transaction');
+      const recordMigration = db.transaction(() => {
         setKv(db, 'cowork.agent_engine', 'dsh');
         setKv(db, MIGRATION_V2_REPORT_KV_KEY, JSON.stringify(report));
+        setKv(db, REPORT_EXPORT_PENDING, report.migratedAt);
         setKv(db, MIGRATION_V2_COMPLETED_KV_KEY, JSON.stringify({ migratedAt: report.migratedAt, backupDir }));
         setKv(db, MIGRATION_V2_WEIXIN_CREDENTIALS_KEY, '1');
         setKv(
@@ -3543,52 +3561,33 @@ export function runLegacyOpenClawMigration(
           }),
         );
       });
-      commitTx();
-
-      fs.writeFileSync(
-        path.join(backupDir, 'migration-report.json'),
-        `${JSON.stringify(report, null, 2)}\n`,
-        'utf8',
-      );
-
+      recordMigration();
+      db.exec('COMMIT');
+      exportLegacyMigrationReport(db, userDataDir);
       return { status: MigrationV2Status.Completed, report };
     } catch (error) {
-      // Automatic rollback of SQLite from pre-v2 snapshot; leaves openclaw/state untouched.
-      try {
-        db.close();
-      } catch {
-        // ignore close error
-      }
-      try {
-        if (fs.existsSync(sqliteSnapshotPath)) {
-          fs.copyFileSync(sqliteSnapshotPath, sqlitePath);
-        }
-      } catch {
-        // best-effort rollback
-      }
+      const sqliteRestored = rollbackLegacyDatabase(db, originalState);
+      const failure = { status: MigrationV2Status.Failed, error: error instanceof Error ? error.message : String(error) };
+      // Preserve artifacts if the database may still reference them.
+      if (!sqliteRestored) return { ...failure, rolledBack: false };
+      let rolledBack = true;
       for (const seededDir of createdSeededSessionDirs) {
         try {
           fs.rmSync(seededDir, { recursive: true, force: true });
-        } catch {
-          // best-effort rollback of pre-seeded DSH session artifacts
+        } catch (cleanupError) {
+          rolledBack = false;
+          console.error('[MigrationV2] Could not remove seeded DSH session', cleanupError);
         }
       }
-      if (
-        mcpPackagesMovedWholeDir
-        && !fs.existsSync(legacyMcpPackagesDir)
-        && fs.existsSync(targetMcpPackagesDir)
-      ) {
+      for (const undo of undoMcpMoves.reverse()) {
         try {
-          fs.renameSync(targetMcpPackagesDir, legacyMcpPackagesDir);
-        } catch {
-          // best-effort rollback
+          undo();
+        } catch (cleanupError) {
+          rolledBack = false;
+          console.error('[MigrationV2] Could not restore MCP packages', cleanupError);
         }
       }
-      return {
-        status: MigrationV2Status.Failed,
-        rolledBack: true,
-        error: error instanceof Error ? error.message : String(error),
-      };
+      return { ...failure, rolledBack };
     }
   } finally {
     try {

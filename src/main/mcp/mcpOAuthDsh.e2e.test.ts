@@ -928,7 +928,7 @@ describe('Real OAuth 2.1 + Streamable HTTP MCP + Real DSH Runtime E2E', () => {
       openclawDb.close();
 
       // Run offline OpenClaw -> DSH v2 migration!
-      const migResult = runLegacyOpenClawMigration({
+      const migResult = await runLegacyOpenClawMigration({
         userDataDir,
         sqlitePath,
         now: () => migrationNow,

@@ -51,6 +51,7 @@ import {
 } from '../../../shared/dshEngine/sessionExtensions';
 import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
+import { MigrationV2Status } from '../../../shared/migration/constants';
 import {
   OpenClawEngineErrorCode,
   OpenClawEnginePhase,
@@ -403,12 +404,12 @@ export async function runDeferredLegacyExperimentalDshCleanup(options: {
   return result;
 }
 
-export function runPreBootLegacyOpenClawMigration(options: {
+export async function runPreBootLegacyOpenClawMigration(options: {
   userDataDir: string;
   sqlitePath: string;
-}): LegacyOpenClawMigrationResult {
+}): Promise<LegacyOpenClawMigrationResult> {
   try {
-    const result = runLegacyOpenClawMigration({
+    const result = await runLegacyOpenClawMigration({
       userDataDir: options.userDataDir,
       sqlitePath: options.sqlitePath,
       isPackaged: app.isPackaged,
@@ -416,13 +417,13 @@ export function runPreBootLegacyOpenClawMigration(options: {
     });
     console.log(`[MigrationV2] startup check completed: status=${result.status}`);
     if (result.error) {
-      console.error('[MigrationV2] migration failed (rolled back):', result.error);
+      console.error('[MigrationV2] Migration failed', { rolledBack: result.rolledBack }, result.error);
     }
     return result;
   } catch (error) {
     console.error('[MigrationV2] unexpected startup migration error:', error);
     return {
-      status: 'failed',
+      status: MigrationV2Status.Failed,
       error: error instanceof Error ? error.message : String(error),
     };
   }

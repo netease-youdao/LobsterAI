@@ -847,6 +847,7 @@ export function seedLegacySessionsToDsh(options: {
   );
 
   const sessionsRoot = resolveDshSessionsRoot(userDataDir);
+  const inMigrationTransaction = db.inTransaction;
 
   for (const session of legacySessions) {
     if (isAlreadyDshSessionId(session.claude_session_id)) {
@@ -925,6 +926,9 @@ export function seedLegacySessionsToDsh(options: {
           // best-effort cleanup of failed session artifact
         }
       }
+      // SQLite can roll back the entire migration on a write error. Continuing
+      // would then commit each remaining session binding independently.
+      if (inMigrationTransaction && !db.inTransaction) throw error;
       const message = error instanceof Error ? error.message : String(error);
       console.warn(
         `[MigrationV2] Failed to pre-seed legacy session "${session.id}"; leaving for lazy bridge:`,

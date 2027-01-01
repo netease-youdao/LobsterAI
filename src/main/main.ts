@@ -834,6 +834,7 @@ import {
   summarizeMediaGenerationParamsForLog,
 } from './mediaGenerationReferences';
 import { MediaRunAccountScopes, MediaRunLifecycle } from './mediaRunAccountScopes';
+import { canStartAfterMigration } from './migration/legacyMigrationSafety';
 import { MAIN_OFFICE_FORMATS } from './office/formats';
 import { OfficeEditing } from './office/officeEditing';
 import { OpenClawSessionIpc } from './openclawSession/constants';
@@ -17442,11 +17443,26 @@ if (!gotTheLock) {
     registerSkinElectronIntegration(getSkinRuntimeController().store);
 
     profiler.mark('legacyOpenClawMigrationV2');
-    runPreBootLegacyOpenClawMigration({
+    const migration = await runPreBootLegacyOpenClawMigration({
       userDataDir: app.getPath('userData'),
       sqlitePath: path.join(app.getPath('userData'), DB_FILENAME),
     });
     profiler.measure('legacyOpenClawMigrationV2');
+    if (!canStartAfterMigration(migration.status)) {
+      setLanguage(app.getLocale().startsWith('zh') ? 'zh' : 'en');
+      const { response } = await dialog.showMessageBox({
+        type: 'error',
+        title: t('startupRecoveryTitle'),
+        message: t('startupRecoveryDescription'),
+        detail: t('startupRecoverySafety'),
+        buttons: [t('startupRecoveryQuit'), t('startupRecoveryLogs'), t('startupRecoveryRestart')],
+        cancelId: 0,
+      });
+      if (response === 1) shell.showItemInFolder(getLogFilePath());
+      if (response === 2) app.relaunch();
+      app.exit(1);
+      return;
+    }
 
     profiler.mark('initStore');
     console.log('[Main] initApp: starting initStore()');

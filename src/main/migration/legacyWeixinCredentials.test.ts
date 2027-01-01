@@ -81,18 +81,18 @@ test('a damaged account directory cannot abort the upgrade or authorize an unsco
   expect(read().botToken).toBeUndefined();
 });
 
-test('backfills an earlier affected upgrade once and leaves a later cleared login alone', () => {
+test('backfills an earlier affected upgrade once and leaves a later cleared login alone', async () => {
   mkdirSync(state, { recursive: true });
   const options = { userDataDir: dir, sqlitePath: db.name };
-  expect(runLegacyOpenClawMigration(options).report?.reauthRequired).toContainEqual(WEIXIN_REAUTH_ITEM);
+  expect((await runLegacyOpenClawMigration(options)).report?.reauthRequired).toContainEqual(WEIXIN_REAUTH_ITEM);
   db.prepare('DELETE FROM kv WHERE key = ?').run(MIGRATION_V2_WEIXIN_CREDENTIALS_KEY);
   write(accounts + 'a-im-bot.json', { token: 'recovered' });
-  runLegacyOpenClawMigration(options);
+  await runLegacyOpenClawMigration(options);
   expect(read().botToken).toBe('recovered');
   const report = db.prepare('SELECT value FROM kv WHERE key = ?').get(MIGRATION_V2_REPORT_KV_KEY) as { value: string };
   expect(JSON.parse(report.value).reauthRequired).not.toContainEqual(WEIXIN_REAUTH_ITEM);
   bind(binding);
-  runLegacyOpenClawMigration(options);
+  await runLegacyOpenClawMigration(options);
   expect(read().botToken).toBeUndefined();
 });
 
