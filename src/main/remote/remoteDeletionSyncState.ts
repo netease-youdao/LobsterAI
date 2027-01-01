@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import { RemoteDeletion } from '../../shared/remote/deletions';
 import { payloadHash, sameOwner, stableJson } from './canonical';
-import { type AvailabilityDeletionBinding, validAvailabilityDeletionAck } from './remoteAvailabilityDeletion';
+import { type AvailabilityDeletionBinding, validAvailabilityDeletionAck } from './remoteAvailabilityDeletionAck';
 import { classifyRemoteDeletionSync, type RemoteDeletionClassification, type RemoteDeletionPolicyEvidence,RemoteDeletionProof, RemoteDeletionProtocol, RemoteDeletionReason, RemoteDeletionSyncKind,
   RemoteDeletionSyncState } from './remoteDeletionSyncPolicy';
 import { readRemoteSessionAdmission } from './remoteDisplayHealthAdmission';

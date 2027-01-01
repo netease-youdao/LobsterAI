@@ -9,11 +9,18 @@ import {
 import { t } from '../../i18n';
 import { formatScheduleCreateDeliveryNote, formatScheduleDeliverySummary } from '../../im/imScheduledDelivery';
 import { hasPopoScheduleArgs } from '../../im/popoScheduledDelivery';
-import {
-  type executeLobsterScheduleTool,
-  hasScheduleTimingArgs,
-  type LobsterSchedulerBridgePort,
-} from './dshHostBridgeWiring';
+import type { executeLobsterScheduleTool, LobsterSchedulerBridgePort } from './dshHostBridgeWiring';
+
+// Ignore blank placeholder strings populated by providers for unused timing fields.
+export function hasScheduleTimingArgs(args: Record<string, unknown>): boolean {
+  return (
+    (typeof args.scheduleKind === 'string' && args.scheduleKind.trim().length > 0)
+    || (typeof args.cronExpr === 'string' && args.cronExpr.trim().length > 0)
+    || (typeof args.tz === 'string' && args.tz.trim().length > 0)
+    || args.everyMinutes !== undefined
+    || (typeof args.at === 'string' && args.at.trim().length > 0)
+  );
+}
 
 const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 500;

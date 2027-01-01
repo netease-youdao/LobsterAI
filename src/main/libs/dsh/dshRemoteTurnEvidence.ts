@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { TaskStatus } from '../../../scheduledTask/constants';
 import { CoworkSessionStatusValue } from '../../../shared/cowork/constants';
-import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnStatus, DshRemoteTurnUnknownReason, DshStepContextSource } from '../../../shared/dshEngine/hostConstants';
+import { DSH_REMOTE_BINDING_VERSION, DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnStatus, DshRemoteTurnUnknownReason, DshStepContextSource } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkStore } from '../../coworkStore';
 import type { RemoteStore } from '../../remote/remoteStore';
@@ -13,10 +13,7 @@ import { recoverDesktopSteers, type SteerEvidence } from './dshRecoveredSteers';
 import { observingDeletionStop, returnedInputTarget, withdrawReturnedInput } from './dshReturnedInput';
 import type { DshTypertClient } from './dshTypertClient';
 
-/** Discriminator on persisted gatewayRun records. Older OpenClaw records have a boot UUID. */
-export const DSH_REMOTE_BINDING_VERSION = 'dsh-v1';
-
-export { DshRemoteTurnStatus };
+export { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnStatus };
 type Evidence = { status: DshRemoteTurnStatus; accepted?: boolean; turn?: number | null; canCancel?: boolean; hasActiveRun?: boolean;
   activity?: CoworkSessionRecoverySnapshot['activity']; pendingItem?: string; pendingReturnedInputFlush?: { turn: number | null; itemId: string };
   records?: Record<string, unknown>[]; hasMore?: boolean; mayRepairInterruptedTurn?: boolean; overflowRollbackSession?: string; unknownReason?: DshRemoteTurnUnknownReason; foreignSourceKinds?: string[] };

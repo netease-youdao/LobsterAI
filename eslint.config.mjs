@@ -97,6 +97,19 @@ export default [
     },
   },
 
+  {
+    files: ['src/main/**/*.{ts,tsx}'],
+    rules: {
+      '@typescript-eslint/no-restricted-imports': ['error', {
+        patterns: [{
+          regex: '(^|/)renderer(/|$)',
+          allowTypeImports: true,
+          message: 'Move runtime values shared by main and renderer to src/shared.',
+        }],
+      }],
+    },
+  },
+
   // Prettier must be last to override formatting rules
   eslintConfigPrettier,
 ];

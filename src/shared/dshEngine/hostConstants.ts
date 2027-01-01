@@ -19,6 +19,8 @@ export const DSH_POPO_PAIRING_EVENT = 'popoPairing';
 export const DSH_CHANNELS_ROUTE_PATH = '/api/lobsterai/channels';
 export const DSH_HOST_PID_FILENAME = 'dsh-host.pid.json';
 export const DSH_SESSION_ID_PREFIX = 'dsh:';
+/** Discriminator on persisted gatewayRun records. Older OpenClaw records have a boot UUID. */
+export const DSH_REMOTE_BINDING_VERSION = 'dsh-v1';
 export const DSH_QUESTION_REQUEST_ID_PREFIX = 'dsh-question:';
 // Remote approval IDs must match the v1 wire identifier alphabet.
 export const DSH_APPROVAL_REQUEST_ID_PREFIX = 'dsh-approval-';

@@ -6,7 +6,7 @@ import path from 'path';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import { type DeletionClaim, type DeletionCompletion, type DeletionReceipt, RemoteDeletion } from '../../shared/remote/deletions';
 import { payloadHash, sameOwner, stableJson } from './canonical';
-import { type AvailabilityDeletionAck, type AvailabilityDeletionBinding, validAvailabilityDeletionAck } from './remoteAvailabilityDeletion';
+import { type AvailabilityDeletionAck, type AvailabilityDeletionBinding, validAvailabilityDeletionAck } from './remoteAvailabilityDeletionAck';
 import { hasRemoteDeletionAdoption, isRemoteDeletionSettled, recordRemoteDeletionSyncIntent, remoteDeletionTombstoneForBinding, writeRemoteDeletionTombstone } from './remoteDeletionSyncState';
 import { deleteDeliveryReceiptsForSessions } from './remoteDeliveryLedger';
 import { FILE_DELIVERY_OUTCOME_PREFIX } from './remoteDeliveryOutcome';

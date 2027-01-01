@@ -1,6 +1,6 @@
 import { type BrowserWindow, ipcMain, type Rectangle, screen } from 'electron';
 
-import { CoworkSessionStatusValue } from '../../renderer/types/cowork';
+import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import { CompanionAnalyticsAction, CompanionAnalyticsInteraction as Interaction, CompanionAnalyticsSource, CompanionAnalyticsStage } from '../../shared/desktopCompanion/analytics';
 import { type CompanionSurfaceSize, DesktopCompanionSize } from '../../shared/desktopCompanion/constants';
 import { clampCompanionBounds, resolveCompanionResultBounds } from '../../shared/desktopCompanion/geometry';

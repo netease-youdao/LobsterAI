@@ -9,6 +9,12 @@ export const ProfileFile = {
   Workspace: 'pnpm-workspace.yaml',
 } as const;
 
+const RECOVERY_DIR = '.lobsterai-recovery';
+
+export function profileRecoveryDirectory(profile: string): string {
+  return path.join(profile, RECOVERY_DIR);
+}
+
 export function assertProfileDirectory(directory: string): void {
   const info = fs.lstatSync(directory, { throwIfNoEntry: false });
   if (info && !info.isDirectory()) throw new Error('Redirected DSH config directory');

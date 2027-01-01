@@ -1,6 +1,5 @@
-import { DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
+import { DSH_REMOTE_BINDING_VERSION, DSH_SESSION_ID_PREFIX } from '../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../shared/remote/constants';
-import { DSH_REMOTE_BINDING_VERSION } from '../libs/dsh/dshRemoteTurnEvidence';
 
 export const LegacyRunClassification = {
   ActiveDshBinding: 'active_dsh_binding',
