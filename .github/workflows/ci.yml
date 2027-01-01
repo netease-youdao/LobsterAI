@@ -90,6 +90,7 @@ jobs:
             tests:
               - 'src/**/*.test.ts'
               - 'tests/**'
+              - 'dsh-plugins/**'
               - 'rust/**'
               - 'vitest.config.ts'
               - 'package.json'

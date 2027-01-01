@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { freezeAdmissionClock } from '../../../tests/helpers/remoteLegacyRegistration';
 import { OwnershipAction, OwnershipTargetKind } from '../../shared/ownership/constants';
 import { REMOTE_PROTOCOL_VERSION, RemoteCapability, RemoteHistoryRestore, type RemoteOwner } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
@@ -11,6 +12,7 @@ import { AgentOwnerStore } from '../agentOwnership';
 import { OwnershipAssociationService } from '../ownershipAssociation';
 import { OwnershipOperationGate } from '../ownershipOperationGate';
 import { RemoteBridge } from './remoteBridge';
+import { admissionBudget } from './remoteDisplayHealthAdmission';
 import { saveCloudSyncStartupPreference } from './remoteStartupPreference';
 import { RemoteStore } from './remoteStore';
 import { RemoteSyncAdmissionBudgetError } from './remoteSyncAdmission';
@@ -80,6 +82,7 @@ function fixture(initialTarget: RemoteSyncTargetIdentity | null = targetA) {
     silentlySwitchRoute(url: string) { apiBaseUrl = url; },
   };
 }
+beforeEach(freezeAdmissionClock);
 afterEach(() => { for (const dispose of disposables.splice(0).reverse()) dispose(); });
 
 describe('remote synchronization follows the effective service', () => {
@@ -411,10 +414,11 @@ describe('remote synchronization follows the effective service', () => {
       expect(headers.get(RemoteSyncTarget.SpaceHeader)).toBe(pathname.endsWith('/capabilities') ? null : targetA.dataSpaceId);
     }
   });
-  it('keeps authenticated transport while deferring an oversized legacy admission without repeated work', async () => {
+  it('keeps authenticated transport while deferring a timed-out legacy admission without repeated work', async () => {
     const f = fixture(); f.seed(); const before = f.store.sync('local');
     const candidate = remoteSyncTargetId(targetA, owner);
-    const activate = vi.spyOn(f.bridge.targets, 'activate').mockImplementation(() => { throw new RemoteSyncAdmissionBudgetError(candidate); });
+    const activate = vi.spyOn(f.bridge.targets, 'activate');
+    vi.mocked(admissionBudget.now).mockReturnValueOnce(0).mockReturnValue(admissionBudget.durationMs + 1);
     await f.bridge.ensureRegistration();
     expect(f.bridge.registration).toMatchObject({ ...owner, deviceId: 'desktop' });
     expect(f.bridge.getSyncTargetId()).toBe(candidate);

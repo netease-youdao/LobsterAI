@@ -12,7 +12,10 @@ export class RemoteSyncAdmissionBudgetError extends RemoteSyncStateError {
   readonly reason = 'REMOTE_SYNC_ADMISSION_BUDGET';
   constructor(readonly targetId: string) { super('Legacy synchronization admission exceeds its local work budget'); }
 }
-export const admissionBudget = { rows: 2000, bytes: 8 * 1024 * 1024, recordBytes: 1024 * 1024, durationMs: 100 } as const;
+export const admissionBudget = {
+  rows: 2000, bytes: 8 * 1024 * 1024, recordBytes: 1024 * 1024, durationMs: 100,
+  now: () => performance.now(),
+} as const;
 export interface AdmissionStateRow { key: string; value: string }
 export const RemoteSessionAdmission = { Unverified: 'unverified', Verified: 'verified', Quarantined: 'quarantined' } as const;
 export const AdmissionJobPhase = { Archiving: 'archiving', Validating: 'validating', Complete: 'complete' } as const;
@@ -84,11 +87,11 @@ export function *readRemoteAdmissionAssociatedStates(db: Database.Database, row:
   for (const field of ['localSessionId', 'remoteSessionId', 'sessionId']) selectors.push({
     where: `${stateIdentitySql(field)}=?`, params: [field === 'localSessionId' ? row.local_id : row.session_id],
   });
-  const seen = new Set<string>(), started = performance.now(); let bytes = 0;
+  const seen = new Set<string>(), started = admissionBudget.now(); let bytes = 0;
   for (const selector of selectors) {
     let cursor = '';
     while (true) {
-      if (performance.now() - started > admissionBudget.durationMs) throw new RemoteSyncAdmissionBudgetError(targetId);
+      if (admissionBudget.now() - started > admissionBudget.durationMs) throw new RemoteSyncAdmissionBudgetError(targetId);
       const page = prepareCached(db, `SELECT key,octet_length(value) AS bytes,
         CASE WHEN octet_length(value)<=${admissionBudget.recordBytes} THEN value END AS value FROM remote_state
         WHERE ${selector.where} AND key>? ORDER BY key LIMIT 32`).all(...selector.params, cursor) as Array<{ key: string; bytes: number; value: string | null }>;

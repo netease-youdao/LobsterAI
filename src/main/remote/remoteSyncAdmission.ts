@@ -193,8 +193,8 @@ export class RemoteSyncAdmissionStore {
   }
   /** Check lengths in SQLite before transferring archived payloads into the main process. */
   budget(owner: RemoteOwner, targetId: string, tables: Readonly<Record<string, string>>): () => void {
-    const started = performance.now();
-    const check = (): void => { if (performance.now() - started > admissionBudget.durationMs) throw new RemoteSyncAdmissionBudgetError(targetId); };
+    const started = admissionBudget.now();
+    const check = (): void => { if (admissionBudget.now() - started > admissionBudget.durationMs) throw new RemoteSyncAdmissionBudgetError(targetId); };
     let rows = 0, bytes = 0;
     for (const [table, column] of [...Object.entries(tables), ['remote_state', '']]) {
       check();

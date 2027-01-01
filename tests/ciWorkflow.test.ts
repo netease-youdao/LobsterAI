@@ -62,6 +62,13 @@ describe('CI coverage', () => {
       expect(plan([file])).toMatchObject({ 'build-main': true, test: true });
     });
 
+  test.each(['dsh-plugins/dsh-darkline-pdf/plugins/pdf-service.mjs', 'dsh-plugins/dsh-darkline-pdf/tests/plugin.test.ts'])(
+    'requires Vitest for standalone plugin changes to %s', file => {
+      const required = plan([file]);
+      expect(required).toMatchObject({ test: true, 'build-main': false, 'build-renderer': false, runtime: false });
+      expect(verify(required, { test: { result: Result.Skipped } })).toBe(1);
+    });
+
   test('handles mixed changes, tests alone and an incomplete PR file list', () => {
     expect(plan(['README.md', 'SKILLs/email/run.js'])).toMatchObject({ 'build-skills': true, test: true });
     expect(plan(['tests/a.test.ts'])).toEqual({

@@ -5,9 +5,10 @@ import fs from 'fs';
 import { createRequire } from 'module';
 import os from 'os';
 import path from 'path';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Worker } from 'worker_threads';
 
+import { freezeAdmissionClock } from '../../../tests/helpers/remoteLegacyRegistration';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteImportValidation, RemoteRetention } from '../../shared/remote/retention';
 import { payloadHash, stableJson } from './canonical';
@@ -30,6 +31,7 @@ beforeAll(async () => {
 afterAll(() => fs.rmSync(workerDirectory, { recursive: true, force: true }));
 const owner = { userId: 'A', scopeKey: 'personal' }, environment = RemoteEnvironment.Test;
 const disposals: Array<() => void | Promise<void>> = [];
+beforeEach(freezeAdmissionClock);
 afterEach(async () => {
   try { for (const dispose of disposals.splice(0).reverse()) await dispose(); }
   finally { vi.restoreAllMocks(); }

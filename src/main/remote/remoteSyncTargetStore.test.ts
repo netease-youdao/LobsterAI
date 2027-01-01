@@ -1,13 +1,15 @@
 import Database from 'better-sqlite3';
 import { createHash } from 'crypto';
-import { afterEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { freezeAdmissionClock } from '../../../tests/helpers/remoteLegacyRegistration';
 import type { RemoteOwner } from '../../shared/remote/constants';
 import { RemoteEnvironment } from '../../shared/remote/environment';
 import { RemoteRetention, type RetentionState } from '../../shared/remote/retention';
 import { RemoteSyncTarget, type RemoteSyncTargetIdentity } from '../../shared/remote/syncTarget';
 import { stableJson } from './canonical';
 import { RemoteDeletionSyncKind } from './remoteDeletionSyncPolicy';
+import { admissionBudget } from './remoteDisplayHealthAdmission';
 import { RemoteStore } from './remoteStore';
 import { RemoteSyncAdmissionBudgetError, RemoteSyncAdmissionStore } from './remoteSyncAdmission';
 import { archivedRemoteSyncReferences, RemoteSyncTargetActivationKind, remoteSyncTargetId, RemoteSyncTargetStore } from './remoteSyncTargetStore';
@@ -41,6 +43,7 @@ function fixture() {
   };
   return { db, store, targets, add, activate, bind, proof };
 }
+beforeEach(freezeAdmissionClock);
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 describe('durable incremental admission', () => {
@@ -643,6 +646,19 @@ test('explicit registration replacement archives old transport state without inh
 });
 
 describe('admission query plans, budget model, and time-sliced batching', () => {
+  test('allows the exact synchronous time budget and defers the next millisecond', () => {
+    const f = fixture();
+    const admissions = new RemoteSyncAdmissionStore(f.store);
+    const targetId = remoteSyncTargetId(spaceA, owner);
+    const started = 5000;
+    const clock = vi.mocked(admissionBudget.now).mockReturnValue(started);
+    const check = admissions.budget(owner, targetId, {});
+    clock.mockReturnValue(started + admissionBudget.durationMs);
+    expect(check).not.toThrow();
+    clock.mockReturnValue(started + admissionBudget.durationMs + 1);
+    expect(check).toThrow(RemoteSyncAdmissionBudgetError);
+  });
+
   test('archivePage uses INTEGER PRIMARY KEY rowid scans without TEMP B-TREE and history/tagExecution avoid full table scans', () => {
     const f = fixture();
     f.db.exec('CREATE INDEX IF NOT EXISTS idx_cowork_messages_session_id ON cowork_messages(session_id)');
