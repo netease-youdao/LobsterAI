@@ -725,6 +725,7 @@ export class RustSidecarClient {
       payload?: Buffer;
       timeoutMs?: number;
       signal?: AbortSignal;
+      waitForExitOnDisconnect?: boolean;
     } = {},
   ): Promise<T> {
     await this.ensureStarted();
@@ -739,6 +740,9 @@ export class RustSidecarClient {
 
     const requestId = crypto.randomUUID();
     const epoch = this.epoch;
+    // A concurrent read can restart the sidecar before the writer retries.
+    // Fence only the process that actually received this request.
+    const processExit = this.lastExitPromise;
     const timeoutMs = options.timeoutMs ?? 30_000;
 
     return new Promise<T>((resolve, reject) => {
@@ -808,6 +812,11 @@ export class RustSidecarClient {
           'IPC_WRITE_ERROR',
         ));
       }
+    }).catch(async (error: unknown) => {
+      if (options.waitForExitOnDisconnect && error instanceof RustSidecarTransportError) {
+        await processExit;
+      }
+      throw error;
     });
   }
 

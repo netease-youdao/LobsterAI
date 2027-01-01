@@ -5,6 +5,7 @@ import path from 'path';
 
 import { COWORK_TEMP_DIR_NAME, COWORK_TEMP_RUN_ARTIFACTS_DIR_NAME } from '../../shared/cowork/constants';
 import type { LiveDeliveryOrigin } from './desktopDeliveryEvidence';
+import { hasTableCached, prepareCached } from './sqliteStmtCache';
 
 export const REMOTE_DELIVERY_RECEIPTS_TABLE = 'remote_delivery_receipts' as const;
 export const MAX_RECEIPTS_PER_RUN = 32;
@@ -93,6 +94,21 @@ export function normalizeDeliveryPathKey(filePath: string): string {
 
 export function deliveryPathHash(filePath: string): string {
   return createHash('sha256').update(normalizeDeliveryPathKey(filePath)).digest('hex').slice(0, 32);
+}
+
+export function isClaimedByAnotherTask(db: Database.Database, sessionId: string, filePath: string): boolean {
+  if (!hasTableCached(db, 'library_local_artifacts')) return false;
+  const key = normalizeDeliveryPathKey(filePath);
+  // Older Windows restores used lowercase native paths. Check both native
+  // spellings and the current library key without scanning the path_key index.
+  const keys = process.platform === 'win32' ? [key, path.normalize(key), path.resolve(filePath)] : [key];
+  const placeholders = keys.map(() => '?').join(',');
+  return Boolean(prepareCached(db, `
+    SELECT 1 FROM library_local_artifacts a
+    JOIN library_artifact_sessions r ON r.artifact_id = a.id
+    WHERE r.session_id <> ? AND a.path_key IN (${placeholders})
+    LIMIT 1
+  `).get(sessionId, ...keys));
 }
 
 export function initializeDeliveryReceipts(db: Database.Database): void {

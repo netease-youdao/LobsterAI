@@ -9,10 +9,10 @@ import { RemoteTelemetryEvent as TelemetryEvent } from '../../shared/remote/tele
 import { perfBaseline, PerfFileSnapshotBackend } from '../libs/perfBaseline';
 import {
   resolveRustFileSnapshotMode,
+  RustBridgeFallbackReason,
   RustRolloutMode,
   RustSidecarDomainError,
   tryRunRustFileSnapshotOp,
-  waitForRustFileSnapshotExit,
 } from '../libs/rustBridge';
 import { remoteDiagnostics } from './remoteDiagnostics';
 import { RemoteFileRequestError } from './remoteFileRetry';
@@ -317,17 +317,20 @@ async function executeRustPath(
       timeoutMs: 30_000,
       signal: controller.signal,
       bytesForMetrics: payloadBytes || bytes,
+      waitForExitOnDisconnect: isWriteWork(kind),
     });
     clearInterval(guard);
-    if (result.handled) {
+    if (result.handled === true) {
       remoteDiagnostics.gauge('files.durationMs', performance.now() - startedAt);
       remoteDiagnostics.record('files.completed');
       return result.value;
     }
-    // Wait for any dying Rust sidecar process to confirm OS exit before falling back to TS worker.
-    if (isWriteWork(kind)) {
-      await waitForRustFileSnapshotExit();
+    // The writer has exited and we still hold the exclusive write lock. Remove
+    // only this job's unpublished output before quota admission and exclusive creation.
+    if (cleanupPath && result.reason === RustBridgeFallbackReason.TransportFailure) {
+      await fs.promises.rm(cleanupPath, { force: true });
     }
+    assertAllowed();
     return await runOnTsWorker(kind, args, assertAllowed, bytes, cleanupPath, remainingQueueMs);
   } catch (error) {
     clearInterval(guard);

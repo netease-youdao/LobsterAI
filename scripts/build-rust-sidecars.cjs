@@ -94,12 +94,33 @@ function encodeSmokeFrame(envelope) {
   return Buffer.concat([prefix, header]);
 }
 
+// Windows can keep the executable locked after kill() returns. Resolve only
+// once the child and its stdio have closed, including on handshake failure.
+function stopSmokeChild(child, binaryPath) {
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  return new Promise((resolve, reject) => {
+    const forceKill = setTimeout(() => child.kill('SIGKILL'), 1000);
+    const deadline = setTimeout(() => {
+      child.stderr?.destroy();
+      child.unref();
+      reject(new Error(`[RustSmoke] Timed out waiting for ${binaryPath} (pid=${child.pid}) to exit`));
+    }, 5000);
+    child.once('close', () => {
+      clearTimeout(forceKill);
+      clearTimeout(deadline);
+      resolve();
+    });
+    child.kill('SIGTERM');
+  });
+}
+
 /**
  * Spawn a real sidecar executable and verify it boots, passes kernel code
  * signature enforcement, connects over UDS / Named Pipe, and completes the
  * authenticated Hello / HelloAck handshake with the expected role.
  */
 function smokeVerifySidecarBinary(binaryPath, expectedRole, { timeoutMs = 5000 } = {}) {
+  let child = null;
   return new Promise((resolve, reject) => {
     const secret = crypto.randomBytes(32).toString('hex');
     const epoch = 1;
@@ -113,7 +134,6 @@ function smokeVerifySidecarBinary(binaryPath, expectedRole, { timeoutMs = 5000 }
     }
 
     let settled = false;
-    let child = null;
     let conn = null;
     let timer = null;
     let stderrTail = '';
@@ -123,9 +143,6 @@ function smokeVerifySidecarBinary(binaryPath, expectedRole, { timeoutMs = 5000 }
       if (timer) clearTimeout(timer);
       if (conn && !conn.destroyed) conn.destroy();
       try { server.close(); } catch { /* Best effort. */ }
-      if (child && child.exitCode === null && child.signalCode === null) {
-        try { child.kill('SIGTERM'); } catch { /* Already exited. */ }
-      }
       if (process.platform !== 'win32') {
         try { fs.unlinkSync(socketPath); } catch { /* Best effort. */ }
       }
@@ -204,7 +221,7 @@ function smokeVerifySidecarBinary(binaryPath, expectedRole, { timeoutMs = 5000 }
       });
       child.stderr?.setEncoding('utf8');
       child.stderr?.on('data', (text) => { stderrTail = `${stderrTail}${text}`.slice(-512); });
-      child.once('error', (err) => fail(`spawn error: ${err.message}`));
+      child.on('error', (err) => fail(`spawn error: ${err.message}`));
       child.once('exit', (code, signal) => {
         if (!settled) {
           fail(
@@ -214,7 +231,7 @@ function smokeVerifySidecarBinary(binaryPath, expectedRole, { timeoutMs = 5000 }
       });
       timer = setTimeout(() => fail(`handshake timed out after ${timeoutMs}ms`), timeoutMs);
     });
-  });
+  }).finally(() => stopSmokeChild(child, binaryPath));
 }
 
 async function buildAndStage(targetId, { optional = false, skipSmoke = false } = {}) {

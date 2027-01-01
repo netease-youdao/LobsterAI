@@ -1,8 +1,11 @@
+import { spawn } from 'child_process';
+import { once } from 'events';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 
+import { readAuxiliaryProcessRss } from './auxiliaryProcessRss';
 import {
   createBoundedJsonlWriter,
   isPerfBaselineEnvEnabled,
@@ -51,7 +54,6 @@ describe('PerfBaselineCollector', () => {
         { pid: 4242, type: 'Utility', rssBytes: 18 * 1024 * 1024, cpuPercent: 0.4 },
         { pid: 9999, type: 'Tab', rssBytes: 240 * 1024 * 1024, cpuPercent: 4.2 },
       ],
-      getAuxiliaryPids: () => [{ pid: 7777, role: PerfProcessRole.Dsh }],
     });
 
     collector.recordSqliteOp(PerfSqliteOp.KvGet, 1.5);
@@ -117,6 +119,82 @@ describe('PerfBaselineCollector', () => {
     expect(nextSnap.remote.workerSpawns).toEqual({});
     expect(nextSnap.sqlite.ops).toEqual({});
   });
+
+  test('samples missing registered children once, tracking host replacement and sidecar exit', async () => {
+    const collector = new PerfBaselineCollector();
+    const readProcessRss = vi.fn((pid: number) => {
+      if (pid === 104) throw new Error('Exited during sample');
+      if (pid === 105) return null;
+      return pid === 101 ? 400 : 250;
+    });
+    let hostPid = 101;
+    collector.registerProcess(102, PerfProcessRole.RustSidecar);
+    collector.registerProcess(103, PerfProcessRole.RustSidecar);
+    collector.registerProcess(104, PerfProcessRole.RemoteWorker);
+    collector.registerProcess(105, PerfProcessRole.RemoteWorker);
+    collector.start({
+      enabled: false,
+      sampleAppMetrics: () => [
+        { pid: 102, rssBytes: 150, cpuPercent: 0.4 },
+        { pid: hostPid, rssBytes: 0, cpuPercent: 0.5 },
+      ],
+      getAuxiliaryPids: () => [{ pid: hostPid, role: PerfProcessRole.Dsh }],
+      readProcessRss,
+    });
+
+    try {
+      const first = await collector.flush(true);
+      expect(first?.processes[PerfProcessRole.Dsh]).toEqual({
+        processCount: 1, rssBytes: 400, peakRssBytes: 400, cpuPercent: 0.5,
+      });
+      expect(first?.processes[PerfProcessRole.RustSidecar]).toEqual({
+        processCount: 2, rssBytes: 400, peakRssBytes: 400, cpuPercent: 0.4,
+      });
+      expect(first?.processes[PerfProcessRole.RemoteWorker]).toBeUndefined();
+      expect(readProcessRss).not.toHaveBeenCalledWith(102);
+      expect(readProcessRss.mock.calls.filter(([pid]) => pid === 103)).toHaveLength(1);
+
+      hostPid = 106;
+      collector.unregisterProcess(103);
+      collector.unregisterProcess(104);
+      collector.unregisterProcess(105);
+      readProcessRss.mockClear();
+      const second = collector.snapshot();
+      expect(second.processes[PerfProcessRole.Dsh]).toMatchObject({
+        processCount: 1, rssBytes: 250, peakRssBytes: 400,
+      });
+      expect(second.processes[PerfProcessRole.RustSidecar]).toMatchObject({
+        processCount: 1, rssBytes: 150, peakRssBytes: 400,
+      });
+      expect(readProcessRss.mock.calls).toEqual([[106]]);
+    } finally {
+      collector.stop();
+    }
+  });
+
+  test.skipIf(!['win32', 'darwin', 'linux'].includes(process.platform))(
+    'reads a live child working set in bytes when Electron omits the PID', async () => {
+      const child = spawn(process.execPath, ['-e', 'process.stdin.resume(); process.stdout.write("ready");'], {
+        windowsHide: true,
+      });
+      const collector = new PerfBaselineCollector();
+      const exited = once(child, 'exit');
+      try {
+        await once(child.stdout, 'data');
+        collector.start({ enabled: false, sampleAppMetrics: () => [], readProcessRss: readAuxiliaryProcessRss });
+        collector.registerProcess(child.pid!, PerfProcessRole.RustSidecar);
+        const sample = collector.snapshot().processes[PerfProcessRole.RustSidecar];
+        expect(sample.processCount).toBe(1);
+        expect(sample.rssBytes).toBeGreaterThan(1024 * 1024);
+        expect(readAuxiliaryProcessRss(-1)).toBeNull();
+        expect(readAuxiliaryProcessRss(Number.MAX_SAFE_INTEGER)).toBeNull();
+      } finally {
+        collector.stop();
+        child.stdin.end();
+        await exited;
+      }
+    },
+  );
 
   test('rotates bounded jsonl output and reads env flags safely', async () => {
     expect(isPerfBaselineEnvEnabled({})).toBe(false);

@@ -137,6 +137,7 @@ export interface PerfBaselineStartOptions {
   dbPath?: () => string | null | undefined;
   sampleAppMetrics?: () => RawProcessMetric[];
   getAuxiliaryPids?: () => AuxiliaryPidEntry[];
+  readProcessRss?: (pid: number) => number | null;
   onFlush?: (snapshot: PerfBaselineSnapshot) => void | Promise<void>;
 }
 
@@ -476,8 +477,24 @@ export class PerfBaselineCollector {
       rawMetrics = [{ pid: process.pid, type: 'Browser', rssBytes: process.memoryUsage().rss }];
     }
 
+    // Electron can omit OS children spawned outside Chromium. Preserve any
+    // metrics Electron supplied and look up only the missing working sets.
+    const byPid = new Map(rawMetrics.map(metric => [metric.pid, metric]));
+    for (const pid of auxRoles.keys()) {
+      const existing = byPid.get(pid);
+      if (existing && existing.rssBytes > 0) continue;
+      try {
+        const rssBytes = this.options.readProcessRss?.(pid);
+        if (rssBytes != null && Number.isSafeInteger(rssBytes) && rssBytes > 0) {
+          byPid.set(pid, { ...existing, pid, rssBytes });
+        }
+      } catch {
+        // A child may exit between enumeration and the OS query.
+      }
+    }
+
     const aggregated = new Map<PerfProcessRole, ProcessRoleMetrics>();
-    for (const item of rawMetrics) {
+    for (const item of byPid.values()) {
       const role = classifyProcessRole(item, auxRoles);
       const current = aggregated.get(role) ?? {
         processCount: 0,

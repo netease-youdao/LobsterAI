@@ -734,7 +734,8 @@ import {
   writeBootstrapFile,
 } from './libs/openclawMemoryFile';
 import { collectOpenWithArgv, findBundledPathArg, OpenWithPathQueue } from './libs/openWithPathQueue';
-import { perfBaseline } from './libs/perfBaseline';
+import { perfBaseline, PerfProcessRole } from './libs/perfBaseline';
+import { readAuxiliaryProcessRss } from './libs/perfBaseline/auxiliaryProcessRss';
 import { applyCoverMediaPolicy } from './libs/pptCoverPolicy';
 import { PptCreationStore } from './libs/pptCreationStore';
 import {
@@ -6934,6 +6935,11 @@ if (!gotTheLock) {
       perfBaseline.start({
         logDir: path.dirname(getLogFilePath()),
         dbPath: () => store?.getDbPath(),
+        readProcessRss: readAuxiliaryProcessRss,
+        getAuxiliaryPids: () => {
+          const pid = dshBootstrap?.hostManager.getStatus().pid;
+          return pid ? [{ pid, role: PerfProcessRole.Dsh }] : [];
+        },
         sampleAppMetrics: () => app.getAppMetrics().map(metric => ({
           pid: metric.pid,
           type: metric.type,

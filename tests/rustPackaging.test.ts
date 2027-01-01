@@ -160,6 +160,17 @@ describe('Rust sidecar packaging, universal symmetry, atomic install & signing c
       expect(secondInode).not.toBe(firstInode);
     }
     await smokeVerifySidecarBinary(dest, BINARY_ROLES['lobster-file-snapshot']);
+    fs.unlinkSync(dest);
+  });
+
+  test('a rejected smoke handshake releases the executable before the caller removes it', async () => {
+    const builtSnap = resolveRustSidecarBinary(RustSidecarBinaryName.FileSnapshot, { projectRoot: PROJECT_ROOT });
+    expect(builtSnap).toBeTruthy();
+    const dest = path.join(makeTempDir(), path.basename(builtSnap!));
+    atomicInstallExecutable(builtSnap!, dest, { refreshMacAdHocSignature: process.platform === 'darwin' });
+    await expect(smokeVerifySidecarBinary(dest, BINARY_ROLES[RustSidecarBinaryName.RemoteNet]))
+      .rejects.toThrow(/handshake mismatch/);
+    fs.unlinkSync(dest);
   });
 
   test('verifyUniversalPackagedRustSidecars fails when required universal binaries are missing', () => {

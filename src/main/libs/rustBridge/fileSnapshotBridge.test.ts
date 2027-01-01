@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { afterEach, beforeAll, describe, expect, test } from 'vitest';
+import { afterEach, beforeAll, describe, expect, test, vi } from 'vitest';
 import { Worker } from 'worker_threads';
 
 import {
@@ -28,7 +28,9 @@ import {
   RustIpcMessageKind,
   RustRolloutMode,
   RustSidecarBinaryName,
+  RustSidecarClient,
   RustSidecarRole,
+  RustSidecarTransportError,
   setRustFileSnapshotBinaryResolver,
   setRustFileSnapshotFallbackObserver,
   setRustFileSnapshotMode,
@@ -149,6 +151,8 @@ describe('Rust sidecar parity vs legacy TS worker', () => {
       Buffer.from('🦞你好世界\t\r\n', 'utf8'),
     ]);
     fs.writeFileSync(sourceFile, content);
+    // On NTFS this lands on a decimal rounding tie in Node's mtimeMs.
+    fs.utimesSync(sourceFile, 1722000000, 1722000000 + 0.53125 / 1000);
 
     const rustSnap = await captureRemoteFileSnapshot(
       sourceFile,
@@ -352,6 +356,37 @@ describe('Rust sidecar parity vs legacy TS worker', () => {
 });
 
 describe('Kill-Switch, missing binary fallback, and crash-loop circuit breaker', () => {
+  test('retries an interrupted capture without retaining partial bytes or removing adjacent snapshots', async () => {
+    setRustFileSnapshotMode(RustRolloutMode.Auto);
+    const root = makeTempDir();
+    const cacheRoot = path.join(root, 'cache');
+    const directory = remoteFileCacheDirectory(cacheRoot, OWNER);
+    const source = path.join(root, 'source.txt');
+    const existing = path.join(directory, randomUUID());
+    fs.mkdirSync(directory, { recursive: true });
+    fs.writeFileSync(existing, 'previous');
+    fs.writeFileSync(source, 'complete content');
+
+    const request = vi.spyOn(RustSidecarClient.prototype, 'request').mockImplementationOnce(async (_, args) => {
+      const { target } = args as { target: string };
+      fs.writeFileSync(target, 'partial', { flag: 'wx' });
+      throw new RustSidecarTransportError('Writer disconnected', 'IPC_CLOSED');
+    });
+    try {
+      const snapshot = await captureRemoteFileSnapshot(source, cacheRoot, OWNER, 1024, () => {});
+      expect(request).toHaveBeenCalledWith(
+        'capture',
+        expect.objectContaining({ target: snapshot.path }),
+        expect.objectContaining({ waitForExitOnDisconnect: true }),
+      );
+      expect(fs.readFileSync(snapshot.path, 'utf8')).toBe('complete content');
+      expect(fs.readFileSync(existing, 'utf8')).toBe('previous');
+      expect(fs.readdirSync(directory)).toHaveLength(2);
+    } finally {
+      request.mockRestore();
+    }
+  });
+
   test('falls back cleanly to TS worker when Rust binary is missing or deleted', async () => {
     const fallbacks: RustFallbackEvent[] = [];
     setRustFileSnapshotFallbackObserver(event => fallbacks.push(event));

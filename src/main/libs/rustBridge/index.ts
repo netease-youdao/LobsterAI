@@ -51,7 +51,6 @@ export {
   setRustFileSnapshotFallbackObserver,
   setRustFileSnapshotMode,
   tryRunRustFileSnapshotOp,
-  waitForRustFileSnapshotExit,
 } from './fileSnapshotBridge';
 export {
   buildRustSidecarSocketPath,

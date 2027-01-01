@@ -2,8 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import type Database from 'better-sqlite3';
-
 import { isWorkspaceEnvFileName } from '../../../shared/artifactPreview/textFormats';
 import {
   DSH_DELIVER_FILE_TOOL,
@@ -21,6 +19,7 @@ import {
 import {
   DeliveryReceiptSource,
   DeliverySyncEligibility,
+  isClaimedByAnotherTask,
   normalizeDeliveryPathKey,
   RemoteDeliveryLedger,
   resolveRunArtifactsDir,
@@ -233,18 +232,6 @@ async function assertNoSymlinkBetween(root: string, target: string, stopAtParent
     }
   }
   return parts;
-}
-
-function isClaimedByAnotherTask(db: Database.Database, sessionId: string, filePath: string): boolean {
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='library_local_artifacts'").get()) {
-    return false;
-  }
-  return Boolean(db.prepare(`
-    SELECT 1 FROM library_local_artifacts a
-    JOIN library_artifact_sessions r ON r.artifact_id = a.id
-    WHERE r.session_id <> ? AND a.path_key = ?
-    LIMIT 1
-  `).get(sessionId, normalizeDeliveryPathKey(filePath)));
 }
 
 async function hashRegularFile(filePath: string, signal?: AbortSignal): Promise<{ sha256: string; sizeBytes: number }> {

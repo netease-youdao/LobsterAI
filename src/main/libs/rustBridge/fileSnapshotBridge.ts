@@ -95,15 +95,6 @@ export function getRustFileSnapshotClient(): RustSidecarClient | null {
   return client;
 }
 
-/**
- * Wait until any terminating `lobster-file-snapshot` OS process has fully exited
- * before releasing a write lock to the TS fallback worker.
- */
-export async function waitForRustFileSnapshotExit(): Promise<void> {
-  if (!client) return;
-  await client.waitForExit();
-}
-
 function notifyFallback(op: string, reason: RustBridgeFallbackReason, detail?: string): void {
   perfBaseline.recordRustSidecarEvent(RustSidecarRole.FileSnapshot, PerfRustSidecarEventKind.Fallback, reason);
   fallbackObserver?.({ op, reason, detail });
@@ -130,6 +121,7 @@ export async function tryRunRustFileSnapshotOp<T>(
     timeoutMs?: number;
     signal?: AbortSignal;
     bytesForMetrics?: number;
+    waitForExitOnDisconnect?: boolean;
   } = {},
 ): Promise<RustSnapshotTryResult<T> | RustSnapshotFallbackResult> {
   const mode = resolveRustFileSnapshotMode();
@@ -157,6 +149,7 @@ export async function tryRunRustFileSnapshotOp<T>(
       payload: options.payload,
       timeoutMs: options.timeoutMs,
       signal: options.signal,
+      waitForExitOnDisconnect: options.waitForExitOnDisconnect,
     });
     perfBaseline.recordFileSnapshotOp(
       PerfFileSnapshotBackend.RustSidecar,

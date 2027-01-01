@@ -172,9 +172,9 @@ pub fn check_cancel(cancel: &AtomicBool) -> Result<(), SnapshotError> {
 /// Both macOS APFS (high-bit system/firmlink inodes >= 2^60) and Windows NTFS
 /// (64-bit File Reference Numbers with MFT sequence >= 32, i.e. >= 2^53) produce
 /// `u64` inodes beyond JS `Number.MAX_SAFE_INTEGER`. Casting to `f64` matches
-/// Node/libuv's `static_cast<double>(st_ino)` and V8's shortest-roundtrip decimal
-/// formatting (Dragonbox), keeping Rust sidecar and TS worker/main-process
-/// identity checks 1:1 compatible without breaking persisted SQLite records.
+/// Node/libuv's `static_cast<double>(st_ino)`. Use ECMAScript formatting for
+/// every field: Rust Display can round equidistant decimal strings differently
+/// from V8, and persisted identities are compared byte for byte.
 pub fn format_js_file_identity(
     dev: u64,
     ino: u64,
@@ -184,7 +184,11 @@ pub fn format_js_file_identity(
 ) -> String {
     format!(
         "{}:{}:{}:{}:{}",
-        dev as f64, ino as f64, size as f64, mtime_ms, ctime_ms
+        ryu_js::Buffer::new().format_finite(dev as f64),
+        ryu_js::Buffer::new().format_finite(ino as f64),
+        ryu_js::Buffer::new().format_finite(size as f64),
+        ryu_js::Buffer::new().format_finite(mtime_ms),
+        ryu_js::Buffer::new().format_finite(ctime_ms),
     )
 }
 
@@ -1053,6 +1057,19 @@ mod tests {
                 "expected whitespace allowed for hex {hex}"
             );
         }
+    }
+
+    #[test]
+    fn file_identity_matches_node_at_decimal_rounding_boundaries() {
+        // NTFS mtime and ctime samples where Rust Display and V8 break ties differently.
+        assert_eq!(
+            format_js_file_identity(1, 2, 3, 1_722_000_000_000.53125, 1_798_734_741_963.15625),
+            "1:2:3:1722000000000.5312:1798734741963.1562"
+        );
+        assert_eq!(
+            format_js_file_identity(1, 2, 3, -0.0, 0.0000001),
+            "1:2:3:0:1e-7"
+        );
     }
 
     #[test]
