@@ -143,6 +143,26 @@ async function sizeWindowsFixture(app, page) {
     'Windows workbench viewport at 1280x800');
 }
 
+async function assertRendererSandbox(app, page) {
+  const win = await app.browserWindow(page);
+  try {
+    const result = await app.evaluate(({ app }, window) => {
+      const pid = window.webContents.getOSProcessId();
+      return {
+        disabled: app.commandLine.hasSwitch('no-sandbox'),
+        sandboxed: app.getAppMetrics().find(metric => metric.pid === pid)?.sandboxed,
+      };
+    }, win);
+    assert.equal(result.disabled, false, 'Electron started with --no-sandbox');
+    // Electron exposes OS sandbox status on Windows and macOS.
+    if (process.platform === 'win32' || process.platform === 'darwin') {
+      assert.equal(result.sandboxed, true, 'Main renderer has no OS sandbox');
+    }
+  } finally {
+    await win.dispose();
+  }
+}
+
 async function launch(profile, model, options = {}) {
   const port = Number(process.env.WORKBENCH_VITE_PORT || 5175);
   const origin = 'http://127.0.0.1:' + port;
@@ -161,6 +181,8 @@ async function launch(profile, model, options = {}) {
   delete env.WORKBENCH_ISOLATION_READY;
   const app = await _electron.launch({
     executablePath: require('electron'), env, timeout: 60_000,
+    // Playwright otherwise injects --no-sandbox on Linux.
+    chromiumSandbox: true,
     args: ['-r', require.resolve('./isolate.cjs'), root, '--lang=zh-CN',
       // At 200% Windows scaling, setContentSize(1280, 800) can yield 1279 CSS pixels.
       ...(isWindowsFixture() ? ['--force-device-scale-factor=1'] : []),
@@ -199,6 +221,7 @@ async function launch(profile, model, options = {}) {
     const input = () => page.locator('[contenteditable=true]:visible,textarea:visible').last();
     await input().waitFor({ timeout: 50_000 });
     const timeToInput = Math.round(performance.now() - started);
+    await assertRendererSandbox(app, page);
     await sizeWindowsFixture(app, page);
     // Rewriting the same directory can wait for Host startup, masking a
     // handoff while the user is already typing into restored history.
