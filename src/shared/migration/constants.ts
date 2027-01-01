@@ -70,6 +70,7 @@ export interface MigrationV2Report {
     workspacesMigrated: number;
     userMemoriesMigrated?: number;
     skillsMigrated?: number;
+    skippedSkills?: string[];
     scheduledTasksMigrated: number;
     scheduledTaskRunsMigrated?: number;
     imAllowListsMigrated: number;

@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+
 import Database from 'better-sqlite3';
 import { randomUUID } from 'crypto';
 import fs from 'fs';
@@ -13,6 +15,7 @@ import {
 import { createDataMigrationSqliteSnapshot } from '../libs/dataMigration/sqliteMigrationSnapshot';
 
 export const REPORT_EXPORT_PENDING = 'engine.migration.v2.reportExportPending';
+export const LEGACY_SNAPSHOT_FILE = 'lobsterai.pre-v2.sqlite';
 const REPORT_FILE = 'migration-report.json';
 
 // Read key migration state and table sizes without materializing the message history.
@@ -29,7 +32,39 @@ function readMigrationState(db: Database.Database): string {
   return JSON.stringify({ counts, markers });
 }
 
-function verifyState(file: string, expected: string, checkIntegrity: boolean): void {
+// An interrupted upgrade may have left files that another process has since
+// bound to existing rows. Compare both readers in lockstep before undoing any
+// files. The pre-upgrade schema may lack some or all of these columns.
+function verifyFileReferences(live: Database.Database, snapshot: Database.Database): void {
+  for (const { table, reference, context } of [
+    { table: 'cowork_sessions', reference: 'claude_session_id', context: 'cwd' },
+    { table: 'cowork_messages', reference: 'metadata', context: 'session_id' },
+  ]) {
+    const fields = (db: Database.Database) => {
+      const names = db.prepare('SELECT lower(name) FROM pragma_table_info(?)').pluck().all(table);
+      return ['id', reference, context].filter(name => names.includes(name));
+    };
+    const columns = fields(live);
+    if (!isDeepStrictEqual(columns, fields(snapshot))) {
+      throw new Error(`Interrupted migration schema changed in ${table}`);
+    }
+    if (!columns.includes(reference)) continue;
+    const order = columns.includes('id') ? 'id' : 'rowid';
+    const sql = `SELECT ${columns.join(', ')} FROM ${table} ORDER BY ${order}`;
+    const before = snapshot.prepare(sql).raw().safeIntegers().iterate();
+    try {
+      for (const row of live.prepare(sql).raw().safeIntegers().iterate()) {
+        if (!isDeepStrictEqual(row, before.next().value)) {
+          throw new Error(`Interrupted migration file references changed in ${table}`);
+        }
+      }
+    } finally {
+      before.return?.();
+    }
+  }
+}
+
+function verifyState(file: string, expected: string, checkIntegrity: boolean, interrupted?: Database.Database): void {
   const db = new Database(file, { readonly: true, fileMustExist: true });
   try {
     db.exec('BEGIN');
@@ -39,9 +74,20 @@ function verifyState(file: string, expected: string, checkIntegrity: boolean): v
     if (readMigrationState(db) !== expected) {
       throw new Error('Migration markers or table counts differ from the pre-migration state');
     }
+    if (interrupted) verifyFileReferences(interrupted, db);
   } finally {
     db.close();
   }
+}
+
+// The generic restore checker expects the current DSH schema. Older OpenClaw
+// tables may have different columns, so compare using the same pre-boot checks.
+export function verifyInterruptedMigration(db: Database.Database, backupDir: string): void {
+  const snapshot = path.join(backupDir, LEGACY_SNAPSHOT_FILE);
+  if (!fs.lstatSync(snapshot).isFile() || db.pragma('quick_check', { simple: true }) !== 'ok') {
+    throw new Error('Interrupted migration database integrity check failed');
+  }
+  verifyState(snapshot, readMigrationState(db), true, db);
 }
 
 // The writer holds BEGIN IMMEDIATE across the online backup and all migration writes.

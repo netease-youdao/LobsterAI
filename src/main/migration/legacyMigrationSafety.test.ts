@@ -7,17 +7,20 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
-import { LEGACY_OPENCLAW_BACKUP_DIR_NAME } from '../../shared/dshEngine/hostConstants';
+import { DSH_PROFILE_DIR_NAME, LEGACY_OPENCLAW_BACKUP_DIR_NAME } from '../../shared/dshEngine/hostConstants';
 import {
   MIGRATION_V2_COMPLETED_KV_KEY,
   MIGRATION_V2_REPORT_KV_KEY,
   MigrationV2Status,
 } from '../../shared/migration/constants';
+import { LegacyMigrationFiles, recoverLegacyMigrationFiles } from './legacyMigrationFiles';
 import {
   canStartAfterMigration,
+  LEGACY_SNAPSHOT_FILE,
   REPORT_EXPORT_PENDING,
   rollbackLegacyDatabase,
   snapshotLegacyDatabase,
+  verifyInterruptedMigration,
 } from './legacyMigrationSafety';
 import { runLegacyOpenClawMigration } from './legacyOpenClawMigrator';
 
@@ -76,6 +79,62 @@ afterEach(() => {
 });
 
 describe('legacy upgrade safety', () => {
+  test.each(['session', 'image'])('keeps pending files when a new %s reference changes no row counts', async kind => {
+    const { writer, options, migrate } = fixture();
+    const root = options.userDataDir;
+    const backupDir = path.join(root, LEGACY_OPENCLAW_BACKUP_DIR_NAME, '2026-10-01T00-00-00-000Z');
+    fs.mkdirSync(backupDir, { recursive: true });
+    writer.exec(`
+      CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, claude_session_id TEXT, cwd TEXT);
+      CREATE TABLE cowork_messages (id TEXT PRIMARY KEY, session_id TEXT, metadata TEXT);
+      INSERT INTO cowork_sessions VALUES ('a', NULL, '/a'), ('b', NULL, '/b');
+      INSERT INTO cowork_messages VALUES ('m1', 'a', NULL), ('m2', 'b', NULL);
+      BEGIN IMMEDIATE;
+    `);
+    await snapshotLegacyDatabase(writer, path.join(backupDir, LEGACY_SNAPSHOT_FILE));
+    const files = LegacyMigrationFiles.begin(root, backupDir, options.sqlitePath);
+    const log = path.join(root, DSH_PROFILE_DIR_NAME, 'sessions', 'cwd', 'pending', 'log.zst');
+    const image = path.join(root, 'cowork-image-originals', 'b', 'image.jpg');
+    files.write(log, Buffer.from('session'));
+    files.write(image, Buffer.from('image'));
+    writer.exec('ROLLBACK');
+
+    if (kind === 'session') {
+      writer.exec("UPDATE cowork_sessions SET claude_session_id='dsh:pending' WHERE id='b'");
+    } else {
+      writer.prepare("UPDATE cowork_messages SET metadata=? WHERE id='m2'").run(JSON.stringify({
+        historyImageReferences: [{ path: image }],
+      }));
+    }
+    expect(await migrate()).toMatchObject({
+      status: MigrationV2Status.Failed, rolledBack: false, error: expect.stringContaining('file references changed'),
+    });
+    expect(fs.readFileSync(log, 'utf8')).toBe('session');
+    expect(fs.readFileSync(image, 'utf8')).toBe('image');
+
+    writer.exec('UPDATE cowork_sessions SET claude_session_id=NULL; UPDATE cowork_messages SET metadata=NULL');
+    recoverLegacyMigrationFiles(root, writer);
+    expect(fs.existsSync(log)).toBe(false);
+    expect(fs.existsSync(image)).toBe(false);
+  });
+
+  test('accepts an unchanged legacy schema but blocks new file-reference columns on recovery', async () => {
+    const { writer, options } = fixture();
+    writer.exec(`
+      CREATE TABLE cowork_sessions (id TEXT PRIMARY KEY, claude_session_id TEXT);
+      CREATE TABLE cowork_messages (id TEXT PRIMARY KEY, content TEXT);
+      INSERT INTO cowork_sessions VALUES ('a', NULL);
+      INSERT INTO cowork_messages VALUES ('m', 'text');
+      BEGIN IMMEDIATE;
+    `);
+    await snapshotLegacyDatabase(writer, path.join(options.userDataDir, LEGACY_SNAPSHOT_FILE));
+    writer.exec('ROLLBACK');
+    const verify = writer.transaction(() => verifyInterruptedMigration(writer, options.userDataDir)).immediate;
+    expect(verify).not.toThrow();
+    writer.exec('ALTER TABLE cowork_messages ADD COLUMN metadata TEXT');
+    expect(verify).toThrow('schema changed in cowork_messages');
+  });
+
   test('includes a committed WAL row even when a reader pins the previous revision', async () => {
     const { writer, options, migrate } = fixture();
     const reader = connect(options.sqlitePath);

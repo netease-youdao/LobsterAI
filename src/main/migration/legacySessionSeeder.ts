@@ -26,6 +26,7 @@ import {
   type CoworkContinuityCapsule,
   formatCoworkContinuityCapsuleBridge,
 } from '../libs/agentEngine/coworkContinuityCapsule';
+import type { LegacyMigrationFiles } from './legacyMigrationFiles';
 import { TrustedWriteContext, withTrustedMigrationWrite } from './remoteWriteContext';
 
 const DSH_SESSION_FORMAT_VERSION = 4;
@@ -750,6 +751,7 @@ export function seedLegacySessionsToDsh(options: {
   db: Database.Database;
   userDataDir: string;
   nowMs?: number;
+  files?: LegacyMigrationFiles;
 }): LegacySessionSeedingResult {
   const { db, userDataDir } = options;
   const nowMs = options.nowMs ?? Date.now();
@@ -855,6 +857,7 @@ export function seedLegacySessionsToDsh(options: {
     }
 
     let createdDirForSession: string | null = null;
+    let publishing = false;
     try {
       const rawMessages = selectMessagesStmt.all(session.id) as Array<{
         id: string;
@@ -902,12 +905,16 @@ export function seedLegacySessionsToDsh(options: {
       const logFilePath = resolveDshSessionLogPath(sessionsRoot, built.header.cwd, dshSessionId);
       const encoded = encodeDshV4SessionZstd(built.header, built.events);
 
-      fs.mkdirSync(sessionDirPath, { recursive: true, mode: 0o700 });
-      createdDirForSession = sessionDirPath;
-
-      const tmpPath = `${logFilePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-      fs.writeFileSync(tmpPath, encoded, { mode: 0o600 });
-      fs.renameSync(tmpPath, logFilePath);
+      if (options.files) {
+        publishing = true;
+        options.files.write(logFilePath, encoded);
+      } else {
+        fs.mkdirSync(sessionDirPath, { recursive: true, mode: 0o700 });
+        createdDirForSession = sessionDirPath;
+        const tmpPath = `${logFilePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+        fs.writeFileSync(tmpPath, encoded, { mode: 0o600 });
+        fs.renameSync(tmpPath, logFilePath);
+      }
 
       const stat = fs.statSync(logFilePath);
       if (!stat.isFile() || stat.size === 0) {
@@ -919,6 +926,8 @@ export function seedLegacySessionsToDsh(options: {
       result.createdSessionDirs.push(sessionDirPath);
       result.sessionsPreSeeded += 1;
     } catch (error) {
+      // Let the outer transaction undo any journaled log and its binding.
+      if (publishing) throw error;
       if (createdDirForSession) {
         try {
           fs.rmSync(createdDirForSession, { recursive: true, force: true });
