@@ -6,7 +6,6 @@ export const AuthIpcChannel = {
   CreditsActivity: 'auth:creditsActivity',
   Exchange: 'auth:exchange',
   GetAccessState: 'auth:getAccessState',
-  GetAccessToken: 'auth:getAccessToken',
   GetActiveClientBanner: 'auth:getActiveClientBanner',
   GetActiveClientBanners: 'auth:getActiveClientBanners',
   GetCachedSnapshot: 'auth:getCachedSnapshot',
@@ -17,6 +16,7 @@ export const AuthIpcChannel = {
   GetPendingCallback: 'auth:getPendingCallback',
   GetQuota: 'auth:getQuota',
   GetUser: 'auth:getUser',
+  HasAccessToken: 'auth:hasAccessToken',
   LifecycleEvent: 'auth:lifecycleEvent',
   Login: 'auth:login',
   Logout: 'auth:logout',
@@ -79,6 +79,11 @@ export type AuthRefreshOutcome = typeof AuthRefreshOutcome[keyof typeof AuthRefr
 export type AuthTokenRefreshResult = {
   outcome: AuthRefreshOutcome;
   accessToken?: string;
+};
+
+export type AuthRefreshResponse = {
+  success: boolean;
+  outcome?: AuthRefreshOutcome;
 };
 
 export const AuthRefreshFailureKind = {

@@ -68,6 +68,7 @@ import {
   type AuthAccessState,
   AuthIpcChannel,
   type AuthLifecycleEvent,
+  type AuthRefreshResponse,
   type AuthSessionChangedEvent,
 } from '../shared/auth/constants';
 import {
@@ -292,6 +293,7 @@ import type {
   SkinListResponse,
   SkinSetBackdropVisibilityResponse,
 } from '../shared/skin/types';
+import { StoreIpc } from '../shared/store/constants';
 import { SubscriptionTrialIpc } from '../shared/subscriptionTrial/constants';
 import { type TerminalBridge, TerminalIpc } from '../shared/terminal/constants';
 import { artifactSurfacePreload } from './artifactSurfacePreload';
@@ -437,9 +439,9 @@ const desktopApi = {
   platform: process.platform,
   arch: process.arch,
   store: {
-    get: (key: string) => ipcRenderer.invoke('store:get', key),
-    set: (key: string, value: any) => ipcRenderer.invoke('store:set', key, value),
-    remove: (key: string) => ipcRenderer.invoke('store:remove', key),
+    get: (key: string) => ipcRenderer.invoke(StoreIpc.Get, key),
+    set: (key: string, value: unknown) => ipcRenderer.invoke(StoreIpc.Set, key, value),
+    remove: (key: string) => ipcRenderer.invoke(StoreIpc.Remove, key),
   },
   skills: {
     list: () => ipcRenderer.invoke('skills:list'),
@@ -2015,8 +2017,8 @@ const desktopApi = {
     getCachedSnapshot: () => ipcRenderer.invoke(AuthIpcChannel.GetCachedSnapshot),
     getQuota: () => ipcRenderer.invoke(AuthIpcChannel.GetQuota),
     logout: () => ipcRenderer.invoke(AuthIpcChannel.Logout),
-    refreshToken: () => ipcRenderer.invoke(AuthIpcChannel.RefreshToken),
-    getAccessToken: () => ipcRenderer.invoke(AuthIpcChannel.GetAccessToken),
+    refreshToken: (): Promise<AuthRefreshResponse> => ipcRenderer.invoke(AuthIpcChannel.RefreshToken),
+    hasAccessToken: (): Promise<boolean> => ipcRenderer.invoke(AuthIpcChannel.HasAccessToken),
     getModels: () => ipcRenderer.invoke(AuthIpcChannel.GetModels),
     getPricingCatalog: () => ipcRenderer.invoke(AuthIpcChannel.GetPricingCatalog),
     getProfileSummary: () => ipcRenderer.invoke(AuthIpcChannel.GetProfileSummary),

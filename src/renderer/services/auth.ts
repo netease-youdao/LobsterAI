@@ -1185,17 +1185,6 @@ class AuthService {
     return result.data;
   }
 
-  /**
-   * Get current access token (for proxy API calls).
-   */
-  async getAccessToken(): Promise<string | null> {
-    try {
-      return await window.electron.auth.getAccessToken();
-    } catch {
-      return null;
-    }
-  }
-
   destroy() {
     this.cancelAuthRecovery();
     this.creditsRefreshScheduler.reset();

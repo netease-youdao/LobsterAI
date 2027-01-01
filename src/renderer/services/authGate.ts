@@ -5,6 +5,10 @@ import {
   AuthSessionStatus,
 } from '@shared/auth/constants';
 
+export function hasAccessToken(): Promise<boolean> {
+  return window.electron.auth.hasAccessToken();
+}
+
 export const RendererAuthGateMode = {
   Loading: 'loading',
   ForcedLogin: 'forced_login',

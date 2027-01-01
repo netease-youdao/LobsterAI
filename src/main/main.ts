@@ -70,7 +70,6 @@ import {
   AuthLifecycleEventType,
   AuthLoginFailureReason,
   AuthRefreshFailureKind,
-  AuthRefreshOutcome,
   AuthRefreshReason,
   type AuthSessionChangedEvent,
   AuthSessionChangeReason,
@@ -431,6 +430,7 @@ import {
 import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnostics';
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers } from './ipcHandlers/skills';
+import { registerStoreHandlers } from './ipcHandlers/store/handlers';
 import { registerSubscriptionTrialIpcHandlers } from './ipcHandlers/subscriptionTrial';
 import { registerTerminalHandlers } from './ipcHandlers/terminal/handlers';
 import { registerWordPanelHandlers } from './ipcHandlers/wordPanel';
@@ -5652,18 +5652,7 @@ if (!gotTheLock) {
   });
 
   // IPC 处理程序
-  // One-shot arrival log: renderer startup has stalled on this invoke in the
-  // field, and this line tells whether the request reached the main process.
-  let firstStoreGetLogged = false;
-  ipcMain.handle('store:get', (_event, key) => {
-    if (!firstStoreGetLogged) {
-      firstStoreGetLogged = true;
-      console.log(`[Main] first store:get IPC received from renderer, key=${String(key)}`);
-    }
-    return getStore().get(key);
-  });
-
-  ipcMain.handle('store:set', async (_event, key, value) => {
+  const setRendererStoreValue = async (key: string, value: unknown) => {
     const previousAppConfig = key === 'app_config'
       ? getStore().get<AppConfigSettings>('app_config')
       : undefined;
@@ -5729,10 +5718,13 @@ if (!gotTheLock) {
         console.error('[DSH] Failed to sync config after app_config update:', error);
       });
     }
-  });
+  };
 
-  ipcMain.handle('store:remove', (_event, key) => {
-    getStore().delete(key);
+  registerStoreHandlers({
+    ipcMain,
+    get: key => getStore().get(key),
+    set: setRendererStoreValue,
+    remove: key => getStore().delete(key),
   });
 
   ipcMain.handle('enterprise:getConfig', () => {
@@ -9333,6 +9325,8 @@ if (!gotTheLock) {
   registerAuthGateHandlers({
     ipcMain,
     getAuthAccessState,
+    getAuthTokens,
+    refreshToken: () => authSessionManager.refresh(AuthRefreshReason.Manual),
   });
 
   registerSubscriptionTrialIpcHandlers({
@@ -9945,22 +9939,6 @@ if (!gotTheLock) {
       }
     }
     return { success: true };
-  });
-
-  ipcMain.handle(AuthIpcChannel.RefreshToken, async () => {
-    try {
-      const result = await authSessionManager.refresh(AuthRefreshReason.Manual);
-      return result.outcome === AuthRefreshOutcome.Success
-        ? { success: true, accessToken: result.accessToken, outcome: result.outcome }
-        : { success: false, outcome: result.outcome };
-    } catch {
-      return { success: false };
-    }
-  });
-
-  ipcMain.handle(AuthIpcChannel.GetAccessToken, async () => {
-    const tokens = getAuthTokens();
-    return tokens?.accessToken || null;
   });
 
   ipcMain.handle(AuthIpcChannel.GetPricingCatalog, async () => {
