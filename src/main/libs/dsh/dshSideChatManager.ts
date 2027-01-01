@@ -804,6 +804,7 @@ export class DshSideChatManager extends EventEmitter {
       parentSessionId: string,
     ) => Record<string, unknown>,
   ): Promise<DshWaterfallOutcome> {
+    if (evt.signal.aborted) return Promise.resolve(cancelledInteraction(kind));
     const requestId = `${kind === 'approval' ? DSH_APPROVAL_REQUEST_ID_PREFIX : DSH_QUESTION_REQUEST_ID_PREFIX}sc-${evt.eventId}`;
     const toolName = kind === 'approval'
       ? String(evt.request.toolName ?? 'tool')
@@ -830,20 +831,19 @@ export class DshSideChatManager extends EventEmitter {
         dshSessionId: evt.agentId,
         kind,
         request: permissionRequest,
-        resolve,
+        resolve: (outcome) => {
+          evt.signal.removeEventListener('abort', onAbort);
+          resolve(outcome);
+          // The Host can replay a pending event on a new connection before
+          // cancelling the old one. Only the current request owns the UI.
+          if (this.pendingInteractions.get(requestId) !== pending) return;
+          this.pendingInteractions.delete(requestId);
+          this.emit('permissionResolved', { parentSessionId: owner.parentSessionId, sideChatId: owner.sideChatId, requestId });
+        },
       };
+      const onAbort = () => pending.resolve(cancelledInteraction(kind));
+      if (evt.signal.aborted) return onAbort();
       this.pendingInteractions.set(requestId, pending);
-
-      const onAbort = () => {
-        if (this.pendingInteractions.delete(requestId)) {
-          resolve(cancelledInteraction(kind));
-          this.emit('permissionResolved', {
-            parentSessionId: owner.parentSessionId,
-            sideChatId: owner.sideChatId,
-            requestId,
-          });
-        }
-      };
       evt.signal.addEventListener('abort', onAbort, { once: true });
 
       this.emit('permissionRequest', permissionRequest);
@@ -853,7 +853,6 @@ export class DshSideChatManager extends EventEmitter {
   respondToPermission(requestId: string, result: CoworkSideChatPermissionResult, sideChatId: string): boolean {
     const pending = this.pendingInteractions.get(requestId);
     if (!pending || pending.sideChatId !== sideChatId) return false;
-    this.pendingInteractions.delete(requestId);
 
     if (pending.kind === 'approval') {
       const outcomeValue = result.behavior === 'allow' ? 'allowed-once' : 'rejected';
@@ -869,11 +868,6 @@ export class DshSideChatManager extends EventEmitter {
       });
     }
 
-    this.emit('permissionResolved', {
-      parentSessionId: pending.parentSessionId,
-      sideChatId: pending.sideChatId,
-      requestId,
-    });
     return true;
   }
 
@@ -1625,15 +1619,9 @@ export class DshSideChatManager extends EventEmitter {
   }
 
   private cancelPendingPermissionsForSideChat(sideChatId: string): void {
-    for (const [requestId, pending] of [...this.pendingInteractions.entries()]) {
+    for (const pending of [...this.pendingInteractions.values()]) {
       if (pending.sideChatId !== sideChatId) continue;
-      this.pendingInteractions.delete(requestId);
       pending.resolve(cancelledInteraction(pending.kind));
-      this.emit('permissionResolved', {
-        parentSessionId: pending.parentSessionId,
-        sideChatId,
-        requestId,
-      });
     }
   }
 

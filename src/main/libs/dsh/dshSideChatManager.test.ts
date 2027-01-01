@@ -1,3 +1,5 @@
+import { getEventListeners } from 'node:events';
+
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
@@ -305,6 +307,7 @@ describe('DshSideChatManager', () => {
 
     const ac = new AbortController();
     const evt: DshWaterfallEvent = {
+      event: 'approval/request',
       eventId: 'evt-42',
       agentId: 'dsh-side-99',
       request: { toolName: 'bash', callId: 'c1', reason: 'Run command' },
@@ -319,6 +322,54 @@ describe('DshSideChatManager', () => {
 
     await expect(outcomePromise).resolves.toEqual({ kind: 'result', value: 'allowed-once' });
     expect(resolved).toHaveLength(1);
+  });
+
+  test.each([
+    { kind: 'approval', cancellation: { kind: 'result', value: 'rejected' }, reply: 'allowed-once' },
+    { kind: 'user-questions', cancellation: { kind: 'rejected', error: { code: 'CANCELLED' } }, reply: { answers: [] } },
+  ] as const)('isolates a replayed side chat $kind from late aborts', async ({ kind, cancellation, reply }) => {
+    const { manager } = createTestHarness();
+    const sc = manager.createSideChat({ parentSessionId: 'parent-1' });
+    const resolved = vi.fn();
+    const requested = vi.fn();
+    manager.on('permissionResolved', resolved);
+    manager.on('permissionRequest', requested);
+    const submit = (signal: AbortSignal) => manager.handleWaterfall(kind, {
+      event: `${kind}/request`, eventId: 'same-event', agentId: 'dsh-side', request: {}, signal,
+    }, { parentSessionId: sc.parentSessionId, sideChatId: sc.id });
+
+    await expect(submit(AbortSignal.abort())).resolves.toMatchObject(cancellation);
+    expect(requested).not.toHaveBeenCalled();
+    const stopped = new AbortController();
+    const stoppedRequest = submit(stopped.signal);
+    await manager.stopSideChat(sc.id);
+    await expect(stoppedRequest).resolves.toMatchObject(cancellation);
+    expect(getEventListeners(stopped.signal, 'abort')).toHaveLength(0);
+
+    const previous = new AbortController();
+    const previousRequest = submit(previous.signal);
+    const current = new AbortController();
+    const currentRequest = submit(current.signal);
+    stopped.abort();
+    previous.abort();
+    await expect(previousRequest).resolves.toMatchObject(cancellation);
+    expect(resolved).toHaveBeenCalledOnce();
+    const { pendingPermissions } = manager.getSideChat(sc.id);
+    expect(pendingPermissions).toHaveLength(1);
+    expect(manager.respondToPermission(pendingPermissions[0].requestId, {
+      behavior: 'allow', updatedInput: { answers: [] },
+    }, sc.id)).toBe(true);
+    await expect(currentRequest).resolves.toEqual({ kind: 'result', value: reply });
+    expect(getEventListeners(current.signal, 'abort')).toHaveLength(0);
+    current.abort();
+    expect(resolved).toHaveBeenCalledTimes(2);
+
+    const active = new AbortController();
+    const abortedRequest = submit(active.signal);
+    active.abort();
+    await expect(abortedRequest).resolves.toMatchObject(cancellation);
+    expect(manager.getSideChat(sc.id).pendingPermissions).toHaveLength(0);
+    expect(resolved).toHaveBeenCalledTimes(3);
   });
 
   test('promotes a completed side chat to a standalone conversation with sideChat disabled', async () => {
