@@ -22,6 +22,26 @@ test('repair language application refreshes the splash hint without rewriting co
   expect(setItem).toHaveBeenCalledWith('lobster-language', 'en');
 });
 
+test('a companion can initialize its first-run locale without modifying desktop settings', async () => {
+  const updateConfig = vi.fn();
+  vi.stubGlobal('localStorage', { getItem: vi.fn(() => null), setItem: vi.fn() });
+  vi.stubGlobal('window', {
+    electron: { appInfo: { getSystemLocale: vi.fn().mockResolvedValue('zh-CN') } },
+  });
+  vi.doMock('./config', () => ({
+    configService: {
+      getConfig: vi.fn(() => ({ language: 'zh', language_initialized: false })),
+      updateConfig,
+    },
+  }));
+  const { i18nService } = await import('./i18n');
+
+  await i18nService.initialize({ persist: false });
+
+  expect(i18nService.getLanguage()).toBe('zh');
+  expect(updateConfig).not.toHaveBeenCalled();
+});
+
 test('a late older initialization cannot replace the newest locale result', async () => {
   let resolveFirstLocale: ((locale: string) => void) | undefined;
   const firstLocale = new Promise<string>((resolve) => { resolveFirstLocale = resolve; });

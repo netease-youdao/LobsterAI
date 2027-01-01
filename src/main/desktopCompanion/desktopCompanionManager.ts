@@ -429,6 +429,15 @@ export class DesktopCompanionManager {
     return !!this.panel && !this.panel.isDestroyed() && this.panel.webContents === webContents;
   }
 
+  getStoreSurface(sender: WebContents): DesktopCompanionSurface | undefined {
+    if (this.isComposerWebContents(sender)) return DesktopCompanionSurface.Panel;
+    const selection = this.selection.browserWindow;
+    if (selection && !selection.isDestroyed() && selection.webContents === sender) return DesktopCompanionSurface.Selection;
+    const tools = this.languageTools.browserWindow;
+    if (tools && !tools.isDestroyed() && tools.webContents === sender) return DesktopCompanionSurface.LanguageTools;
+    return undefined;
+  }
+
   /** Runtime files being ready does not mean the gateway can accept a task yet. */
   setEnginePhase(phase: OpenClawEnginePhase): void {
     if (this.disposing || phase === this.enginePhase) return;

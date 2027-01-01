@@ -14391,7 +14391,7 @@ class I18nService {
   }
 
   // 初始化语言设置
-  async initialize(): Promise<void> {
+  async initialize({ persist = true }: { persist?: boolean } = {}): Promise<void> {
     const initializeGeneration = ++this.initializeGeneration;
     let nextLanguage: LanguageType = 'en';
     let configUpdate: { language?: LanguageType; language_initialized?: boolean } | undefined;
@@ -14467,7 +14467,7 @@ class I18nService {
 
     this.applyLanguage(nextLanguage);
     this.persistLanguageHint(nextLanguage);
-    if (configUpdate) {
+    if (persist && configUpdate) {
       try {
         await configService.updateConfig(configUpdate);
       } catch (error) {

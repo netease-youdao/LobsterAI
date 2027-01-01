@@ -168,6 +168,18 @@ afterEach(() => {
 });
 
 describe('configService initialization failures', () => {
+  test('allows a companion to hydrate outdated settings without writing back', async () => {
+    const stored = { ...defaultConfig, language: 'en' as const, artifactAutoPreviewMigrationVersion: 0 };
+    const { configService, setItem } = await loadConfigServiceWithStoredConfig(stored);
+    await configService.init({ persist: false });
+    expect(configService.getConfig().language).toBe('en');
+    expect(configService.getConfig().artifactAutoPreviewMigrationVersion).toBeGreaterThan(0);
+    expect(setItem).not.toHaveBeenCalled();
+
+    await configService.init();
+    expect(setItem).toHaveBeenCalledOnce();
+  });
+
   test('rejects when the strict store read fails so startup can schedule repair', async () => {
     vi.resetModules();
     const storeError = new Error('store IPC unavailable');

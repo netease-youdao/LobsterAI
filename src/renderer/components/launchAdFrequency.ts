@@ -1,10 +1,11 @@
 import {
   ClientBannerDisplayFrequency,
 } from '../../shared/clientBanner/constants';
+import { RendererPreferenceKey } from '../../shared/store/constants';
 import type { ClientBanner } from './sidebarAdBannerState';
 import { getSidebarBannerVersion } from './sidebarAdBannerState';
 
-export const LAUNCH_AD_STATE_KEY = 'client_launch_ad.state.v1';
+export const LAUNCH_AD_STATE_KEY = RendererPreferenceKey.LaunchAdState;
 /** Stop pop-up attempts that would land long after the user started working. */
 export const LAUNCH_AD_MAX_DELAY_MS = 10_000;
 /**

@@ -1,8 +1,10 @@
+import { RendererPreferenceKey } from '../../shared/store/constants';
+
 export const SidebarNewFeatureBadge = {
-  ExpertsDismissedVersionKey: 'sidebar.expertsNewFeatureBadge.dismissedVersion',
+  ExpertsDismissedVersionKey: RendererPreferenceKey.ExpertsBadge,
   // Bump this value in a release when the experts entry should show the badge again.
   ExpertsVersion: '2026-10-12',
-  RemoteControlDismissedVersionKey: 'sidebar.remoteControlNewFeatureBadge.dismissedVersion',
+  RemoteControlDismissedVersionKey: RendererPreferenceKey.RemoteControlBadge,
   // Bump this value in a release when the mobile connection entry should show the red dot again.
   RemoteControlVersion: '2026-12-10',
 } as const;

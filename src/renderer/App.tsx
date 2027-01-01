@@ -38,6 +38,7 @@ import {
   sanitizeModelThinkingLevelMap,
 } from '../shared/providers';
 import { CoreSkillId } from '../shared/skills/constants';
+import { RendererPreferenceKey } from '../shared/store/constants';
 import {
   DEFAULT_SIDEBAR_TASK_FILTER,
   DelegatedVisibilityKey,
@@ -537,7 +538,7 @@ const App: React.FC = () => {
           }),
           runStep('privacy check', async () => {
             const requestId = beginLatestAsyncRequest(privacyGateRequestIdRef);
-            const agreed = await window.electron.store.get('privacy_agreed');
+            const agreed = await window.electron.store.get(RendererPreferenceKey.PrivacyAgreed);
             if (!isLatestAsyncRequest(privacyGateRequestIdRef, requestId)) return;
             setPrivacyAgreed(agreed === true);
           }, {
@@ -1454,7 +1455,7 @@ const App: React.FC = () => {
 
   // Continuing from the welcome screen (login or custom model) counts as accepting the agreement.
   const acceptPrivacyAgreement = useCallback(async () => {
-    await window.electron.store.set('privacy_agreed', true);
+    await window.electron.store.set(RendererPreferenceKey.PrivacyAgreed, true);
     // Invalidate an earlier timed-out read before committing the user's newer
     // consent so its late response cannot put the welcome gate back on screen.
     invalidateLatestAsyncRequest(privacyGateRequestIdRef);

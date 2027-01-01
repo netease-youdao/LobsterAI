@@ -1,3 +1,4 @@
+import { RendererPreferencePrefix } from '../../shared/store/constants';
 import { isPurchaseOfferActive } from '../services/lowCreditPurchaseOffer';
 import type { LowCreditPurchaseOffer } from '../store/slices/authSlice';
 
@@ -30,7 +31,7 @@ export interface SidebarPurchaseGuideCandidate {
 }
 
 export const getSidebarPurchaseGuideStorageKey = (ownerAccountKey: string): string => (
-  `sidebar_purchase_guide.v1.${ownerAccountKey}`
+  RendererPreferencePrefix.PurchaseGuide + ownerAccountKey
 );
 
 export const normalizeSidebarPurchaseGuideDismissState = (

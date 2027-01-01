@@ -5714,6 +5714,10 @@ if (!gotTheLock) {
 
   registerStoreHandlers({
     ipcMain,
+    mainPageUrl: isDev ? DEV_SERVER_URL : pathToFileURL(path.join(__dirname, '../dist/index.html')).href,
+    getMainContents: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined,
+    getCompanionSurface: sender => desktopCompanionManager?.getStoreSurface(sender),
+    getOwnerAccountKey: () => resolveCurrentMediaAccountScope()?.ownerAccountKey ?? null,
     get: key => getStore().get(key),
     set: setRendererStoreValue,
     remove: key => getStore().delete(key),

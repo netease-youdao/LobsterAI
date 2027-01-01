@@ -1,3 +1,4 @@
+import { RendererPreferencePrefix } from '../../../shared/store/constants';
 import { type LowCreditOfferVariant, LowCreditOfferVariant as LowCreditOfferVariantValue } from '../../services/lowCreditPurchaseAnalytics';
 import { getPurchaseOfferDiscountRate, isPurchaseOfferActive } from '../../services/lowCreditPurchaseOffer';
 import type { LowCreditPurchaseOffer } from '../../store/slices/authSlice';
@@ -16,7 +17,7 @@ export interface LowCreditComposerFloatCandidate {
 }
 
 export const getLowCreditComposerFloatStorageKey = (ownerAccountKey: string): string => (
-  `low_credit_composer_float.v1.${ownerAccountKey}`
+  RendererPreferencePrefix.LowCredit + ownerAccountKey
 );
 
 /**

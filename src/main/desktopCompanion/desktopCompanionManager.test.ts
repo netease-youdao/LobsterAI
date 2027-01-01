@@ -2,7 +2,7 @@ import { BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, type M
 import { EventEmitter } from 'events';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { CoworkSessionStatusValue } from '../../renderer/types/cowork';
+import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import { CompanionAnalyticsAction as AnalyticsAction, CompanionAnalyticsInteraction as Interaction,
   CompanionAnalyticsSetting,
   CompanionAnalyticsSource as AnalyticsSource, CompanionAnalyticsStage as AnalyticsStage } from '../../shared/desktopCompanion/analytics';
@@ -351,6 +351,7 @@ describe('gateway readiness', () => {
     vi.advanceTimersByTime(200);
     const selection = mocks.windows.at(-1);
     expect(selection.isVisible()).toBe(true);
+    expect(manager.getStoreSurface(selection.webContents)).toBe(DesktopCompanionSurface.Selection);
     expect(selection.webContents.send).toHaveBeenCalledWith(DesktopCompanionIpc.Selection,
       expect.objectContaining({ mode: DesktopCompanionSelectionMode.Toolbar, text: 'Selected text' }));
     manager.togglePanel(AnalyticsSource.Shortcut);
@@ -890,6 +891,7 @@ describe('desktop companion lifecycle', () => {
       .mockReturnValue({ x: 326, y: 136, width: 410, height: 80 });
     invoke(LanguageToolsIpc.Open, { tool, text: 'A long selected paragraph' });
     const window = mocks.windows[1];
+    expect(manager.getStoreSurface(window.webContents)).toBe(DesktopCompanionSurface.LanguageTools);
     expect(window.bounds).toMatchObject({ x: 326, y: 136 });
     // Hiding the selection clears its public anchors, but the tool keeps its captured position.
     anchor.mockReturnValue(null);
@@ -1333,10 +1335,13 @@ describe('desktop companion lifecycle', () => {
     create();
     expect(manager.isComposerWebContents(main.webContents)).toBe(false);
     expect(manager.isComposerWebContents(orb().webContents)).toBe(false);
+    expect(manager.getStoreSurface(main.webContents)).toBeUndefined();
+    expect(manager.getStoreSurface(orb().webContents)).toBeUndefined();
 
     manager.togglePanel();
     const panel = mocks.windows.at(-1)!;
     expect(manager.isComposerWebContents(panel.webContents)).toBe(true);
+    expect(manager.getStoreSurface(panel.webContents)).toBe(DesktopCompanionSurface.Panel);
     expect(manager.isComposerWebContents(new BrowserWindow().webContents)).toBe(false);
 
     manager.hidePanel();
@@ -1346,9 +1351,12 @@ describe('desktop companion lifecycle', () => {
     const recreated = mocks.windows.at(-1)!;
     expect(manager.isComposerWebContents(panel.webContents)).toBe(false);
     expect(manager.isComposerWebContents(recreated.webContents)).toBe(true);
+    expect(manager.getStoreSurface(panel.webContents)).toBeUndefined();
+    expect(manager.getStoreSurface(recreated.webContents)).toBe(DesktopCompanionSurface.Panel);
 
     manager.dispose();
     expect(manager.isComposerWebContents(recreated.webContents)).toBe(false);
+    expect(manager.getStoreSurface(recreated.webContents)).toBeUndefined();
   });
 
   test('first open and reuse wait for the current composer frame instead of showing a cached frame', () => {
