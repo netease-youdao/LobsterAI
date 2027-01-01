@@ -5,6 +5,7 @@ import { NeteaseMail } from '../../shared/neteaseMail/constants';
 import { neteaseMailEntry, qichachaEntry, selectMarketplaceRegistry } from '../data/mcpRegistry';
 import type { McpRegistryEntry, McpServerConfig } from '../types/mcp';
 import { McpRegistryEntryKind } from '../types/mcp';
+import { buildRegistryRemoteServerData } from './mcpMarketplaceInstall';
 import {
   buildInstalledMcpItems,
   getRegistryEntryDisplayName,
@@ -41,12 +42,26 @@ function server(id: string, registryId?: string): McpServerConfig {
 }
 
 describe('curated connector marketplace', () => {
-  test('puts NetEase Mail before the eight bundled providers for a legacy catalog', () => {
+  test('puts NetEase Mail before the bundled providers for a legacy catalog', () => {
     expect(selectMarketplaceRegistry().map(entry => entry.id)).toEqual([
-      NeteaseMail.RegistryId, 'tdx', 'connector-wecom', 'connector-feishu', 'connector-dingtalk', 'connector-github', 'notion-oauth', 'pkulaw', 'baidu-drive',
+      NeteaseMail.RegistryId, 'tdx', 'connector-wecom', 'connector-feishu', 'connector-dingtalk', 'connector-github', 'notion-oauth', 'pkulaw', 'baidu-drive', 'atomicmail',
     ]);
     expect(selectMarketplaceRegistry(undefined, true)[3]).toBe(qichachaEntry);
     expect(selectMarketplaceRegistry([])).toEqual([]);
+  });
+
+  test('Atomic Mail requires an inbox key and sends it in the bearer header', () => {
+    const mail = selectMarketplaceRegistry().find(entry => entry.id === 'atomicmail');
+    if (!mail) throw new Error('Missing Atomic Mail connector');
+    expect(buildRegistryRemoteServerData(mail, {}).ok).toBe(false);
+    expect(buildRegistryRemoteServerData(mail, { ATOMICMAIL_API_KEY: 'test-key' })).toMatchObject({
+      ok: true,
+      data: {
+        transportType: 'http',
+        url: 'https://mcp.atomicmail.ai/mcp',
+        headers: { Authorization: 'Bearer test-key' },
+      },
+    });
   });
 
   test('applies listing switches and stable numeric order to all providers in either environment', () => {

@@ -200,6 +200,48 @@
       "examples_en": [
         "List recently modified files in my Baidu Netdisk root folder."
       ]
+    },
+    {
+      "id": "atomicmail",
+      "name": "Atomic Mail",
+      "name_zh": "Atomic Mail",
+      "icon": "connector-icons/atomicmail.png",
+      "description_zh": "搜索 AI 智能体邮箱中的邮件，查看注册确认邮件和订单更新，或在原邮件中回复。",
+      "description_en": "Search an AI agent’s email inbox for signup confirmations and order updates, read messages, and reply in the same thread.",
+      "category": "productivity",
+      "transportType": "http",
+      "examples_zh": [
+        "查找今天的注册确认邮件，列出发件人和主题，不要打开链接。",
+        "总结最新的配送通知，告诉我预计送达日期。",
+        "根据客户最近的来信拟一份回复，先给我看，不要发送。"
+      ],
+      "examples_en": [
+        "Find today’s signup confirmations and list the senders and subjects without opening links.",
+        "Summarize the latest shipping update and tell me when the package should arrive.",
+        "Draft a reply to the latest customer email and show it to me without sending it."
+      ],
+      "url": "https://mcp.atomicmail.ai/mcp",
+      "tokenSchema": {
+        "description": "在 Atomic Mail 中打开要连接的邮箱，点击 Connect 并复制 API 密钥。此密钥可用于收发该邮箱的邮件。",
+        "description_en": "Open the inbox in Atomic Mail, choose Connect, and copy its API key. This key allows reading and sending email from that inbox.",
+        "docUrl": "https://docs.atomicmail.ai/mcp-remote",
+        "docLabel": "如何获取邮箱 API 密钥",
+        "docLabel_en": "How to get an inbox API key",
+        "fields": [
+          {
+            "key": "ATOMICMAIL_API_KEY",
+            "label": "邮箱 API 密钥",
+            "label_en": "Inbox API key",
+            "type": "password",
+            "required": true
+          }
+        ]
+      },
+      "tokenAuth": {
+        "headers": {
+          "Authorization": { "field": "ATOMICMAIL_API_KEY", "prefix": "Bearer " }
+        }
+      }
     }
   ]
 }
