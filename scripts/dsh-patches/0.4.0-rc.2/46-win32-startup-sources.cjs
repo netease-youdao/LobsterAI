@@ -1,0 +1,90 @@
+'use strict';
+
+const { execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const { zstdCompressSync } = require('node:zlib');
+
+// The loose Windows runtime spends most of its first boot opening small
+// modules. Snapshot only the installation packages on the startup path, after
+// the versioned transforms. No profile, native addon, pnpm or lazy UI chunks.
+const patterns = [
+  '@deepseek-ai/*/lib/*.{js,mjs}',
+  '@deepseek-ai/dsh-{session,llm,plugin-manager,plugin-market,compaction-image-offload}/lib/types/*.js',
+  '@earendil-works/pi-{ai,telemetry}/dist/**/*.js',
+  '@earendil-works/pi-ai/dist/providers/data/*.json',
+  '@modelcontextprotocol/{client,core}/dist/**/*.mjs',
+  '{acorn/dist/acorn.mjs,@js-temporal/polyfill/dist/index.esm.js,jsbi/dist/jsbi-cjs.js,rrule/dist/es5/rrule.js}',
+  '{hosted-git-info/lib,chokidar,debug/src,@babel/*/lib,mime-types,which,isexe}/**/*.js',
+  '{zod/v4,yaml/dist,undici/lib,semver,ws/lib,@mixmark-io/domino/lib,diff/libesm,commander,picomatch,cross-spawn,negotiator,compression}/**/*.js',
+];
+const payload = 'lobsterai-startup.zst';
+const helper = 'lobsterai-startup.mjs';
+
+async function buildSources(root) {
+  const cwd = path.join(root, 'node_modules');
+  const names = fs.globSync(patterns, { cwd })
+    .filter(name => !/^(client\.(?!js$|browser\.js$)|typert\.remote-client)/.test(path.basename(name))).sort();
+  const index = [];
+  const sources = [];
+  for (let start = 0; start < names.length; start += 32) {
+    const batch = await Promise.all(names.slice(start, start + 32).map(async name => {
+      const file = path.join(cwd, name);
+      const stat = await fs.promises.lstat(file);
+      if (!stat.isFile()) return;
+      const bytes = await fs.promises.readFile(file);
+      return { name: name.split(path.sep).join('/'), mtimeMs: stat.mtimeMs, bytes };
+    }));
+    for (const item of batch) {
+      if (!item) continue;
+      index.push([item.name, item.mtimeMs, item.bytes.length]);
+      sources.push(item.bytes);
+    }
+  }
+  if (!index.length) throw new Error('No Windows startup sources found');
+  // A single JSON line followed by raw bytes avoids decoding every dependency
+  // into a JS string, including modules the current profile never imports.
+  const data = zstdCompressSync(Buffer.concat([Buffer.from(JSON.stringify(index) + '\n'), ...sources]));
+  fs.writeFileSync(path.join(root, 'lib', payload), data);
+  return createHash('sha256').update(data).digest('hex');
+}
+
+if (require.main === module) {
+  buildSources(process.argv[2]).then(hash => process.stdout.write(hash));
+}
+
+module.exports = {
+  platform: 'win32',
+  description: 'coalesce Windows loose runtime source reads during the initial plugin load',
+  apply(root) {
+    const file = path.join(root, 'lib', 'bin.js');
+    const source = fs.readFileSync(file, 'utf8');
+    const signature = /^async function runCli\(options\) \{/m;
+    const anchor = 'await (await import("./bin-BZbjGkn1.js")).runCli(options);';
+    if (source.split(signature).length !== 2 || source.split(anchor).length !== 2 ||
+      source.search(signature) > source.indexOf(anchor)) throw new Error('Unexpected DSH CLI entry');
+    const clientFile = path.join(root, 'node_modules/@deepseek-ai/dsh-client-modules/lib/index.js');
+    const client = fs.readFileSync(clientFile, 'utf8');
+    const read = '() => readFileSync(clientPath)';
+    const cached = '() => readStartupClient(baseline) ?? readFileSync(clientPath)';
+    if (!client.includes(cached)) {
+      if (client.split(read).length !== 2) throw new Error('Unexpected DSH client bundle read');
+      const header = 'import { readStartupClient } from "../../../../lib/' + helper + '";\n';
+      fs.writeFileSync(clientFile, header + client.replace(read, cached));
+    }
+    // Keep the synchronous patch contract and the extra I/O workers local
+    // to this one build step. No files are scanned on a cached dev launch.
+    const hash = execFileSync(process.execPath, [__filename, root], {
+      encoding: 'utf8', env: { ...process.env, UV_THREADPOOL_SIZE: '16' },
+    });
+    if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Missing Windows startup sources');
+    fs.copyFileSync(path.join(__dirname, helper), path.join(root, 'lib', helper));
+    const install = 'const startup = enableStartupSources("' + hash + '");';
+    const previous = /const startup = enableStartupSources\("[a-f0-9]{64}"\);/;
+    const patched = previous.test(source) ? source.replace(previous, install) : source
+      .replace(signature, 'import { enableStartupSources } from "./' + helper + '";\n$&')
+      .replace(anchor, [install, 'try {', '\t' + anchor, '} finally {', '\tstartup?.deregister();', '}'].join('\n\t'));
+    fs.writeFileSync(file, patched);
+  },
+};

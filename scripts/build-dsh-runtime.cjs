@@ -83,6 +83,17 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['lib/bin.js', 'import { enableStartupSources } from "./lobsterai-startup.mjs"'],
+    ['lib/bin.js', 'const startup = enableStartupSources("'],
+    ['lib/bin.js', 'startup?.deregister();'],
+    ['lib/lobsterai-startup.mjs', 'const hooks = registerHooks({'],
+    ['node_modules/@deepseek-ai/dsh-client-modules/lib/index.js', 'readStartupClient(baseline) ?? readFileSync(clientPath)'],
+  ].map(([file, expect]) => ({
+    patch: '46-win32-startup-sources.cjs',
+    platform: 'win32',
+    file, expect, occurrences: 1,
+  })),
   {
     patch: '44-trajectory-list.cjs',
     file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js',
@@ -707,6 +718,7 @@ function isRuntimeComplete() {
   return (
     isPinnedDshPackage(JSON.parse(fs.readFileSync(path.join(outDir, 'package.json'), 'utf8'))) &&
     fs.existsSync(path.join(outDir, 'lib', 'bin.js')) &&
+    (target.platform !== 'win32' || fs.existsSync(path.join(outDir, 'lib', 'lobsterai-startup.zst'))) &&
     fs.existsSync(path.join(outDir, 'node_modules')) &&
     fs.existsSync(path.join(outDir, 'node_modules', 'zod', 'package.json')) &&
     fs.existsSync(path.join(outDir, 'node_modules', '@deepseek-ai', 'dsh-web-frontend', 'dist', 'index.html')) &&

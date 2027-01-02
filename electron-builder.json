@@ -44,6 +44,7 @@
       "to": "dsh-runtime",
       "filter": [
         "**/*",
+        "!lib/lobsterai-startup.zst",
         "!**/.bin",
         "!**/.bin/**",
         "!**/*.map",
