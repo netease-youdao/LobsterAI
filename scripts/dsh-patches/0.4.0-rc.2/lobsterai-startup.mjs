@@ -1,11 +1,29 @@
 import { createHash } from 'node:crypto';
-import { close, open, readFileSync, statSync } from 'node:fs';
+import { close, lstatSync, open, readFileSync, statSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 
 let active;
 let openaiHash;
+
+// DSH passes the real installation path after resolving the declaring
+// package. A changed, linked or missing file must use the ordinary read,
+// including its normal parse and permission errors.
+export function readStartupManifest(anchor) {
+  if (!active?.manifests.size) return;
+  const row = active.manifests.get(pathToFileURL(anchor).href);
+  if (!row) return;
+  let stat;
+  try {
+    stat = lstatSync(anchor);
+  } catch {
+    return;
+  }
+  if (!stat.isFile() || stat.mtimeMs !== row.mtimeMs || stat.size !== row.size) return;
+  active.manifestHits++;
+  return row.source.toString('utf8');
+}
 
 // The UI scripts are raw bytes, not imports. Use DSH's own pre-read baseline
 // and detach the retained bundle so it cannot keep the entire archive alive.
@@ -105,8 +123,11 @@ function installSources(file, hash, stage) {
     const end = buffer.indexOf(10);
     let offset = end + 1;
     const files = new Map();
+    // Keep package manifests out of the module loader's JSON imports.
+    const manifests = new Map();
     for (const [name, mtimeMs, size] of JSON.parse(buffer.toString('utf8', 0, end))) {
-      files.set(base + name, { mtimeMs, size, source: buffer.subarray(offset, offset + size) });
+      const table = name.endsWith('/package.json') ? manifests : files;
+      table.set(base + name, { mtimeMs, size, source: buffer.subarray(offset, offset + size) });
       offset += size;
     }
     if (offset !== buffer.length) return;
@@ -130,15 +151,16 @@ function installSources(file, hash, stage) {
         return { format, source: row.source.toString('utf8'), shortCircuit: true };
       },
     });
-    active = { files, clients: 0 };
+    active = { files, manifests, clients: 0, manifestHits: 0 };
     return {
       deregister() {
         hooks.deregister();
         files.clear();
-        const { clients } = active;
+        manifests.clear();
+        const { clients, manifestHits } = active;
         active = undefined;
         if (process.env.LOBSTERAI_DSH_BRIDGE_URL) {
-          process.stderr.write(`[dsh-logger][info][dsh-startup] [DshStartup] pid=${process.pid} stage=${stage} hits=${hits} clients=${clients} prepareMs=${prepareMs}\n`);
+          process.stderr.write(`[dsh-logger][info][dsh-startup] [DshStartup] pid=${process.pid} stage=${stage} hits=${hits} clients=${clients} prepareMs=${prepareMs} manifestHits=${manifestHits}\n`);
         }
       },
     };

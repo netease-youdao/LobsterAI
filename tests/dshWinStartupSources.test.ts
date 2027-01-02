@@ -23,6 +23,12 @@ const providers = [
 ];
 const plugin = 'node_modules/@deepseek-ai/dsh-fixture/lib/';
 const client = 'node_modules/@deepseek-ai/dsh-client-modules/lib/index.js';
+const boot = 'node_modules/@deepseek-ai/dsh-app-boot/lib/index.js';
+const manifest = 'node_modules/plain/package.json';
+const scoped = 'node_modules/@fixture/plain/package.json';
+const nested = 'node_modules/other/node_modules/plain/package.json';
+const profile = 'profile/node_modules/plain/package.json';
+const manifests = [manifest, scoped, nested, profile];
 const json = 'node_modules/@earendil-works/pi-ai/dist/providers/data/model.json';
 const cjs = 'node_modules/yaml/dist/probe.js';
 const receiver = 'node_modules/ws/lib/receiver.js';
@@ -42,9 +48,17 @@ beforeAll(() => {
   }
   export { runCli };`);
   write('lib/bin-BZbjGkn1.js', `
+    import { existsSync, readFileSync } from 'node:fs';
     import { createRequire } from 'node:module';
+    import { fileURLToPath } from 'node:url';
     import assert from 'node:assert/strict';
     export async function runCli(fail) {
+      const { readItem } = await import('../${boot}');
+      for (const name of ${JSON.stringify(manifests)}) {
+        const anchor = fileURLToPath(new URL('../' + name, import.meta.url));
+        if (!existsSync(anchor)) await assert.rejects(readItem({ anchor }), { code: 'ENOENT' });
+        else assert.deepEqual(await readItem({ anchor }), JSON.parse(readFileSync(anchor, 'utf8')));
+      }
       const first = await import('../${plugin}index.js');
       const again = await import('../${plugin}index.js');
       assert.equal(first, again);
@@ -69,6 +83,17 @@ beforeAll(() => {
   write(plugin + 'late.js', 'export const late = true;');
   write(plugin + 'client.js', 'export default 0;');
   write(plugin + 'client.lazy.js', 'export default 1;');
+  for (const [i, name] of manifests.entries()) write(name, JSON.stringify({ version: '1.0.' + i }));
+  write(path.dirname(boot) + '/../package.json', '{"type":"module"}');
+  write(boot, `
+    import { readFile as disk } from 'node:fs/promises';
+    export const reads = [];
+    const readFile = (file, encoding) => { reads.push(file); return disk(file, encoding); };
+    export async function readItem(item) {
+      if (item.manifest === void 0) item.manifest = JSON.parse(await readFile(item.anchor, "utf8"));
+      return item.manifest;
+    }
+  `);
   write(path.dirname(client) + '/../package.json', '{"type":"module"}');
   write(client, `
     import { readFileSync as disk, statSync } from 'node:fs';
@@ -108,6 +133,7 @@ export const ${factory} = () => lazyApi(() => import("./${name}.js"));`);
   write('probe.mjs', `
     import { registerHooks, syncBuiltinESMExports } from 'node:module';
     import fs from 'node:fs';
+    import { fileURLToPath } from 'node:url';
     import assert from 'node:assert/strict';
     const disk = [];
     const { open, close } = fs;
@@ -147,6 +173,14 @@ export const ${factory} = () => lazyApi(() => import("./${name}.js"));`);
     const { runCli } = await import('./lib/bin.js');
     if (process.env.FIXTURE_MODE === 'fail') await assert.rejects(runCli(true), /boot failed/);
     else await runCli(false);
+    const boot = await import('./${boot}');
+    const anchor = name => fileURLToPath(new URL('./' + name, import.meta.url));
+    for (const name of ${JSON.stringify(manifests)}) {
+      if (boot.reads.includes(anchor(name))) disk.push(name);
+    }
+    const count = boot.reads.length;
+    await boot.readItem({ anchor: anchor('${scoped}') });
+    assert.equal(boot.reads.length, count + 1);
     await import('./${plugin}late.js');
     const ui = await import('./${client}');
     if (ui.reads) disk.push('client.js');
@@ -201,9 +235,13 @@ describe('Windows loose DSH runtime sources', () => {
     const data = zstdDecompressSync(fs.readFileSync(path.join(root, payload)));
     const files = JSON.parse(data.toString('utf8', 0, data.indexOf(10)));
     const paths: string[] = files.map(([name]: [string]) => 'node_modules/' + name);
-    expect(paths.filter(name => !name.startsWith(api))).toEqual([
-      plugin + 'index.js', plugin + 'late.js', plugin + 'client.js', client, json, cjs, receiver, unknown, queue,
+    expect(paths.filter(name => !name.startsWith(api) && !name.endsWith('/package.json'))).toEqual([
+      plugin + 'index.js', plugin + 'late.js', plugin + 'client.js', client, boot, json, cjs, receiver, unknown, queue,
     ].sort());
+    expect(paths).toEqual(expect.arrayContaining([manifest, scoped]));
+    expect(paths).not.toContain('node_modules/yaml/package.json');
+    expect(paths).not.toContain('node_modules/@deepseek-ai/dsh-app-boot/package.json');
+    expect(paths).not.toContain(nested);
   });
 
   test('fails the build on a changed or ambiguous CLI entry', () => {
@@ -220,10 +258,41 @@ describe('Windows loose DSH runtime sources', () => {
     }
   });
 
+  test('requires the pinned installation read before archiving the boot module', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-manifest-read-'));
+    try {
+      fs.cpSync(root, dir, { recursive: true });
+      const file = path.join(dir, boot);
+      const read = 'JSON.parse(await readFile(item.anchor, "utf8"))';
+      for (const changed of [read + ';' + read, 'JSON.parse(await readFile(other))']) {
+        fs.writeFileSync(file, changed);
+        expect(() => patch.apply(dir)).toThrow('Unexpected DSH installation manifest read');
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test.each([true, false])('keeps module identity and releases the hook after boot, failure=%s', fail => {
     const reads = run(root, { fail });
-    for (const name of ['index.js', 'model.json', 'probe.js', 'client.js']) expect(reads).not.toContain(name);
-    for (const name of ['index.js?reload', 'plugin.mjs', 'late.js']) expect(reads).toContain(name);
+    for (const name of ['index.js', 'model.json', 'probe.js', 'client.js', manifest, scoped]) expect(reads).not.toContain(name);
+    for (const name of ['index.js?reload', 'plugin.mjs', 'late.js', nested, profile]) expect(reads).toContain(name);
+  });
+
+  test('leaves linked installation packages on disk', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-source-link-'));
+    try {
+      fs.cpSync(root, dir, { recursive: true });
+      const linked = path.dirname(path.join(dir, manifest));
+      fs.renameSync(linked, path.join(dir, 'local-package'));
+      fs.symlinkSync(path.join(dir, 'local-package'), linked, 'junction');
+      patch.apply(dir);
+      const reads = run(dir);
+      expect(reads).toContain(manifest);
+      expect(reads).not.toContain(scoped);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('only infers CommonJS for known untyped imports and respects explicit ESM', () => {
@@ -266,6 +335,7 @@ describe('Windows loose DSH runtime sources', () => {
     'loads loose web sources and the lazy SDK in separate scopes for %s', command => {
       const reads = run(root, { embedded: false, args: command.split(' ') });
       expect(reads.filter(name => name.endsWith(' archive'))).toEqual(['startup archive', 'sdk archive']);
+      expect(reads).not.toContain(manifest);
       for (const name of ['index.js', 'client.js', 'index.mjs', 'receiver.js']) expect(reads).not.toContain(name);
       for (const name of ['late.js', 'after.mjs']) expect(reads).toContain(name);
     },
@@ -278,6 +348,7 @@ describe('Windows loose DSH runtime sources', () => {
   ])('skips both archives for standalone %s', command => {
     const reads = run(root, { embedded: false, args: command ? command.split(' ') : [] });
     expect(reads).not.toContain('startup archive');
+    expect(reads).toContain(manifest);
     expect(reads).not.toContain('sdk archive');
     expect(reads).toContain('index.js');
     expect(reads).toContain('index.mjs');
@@ -291,6 +362,7 @@ describe('Windows loose DSH runtime sources', () => {
       patch.apply(archived);
       for (const packaged of [run(archived), run(archived, { embedded: false, args: ['web'] })]) {
         expect(packaged).toContain('index.js');
+        expect(packaged).toContain(manifest);
         expect(packaged).toContain('client.js');
         expect(packaged).not.toContain('startup archive');
         expect(packaged).not.toContain('sdk archive');
@@ -301,6 +373,11 @@ describe('Windows loose DSH runtime sources', () => {
       const movedReads = run(moved);
       expect(movedReads).not.toContain('index.js');
       expect(movedReads).not.toContain('index.mjs');
+      expect(movedReads).not.toContain(scoped);
+      expect(movedReads).not.toContain(manifest);
+      const changedManifest = path.join(moved, manifest);
+      fs.writeFileSync(changedManifest, '{"version":"2.0.0"}');
+      fs.utimesSync(changedManifest, 1_700_000_000, 1_700_000_000);
       const changed = path.join(moved, plugin, 'index.js');
       fs.writeFileSync(changed, 'export const url = import.meta.url\n');
       fs.utimesSync(changed, 1_700_000_000, 1_700_000_000);
@@ -311,16 +388,21 @@ describe('Windows loose DSH runtime sources', () => {
       expect(reads).toContain('client.js');
       expect(reads).toContain('index.mjs');
       expect(reads).not.toContain('probe.js');
+      expect(reads).toContain(manifest);
+      expect(reads).not.toContain(scoped);
+      fs.unlinkSync(changedManifest);
+      expect(run(moved)).toContain(manifest);
       const data = zstdDecompressSync(fs.readFileSync(path.join(moved, payload)));
       const other = Buffer.from(data.toString().replace('module.exports = 42', 'module.exports = 43'));
       expect(other).not.toEqual(data);
       fs.writeFileSync(path.join(moved, payload), zstdCompressSync(other));
-      expect(run(moved)).toContain('probe.js');
+      expect(run(moved)).toEqual(expect.arrayContaining(['probe.js', scoped]));
       fs.writeFileSync(path.join(moved, payload), 'truncated');
       expect(run(moved)).toContain('probe.js');
       fs.unlinkSync(path.join(moved, payload));
       expect(run(moved)).toContain('probe.js');
       const web = run(moved, { embedded: false, args: ['web'] });
+      expect(web).toContain(scoped);
       expect(web).toContain('receiver.js');
       expect(web).not.toContain('client.mjs');
     } finally {

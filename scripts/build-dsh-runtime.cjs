@@ -90,6 +90,8 @@ const PATCH_SENTINELS = [
     ['lib/lobsterai-startup.mjs', 'const hooks = registerHooks({'],
     ['lib/lobsterai-startup.mjs', 'isWebLaunch(process.argv.slice(2))'],
     ['lib/lobsterai-startup.mjs', 'primeBootstrap();'],
+    ['lib/lobsterai-startup.mjs', 'export function readStartupManifest(anchor)'],
+    ['node_modules/@deepseek-ai/dsh-app-boot/lib/index.js', 'readStartupManifest(item.anchor) ?? await readFile(item.anchor, "utf8")'],
     ['lib/lobsterai-startup.mjs', "installSources('./lobsterai-openai.zst'"],
     ...['openai-completions', 'openai-responses', 'azure-openai-responses'].map(api => [
       `node_modules/@earendil-works/pi-ai/dist/api/${api}.lazy.js`, 'loadOpenAI(() => import(',

@@ -41,11 +41,31 @@ const openaiPatterns = [
 ];
 const helper = 'lobsterai-startup.mjs';
 
+// Only the installation's own direct package roots. Never traverse a linked
+// package, a profile, pnpm's store, or a package's nested node_modules.
+function installationManifests(cwd, sources) {
+  // The loader will open the active modules' manifests again. Reading these
+  // in the bounded installation walk keeps those later serial opens warm.
+  const activePackages = new Set(sources.map(file => {
+    const parts = file.split(path.sep);
+    return parts.slice(0, file.startsWith('@') ? 2 : 1).join(path.sep);
+  }));
+  const dirs = parent => fs.readdirSync(path.join(cwd, parent), { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .map(entry => path.join(parent, entry.name));
+  return dirs('').flatMap(name => name.startsWith('@') ? dirs(name) : [name])
+    .filter(name => !activePackages.has(name))
+    .map(name => path.join(name, 'package.json'))
+    .filter(name => fs.existsSync(path.join(cwd, name)));
+}
+
 async function buildSources(root, payload, patterns) {
   const cwd = path.join(root, 'node_modules');
   const names = fs.globSync(patterns, { cwd })
     .filter(name => !name.startsWith('@deepseek-ai') ||
-      !/^(client\.(?!js$|browser\.js$)|typert\.remote-client)/.test(path.basename(name))).sort();
+      !/^(client\.(?!js$|browser\.js$)|typert\.remote-client)/.test(path.basename(name)));
+  if (patterns === startupPatterns) names.push(...installationManifests(cwd, names));
+  names.sort();
   const index = [];
   const sources = [];
   for (let start = 0; start < names.length; start += 32) {
@@ -92,6 +112,19 @@ function patchOpenAI(root) {
   }
 }
 
+function patchInstallationReads(root) {
+  // Match the bounded installation walk from patch 26, leaving profile
+  // dependencies, skipped bundles and the resolver's live paths alone.
+  const file = path.join(root, 'node_modules/@deepseek-ai/dsh-app-boot/lib/index.js');
+  const source = fs.readFileSync(file, 'utf8');
+  const read = 'JSON.parse(await readFile(item.anchor, "utf8"))';
+  const cached = 'JSON.parse(readStartupManifest(item.anchor) ?? await readFile(item.anchor, "utf8"))';
+  if (source.includes(cached)) return;
+  if (source.split(read).length !== 2) throw new Error('Unexpected DSH installation manifest read');
+  const header = 'import { readStartupManifest } from "../../../../lib/' + helper + '";\n';
+  fs.writeFileSync(file, header + source.replace(read, cached));
+}
+
 module.exports = {
   platform: 'win32',
   description: 'coalesce Windows loose runtime source reads during the initial plugin load',
@@ -111,6 +144,7 @@ module.exports = {
       const header = 'import { readStartupClient } from "../../../../lib/' + helper + '";\n';
       fs.writeFileSync(clientFile, header + client.replace(read, cached));
     }
+    patchInstallationReads(root);
     patchOpenAI(root);
     // Keep the synchronous patch contract and the extra I/O workers local
     // to this one build step. No files are scanned on a cached dev launch.
