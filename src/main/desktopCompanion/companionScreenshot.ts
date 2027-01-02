@@ -8,6 +8,7 @@ import { type DesktopCompanionAttachment, DesktopCompanionSurface } from '../../
 import { companionScreenshotCrop, CompanionScreenshotIpc } from '../../shared/desktopCompanion/screenshot';
 import { MediaAccessStatus, SystemPermissionStatus } from '../../shared/permissions/constants';
 import { t } from '../i18n';
+import { captureWindowsDisplays } from '../libs/windowsScreenCapture';
 import { type CompanionWindowEnvironment, createCompanionWindow } from './companionWindow';
 
 /** macOS has not given LobsterAI Screen Recording; the user has to turn it on in System Settings. */
@@ -39,6 +40,44 @@ export function requestCompanionScreenAccess(): void {
   if (process.platform !== 'darwin') return;
   execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', MAC_REQUEST_SCREEN_ACCESS_SCRIPT], { timeout: 60_000 }, error => {
     if (error) console.debug('[DesktopCompanion] Screen Recording request did not complete:', error.message);
+  });
+}
+
+export async function captureDisplayImages(displays: Electron.Display[]) {
+  if (!displays.length) throw new Error('No displays');
+  const sources = await desktopCapturer.getSources({
+    types: ['screen'],
+    thumbnailSize: {
+      width: Math.ceil(Math.max(...displays.map(display => display.size.width * display.scaleFactor))),
+      height: Math.ceil(Math.max(...displays.map(display => display.size.height * display.scaleFactor))),
+    },
+  }).catch((error: unknown): Electron.DesktopCapturerSource[] => {
+    if (process.platform === 'win32') return [];
+    // ScreenCaptureKit refuses the list outright ("Failed to get sources.") without the permission.
+    throw hasCompanionScreenPermission() ? error : new CompanionScreenPermissionError();
+  });
+  if (process.platform === 'win32' && displays.some(display => {
+    const matching = sources.filter(source => source.display_id === String(display.id));
+    return matching.length !== 1 || matching[0].thumbnail.isEmpty();
+  })) {
+    console.warn('[Screenshot] Missing or ambiguous screen sources, using Windows capture', {
+      displays: displays.length, sources: sources.length,
+    });
+    return captureWindowsDisplays(displays);
+  }
+  if (!sources.length) throw new Error('No screens available for capture');
+  if (process.platform === 'darwin') {
+    const permission = systemPreferences.getMediaAccessStatus('screen');
+    if (permission === SystemPermissionStatus.Denied || permission === SystemPermissionStatus.Restricted) {
+      throw new CompanionScreenPermissionError();
+    }
+  }
+  return displays.map(display => {
+    const matching = sources.filter(item => item.display_id === String(display.id));
+    const source = (matching.length === 1 ? matching[0] : undefined)
+      ?? (displays.length === 1 && sources.length === 1 && !sources[0].display_id ? sources[0] : undefined);
+    if (!source || source.thumbnail.isEmpty()) throw new Error('No screenshot available for display');
+    return { id: display.id, bounds: display.bounds, image: source.thumbnail };
   });
 }
 
@@ -111,33 +150,13 @@ export class CompanionScreenshotController {
       await new Promise(resolve => setTimeout(resolve, 200));
       if (this.disposed || canceled) return null;
       const displays = screen.getAllDisplays();
-      const sources = await desktopCapturer.getSources({
-        types: ['screen'],
-        thumbnailSize: {
-          width: Math.ceil(Math.max(...displays.map(display => display.size.width * display.scaleFactor))),
-          height: Math.ceil(Math.max(...displays.map(display => display.size.height * display.scaleFactor))),
-        },
-      }).catch((error: unknown) => {
-        // ScreenCaptureKit refuses the list outright ("Failed to get sources.") without the permission.
-        throw hasCompanionScreenPermission() ? error : new CompanionScreenPermissionError();
-      });
+      const sources = await captureDisplayImages(displays);
       const captured = performance.now();
       if (this.disposed || canceled) return null;
-      if (!sources.length || !displays.length) throw new Error('No screens available for capture');
-      if (process.platform === 'darwin') {
-        const permission = systemPreferences.getMediaAccessStatus('screen');
-        if (permission === SystemPermissionStatus.Denied || permission === SystemPermissionStatus.Restricted) {
-          throw new CompanionScreenPermissionError();
-        }
-      }
-      const captures = displays.map(display => {
-        const source = sources.find(item => item.display_id === String(display.id))
-          ?? (displays.length === 1 && sources.length === 1 && !sources[0].display_id ? sources[0] : undefined);
-        if (!source || source.thumbnail.isEmpty()) throw new Error('No screenshot available for display');
-        // Normalize to one scale without a full-screen PNG encode/decode on the main thread.
-        const image = nativeImage.createFromBitmap(source.thumbnail.toBitmap(), source.thumbnail.getSize(1));
-        return { bounds: display.bounds, image };
-      });
+      const captures = sources.map(({ bounds, image }) => ({
+        bounds,
+        image: nativeImage.createFromBitmap(image.toBitmap(), image.getSize(1)),
+      }));
       this.timing = { started, captured, prepared: performance.now() };
       const image = await new Promise<NativeImage | null>((resolve, reject) => {
         this.pending = { resolve, reject };

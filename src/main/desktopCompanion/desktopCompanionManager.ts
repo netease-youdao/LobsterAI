@@ -1262,6 +1262,27 @@ export class DesktopCompanionManager {
     }
   }
 
+  async withComposerScreenshot<T>(
+    run: (env: CompanionWindowEnvironment, windows: Array<BrowserWindow | null>) => Promise<T>,
+  ): Promise<T | null> {
+    if (this.capturing || this.disposing) return null;
+    if (!hasCompanionScreenPermission()) {
+      this.permissionGuide.explain(CompanionPermissionValue.ScreenRecording);
+      return null;
+    }
+    this.capturing = true;
+    try {
+      this.stage.clear();
+      this.fileDrag.stop();
+      this.dragProximity.stop();
+      this.selection.sync();
+      return await run(this.env, this.companionWindows());
+    } finally {
+      this.capturing = false;
+      if (!this.disposing) this.applyActivity();
+    }
+  }
+
   private async askScreenshot(source: AnalyticsSource = AnalyticsSource.ContextMenu, prompt?: string): Promise<void> {
     if (this.capturing || this.disposing) return;
     if (this.draft.attachments.length >= MAX_DRAFT_ATTACHMENTS) {

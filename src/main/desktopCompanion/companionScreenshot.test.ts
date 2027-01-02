@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import { DesktopCompanionSurface } from '../../shared/desktopCompanion/constants';
 import { CompanionScreenshotIpc } from '../../shared/desktopCompanion/screenshot';
+import { captureWindowsDisplays } from '../libs/windowsScreenCapture';
 import {
+  captureDisplayImages,
   CompanionScreenPermissionError,
   CompanionScreenshotController,
   hasCompanionScreenPermission,
@@ -64,6 +66,7 @@ vi.mock('electron', async () => {
 vi.mock('fs/promises', () => ({ default: { mkdir: vi.fn(), writeFile: vi.fn() } }));
 vi.mock('child_process', () => ({ execFile: vi.fn() }));
 vi.mock('../i18n', () => ({ t: (key: string) => key }));
+vi.mock('../libs/windowsScreenCapture', () => ({ captureWindowsDisplays: vi.fn() }));
 
 let controller: CompanionScreenshotController;
 let orb: BrowserWindow;
@@ -93,6 +96,30 @@ afterEach(() => {
 });
 
 describe('desktop screenshot capture', () => {
+  test('Windows never pairs sources by order, including identical displays and empty IDs', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });
+    try {
+      const first = screen.getAllDisplays()[0];
+      const displays = [first, { ...first, id: 3 }];
+      const source = (id: string) => ({ display_id: id, thumbnail: mocks.image }) as unknown as Electron.DesktopCapturerSource;
+      const sources = vi.mocked(desktopCapturer.getSources);
+      sources.mockResolvedValueOnce([source('3'), source('2')]);
+      expect((await captureDisplayImages(displays)).map(frame => frame.id)).toEqual([2, 3]);
+      expect(captureWindowsDisplays).not.toHaveBeenCalled();
+      for (const list of [[], [source(''), source('')], [source('2'), source('2')]]) {
+        sources.mockResolvedValueOnce(list);
+        await captureDisplayImages(displays);
+      }
+      sources.mockRejectedValueOnce(new Error('No sources'));
+      await captureDisplayImages(displays);
+      expect(captureWindowsDisplays).toHaveBeenCalledTimes(4);
+      expect(captureWindowsDisplays).toHaveBeenCalledWith(displays);
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
   test('Windows overlays cover the full display instead of squeezing the captured taskbar into the work area', async () => {
     const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     Object.defineProperty(process, 'platform', { ...platform, value: 'win32' });

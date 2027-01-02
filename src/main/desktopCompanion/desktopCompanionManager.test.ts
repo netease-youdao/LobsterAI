@@ -1221,6 +1221,19 @@ describe('desktop companion lifecycle', () => {
     expect(openSettings).toHaveBeenCalledOnce();
   });
 
+  test('composer capture works with the companion disabled and releases the lock after failures', async () => {
+    values.set(DesktopCompanionStoreKey.Preferences, { enabled: false });
+    create();
+    const nested = vi.fn();
+    await expect(manager.withComposerScreenshot(async () => {
+      expect(await manager.withComposerScreenshot(nested)).toBeNull();
+      throw new Error('capture failed');
+    })).rejects.toThrow('capture failed');
+    expect(nested).not.toHaveBeenCalled();
+    expect(await manager.withComposerScreenshot(async () => true)).toBe(true);
+    expect(manager.getState().panelVisible).toBe(false);
+  });
+
   test('a screenshot opens the panel with the crop and keeps the unsent prompt and attachments', async () => {
     const attachment = { path: '/tmp/screenshot.png', name: 'Screenshot.png', isImage: true };
     vi.spyOn(CompanionScreenshotController.prototype, 'capture').mockResolvedValue(attachment);

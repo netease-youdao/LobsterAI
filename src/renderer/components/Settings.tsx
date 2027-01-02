@@ -5645,6 +5645,9 @@ const Settings: React.FC<SettingsProps> = ({
                                         .replace('{size}', formatBackupSize(dir.cleanableBytes) || '0 B')
                                         .replace('{count}', String(dir.cleanableFiles))
                                     : i18nService.t('coworkTempCleanDialogProtectedOnly')}
+                                {dir.screenshots && i18nService.t('screenshotCleanCount')
+                                  .replace('{count}', String(dir.screenshots.count))
+                                  .replace('{size}', formatBackupSize(dir.screenshots.bytes) || '0 B')}
                               </span>
                             </span>
                           </label>

@@ -14,6 +14,7 @@ export interface CompanionWindowOptions {
   surface: DesktopCompanionSurface;
   bounds: Rectangle;
   focusable: boolean;
+  screenshotEditor?: boolean;
 }
 
 export const CompanionWindowLevel = {
@@ -161,7 +162,9 @@ export function createCompanionWindow(env: CompanionWindowEnvironment, options: 
     title: isMac ? '' : env.title,
     show: false,
     frame: false,
-    transparent: true,
+    // An opaque popup has no transparent click-through regions or OS resize borders at screen edges.
+    transparent: !(isScreenshot && process.platform === 'win32'),
+    ...(isScreenshot && process.platform === 'win32' ? { thickFrame: false } : {}),
     backgroundColor: '#00000000',
     // Cards draw their own soft shadow inside a transparent margin.
     hasShadow: false,
@@ -191,7 +194,7 @@ export function createCompanionWindow(env: CompanionWindowEnvironment, options: 
       // Reopening waits for a freshly painted composer or menu frame while the window is hidden. The selection
       // toolbar and the stage are placed by the size their renderer measures in an animation frame,
       // which a hidden, throttled page never runs: they would open at the default size, then jump.
-      ...(options.surface === DesktopCompanionSurface.Panel || isSelection || options.surface === DesktopCompanionSurface.Stage || isMenu
+      ...(options.screenshotEditor || options.surface === DesktopCompanionSurface.Panel || isSelection || options.surface === DesktopCompanionSurface.Stage || isMenu
         ? { backgroundThrottling: false } : {}),
       ...(options.surface === DesktopCompanionSurface.LanguageTools ? { autoplayPolicy: 'no-user-gesture-required' as const } : {}),
     },
@@ -217,9 +220,10 @@ export function createCompanionWindow(env: CompanionWindowEnvironment, options: 
   // Screenshot selection must not wait for chat, Markdown, or language-tool modules to initialize.
   const page = isScreenshot ? 'companion-screenshot.html'
     : options.surface === DesktopCompanionSurface.Panel ? 'companion-composer.html' : 'desktop-companion.html';
+  const query = { surface: options.surface, ...(options.screenshotEditor ? { editor: '1' } : {}) };
   const loading = env.devServerUrl
-    ? win.loadURL(new URL(`${page}?surface=${options.surface}`, env.devServerUrl).href)
-    : win.loadFile(path.join(env.rendererDirectory, page), { query: { surface: options.surface } });
+    ? win.loadURL(new URL(`${page}?${new URLSearchParams(query)}`, env.devServerUrl).href)
+    : win.loadFile(path.join(env.rendererDirectory, page), { query });
   void loading.catch(error => console.error(`[DesktopCompanion] ${options.surface} renderer failed to load`, error));
   return win;
 }

@@ -253,7 +253,7 @@ import {
   getPromptAnalyticsSurface,
   getPromptTextAnalyticsParams,
   getSkillAnalyticsParams,
-  type PromptAnalyticsSurface,
+  PromptAnalyticsSurface,
   reportPromptControlAction,
   reportPromptSubmit,
 } from './promptAnalytics';
@@ -264,6 +264,7 @@ import {
   resolvePromptHistoryStep,
 } from './promptHistory';
 import { RecoveredSteers } from './RecoveredSteers';
+import ScreenshotButton from './ScreenshotButton';
 import { buildSelectedKitContextPrompt } from './selectedKitContextPrompt';
 import { buildSelectedSkillRoutingPrompt } from './selectedSkillRoutingPrompt';
 import SelectedTextSnippetBadge from './SelectedTextSnippetBadge';
@@ -3583,17 +3584,35 @@ const PromptEditor = React.forwardRef<CoworkPromptInputRef, CoworkPromptInputPro
     </div>
   ) : null;
 
+  const screenshotButton = !remoteManaged && promptAnalyticsSurface !== PromptAnalyticsSurface.DesktopCompanion
+    && !steerInputActive && !goalInputActive && !voiceInputLocksEditing ? (
+      <ScreenshotButton workspace={workingDirectory} sessionId={sessionId ?? undefined}
+        disabled={!canAcceptFileDrop || isAddingFile} onError={showToast}
+        onAttach={({ attachments: added, errors }) => {
+          const { auth } = store.getState();
+          if (auth.accountGeneration !== authAccountGeneration || auth.ownerAccountKey !== authOwnerAccountKey) {
+            for (const attachment of added) discardStagedAttachment(attachment);
+            return;
+          }
+          for (const attachment of added) dispatch(addDraftAttachment({ draftKey, attachment }));
+          surfaceAttachmentIntakeErrors(errors);
+          if (draftKeyRef.current === draftKey) textareaRef.current?.focus();
+        }} />
+    ) : null;
   const renderVoiceInputButton = (buttonClassName: string, iconClassName: string) => (
-    <VoiceInputButton
-      buttonClassName={buttonClassName}
-      iconClassName={iconClassName}
-      isLoggedIn={isLoggedIn}
-      disabled={disabled}
-      isQuotaExhausted={isAsrQuotaExhaustedToday}
-      isRecording={isVoiceRecording}
-      isRecognizing={isVoiceRecognizing}
-      onClick={handleVoiceInputClick}
-    />
+    <>
+      {screenshotButton}
+      <VoiceInputButton
+        buttonClassName={buttonClassName}
+        iconClassName={iconClassName}
+        isLoggedIn={isLoggedIn}
+        disabled={disabled}
+        isQuotaExhausted={isAsrQuotaExhaustedToday}
+        isRecording={isVoiceRecording}
+        isRecognizing={isVoiceRecognizing}
+        onClick={handleVoiceInputClick}
+      />
+    </>
   );
   const hasPromptText = Boolean(value.trim());
   const voiceRecordingUiState = getCoworkVoiceRecordingUiState({

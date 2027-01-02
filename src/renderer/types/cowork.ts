@@ -299,6 +299,7 @@ export interface CoworkConfig {
 
 /** Per-directory `.cowork-temp` preview entry shown in the clean confirmation dialog. */
 export interface CoworkTempDirPreview {
+  screenshots?: { count: number; bytes: number };
   cwd: string;
   tempDir: string;
   kind?: CoworkTempDirKind;

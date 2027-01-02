@@ -286,7 +286,8 @@ describe('companion window creation', () => {
       expect(windowInstances[0].excludedFromShownWindowsMenu).toBe(false);
       expect(windowInstances[0].listeners.get('page-title-updated')).toBeUndefined();
       expect(windowInstances[0].setBounds).toHaveBeenCalledWith(bounds);
-      create(DesktopCompanionSurface.Screenshot, bounds);
+      const overlay = create(DesktopCompanionSurface.Screenshot, bounds);
+      expect(overlay).toMatchObject({ frame: false, thickFrame: false, transparent: false, enableLargerThanScreen: true });
       expect(windowInstances[0].setBounds).toHaveBeenCalledWith(bounds);
       create(DesktopCompanionSurface.Panel, bounds);
       expect(windowInstances[0].setBounds).not.toHaveBeenCalled();

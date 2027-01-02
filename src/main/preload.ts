@@ -261,6 +261,7 @@ import { type RemoteConfigureRequest, RemoteIpc, type RemoteReadEvent, type Remo
 import type { DesktopDeliveryRequest } from '../shared/remote/desktopDelivery';
 import { RemoteTelemetryIpc } from '../shared/remote/telemetry';
 import type { RemoteTelemetryUiInput } from '../shared/remote/telemetryUi';
+import { type ScreenshotBridge, ScreenshotChannel, type ScreenshotState } from '../shared/screenshot/constants';
 import {
   type ShareDeploymentAnalyzeProjectInput,
   type ShareDeploymentCreateNodeInput,
@@ -318,6 +319,19 @@ ipcRenderer.on(WindowIpcChannel.ApplyZoom, (_event, zoomFactor: unknown) => {
 // 暴露安全的 API 到渲染进程
 const desktopApi = {
   messageSpeech: createMessageSpeechBridge(),
+  screenshot: {
+    start: (directory, hide) => ipcRenderer.invoke(ScreenshotChannel.Start, directory, hide),
+    frame: id => ipcRenderer.invoke(ScreenshotChannel.Frame, id),
+    ready: () => ipcRenderer.invoke(ScreenshotChannel.Ready),
+    cancel: failed => ipcRenderer.invoke(ScreenshotChannel.Cancel, failed),
+    submit: (png, action) => ipcRenderer.invoke(ScreenshotChannel.Submit, png, action),
+    sync: state => ipcRenderer.send(ScreenshotChannel.Sync, state),
+    onSync: listener => {
+      const handler = (_event: Electron.IpcRendererEvent, patch: Partial<ScreenshotState>) => listener(patch);
+      ipcRenderer.on(ScreenshotChannel.Sync, handler);
+      return () => { ipcRenderer.removeListener(ScreenshotChannel.Sync, handler); };
+    },
+  } satisfies ScreenshotBridge,
   desktopCompanion: {
     reportAnalytics: event => ipcRenderer.invoke(DesktopCompanionIpc.ReportAnalytics, event),
     startLogin: request => ipcRenderer.invoke(DesktopCompanionIpc.LoginStart, request),

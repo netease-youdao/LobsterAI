@@ -428,6 +428,7 @@ import {
   migrateScheduledTaskAnnounceJobs,
   registerScheduledTaskHandlers,
 } from './ipcHandlers/scheduledTask';
+import { registerScreenshotHandlers } from './ipcHandlers/screenshot/handlers';
 import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnostics';
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers } from './ipcHandlers/skills';
@@ -4082,6 +4083,8 @@ const getCoworkTempJanitor = (): CoworkTempJanitor => {
   if (!coworkTempJanitor) {
     coworkTempJanitor = createCoworkTempJanitor({
       listAllCwds: () => getCoworkStore().listRecentSessionCwds(0),
+      listScreenshotCwds: () => getAgentManager().listAgents()
+        .map(agent => agent.workingDirectory?.trim() || resolveAgentDefaultWorkingDirectory(agent.id)),
       listActiveCwds: () => {
         try {
           const activeSessionIds = getCoworkEngineRouter().getActiveSessionIds();
@@ -10979,6 +10982,13 @@ if (!gotTheLock) {
     getKitStoreUrl,
     getSkillManager,
     syncOpenClawConfig,
+  });
+
+  registerScreenshotHandlers({
+    getMainWindow: () => mainWindow,
+    getCompanion: () => desktopCompanionManager,
+    checkDirectory: checkTaskWorkingDirectory,
+    getOwner: getAuthSessionKey,
   });
 
   // DSH-aligned attachment intake & staging IPC handlers

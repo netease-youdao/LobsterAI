@@ -118,6 +118,7 @@ export const COWORK_TEMP_DIR_NAME = '.cowork-temp';
  * Attachment originals are referenced by message metadata (re-edit restores
  * them), so the janitor never deletes this subtree.
  */
+export const COWORK_SCREENSHOTS_DIR_NAME = 'screenshots';
 export const COWORK_TEMP_ATTACHMENTS_DIR_NAME = 'attachments';
 
 /**

@@ -1,0 +1,34 @@
+.shot-editor { -webkit-app-region: no-drag; position: fixed; inset: 0; overflow: hidden; touch-action: none; user-select: none; color: #252529; }
+.shot-background canvas, .shot-ink { position: absolute; inset: 0; height: 100%; width: 100%; pointer-events: none; }
+.shot-box { position: absolute; width: 0; height: 0; box-shadow: 0 0 0 100000px rgba(10,13,18,.55); pointer-events: none; }
+.shot-box:not(:empty) { outline: 1.5px solid #08c375; }
+.shot-box i { position: absolute; width: 7px; height: 7px; transform: translate(-50%,-50%); border: 1px solid white; border-radius: 1px; background: #0ac277; pointer-events: auto; }
+.shot-box i::after { content: ''; position: absolute; inset: -6px; }
+.shot-size, .shot-guide, .shot-message { position: absolute; padding: 7px 12px; border-radius: 8px; color: #fff; background: #212325ed; pointer-events: none; }
+.shot-size { font: 12px/16px ui-monospace,monospace; padding: 2px 6px; border-radius: 4px; }
+.shot-guide, .shot-message { left: 50%; top: 26px; transform: translateX(-50%); width: max-content; max-width: 94%; }
+.shot-message { z-index: 2; }
+.shot-guide button { background: #ffffff21; padding: 3px 7px; margin-left: 12px; border-radius: 5px; pointer-events: auto; }
+.shot-controls { position: absolute; z-index: 2; display: flex; align-items: center; gap: 7px; cursor: default; }
+.shot-strip, .shot-glass { background: #fff; border: 1px solid #0002; border-radius: 10px; box-shadow: 0 6px 22px #0003, 0 1px 4px #0001; }
+.shot-strip { padding: 5px 7px; display: flex; gap: 2px; align-items: center; max-width: calc(100vw - 12px); flex-wrap: wrap; }
+.shot-strip button { display: grid; place-items: center; width: clamp(24px, 7.5vw, 34px); height: 34px; border-radius: 7px; }
+.shot-strip button:enabled:hover { background: #efefef; }
+.shot-strip button[aria-pressed=true] { background: #e5f8ee; color: #008f54; }
+.shot-strip i { width: 1px; height: 20px; background: #e5e5e6; margin: 0 5px; }
+.shot-strip .done { color: #00a861; }
+.shot-strip .cancel { color: #df5049; }
+.shot-strip .done svg, .shot-strip .cancel svg { width: 21px; height: 21px; stroke-width: 2.2; }
+.shot-options button { width: 25px; height: 25px; }
+.shot-options span { display: block; width: 15px; height: 15px; border-radius: 50%; border: 1px solid #0001; }
+.shot-options button[aria-pressed=true] { outline: 1px solid #888; outline-offset: -2px; background: transparent; }
+.shot-text { position: absolute; z-index: 1; resize: none; padding: 2px; font-weight: 500; word-break: break-all; user-select: text; background: #ffffff30; border: 1px dashed #00bf75; outline: 1px solid white; }
+.shot-glass { position: absolute; width: 142px; overflow: hidden; pointer-events: none; font-size: 12px; white-space: nowrap; }
+.shot-glass div { position: relative; width: 140px; height: 119px; border-bottom: 1px solid #0001; margin-bottom: 6px; }
+.shot-glass canvas { width: 100%; height: 100%; image-rendering: pixelated; }
+.shot-glass div::before, .shot-glass div::after { content: ''; position: absolute; left: 50%; top: 0; width: 1px; height: 100%; background: #00b96bd9; }
+.shot-glass div::after { left: 0; top: 50%; height: 1px; width: 100%; }
+.shot-glass section { display: flex; justify-content: space-between; padding: 1px 9px; }
+.shot-glass b, .shot-glass strong { font-weight: 500; font-variant-numeric: tabular-nums; }
+.shot-glass i { display: inline-block; width: 10px; height: 10px; border: 1px solid #0002; border-radius: 2px; }
+.shot-glass small { display: block; color: #717176; font-size: 11px; margin: 2px 9px 8px; }

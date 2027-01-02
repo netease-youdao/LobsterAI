@@ -198,6 +198,16 @@ describe('CoworkPromptInput unified top-cap home layout', () => {
     expect(html).not.toContain('data-deep-research-toggle');
   });
 
+  test('places the screenshot split button immediately before voice on home and in a session', () => {
+    for (const html of [renderPrompt(), renderPrompt({ session: activeSession })]) {
+      const shot = html.indexOf(`aria-label="${i18nService.t('screenshotStart')}"`);
+      const menu = html.indexOf(`aria-label="${i18nService.t('screenshotMenu')}"`);
+      expect(shot).toBeGreaterThan(-1);
+      expect(menu).toBeGreaterThan(shot);
+      expect(html.indexOf(`aria-label="${i18nService.t('voiceInput')}"`)).toBeGreaterThan(menu);
+    }
+  });
+
   test('provides localized Manus-style home headline in zh and en', () => {
     for (const language of ['zh', 'en'] as const) {
       i18nService.setLanguage(language, { persist: false });

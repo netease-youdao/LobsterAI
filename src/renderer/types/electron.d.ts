@@ -816,6 +816,7 @@ interface IElectronAPI {
   remote: RemoteSettingsApi;
   messageSpeech: MessageSpeechBridge;
   desktopCompanion: DesktopCompanionBridge;
+  screenshot: import('../../shared/screenshot/constants').ScreenshotBridge;
   platform: string;
   arch: string;
   store: {

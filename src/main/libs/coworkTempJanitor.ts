@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 
 import {
+  COWORK_SCREENSHOTS_DIR_NAME,
   COWORK_TEMP_ATTACHMENTS_DIR_NAME,
   COWORK_TEMP_DIR_NAME,
   CoworkTempDirKind,
@@ -39,12 +40,15 @@ const LEGACY_BACKUP_PARENT_DIR_NAME = 'backups';
 const SWEEP_MAX_ENTRIES = 20000;
 const MAX_SWEEP_DEPTH = 8;
 const GITIGNORE_FILE_NAME = '.gitignore';
+const SCREENSHOT_FILE = /^screenshot-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[0-9a-f]{8}\.png$/;
 
 export function getLegacySqliteBackupDirs(userDataPath: string): string[] {
   return LEGACY_SQLITE_BACKUP_RELATIVE_DIRS.map(relPath => path.join(userDataPath, relPath));
 }
 
 export interface CoworkTempSweepOptions {
+  /** An agent workspace with no session history may only contribute its own screenshots. */
+  screenshotsOnly?: boolean;
   /** Scratch files with mtime older than now - retentionMs are deleted. 0 deletes all scratch files. */
   retentionMs: number;
   /** Retention for files under the attachments subtree. Defaults to 90 days. */
@@ -57,6 +61,7 @@ export interface CoworkTempSweepOptions {
 }
 
 export interface CoworkTempSweepResult {
+  screenshots?: { count: number; bytes: number };
   /** Files removed (or, in dryRun, files that would be removed). */
   deletedFiles: number;
   /** Bytes removed (or, in dryRun, bytes that would be removed). */
@@ -70,6 +75,7 @@ export interface CoworkTempSweepResult {
 }
 
 export interface CoworkTempUsage {
+  screenshots?: { count: number; bytes: number };
   bytes: number;
   files: number;
   cleanableBytes: number;
@@ -128,6 +134,7 @@ async function isRealDirectory(dirPath: string): Promise<boolean> {
 }
 
 interface WalkState {
+  screenshotsOnly?: boolean;
   rootPrefix: string;
   now: number;
   retentionMs: number;
@@ -161,6 +168,10 @@ async function sweepDirectory(
     }
     state.visitedEntries++;
 
+    if (state.screenshotsOnly) {
+      if (depth === 0 && (!entry.isDirectory() || entry.name !== COWORK_SCREENSHOTS_DIR_NAME)) continue;
+      if (depth > 0 && (!entry.isFile() || !SCREENSHOT_FILE.test(entry.name))) continue;
+    }
     const entryPath = path.join(dirPath, entry.name);
     // Belt-and-suspenders containment check against crafted names.
     if (!path.resolve(entryPath).startsWith(state.rootPrefix)) {
@@ -209,6 +220,11 @@ async function sweepDirectory(
       if (retentionMs > 0 && state.now - stat.mtimeMs < retentionMs) {
         continue;
       }
+      if (depth === 1 && path.basename(dirPath) === COWORK_SCREENSHOTS_DIR_NAME && SCREENSHOT_FILE.test(entry.name)) {
+        const screenshots = state.result.screenshots ??= { count: 0, bytes: 0 };
+        screenshots.count++;
+        screenshots.bytes += stat.size;
+      }
       if (!state.dryRun) {
         await fs.promises.unlink(entryPath);
       }
@@ -244,6 +260,7 @@ export async function sweepCoworkTempDir(
 
   const state: WalkState = {
     rootPrefix: path.resolve(tempDir) + path.sep,
+    screenshotsOnly: options.screenshotsOnly,
     now: options.now ?? Date.now(),
     retentionMs: Math.max(0, options.retentionMs),
     attachmentsRetentionMs: Math.max(
@@ -318,16 +335,18 @@ async function sweepLegacyBackupDir(
  */
 export async function measureCoworkTempDir(
   tempDir: string,
-  options: { maxEntries?: number; maxDepth?: number; now?: number } = {},
+  options: Pick<CoworkTempSweepOptions, 'maxEntries' | 'maxDepth' | 'now' | 'screenshotsOnly'> = {},
 ): Promise<CoworkTempUsage> {
   const result = await sweepCoworkTempDir(tempDir, {
     retentionMs: 0,
     dryRun: true,
+    screenshotsOnly: options.screenshotsOnly,
     now: options.now,
     maxEntries: options.maxEntries ?? SWEEP_MAX_ENTRIES,
     maxDepth: options.maxDepth,
   });
   return {
+    ...(result.screenshots ? { screenshots: result.screenshots } : {}),
     bytes: result.totalBytes,
     files: result.totalFiles,
     cleanableBytes: result.freedBytes,
@@ -339,6 +358,8 @@ export async function measureCoworkTempDir(
 export interface CoworkTempJanitorDeps {
   /** Distinct session working directories known to the app (all history). */
   listAllCwds(): string[];
+  /** Agent folders where screenshots may be saved before the first message. */
+  listScreenshotCwds?(): string[];
   /** Working directories that currently have an active session (never cleaned). */
   listActiveCwds(): string[];
   /** Optional retired app-owned directories (e.g. legacy SQLite snapshots) eligible for manual cleanup. */
@@ -347,6 +368,7 @@ export interface CoworkTempJanitorDeps {
 
 /** Per-directory preview entry shown in the confirmation dialog. */
 export interface CoworkTempDirPreview {
+  screenshots?: { count: number; bytes: number };
   cwd: string;
   tempDir: string;
   kind: CoworkTempDirKind;
@@ -396,24 +418,15 @@ export function createCoworkTempJanitor(deps: CoworkTempJanitorDeps): CoworkTemp
   let running = false;
   let inFlightPreview: Promise<CoworkTempPreview> | null = null;
 
-  const listCandidates = (): Array<{
-    cwd: string;
-    tempDir: string;
-    kind: CoworkTempDirKind;
-    isActive: boolean;
-  }> => {
+  type Candidate = Pick<CoworkTempDirPreview, 'cwd' | 'tempDir' | 'kind' | 'isActive'> & { screenshotsOnly?: boolean };
+  const listCandidates = (): Candidate[] => {
     const activeCwds = new Set(deps.listActiveCwds().map(normalizeCwdForCompare));
     const seen = new Set<string>();
-    const candidates: Array<{
-      cwd: string;
-      tempDir: string;
-      kind: CoworkTempDirKind;
-      isActive: boolean;
-    }> = [];
-    for (const cwd of deps.listAllCwds()) {
-      if (!cwd?.trim()) continue;
+    const candidates: Candidate[] = [];
+    const addWorkspace = (cwd: string, screenshotsOnly: boolean) => {
+      if (!cwd?.trim() || (screenshotsOnly && !path.isAbsolute(cwd))) return;
       const normalized = normalizeCwdForCompare(cwd);
-      if (seen.has(normalized)) continue;
+      if (seen.has(normalized)) return;
       seen.add(normalized);
       const resolvedCwd = path.resolve(cwd.trim());
       candidates.push({
@@ -421,8 +434,11 @@ export function createCoworkTempJanitor(deps: CoworkTempJanitorDeps): CoworkTemp
         tempDir: getCoworkTempDirPath(resolvedCwd),
         kind: CoworkTempDirKind.SessionTemp,
         isActive: activeCwds.has(normalized),
+        screenshotsOnly,
       });
-    }
+    };
+    for (const cwd of deps.listAllCwds()) addWorkspace(cwd, false);
+    for (const cwd of deps.listScreenshotCwds?.() ?? []) addWorkspace(cwd, true);
     for (const legacyDir of deps.listLegacyDirs?.() ?? []) {
       if (!legacyDir?.trim()) continue;
       const normalized = normalizeCwdForCompare(legacyDir);
@@ -462,7 +478,7 @@ export function createCoworkTempJanitor(deps: CoworkTempJanitorDeps): CoworkTemp
                   cleanableFiles: result.deletedFiles,
                   truncated: result.truncated,
                 }))
-              : await measureCoworkTempDir(candidate.tempDir);
+              : await measureCoworkTempDir(candidate.tempDir, { screenshotsOnly: candidate.screenshotsOnly });
           if (usage.files === 0) continue;
           const cleanableBytes = candidate.isActive ? 0 : usage.cleanableBytes;
           const cleanableFiles = candidate.isActive ? 0 : usage.cleanableFiles;
@@ -470,6 +486,7 @@ export function createCoworkTempJanitor(deps: CoworkTempJanitorDeps): CoworkTemp
             cwd: candidate.cwd,
             tempDir: candidate.tempDir,
             kind: candidate.kind,
+            ...(usage.screenshots && !candidate.isActive ? { screenshots: usage.screenshots } : {}),
             totalBytes: usage.bytes,
             totalFiles: usage.files,
             cleanableBytes,
@@ -520,7 +537,7 @@ export function createCoworkTempJanitor(deps: CoworkTempJanitorDeps): CoworkTemp
             result = await sweepLegacyBackupDir(candidate.tempDir, { dryRun: false });
           } else {
             ensureCoworkTempGitignore(candidate.tempDir);
-            result = await sweepCoworkTempDir(candidate.tempDir, { retentionMs: 0 });
+            result = await sweepCoworkTempDir(candidate.tempDir, { retentionMs: 0, screenshotsOnly: candidate.screenshotsOnly });
           }
           summary.sweptDirs++;
           summary.deletedFiles += result.deletedFiles;
