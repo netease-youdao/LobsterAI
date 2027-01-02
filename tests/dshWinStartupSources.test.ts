@@ -227,14 +227,18 @@ function run(cwd: string, {
   return disk;
 }
 
+function archivePaths(dir: string): string[] {
+  const data = zstdDecompressSync(fs.readFileSync(path.join(dir, payload)));
+  const files = JSON.parse(data.toString('utf8', 0, data.indexOf(10)));
+  return files.map(([name]: [string]) => 'node_modules/' + name);
+}
+
 describe('Windows loose DSH runtime sources', () => {
   test('keeps only selected dependency sources and applies the pinned transform once', () => {
     expect(patch.platform).toBe('win32');
     const contents = fs.readFileSync(path.join(root, entry), 'utf8');
     expect(contents.match(/enableStartupSources\(/g)).toHaveLength(1);
-    const data = zstdDecompressSync(fs.readFileSync(path.join(root, payload)));
-    const files = JSON.parse(data.toString('utf8', 0, data.indexOf(10)));
-    const paths: string[] = files.map(([name]: [string]) => 'node_modules/' + name);
+    const paths = archivePaths(root);
     expect(paths.filter(name => !name.startsWith(api) && !name.endsWith('/package.json'))).toEqual([
       plugin + 'index.js', plugin + 'late.js', plugin + 'client.js', client, boot, json, cjs, receiver, unknown, queue,
     ].sort());
@@ -242,6 +246,51 @@ describe('Windows loose DSH runtime sources', () => {
     expect(paths).not.toContain('node_modules/yaml/package.json');
     expect(paths).not.toContain('node_modules/@deepseek-ai/dsh-app-boot/package.json');
     expect(paths).not.toContain(nested);
+  });
+
+  test('caches only DSH source manifests outside the web bundles, keeping both source sets', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-web-deps-'));
+    const prefix = 'node_modules/@deepseek-ai/dsh-';
+    const add = (name: string, pkg: object) => {
+      const target = path.join(dir, prefix + name);
+      fs.mkdirSync(path.join(target, 'lib'), { recursive: true });
+      fs.writeFileSync(path.join(target, 'lib/index.js'), 'export {};');
+      fs.writeFileSync(path.join(target, 'package.json'), JSON.stringify(pkg));
+    };
+    try {
+      fs.cpSync(root, dir, { recursive: true });
+      add('base', { dependencies: { '@deepseek-ai/dsh-common': '*' } });
+      add('common', { peerDependencies: { '@deepseek-ai/dsh-app-boot': '*' } });
+      add('web-app', { optionalDependencies: { '@deepseek-ai/dsh-ui': '*', '@deepseek-ai/dsh-absent': '*' } });
+      add('ui', { dependencies: { '@deepseek-ai/dsh-web-app': '*' } });
+      add('sdk', { dependencies: { '@deepseek-ai/dsh-fixture': '*' } });
+      patch.apply(dir);
+      const paths = archivePaths(dir);
+      for (const name of ['base', 'web-app', 'ui', 'common', 'app-boot']) {
+        expect(paths).toContain(prefix + name + '/lib/index.js');
+        expect(paths).not.toContain(prefix + name + '/package.json');
+      }
+      for (const name of ['sdk', 'fixture']) {
+        expect(paths).toContain(prefix + name + '/lib/index.js');
+        expect(paths).toContain(prefix + name + '/package.json');
+      }
+      expect(paths).not.toContain('node_modules/yaml/package.json');
+      const first = fs.readFileSync(path.join(dir, payload));
+      patch.apply(dir);
+      expect(fs.readFileSync(path.join(dir, payload))).toEqual(first);
+
+      const web = path.join(dir, prefix + 'web-app');
+      const external = path.join(dir, 'local-web');
+      fs.renameSync(web, external);
+      fs.symlinkSync(external, web, 'junction');
+      patch.apply(dir);
+      const fallback = archivePaths(dir);
+      expect(fallback).not.toContain(prefix + 'web-app/package.json');
+      expect(fallback).not.toContain(prefix + 'sdk/package.json');
+      expect(fallback).toContain(manifest);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('fails the build on a changed or ambiguous CLI entry', () => {

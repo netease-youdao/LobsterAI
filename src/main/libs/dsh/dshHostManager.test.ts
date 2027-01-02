@@ -1598,7 +1598,7 @@ describe('DshHostManager', () => {
     };
     const pool = DshHostBundleEnvVar.StartupPool;
     const dev = buildIsolatedDshChildEnv(params, 'win32');
-    expect(dev).toMatchObject({ UV_THREADPOOL_SIZE: '16', [pool]: '16' });
+    expect(dev).toMatchObject({ UV_THREADPOOL_SIZE: '32', [pool]: '32' });
     expect(baseEnv).toEqual({ [pool]: 'inherited' });
     for (const other of [
       buildIsolatedDshChildEnv(params, 'darwin'),

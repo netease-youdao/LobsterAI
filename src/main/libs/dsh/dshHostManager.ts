@@ -717,7 +717,7 @@ export function buildIsolatedDshChildEnv(params: {
   // development host's default, and let the loader remove it before spawning tools.
   if (platform === 'win32' && params.runtimeDir && !/(?:^|[\\/])app\.asar(?:\.unpacked)?[\\/]/i.test(params.runtimeDir)
     && !Object.keys(env).some(key => key.toUpperCase() === 'UV_THREADPOOL_SIZE')) {
-    env.UV_THREADPOOL_SIZE = '16';
+    env.UV_THREADPOOL_SIZE = '32';
     env[DshHostBundleEnvVar.StartupPool] = env.UV_THREADPOOL_SIZE;
   }
 

@@ -94,7 +94,7 @@ describe('Windows DSH cold start', () => {
   test.each([8, 48])('bounds reads to %i and keeps the first declarer even when it finishes last', async limit => {
     const deps = Array.from({ length: 64 }, (_, i) => 'package' + i);
     const env: NodeJS.ProcessEnv = limit === 48
-      ? { UV_THREADPOOL_SIZE: '16', [DshHostBundleEnvVar.StartupPool]: '16' }
+      ? { UV_THREADPOOL_SIZE: '32', [DshHostBundleEnvVar.StartupPool]: '32' }
       : { UV_THREADPOOL_SIZE: '16' };
     let active = 0;
     let peak = 0;
@@ -113,6 +113,36 @@ describe('Windows DSH cold start', () => {
     expect(reads).toHaveLength(deps.length + 1);
     expect([...result.packageNames]).toEqual([...deps, 'shared']);
     expect(result.declarers.get('shared')).toBe('root/package0/package.json');
+  });
+
+  test('reserves slots for disk reads only and bounds lookahead over cached entries', async () => {
+    const deps = Array.from({ length: 160 }, (_, i) => 'package' + i);
+    const slow = Promise.withResolvers<string>();
+    const reads: string[] = [];
+    const checked: string[] = [];
+    // Emulate the synchronous hit path injected later by the Windows source patch.
+    const source = fs.readFileSync(boot, 'utf8');
+    const graph = runInNewContext(source.slice(source.indexOf('let lobsteraiStartupPool'))
+      .replace('await readFile(item.anchor, "utf8")', 'cached(item.anchor) ?? await readFile(item.anchor, "utf8")') +
+      '\nresolve("root")', {
+      rootDeps: deps,
+      process: { platform: 'win32', env: { [DshHostBundleEnvVar.StartupPool]: '32' } },
+      cached(file: string) {
+        checked.push(file);
+        if (checked.length % 3 !== 1) return '[]';
+      },
+      async readFile(file: string) {
+        reads.push(file);
+        return reads.length === 1 ? slow.promise : '[]';
+      },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(checked).toHaveLength(96);
+    expect(reads).toHaveLength(32);
+    slow.resolve('[]');
+    expect([...(await graph).packageNames]).toEqual(deps);
+    expect(checked).toHaveLength(deps.length);
+    expect(reads).toHaveLength(54);
   });
 
   test('refills the first eight slots while a later group waits and expands parents in order', async () => {
@@ -162,8 +192,8 @@ describe('Windows DSH cold start', () => {
     await expect(resolveGraph(['unreadable'], async () => { throw new Error('denied'); })).rejects.toThrow('denied');
   });
 
-  test.each(['6', '16'])('does not shadow a tool pool size of %s from the profile .env', async size => {
-    const env: NodeJS.ProcessEnv = { UV_THREADPOOL_SIZE: '16', [DshHostBundleEnvVar.StartupPool]: '16' };
+  test.each([['16', '6'], ['32', '6'], ['32', '32']])('clears default %s before loading tool pool size %s', async (pool, size) => {
+    const env: NodeJS.ProcessEnv = { UV_THREADPOOL_SIZE: pool, [DshHostBundleEnvVar.StartupPool]: pool };
     await resolveGraph(['one'], async () => '[]', env, () => {
       expect({ ...env }).toEqual({});
       env.UV_THREADPOOL_SIZE ??= size;

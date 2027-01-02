@@ -41,33 +41,50 @@ const openaiPatterns = [
 ];
 const helper = 'lobsterai-startup.mjs';
 
+// The broad DSH source glob also covers unrelated profiles (ACP, SDK, etc.).
+// Only warm manifests reachable from the two web bundles. Look up dependencies
+// in the physical inventory, never turn manifest keys into filesystem paths.
+function inactiveDshPackages(manifests) {
+  const packages = new Map(manifests.filter(item => item.name.startsWith('@deepseek-ai/dsh-'))
+    .map(item => [path.posix.dirname(item.name), item.bytes]));
+  const active = new Set(['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']);
+  for (const name of active) {
+    const bytes = packages.get(name);
+    if (!bytes) return new Set(); // Incomplete installation: keep the source-based selection.
+    const pkg = JSON.parse(bytes);
+    for (const deps of [pkg.dependencies, pkg.peerDependencies, pkg.optionalDependencies]) {
+      for (const dep of Object.keys(deps ?? {})) if (packages.has(dep)) active.add(dep);
+    }
+  }
+  return new Set([...packages.keys()].filter(name => !active.has(name)));
+}
+
 // Only the installation's own direct package roots. Never traverse a linked
 // package, a profile, pnpm's store, or a package's nested node_modules.
-function installationManifests(cwd, sources) {
+async function installationManifests(cwd, sources) {
   // The loader will open the active modules' manifests again. Reading these
   // in the bounded installation walk keeps those later serial opens warm.
   const activePackages = new Set(sources.map(file => {
     const parts = file.split(path.sep);
-    return parts.slice(0, file.startsWith('@') ? 2 : 1).join(path.sep);
+    return parts.slice(0, file.startsWith('@') ? 2 : 1).join('/');
   }));
   const dirs = parent => fs.readdirSync(path.join(cwd, parent), { withFileTypes: true })
     .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
-    .map(entry => path.join(parent, entry.name));
-  return dirs('').flatMap(name => name.startsWith('@') ? dirs(name) : [name])
-    .filter(name => !activePackages.has(name))
+    .map(entry => path.posix.join(parent, entry.name));
+  const names = dirs('').flatMap(name => name.startsWith('@') ? dirs(name) : [name])
+    .filter(name => !activePackages.has(name) || name.startsWith('@deepseek-ai/dsh-'))
     .map(name => path.join(name, 'package.json'))
     .filter(name => fs.existsSync(path.join(cwd, name)));
+  const manifests = await readSources(cwd, names);
+  const inactive = inactiveDshPackages(manifests);
+  return manifests.filter(item => {
+    const name = path.posix.dirname(item.name);
+    return !activePackages.has(name) || inactive.has(name);
+  });
 }
 
-async function buildSources(root, payload, patterns) {
-  const cwd = path.join(root, 'node_modules');
-  const names = fs.globSync(patterns, { cwd })
-    .filter(name => !name.startsWith('@deepseek-ai') ||
-      !/^(client\.(?!js$|browser\.js$)|typert\.remote-client)/.test(path.basename(name)));
-  if (patterns === startupPatterns) names.push(...installationManifests(cwd, names));
-  names.sort();
-  const index = [];
-  const sources = [];
+async function readSources(cwd, names) {
+  const files = [];
   for (let start = 0; start < names.length; start += 32) {
     const batch = await Promise.all(names.slice(start, start + 32).map(async name => {
       const file = path.join(cwd, name);
@@ -76,12 +93,21 @@ async function buildSources(root, payload, patterns) {
       const bytes = await fs.promises.readFile(file);
       return { name: name.split(path.sep).join('/'), mtimeMs: stat.mtimeMs, bytes };
     }));
-    for (const item of batch) {
-      if (!item) continue;
-      index.push([item.name, item.mtimeMs, item.bytes.length]);
-      sources.push(item.bytes);
-    }
+    files.push(...batch.filter(Boolean));
   }
+  return files;
+}
+
+async function buildSources(root, payload, patterns) {
+  const cwd = path.join(root, 'node_modules');
+  const names = fs.globSync(patterns, { cwd })
+    .filter(name => !name.startsWith('@deepseek-ai') ||
+      !/^(client\.(?!js$|browser\.js$)|typert\.remote-client)/.test(path.basename(name)));
+  const files = await readSources(cwd, names);
+  if (patterns === startupPatterns) files.push(...await installationManifests(cwd, names));
+  files.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  const index = files.map(item => [item.name, item.mtimeMs, item.bytes.length]);
+  const sources = files.map(item => item.bytes);
   if (!index.length) throw new Error('No Windows startup sources found');
   // A single JSON line followed by raw bytes avoids decoding every dependency
   // into a JS string, including modules the current profile never imports.
