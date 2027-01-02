@@ -1474,7 +1474,9 @@ export class DshHostManager extends EventEmitter {
         throw new Error(`DSH runtime binary not found at ${runtimeBinPath}`);
       }
       this.runtimeVersion = this.readRuntimeVersion();
-      const pending = prefetchManagedBundles(this.options.hostBundleDir, this.options.channelsBundleDir);
+      const pending = prefetchManagedBundles(
+        this.options.hostBundleDir, this.options.channelsBundleDir, process.platform, this.options.runtimeDir,
+      );
       const sources = pending && await pending;
       if (this.stopping) throw new DshHostStoppingError();
       this.prepareBundleCopies(!!options.repairProfile, sources);

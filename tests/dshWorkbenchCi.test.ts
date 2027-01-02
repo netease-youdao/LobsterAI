@@ -114,7 +114,7 @@ describe('DSH desktop CI', () => {
   });
 
   test.each([
-    'scripts/dsh-patches/0.4/patch.cjs', 'scripts/build-dsh-runtime.cjs', 'electron-builder.json',
+    'scripts/dsh-patches/0.4/patch.cjs', 'scripts/build-dsh-runtime.cjs', 'scripts/dsh-dev-bundles.cjs', 'electron-builder.json',
     'src/main/libs/agentEngine/dshRuntimeAdapter.ts', 'src/main/libs/dsh/dshBootstrap.ts',
     'src/main/libs/dsh/dshHostManager.ts', 'scripts/dsh-workbench/ci-plan.cjs',
     '.github/workflows/dsh-workbench.yml',
