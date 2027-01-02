@@ -3,6 +3,7 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { PassThrough } from 'stream';
 import { afterEach, describe, expect, test, vi } from 'vitest';
 
 import {
@@ -18,8 +19,10 @@ import { DshProfileRecoveryState as State, RECOVERABLE_PLUGINS, RecoveryPhase } 
 import { OpenClawEngineErrorCode } from '../../../shared/openclawEngine/constants';
 import { isDshWebCommand } from '../dshOrphanReaper';
 import { fetchOverHostIpc } from '../hostIpcServer';
+import * as supervisor from '../supervisedProcess';
 import {
   buildIsolatedDshChildEnv,
+  DshHostBootTimeoutError,
   DshHostManager,
   isSafeDshLaunchUrl,
   resolveBundledDshPaths,
@@ -245,6 +248,40 @@ describe('profile recovery through the host lifecycle', () => {
       }
     } finally {
       realpath.mockRestore();
+      await manager.stop();
+    }
+  });
+
+  test.each([
+    { delayMs: resolveDefaultDshBootTimeoutMs() - 1, ready: true },
+    { delayMs: resolveDefaultDshBootTimeoutMs(), ready: false },
+  ])('cold host reporting its URL $delayMs ms after spawn has ready=$ready', async ({ delayMs, ready }) => {
+    const { manager, launch } = fixture();
+    launch.mockRestore();
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null,
+      kill: () => child.emit('exit', 0, null),
+    });
+    const spawn = vi.spyOn(supervisor, 'SupervisedProcess').mockImplementation(function () {
+      queueMicrotask(() => {
+        // Process creation can use its own budget without eating into cold boot.
+        const createMs = supervisor.PROCESS_START_TIMEOUT_MS - 1;
+        vi.advanceTimersByTime(createMs);
+        child.emit('spawn', createMs);
+        vi.advanceTimersByTime(delayMs);
+        child.stdout.write('dsh web: http://127.0.0.1:43210/\n');
+      });
+      return child;
+    });
+    vi.useFakeTimers();
+    try {
+      if (ready) await manager.start();
+      else await expect(manager.start()).rejects.toBeInstanceOf(DshHostBootTimeoutError);
+      expect(manager.isReady()).toBe(ready);
+      expect(spawn).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      spawn.mockRestore();
       await manager.stop();
     }
   });

@@ -5,10 +5,13 @@ import { tmpdir } from 'node:os';
 import { join, matchesGlob } from 'node:path';
 
 import { build } from 'vite';
+import { resolveViteConfig } from 'vite-plugin-electron';
 import { describe, expect, test } from 'vitest';
 import { parse } from 'yaml';
 
 import { dsh } from '../package.json';
+import { remoteWorkerBuilds } from '../remote-workers.config';
+import { RemoteWorkerFile } from '../src/main/remote/remoteWorkerPath';
 import { withWorkbenchReady } from '../vite.build-options';
 
 const { WorkflowEvent, Tier, WindowsSmoke, changedTier, classify, shards } =
@@ -49,6 +52,16 @@ function gate(outputs: Record<string, unknown>, options: {
 }
 
 describe('DSH desktop CI', () => {
+  test('emits every worker once after the Electron plugin merges its build defaults', () => {
+    const outputs = remoteWorkerBuilds().flatMap(worker => {
+      const lib = resolveViteConfig(worker).build?.lib;
+      if (!lib || typeof lib.fileName !== 'function') throw new Error('Missing worker output');
+      const fileName = lib.fileName;
+      return lib.formats?.map(format => fileName(format, String(lib.entry))) ?? [];
+    });
+    expect(outputs.sort()).toEqual(Object.values(RemoteWorkerFile).sort());
+  });
+
   test('waits for every Electron bundle even when a preload builds twice', async () => {
     const root = mkdtempSync(join(tmpdir(), 'workbench-vite-'));
     try {
