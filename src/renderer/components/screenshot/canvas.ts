@@ -1,4 +1,4 @@
-import { type Mark, type Rect, type ScreenshotFrame, ScreenshotTool as Tool } from '../../../shared/screenshot/constants';
+import { type Mark, type Rect, ScreenshotColorSpace, type ScreenshotFrame, ScreenshotTool as Tool } from '../../../shared/screenshot/constants';
 import { outputPlan } from './geometry';
 import { textFontFamily, textInset, textLeading } from './textLayout';
 
@@ -17,7 +17,10 @@ export function decodeFrame(frame: ScreenshotFrame) {
     pixels[i] = pixels[i + 2];
     pixels[i + 2] = blue;
   }
-  canvas.getContext('2d')!.putImageData(new ImageData(pixels, width, height), 0, 0);
+  // Keep the original gamut for display. Convert only the sampled or exported region,
+  // avoiding a full-screen color transform before the overlay can appear.
+  const data = new ImageData(pixels, width, height, { colorSpace: frame.colorSpace });
+  canvas.getContext('2d', { colorSpace: frame.colorSpace })!.putImageData(data, 0, 0);
   return canvas;
 }
 
@@ -85,7 +88,7 @@ export function pixelated(source: HTMLCanvasElement, bounds: Rect) {
   const canvas = document.createElement('canvas');
   canvas.width = Math.max(1, Math.round(bounds.width / 9));
   canvas.height = Math.max(1, Math.round(bounds.height / 9));
-  const ctx = canvas.getContext('2d')!;
+  const ctx = canvas.getContext('2d', { colorSpace: ScreenshotColorSpace.SRGB })!;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   return canvas;
@@ -123,7 +126,7 @@ export async function exportPng(frame: Pick<ScreenshotFrame, 'display' | 'displa
   if (!plan.tiles.length || plan.width > 16384 || plan.height > 16384 || plan.width * plan.height > 48_000_000) return null;
   // HTMLCanvasElement.toBlob can wait for an idle task for seconds in a topmost overlay.
   const output = new OffscreenCanvas(plan.width, plan.height);
-  const ctx = output.getContext('2d')!;
+  const ctx = output.getContext('2d', { colorSpace: ScreenshotColorSpace.SRGB })!;
   for (const tile of plan.tiles) {
     const { x, y, width, height } = tile.bounds;
     const image = tile.id === frame.display.id ? source : decodeFrame(await window.electron.screenshot.frame(tile.id));

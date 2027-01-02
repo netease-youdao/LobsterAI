@@ -4,7 +4,7 @@ import { type PointerEvent, useEffect, useLayoutEffect, useMemo, useRef, useStat
 
 import { companionScreenshotRect } from '../../../shared/desktopCompanion/screenshot';
 import {
-  type Mark, type Point, type Rect, ScreenshotAction, ScreenshotError,
+  type Mark, type Point, type Rect, ScreenshotAction, ScreenshotColorSpace, ScreenshotError,
   type ScreenshotState, ScreenshotTool as Tool,
 } from '../../../shared/screenshot/constants';
 import { i18nService } from '../../services/i18n';
@@ -23,7 +23,7 @@ async function loadFrame() {
   const raw = await api.frame();
   const { display, displays } = raw;
   const canvas = decodeFrame(raw);
-  logScreenshot(`Frame decoded size=${display.width}x${display.height} ms=${Math.round(performance.now() - started)}`);
+  logScreenshot(`Frame decoded size=${display.width}x${display.height} source=${raw.colorSpace} ms=${Math.round(performance.now() - started)}`);
   // Keep the canvas only. A second copy of an 8K screen would retain another 127 MiB.
   return { display, displays, canvas };
 }
@@ -166,7 +166,9 @@ function Editor({ frame }: { frame: LoadedFrame }) {
     const x = clamp(Math.floor((sample.x - bounds.x) * display.width / bounds.width), 0, display.width - 1);
     const y = clamp(Math.floor((sample.y - bounds.y) * display.height / bounds.height), 0, display.height - 1);
     const panel = glass.current;
-    const ctx = panel.querySelector('canvas')!.getContext('2d', { willReadFrequently: true })!;
+    const ctx = panel.querySelector('canvas')!.getContext('2d', {
+      colorSpace: ScreenshotColorSpace.SRGB, willReadFrequently: true,
+    })!;
     ctx.fillStyle = '#ddd';
     ctx.fillRect(0, 0, 21, 17);
     ctx.drawImage(source.current!, x - 10, y - 8, 21, 17, 0, 0, 21, 17);

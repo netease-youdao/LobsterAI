@@ -28,9 +28,13 @@ export interface ScreenshotDisplay extends CompanionSize {
   bounds: Rect;
 }
 
+export const ScreenshotColorSpace = { SRGB: 'srgb', DisplayP3: 'display-p3' } as const;
+export type ScreenshotColorSpace = typeof ScreenshotColorSpace[keyof typeof ScreenshotColorSpace];
+
 export interface ScreenshotFrame {
   display: ScreenshotDisplay;
   displays: ScreenshotDisplay[];
+  colorSpace: ScreenshotColorSpace;
   pixels: Uint8Array;
 }
 

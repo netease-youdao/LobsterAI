@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import { type BrowserWindow, dialog, screen } from 'electron';
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
-import { ScreenshotAction, ScreenshotChannel as Channel, ScreenshotError } from '../../../shared/screenshot/constants';
+import { ScreenshotAction, ScreenshotChannel as Channel, ScreenshotColorSpace, ScreenshotError } from '../../../shared/screenshot/constants';
 import { captureDisplayImages } from '../../desktopCompanion/companionScreenshot';
 import { createCompanionWindow } from '../../desktopCompanion/companionWindow';
 import type { DesktopCompanionManager } from '../../desktopCompanion/desktopCompanionManager';
@@ -94,6 +94,46 @@ afterEach(() => {
 });
 
 describe('composer capture session', () => {
+  const p3 = '{primaries:P3, transfer:SRGB, matrix:RGB, range:FULL}';
+  const calibrated = '{primaries:P3, transfer:{0.0777*x + 0.0000 if abs(x) < 0.0450 else '
+    + 'sign(x)*((0.9495*abs(x) + 0.0495)**2.3955 + 0.0003)}, matrix:RGB, range:FULL}';
+  test.each([p3, calibrated])('uses the source profile for each macOS tile, including foreign frames (%s)', async profile => {
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+    vi.mocked(screen.getAllDisplays).mockReturnValue([
+      { ...displays[1], colorSpace: profile },
+      { ...displays[0], colorSpace: '{primaries:BT709, transfer:SRGB, matrix:RGB, range:FULL}' },
+    ]);
+    const result = start();
+    expect(await invoke(Channel.Frame, overlays[0])).toMatchObject({
+      display: { id: 1 }, colorSpace: ScreenshotColorSpace.DisplayP3,
+    });
+    expect(await invoke(Channel.Frame, overlays[0], 0)).toMatchObject({
+      display: { id: 0 }, colorSpace: ScreenshotColorSpace.SRGB,
+    });
+    expect(await invoke(Channel.Frame, overlays[1], 1)).toMatchObject({
+      display: { id: 1 }, colorSpace: ScreenshotColorSpace.DisplayP3,
+    });
+    invoke(Channel.Cancel, overlays[0]);
+    await result;
+  });
+
+  test.each([
+    ['win32', p3],
+    ['darwin', ''],
+    ['darwin', calibrated.replace('2.3955', '1.8000')],
+    ['darwin', calibrated.replace('0.0450', '0.1500')],
+    ['darwin', '{primaries:P3, transfer:PQ (white:203 nits), matrix:RGB, range:FULL}'],
+    ['darwin', '{primaries:P3, transfer:LINEAR, matrix:RGB, range:FULL}'],
+    ['darwin', '{primaries:BT2020, transfer:SRGB, matrix:RGB, range:FULL}'],
+  ])('keeps the original sRGB path on %s for "%s"', async (system, colorSpace) => {
+    Object.defineProperty(process, 'platform', { ...platform, value: system });
+    vi.mocked(screen.getAllDisplays).mockReturnValue(displays.map(d => ({ ...d, colorSpace })));
+    const result = start();
+    expect(await invoke(Channel.Frame, overlays[0])).toMatchObject({ colorSpace: ScreenshotColorSpace.SRGB });
+    invoke(Channel.Cancel, overlays[0]);
+    await result;
+  });
+
   test('rejects other senders, recaptures reduced thumbnails and verifies all windows before editing', async () => {
     vi.mocked(captureDisplayImages).mockResolvedValue([frames[0], { ...frames[0], id: 1 }]);
     vi.mocked(captureWindowsDisplays).mockReturnValue(frames);

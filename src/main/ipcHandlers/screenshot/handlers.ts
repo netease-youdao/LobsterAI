@@ -6,7 +6,7 @@ import { type BrowserWindow, dialog, ipcMain, type IpcMainInvokeEvent, screen } 
 import { DSH_MAX_IMAGE_ATTACHMENT_BYTES } from '../../../shared/attachments/constants';
 import { DesktopCompanionSurface } from '../../../shared/desktopCompanion/constants';
 import {
-  ScreenshotAction, ScreenshotChannel, ScreenshotError, type ScreenshotFrame, type ScreenshotResult,
+  ScreenshotAction, ScreenshotChannel, ScreenshotColorSpace, ScreenshotError, type ScreenshotFrame, type ScreenshotResult,
 } from '../../../shared/screenshot/constants';
 import { captureDisplayImages } from '../../desktopCompanion/companionScreenshot';
 import { type CompanionWindowEnvironment, createCompanionWindow } from '../../desktopCompanion/companionWindow';
@@ -25,8 +25,19 @@ interface Dependencies {
 type Images = Awaited<ReturnType<typeof captureDisplayImages>>;
 interface Overlay { win: BrowserWindow; id: number; ready: boolean; physical?: Electron.Rectangle }
 
+// macOS returns display-encoded BGRA without its profile. Chromium describes calibrated
+// Apple panels with a piecewise curve close to sRGB instead of the SRGB enum.
+function usesDisplayP3(profile: string) {
+  const transfer = /^\{primaries:P3, transfer:(.+), matrix:RGB, range:FULL\}$/.exec(profile)?.[1];
+  if (!transfer) return false;
+  if (transfer === 'SRGB') return true;
+  // Accept only the SDR curve with a knee near 0.04 and exponent near 2.4.
+  return transfer.startsWith('{') && /if abs\(x\) < 0\.04\d+ else /.test(transfer) && /\*\*2\.[34]\d+/.test(transfer);
+}
+
 class ScreenshotSession {
   private overlays = new Map<number, Overlay>();
+  private readonly p3Displays = new Set<number>();
   private images?: Promise<Images>;
   private started = performance.now();
   private resolve!: (result: ScreenshotResult) => void;
@@ -81,6 +92,11 @@ class ScreenshotSession {
         throw new Error('Ambiguous display IDs');
       }
       const physical = new Map<number, Electron.Rectangle>();
+      if (process.platform === 'darwin') {
+        for (const display of displays) {
+          if (usesDisplayP3(display.colorSpace)) this.p3Displays.add(display.id);
+        }
+      }
       if (process.platform === 'win32') {
         for (const display of displays) {
           const bounds = windowsMonitorBounds(display.bounds);
@@ -158,7 +174,8 @@ class ScreenshotSession {
     if (!image) throw new Error('Missing screenshot frame');
     const displays = images.map(item => ({ id: item.id, bounds: item.bounds, ...item.image.getSize(1) }));
     // Transfer lossless BGRA once per display. Other frames are requested only on a spanning export.
-    return { displays, display: displays[images.indexOf(image)], pixels: image.image.toBitmap({ scaleFactor: 1 }) };
+    const colorSpace = this.p3Displays.has(id) ? ScreenshotColorSpace.DisplayP3 : ScreenshotColorSpace.SRGB;
+    return { displays, display: displays[images.indexOf(image)], colorSpace, pixels: image.image.toBitmap({ scaleFactor: 1 }) };
   }
 
   ready(overlay: Overlay) {
