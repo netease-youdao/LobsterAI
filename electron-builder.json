@@ -45,6 +45,7 @@
       "filter": [
         "**/*",
         "!lib/lobsterai-startup.zst",
+        "!lib/lobsterai-openai.zst",
         "!**/.bin",
         "!**/.bin/**",
         "!**/*.map",

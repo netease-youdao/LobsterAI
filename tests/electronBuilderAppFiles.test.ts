@@ -125,6 +125,7 @@ test('dsh-runtime maps into app.asar/dsh-runtime without .bin symlinks, maps, or
     'vendor/dsh-runtime/current/node_modules/.bin/tsc',
     'vendor/dsh-runtime/current/lib/bin.js.map',
     'vendor/dsh-runtime/current/lib/lobsterai-startup.zst',
+    'vendor/dsh-runtime/current/lib/lobsterai-openai.zst',
     'vendor/dsh-runtime/current/node_modules/pkg/index.d.ts',
     'vendor/dsh-runtime/current/node_modules/pkg/test/spec.js',
   ];

@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { zstdDecompressSync } from 'node:zlib';
 
 let active;
+let openaiHash;
 
 // The UI scripts are raw bytes, not imports. Use DSH's own pre-read baseline
 // and detach the retained bundle so it cannot keep the entire archive alive.
@@ -26,12 +27,32 @@ function supportsSource({ format, importAttributes }) {
 
 // Keep the original resolver, module identities and on-disk paths. The CLI
 // releases this synchronous load hook when runProfile finishes booting.
-export function enableStartupSources(hash) {
-  if (active || !process.env.LOBSTERAI_DSH_BRIDGE_URL || import.meta.url.includes('/app.asar/')) return;
+export function enableStartupSources(hash, providerHash) {
+  if (!process.env.LOBSTERAI_DSH_BRIDGE_URL || import.meta.url.includes('/app.asar/')) return;
+  openaiHash = providerHash;
+  return installSources('./lobsterai-startup.zst', hash, 'startup-sources');
+}
+
+// All three OpenAI-compatible lazy entrypoints use the same SDK graph. Keep
+// the hook scoped to the first import, never the request or its result stream.
+export async function loadOpenAI(load) {
+  if (!openaiHash) return load();
+  const hash = openaiHash;
+  openaiHash = undefined;
+  const sources = installSources('./lobsterai-openai.zst', hash, 'openai-sources');
+  try {
+    return await load();
+  } finally {
+    sources?.deregister();
+  }
+}
+
+function installSources(file, hash, stage) {
+  if (active) return;
   const start = performance.now();
   const base = new URL('../node_modules/', import.meta.url).href;
   try {
-    const data = readFileSync(new URL('./lobsterai-startup.zst', import.meta.url));
+    const data = readFileSync(new URL(file, import.meta.url));
     if (createHash('sha256').update(data).digest('hex') !== hash) return;
     const buffer = zstdDecompressSync(data, { maxOutputLength: 96 * 1024 * 1024 });
     const end = buffer.indexOf(10);
@@ -66,7 +87,7 @@ export function enableStartupSources(hash) {
         files.clear();
         const { clients } = active;
         active = undefined;
-        process.stderr.write(`[dsh-logger][info][dsh-startup] [DshStartup] pid=${process.pid} stage=startup-sources hits=${hits} clients=${clients} prepareMs=${prepareMs}\n`);
+        process.stderr.write(`[dsh-logger][info][dsh-startup] [DshStartup] pid=${process.pid} stage=${stage} hits=${hits} clients=${clients} prepareMs=${prepareMs}\n`);
       },
     };
   } catch {

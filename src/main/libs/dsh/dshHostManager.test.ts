@@ -24,10 +24,12 @@ import {
   buildIsolatedDshChildEnv,
   DshHostBootTimeoutError,
   DshHostManager,
+  DshHostStoppingError,
   isSafeDshLaunchUrl,
   resolveBundledDshPaths,
   resolveDefaultDshBootTimeoutMs,
 } from './dshHostManager';
+import * as managedBundles from './dshManagedBundles';
 import { ProfileFile } from './dshProfileFiles';
 import { DshExtensionBootError } from './dshProfileRecovery';
 import { DshSocketErrorCode, type DshTypertClient } from './dshTypertClient';
@@ -106,6 +108,72 @@ describe('profile recovery through the host lifecycle', () => {
         DshOpsAction.SetPermissionPreset,
       ]);
     } finally {
+      await manager.stop();
+    }
+  });
+
+  test('only batches loose Windows bundle sources and preserves the patch and transitive imports', async () => {
+    const { manager, hostBundleDir } = fixture();
+    const home = manager.getStatus().dshHomeDir;
+    const { prefetchManagedBundles, prepareManagedBundles, managedBundlePaths } = managedBundles;
+    expect(prefetchManagedBundles(hostBundleDir, null, 'darwin')).toBeUndefined();
+    expect(prefetchManagedBundles(hostBundleDir, null, 'linux')).toBeUndefined();
+    expect(prefetchManagedBundles('C:\\test\\app.asar\\dsh-bundles\\host', null, 'win32')).toBeUndefined();
+    for (let i = 0; i < 20; i++) fs.writeFileSync(path.join(hostBundleDir, 'plugins', i + '.mjs'), String(i));
+    fs.writeFileSync(path.join(hostBundleDir, 'plugins', 'omit.test.mjs'), 'skip');
+    const read = vi.spyOn(fs.promises, 'readFile');
+    try {
+      const pending = prefetchManagedBundles(hostBundleDir, null, 'win32');
+      expect(read).toHaveBeenCalledTimes(8);
+      const sources = await pending;
+      expect(read).toHaveBeenCalledTimes(23);
+      prepareManagedBundles(home, hostBundleDir, null, false, () => 'transformed', sources);
+      const { host } = managedBundlePaths(home);
+      expect(fs.readFileSync(path.join(host, 'cordis.patch.yml'), 'utf8')).toBe('transformed');
+      expect(fs.readFileSync(path.join(host, 'plugins', '19.mjs'), 'utf8')).toBe('19');
+      expect(fs.existsSync(path.join(host, 'plugins', 'omit.test.mjs'))).toBe(false);
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  test('rejects linked Windows sources before reading them and isolates optional IM failure', async () => {
+    const channels = createTempDir();
+    createHostBundle(channels, true);
+    const { manager, hostBundleDir, launch } = fixture(channels);
+    const target = createTempDir();
+    const link = (dir: string) => fs.symlinkSync(target, path.join(dir, 'plugins', 'linked'), 'junction');
+    const original = managedBundles.prefetchManagedBundles;
+    const prefetch = vi.spyOn(managedBundles, 'prefetchManagedBundles')
+      .mockImplementation((host, im) => original(host, im, 'win32'));
+    try {
+      link(channels);
+      await manager.start();
+      expect(manager.getStatus()).toMatchObject({ phase: DshHostPhase.Ready, channelsUnavailable: true });
+      link(hostBundleDir);
+      await expect(manager.restart()).rejects.toMatchObject({ errorCode: OpenClawEngineErrorCode.RuntimeFilesMissing });
+      expect(launch).toHaveBeenCalledOnce();
+    } finally {
+      prefetch.mockRestore();
+      await manager.stop();
+    }
+  });
+
+  test('stop during source reads prevents publication and launch', async () => {
+    const { manager, hostBundleDir, launch } = fixture();
+    const { root } = managedBundles.managedBundlePaths(manager.getStatus().dshHomeDir);
+    const pending = managedBundles.prefetchManagedBundles(hostBundleDir, null, 'win32');
+    const prefetch = vi.spyOn(managedBundles, 'prefetchManagedBundles').mockReturnValueOnce(pending);
+    try {
+      const start = manager.start();
+      const stop = manager.stop();
+      await expect(start).rejects.toBeInstanceOf(DshHostStoppingError);
+      await stop;
+      expect(fs.existsSync(root)).toBe(false);
+      expect(launch).not.toHaveBeenCalled();
+      expect(manager.getStatus().phase).toBe(DshHostPhase.Stopped);
+    } finally {
+      prefetch.mockRestore();
       await manager.stop();
     }
   });
@@ -1519,6 +1587,32 @@ describe('DshHostManager', () => {
     expect(env.LOBSTERAI_PYTHON_ROOT).toBe(pythonDir);
     expect(env.PYTHONUTF8).toBe('1');
     expect(env.DSH_HOME).toBe(path.join(temp, 'userData', 'dsh-profile'));
+  });
+
+  test('only sets an I/O pool default for the loose Windows host, preserving explicit overrides', () => {
+    const baseEnv = { [DshHostBundleEnvVar.StartupPool]: 'inherited' };
+    const params = {
+      baseEnv, dshHomeDir: 'home', bridgeUrl: 'url', bridgeSecret: 'secret',
+      workspacesDir: 'work', skillsDir: 'skills', searchPolicy: DshSearchPolicy.AllowAll,
+      runtimeDir: 'vendor/dsh-runtime/current',
+    };
+    const pool = DshHostBundleEnvVar.StartupPool;
+    const dev = buildIsolatedDshChildEnv(params, 'win32');
+    expect(dev).toMatchObject({ UV_THREADPOOL_SIZE: '16', [pool]: '16' });
+    expect(baseEnv).toEqual({ [pool]: 'inherited' });
+    for (const other of [
+      buildIsolatedDshChildEnv(params, 'darwin'),
+      buildIsolatedDshChildEnv(params, 'linux'),
+      buildIsolatedDshChildEnv({ ...params, runtimeDir: 'C:\\Resources\\app.asar\\dsh-runtime' }, 'win32'),
+      buildIsolatedDshChildEnv({ ...params, runtimeDir: 'app.asar.unpacked/dsh-runtime' }, 'win32'),
+    ]) {
+      expect(other.UV_THREADPOOL_SIZE).toBeUndefined();
+      expect(other[pool]).toBeUndefined();
+    }
+    const custom = buildIsolatedDshChildEnv({ ...params, extraEnv: { uv_threadpool_size: '6' } }, 'win32');
+    expect(custom.uv_threadpool_size).toBe('6');
+    expect(custom.UV_THREADPOOL_SIZE).toBeUndefined();
+    expect(custom[pool]).toBeUndefined();
   });
 
   test('resolveDefaultDshBootTimeoutMs allows longer cold boot on Windows and injects NODE_COMPILE_CACHE', () => {

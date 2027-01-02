@@ -20,8 +20,13 @@ function patchBoot(source) {
   if (start < 0 || end < 0 || !source.includes('readFile, realpath')) throw new Error('Unexpected DSH installation resolver');
   let walk = source.slice(start, end);
   walk = replace(walk, 'for (let next = queue.shift(); next !== void 0; next = queue.shift())',
-    'while (queue.length) {\n' +
-    '\t\tconst batch = queue.splice(0, 8);\n' +
+    'const wideBatch = process.platform === "win32" && process.env.DSH_LOBSTERAI_STARTUP_POOL === "16";\n' +
+    '\tif (wideBatch) {\n' +
+    '\t\tif (process.env.UV_THREADPOOL_SIZE === process.env.DSH_LOBSTERAI_STARTUP_POOL) delete process.env.UV_THREADPOOL_SIZE;\n' +
+    '\t\tdelete process.env.DSH_LOBSTERAI_STARTUP_POOL;\n' +
+    '\t}\n' +
+    '\twhile (queue.length) {\n' +
+    '\t\tconst batch = queue.splice(0, wideBatch ? 24 : 8);\n' +
     '\t\tawait Promise.all(batch.map(async (item) => {\n' +
     '\t\t\tif (item.manifest === void 0) item.manifest = JSON.parse(await readFile(item.anchor, "utf8"));\n' +
     '\t\t}));\n' +

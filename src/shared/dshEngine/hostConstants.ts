@@ -168,6 +168,7 @@ export const DshHostPhase = {
 export type DshHostPhase = typeof DshHostPhase[keyof typeof DshHostPhase];
 
 export const DshHostBundleEnvVar = {
+  StartupPool: 'DSH_LOBSTERAI_STARTUP_POOL',
   BridgeUrl: 'LOBSTERAI_DSH_BRIDGE_URL',
   BridgeSecret: 'LOBSTERAI_DSH_BRIDGE_SECRET',
   HostIpcSocket: 'LOBSTERAI_HOST_IPC_SOCKET',

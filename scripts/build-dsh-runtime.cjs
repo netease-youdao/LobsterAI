@@ -88,6 +88,10 @@ const PATCH_SENTINELS = [
     ['lib/bin.js', 'const startup = enableStartupSources("'],
     ['lib/bin.js', 'startup?.deregister();'],
     ['lib/lobsterai-startup.mjs', 'const hooks = registerHooks({'],
+    ['lib/lobsterai-startup.mjs', "installSources('./lobsterai-openai.zst'"],
+    ...['openai-completions', 'openai-responses', 'azure-openai-responses'].map(api => [
+      `node_modules/@earendil-works/pi-ai/dist/api/${api}.lazy.js`, 'loadOpenAI(() => import(',
+    ]),
     ['node_modules/@deepseek-ai/dsh-client-modules/lib/index.js', 'readStartupClient(baseline) ?? readFileSync(clientPath)'],
   ].map(([file, expect]) => ({
     patch: '46-win32-startup-sources.cjs',
@@ -308,7 +312,7 @@ const PATCH_SENTINELS = [
     occurrences: 3,
   },
   ...['win32', 'darwin'].flatMap(platform => [
-    ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, 8);', 1],
+    ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, wideBatch ? 24 : 8);', 1],
     ['dsh-otel/lib/index.js', 'requireReporter("./lobsterai-reporters.mjs")', 2],
     ['dsh-otel/lib/lobsterai-reporters.mjs', 'export { EventLogReporter, SessionLogReporter };', 1],
     ['dsh-plugin-manager/lib/index.js', '(await import("execa")).execa(', 7],
@@ -718,7 +722,8 @@ function isRuntimeComplete() {
   return (
     isPinnedDshPackage(JSON.parse(fs.readFileSync(path.join(outDir, 'package.json'), 'utf8'))) &&
     fs.existsSync(path.join(outDir, 'lib', 'bin.js')) &&
-    (target.platform !== 'win32' || fs.existsSync(path.join(outDir, 'lib', 'lobsterai-startup.zst'))) &&
+    (target.platform !== 'win32' || ['lobsterai-startup.zst', 'lobsterai-openai.zst']
+      .every(file => fs.existsSync(path.join(outDir, 'lib', file)))) &&
     fs.existsSync(path.join(outDir, 'node_modules')) &&
     fs.existsSync(path.join(outDir, 'node_modules', 'zod', 'package.json')) &&
     fs.existsSync(path.join(outDir, 'node_modules', '@deepseek-ai', 'dsh-web-frontend', 'dist', 'index.html')) &&

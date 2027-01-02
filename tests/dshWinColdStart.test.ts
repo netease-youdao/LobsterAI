@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 
 import { dsh } from '../package.json';
+import { DshHostBundleEnvVar } from '../src/shared/dshEngine/hostConstants';
 
 const require = createRequire(import.meta.url);
 const patch = require(`../scripts/dsh-patches/${dsh.version}/26-win32-cold-start.cjs`);
@@ -70,11 +71,11 @@ beforeAll(() => {
 
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
-function resolveGraph(rootDeps: string[], readFile: (file: string) => Promise<string>) {
+function resolveGraph(rootDeps: string[], readFile: (file: string) => Promise<string>, env: NodeJS.ProcessEnv = {}) {
   const source = fs.readFileSync(boot, 'utf8');
   return runInNewContext(source.slice(source.indexOf('async function collectInstallationScopePackages')) +
     '\nresolve("root")', {
-    rootDeps, readFile,
+    rootDeps, readFile, process: { platform: 'win32', env },
     readProfileManifest() { throw new Error('Skipped bundle'); },
   });
 }
@@ -87,8 +88,11 @@ describe('Windows DSH cold start', () => {
     expect(patch.platform).toBe('win32');
   });
 
-  test('bounds concurrent reads and keeps the first declarer even when it finishes last', async () => {
-    const deps = Array.from({ length: 12 }, (_, i) => 'package' + i);
+  test.each([8, 24])('bounds reads to %i and keeps the first declarer even when it finishes last', async limit => {
+    const deps = Array.from({ length: 30 }, (_, i) => 'package' + i);
+    const env: NodeJS.ProcessEnv = limit === 24
+      ? { UV_THREADPOOL_SIZE: '16', [DshHostBundleEnvVar.StartupPool]: '16' }
+      : { UV_THREADPOOL_SIZE: '16' };
     let active = 0;
     let peak = 0;
     const reads: string[] = [];
@@ -99,8 +103,10 @@ describe('Windows DSH cold start', () => {
       else await Promise.resolve();
       --active;
       return JSON.stringify(file.includes('/shared/') ? [] : ['shared']);
-    });
-    expect(peak).toBe(8);
+    }, env);
+    expect(env[DshHostBundleEnvVar.StartupPool]).toBeUndefined();
+    expect(env.UV_THREADPOOL_SIZE).toBe(limit === 24 ? undefined : '16');
+    expect(peak).toBe(limit);
     expect(reads).toHaveLength(deps.length + 1);
     expect([...result.packageNames]).toEqual([...deps, 'shared']);
     expect(result.declarers.get('shared')).toBe('root/package0/package.json');

@@ -9,7 +9,7 @@ const { zstdCompressSync } = require('node:zlib');
 // The loose Windows runtime spends most of its first boot opening small
 // modules. Snapshot only the installation packages on the startup path, after
 // the versioned transforms. No profile, native addon, pnpm or lazy UI chunks.
-const patterns = [
+const startupPatterns = [
   '@deepseek-ai/*/lib/*.{js,mjs}',
   '@deepseek-ai/dsh-{session,llm,plugin-manager,plugin-market,compaction-image-offload}/lib/types/*.js',
   '@earendil-works/pi-{ai,telemetry}/dist/**/*.js',
@@ -19,13 +19,19 @@ const patterns = [
   '{hosted-git-info/lib,chokidar,debug/src,@babel/*/lib,mime-types,which,isexe}/**/*.js',
   '{zod/v4,yaml/dist,undici/lib,semver,ws/lib,@mixmark-io/domino/lib,diff/libesm,commander,picomatch,cross-spawn,negotiator,compression}/**/*.js',
 ];
-const payload = 'lobsterai-startup.zst';
+// The SDK is normally first imported on the first prompt. Keep its bytes out
+// of the boot archive so an idle host pays no SDK loading or retention cost.
+const openaiPatterns = [
+  'openai/**/*.mjs', 'openai/internal/auth/x509-transport-state.js',
+  'partial-json/dist/**/*.js', '@earendil-works/pi-ai/dist/{api,utils}/*.js',
+];
 const helper = 'lobsterai-startup.mjs';
 
-async function buildSources(root) {
+async function buildSources(root, payload, patterns) {
   const cwd = path.join(root, 'node_modules');
   const names = fs.globSync(patterns, { cwd })
-    .filter(name => !/^(client\.(?!js$|browser\.js$)|typert\.remote-client)/.test(path.basename(name))).sort();
+    .filter(name => !name.startsWith('@deepseek-ai') ||
+      !/^(client\.(?!js$|browser\.js$)|typert\.remote-client)/.test(path.basename(name))).sort();
   const index = [];
   const sources = [];
   for (let start = 0; start < names.length; start += 32) {
@@ -51,7 +57,25 @@ async function buildSources(root) {
 }
 
 if (require.main === module) {
-  buildSources(process.argv[2]).then(hash => process.stdout.write(hash));
+  const root = process.argv[2];
+  (async () => {
+    const startup = await buildSources(root, 'lobsterai-startup.zst', startupPatterns);
+    const openai = await buildSources(root, 'lobsterai-openai.zst', openaiPatterns);
+    process.stdout.write(startup + ' ' + openai);
+  })();
+}
+
+function patchOpenAI(root) {
+  for (const name of ['openai-completions', 'openai-responses', 'azure-openai-responses']) {
+    const file = path.join(root, 'node_modules/@earendil-works/pi-ai/dist/api', name + '.lazy.js');
+    const source = fs.readFileSync(file, 'utf8');
+    const load = '() => import("./' + name + '.js")';
+    const wrapped = '() => loadOpenAI(' + load + ')';
+    if (source.includes(wrapped)) continue;
+    if (source.split(load).length !== 2) throw new Error('Unexpected lazy API entry: ' + name);
+    const header = 'import { loadOpenAI } from "../../../../../lib/' + helper + '";\n';
+    fs.writeFileSync(file, header + source.replace(load, wrapped));
+  }
 }
 
 module.exports = {
@@ -73,15 +97,17 @@ module.exports = {
       const header = 'import { readStartupClient } from "../../../../lib/' + helper + '";\n';
       fs.writeFileSync(clientFile, header + client.replace(read, cached));
     }
+    patchOpenAI(root);
     // Keep the synchronous patch contract and the extra I/O workers local
     // to this one build step. No files are scanned on a cached dev launch.
-    const hash = execFileSync(process.execPath, [__filename, root], {
+    const hashes = execFileSync(process.execPath, [__filename, root], {
       encoding: 'utf8', env: { ...process.env, UV_THREADPOOL_SIZE: '16' },
     });
-    if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('Missing Windows startup sources');
+    if (!/^[a-f0-9]{64} [a-f0-9]{64}$/.test(hashes)) throw new Error('Missing Windows runtime sources');
+    const [hash, openai] = hashes.split(' ');
     fs.copyFileSync(path.join(__dirname, helper), path.join(root, 'lib', helper));
-    const install = 'const startup = enableStartupSources("' + hash + '");';
-    const previous = /const startup = enableStartupSources\("[a-f0-9]{64}"\);/;
+    const install = 'const startup = enableStartupSources("' + hash + '", "' + openai + '");';
+    const previous = /const startup = enableStartupSources\("[a-f0-9]{64}"(?:, "[a-f0-9]{64}")?\);/;
     const patched = previous.test(source) ? source.replace(previous, install) : source
       .replace(signature, 'import { enableStartupSources } from "./' + helper + '";\n$&')
       .replace(anchor, [install, 'try {', '\t' + anchor, '} finally {', '\tstartup?.deregister();', '}'].join('\n\t'));
