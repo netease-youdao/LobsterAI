@@ -125,6 +125,7 @@ window.__ModuleLoader__.load({
         const state = {
           active: true,
           full: params.get('full') === '1',
+          prewarm: params.get('prewarm') === '1',
           panel: (params.get('panel') || '').trim(),
           panelKind: normalizePanelKind(params.get('panelKind')),
           panelModule: params.get('panelModule') || '',
@@ -157,6 +158,7 @@ window.__ModuleLoader__.load({
           return {
             active: true,
             full: parsed.full === true,
+            prewarm: parsed.prewarm === true,
             panel: typeof parsed.panel === 'string' ? parsed.panel : '',
             panelKind: normalizePanelKind(parsed.panelKind),
             panelModule: typeof parsed.panelModule === 'string' ? parsed.panelModule : '',
@@ -512,7 +514,29 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       });
     };
 
+    // Electron keeps document.visibilityState visible inside a CSS-hidden
+    // webview. Disconnect the plugin's watch effects while retaining its state.
+    function installContextActivity(ctx) {
+      const { Activity, createElement, useSyncExternalStore } = require('react');
+      const root = document.documentElement;
+      const attr = 'data-lobster-embed-paused';
+      const paused = () => root.hasAttribute(attr);
+      const subscribe = notify => {
+        const observer = new MutationObserver(notify);
+        observer.observe(root, { attributeFilter: [attr] });
+        return () => observer.disconnect();
+      };
+      function ContextFrame({ children }) {
+        const hidden = useSyncExternalStore(subscribe, paused);
+        return createElement(Activity, { mode: hidden ? 'hidden' : 'visible' }, children);
+      }
+      ctx.slots.inject('conversation.hero.frame', () => ctx.slots.register({
+        name: 'conversation.hero.frame', id: 'lobster-context-activity',
+      }, ContextFrame));
+    }
+
     function mountEmbed(ctx, state) {
+      if (window.lobsterContextSessionId) installContextActivity(ctx);
       const cua = state.panel === 'lobster-cua' && state.panelKind === PANEL_KIND_MAIN && !state.panelModule;
       const advanced = state.panelKind === PANEL_KIND_PLUGINS_ITEM;
       if (cua || advanced) {
@@ -560,7 +584,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       document.documentElement.dataset.lobsterEmbedReady = hasPendingEmbedTarget(state) ? 'false' : 'true';
 
       const syncThemeAndLocale = (currentState) => {
-        if (!currentState) return;
+        if (!currentState || currentState.prewarm) return;
         if (themeService && (currentState.theme === 'light' || currentState.theme === 'dark')) {
           try {
             const snapshot = typeof themeService.getTheme === 'function' ? themeService.getTheme() : null;
@@ -735,7 +759,9 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
       };
 
       const trySelectSessionView = () => {
-        if (openingSession || state?.full || state?.panelKind !== PANEL_KIND_SESSION_VIEW) return false;
+        // A hover can load the scoped client but must not mount a conversation,
+        // change the selected view, or enable developer tools before the click.
+        if (openingSession || state?.full || state?.prewarm || state?.panelKind !== PANEL_KIND_SESSION_VIEW) return false;
         const { sessionId, view } = state;
         if (!sessionId || !view) return false;
         const catalog = sessionsService?.list.getSnapshot();
@@ -1081,6 +1107,7 @@ html[data-lobster-embed="true"][data-lobster-embed-mode="session-view"] [data-co
           || next.panel !== state.panel
           || next.panelKind !== state.panelKind
           || next.panelModule !== state.panelModule
+          || next.prewarm !== state.prewarm
           || next.sessionId !== state.sessionId
           || next.view !== state.view;
         if (targetChanged) {

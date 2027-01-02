@@ -34,3 +34,5 @@ for (const script of ['build-dsh-runtime.cjs', 'sync-dsh-runtime-current.cjs']) 
     fail(`${script} ${targetId} exited with code ${result.status}`);
   }
 }
+
+if (targetId === 'mac-arm64') require('./dsh-workbench/cua-package.cjs').prepareDevCua();

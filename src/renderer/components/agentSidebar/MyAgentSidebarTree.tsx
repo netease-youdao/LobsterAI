@@ -41,7 +41,6 @@ import {
   CoworkUiEvent,
 } from '../cowork/constants';
 import { requestSubagentSelection } from '../cowork/pendingSubagentSelection';
-import { useWorkbenchPreference } from '../dsh/workbenchPreference';
 import AgentSidebarFilteredView from './AgentSidebarFilteredView';
 import AgentTaskRow from './AgentTaskRow';
 import AgentTreeNode, { AgentAvatar } from './AgentTreeNode';
@@ -165,7 +164,6 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
 }) => {
   const hasInstalledExperts = useSelector((state: RootState) => state.agent.agents.some(agent => agent.source === AgentSource.Preset));
   const currentAgentId = useSelector((state: RootState) => state.agent.currentAgentId);
-  const { enabled: workbenchEnabled } = useWorkbenchPreference();
   const dispatch = useDispatch();
   const currentSessionId = useSelector(selectCurrentSessionId);
   const activeDelegatedRun = useSelector(selectActiveDelegatedRun);
@@ -293,7 +291,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
       // Clear subagent detail view so the main session detail is shown
       window.dispatchEvent(new CustomEvent(CoworkUiEvent.SelectSubagent, { detail: null }));
       const session = await coworkService.loadSession(task.id, {
-        preferLocalHistory: workbenchEnabled && task.agentId === currentAgentId,
+        preferLocalHistory: task.agentId === currentAgentId,
       });
       if (!session) {
         logTaskNavigationIssue(
@@ -318,7 +316,7 @@ const MyAgentSidebarTree: React.FC<MyAgentSidebarTreeProps> = ({
     } finally {
       coworkService.finishSessionNavigation(task.id);
     }
-  }, [activeDelegatedRun?.id, currentAgentId, currentSessionId, dispatch, onShowCowork, onTaskSelected, workbenchEnabled]);
+  }, [activeDelegatedRun?.id, currentAgentId, currentSessionId, dispatch, onShowCowork, onTaskSelected]);
 
   const handleOpenDelegatedSource = useCallback(async (task: AgentSidebarTaskNode) => {
     const run = task.delegatedRun;

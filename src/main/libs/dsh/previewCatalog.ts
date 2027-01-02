@@ -1,4 +1,5 @@
 import type { CoworkSessionSource } from '../../../shared/cowork/constants';
+import { validPluginPanel } from '../../../shared/dshEngine/pluginPanel';
 import { isUnifiedRightSidebarEnabled } from '../../../shared/dshEngine/rightSidebarSlots';
 import { isTranscriptView, resolveTranscriptView } from '../../../shared/dshEngine/transcriptView';
 import { PreviewAction, type PreviewCatalog, type PreviewRequest, type PreviewShortcut, WorkbenchColors } from '../../../shared/dshEngine/workbench';
@@ -22,6 +23,7 @@ export function validPreviewRequest(value: unknown): value is PreviewRequest {
     && (input.shortcuts === undefined || (Array.isArray(input.shortcuts)
       && input.shortcuts.length <= 12 && input.shortcuts.every(validShortcut)))
     && typeof input.nativeInput === 'boolean' && (input.nativeInput || !!input.currentSessionId)
+    && (input.panel === undefined || (!input.staged && !input.nativeInput && validPluginPanel(input.panel)))
     && (input.staged === undefined || (typeof input.staged === 'boolean' && !(input.staged && input.nativeInput)))
     && (input.currentSessionId === undefined || (typeof input.currentSessionId === 'string'
       && input.currentSessionId.length > 0 && input.currentSessionId.length <= 256))
@@ -29,18 +31,14 @@ export function validPreviewRequest(value: unknown): value is PreviewRequest {
     && typeof input.dark === 'boolean' && typeof input.language === 'string' && /^(zh|en)$/.test(input.language);
 }
 
-export function buildPreviewCatalog(
-  store: CoworkStore,
-  bootstrap: DshBootstrap,
-  canView: (id: string) => boolean,
-  { language, dark, currentSessionId, left, nativeInput, shortcuts, palette, transcriptView }: PreviewRequest,
-  allows: (source?: CoworkSessionSource | null) => boolean = () => true,
+// Shared by product-owned commands, screen previews and sandboxed plugin views.
+// An untrusted renderer supplies only a local ID, never a Host session or grant.
+export function visibleDshSession(
+  store: CoworkStore, bootstrap: DshBootstrap, canView: (id: string) => boolean,
+  allows: (source?: CoworkSessionSource | null) => boolean,
 ) {
   const { localDshBindingStore: bindings, runtimeAdapter } = bootstrap;
-  // Only grant access to the selected task or a draft adopted by this view.
-  // The existing LobsterAI sidebar owns the full list and all filtering.
-  const bound = new Map<string, { localId: string; agentId: string }>();
-  const resolve = (localId: string) => {
+  return (localId: string) => {
     const owner = store.remoteCreationOwner();
     const row = store.getVisibleSidebarSession(localId, owner);
     if (!row || row.readOnlyHistory || !allows(row.source) || !canView(localId)
@@ -52,6 +50,19 @@ export function buildPreviewCatalog(
       || runtimeAdapter.resolveExistingDshSessionId(localId) !== id) return;
     return { id, agentId: row.agentId };
   };
+}
+
+export function buildPreviewCatalog(
+  store: CoworkStore,
+  bootstrap: DshBootstrap,
+  canView: (id: string) => boolean,
+  { language, dark, currentSessionId, left, nativeInput, shortcuts, palette, transcriptView, panel }: PreviewRequest,
+  allows: (source?: CoworkSessionSource | null) => boolean = () => true,
+) {
+  // Only grant access to the selected task or a draft adopted by this view.
+  // The existing LobsterAI sidebar owns the full list and all filtering.
+  const bound = new Map<string, { localId: string; agentId: string }>();
+  const resolve = visibleDshSession(store, bootstrap, canView, allows);
   const bind = (localId: string) => {
     const session = resolve(localId);
     if (!session) return '';
@@ -66,7 +77,8 @@ export function buildPreviewCatalog(
   };
   const catalog: PreviewCatalog = {
     language, dark, nativeInput, collapsed: left === 0, mac: process.platform === 'darwin',
-    unifiedRightbar: isUnifiedRightSidebarEnabled(),
+    ...(panel && { panel }),
+    unifiedRightbar: !panel && isUnifiedRightSidebarEnabled(),
     transcriptView: resolveTranscriptView(transcriptView),
   };
   if (palette) {

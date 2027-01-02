@@ -139,15 +139,26 @@ afterEach(() => {
   }
 });
 
-test.each([true, false])('binds the Host texture receiver only to the trial preview (trial %s)', async enabled => {
-  vi.mocked(officialCuaEnabled).mockReturnValueOnce(enabled);
+test.each([
+  { enabled: true, native: true },
+  { enabled: false, native: true },
+  { enabled: true, native: false, chat: 'webui' },
+  { enabled: true, native: true, chat: 'webui', disabled: '1' },
+  { enabled: true, native: true, cast: '0' },
+])('selects exactly one Host texture receiver for the active chat surface %j', async options => {
+  vi.stubEnv('LOBSTERAI_DSH_CHAT', options.chat);
+  vi.stubEnv('LOBSTERAI_WORKBENCH_DISABLE', options.disabled);
+  vi.stubEnv('LOBSTERAI_DSH_CAST', options.cast);
+  vi.mocked(officialCuaEnabled).mockReturnValueOnce(options.enabled);
   const { bootstrap, db } = createTestBootstrap();
   try {
     const receiver = bootstrap.hostManager['options'].presentation;
-    expect(!!receiver).toBe(enabled);
-    expect(bootstrap.previewWorkbench['presentation']).toBe(receiver);
+    expect(!!receiver).toBe(options.enabled && options.cast !== '0');
+    expect(bootstrap.nativePresentation).toBe(options.native ? receiver : undefined);
+    expect(bootstrap.previewWorkbench['presentation']).toBe(options.native ? undefined : receiver);
     expect(bootstrap.workbench['presentation']).toBeUndefined();
   } finally {
+    vi.unstubAllEnvs();
     await bootstrap.stop();
     db.close();
   }

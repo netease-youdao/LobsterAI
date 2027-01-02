@@ -12,7 +12,7 @@ import { RemoteReply, RemoteReplyBlockType, type RemoteReplyContentRef, type Rem
 import { RemoteRetention } from '../../shared/remote/retention';
 import { getLanguage, t } from '../i18n';
 import { inLocalGoalCommand } from '../libs/dsh/dshGoalPrompt';
-import { payloadHash, remoteError, sameOwner, stableJson } from './canonical';
+import { mobileRequestId, payloadHash, remoteError, sameOwner, stableJson } from './canonical';
 import type { DesktopInputRun } from './desktopInputMetadata';
 import { classifyPersistedRunBinding, LegacyRunClassification, type PersistedGatewayRunBinding } from './legacyRunEvidence';
 import { type RemoteArtifactProjection,remoteArtifactReasons } from './remoteArtifactProjection';
@@ -1596,6 +1596,18 @@ export class RemoteStore {
     return { runId: run.runId, commandId };
   }
   controlVersion(sessionId: string): string { return this.get<string>(`control:${sessionId}`) || '0'; }
+  /** Clear only a confirmed predecessor. A successor can start before the next recovery scan. */
+  retirePreviousStops(sessionId: string, successorId: string): void {
+    for (const key of [`pendingRunStop:${sessionId}`, `desktopStop:${sessionId}`]) {
+      const marker = this.get<{ runId: string; owner: RemoteOwner | null }>(key);
+      if (!marker || typeof marker.runId !== 'string' || !marker.runId || marker.runId === successorId) continue;
+      const owner = this.owner(sessionId);
+      if (owner ? !marker.owner || !sameOwner(owner, marker.owner) : marker.owner !== null) continue;
+      const prior = this.get<RemoteRun>(`runHistory:${sessionId}:${marker.runId}`);
+      if (prior?.runId === marker.runId && terminal.has(prior.status)) this.remove(key);
+    }
+  }
+
   beginRun(sessionId: string, runId: string = randomUUID(), commandId: string | null = null): RemoteRun {
     if (this.recoveringRuns) this.runtimeTouchedSessions.add(sessionId);
     this.assertNoDeletionEffect(sessionId);
@@ -1604,6 +1616,7 @@ export class RemoteStore {
     if (previous && !terminal.has(previous.status)) throw new Error('REMOTE_SESSION_BUSY');
     const run: RemoteRun = { runId, status: 'starting', statusVersion: '1', startedAt: iso(Date.now()), finishedAt: null, error: null };
     this.transaction(() => {
+      this.retirePreviousStops(sessionId, runId);
       this.advanceDeletionGuard(sessionId, runId);
       this.remove(`gatewayRun:${sessionId}`);
       this.db.prepare('INSERT OR REPLACE INTO local_execution_dispatch VALUES (?,?,?,?,?,?,1)').run(
@@ -1672,6 +1685,27 @@ export class RemoteStore {
         payloadHash(owner), stableJson({ sourceId: source.sourceId, gatewayRunId }));
       return true;
     });
+  }
+  /** Revalidate the original producer before withdrawing an unconsumed, returned request. */
+  matchesReturnedInputOrigin(sessionId: string, runId: string, requestId: string, origin: string): boolean {
+    const command = this.get<string>(`runCommand:${sessionId}`);
+    if (origin === LocalDispatchOrigin.Local) return command === null;
+    const owner = this.owner(sessionId);
+    if (!owner) return false;
+    const row = this.db.prepare(
+      'SELECT evidence_json FROM local_execution_origin WHERE session_id=? AND run_id=? AND origin=? AND owner_hash=?',
+    ).get(sessionId, runId, origin, payloadHash(owner)) as { evidence_json: string } | undefined;
+    if (!row) return false;
+    const fact = JSON.parse(row.evidence_json) as { sourceId?: string; gatewayRunId?: string; mobile?: MobileOriginEvidence };
+    if (origin === LocalDispatchOrigin.Mobile) {
+      return !!command && requestId === mobileRequestId(runId) && !!fact.mobile
+        && this.mobileOriginMatches(sessionId, runId, owner, fact.mobile);
+    }
+    if (command !== null || (origin !== LocalDispatchOrigin.Im && origin !== LocalDispatchOrigin.Cron)) return false;
+    const source = this.get<{ sourceId: string; ownerHash: string }>(`executionSource:${sessionId}`);
+    return !!source && fact.sourceId === source.sourceId && source.sourceId.startsWith(origin + ':')
+      && source.ownerHash === payloadHash(owner) && fact.gatewayRunId === requestId
+      && sameOwner(owner, this.sourceOwner(source.sourceId)) && this.canUseSource(source.sourceId, owner);
   }
   private mobileOriginMatches(sessionId: string, runId: string, owner: RemoteOwner, fact: MobileOriginEvidence): boolean {
     const operation = fact.operation;

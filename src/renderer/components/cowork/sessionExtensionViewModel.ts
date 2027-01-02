@@ -4,10 +4,14 @@
 import {
   BETTER_SIDEBAR_FILES,
   BuiltinSessionViewId,
+  DSH_CONTEXT_PLUGIN,
+  DSH_TRAJECTORY_VIEW,
   type DshSessionExtensionSettings,
+  isDshContextView,
   isPreviewSidebarTab,
   isValidSessionExtensionId,
   MAX_PINNED_SESSION_VIEWS,
+  RETIRED_STATS_VIEW_ID,
   type SessionExtensionCatalogSnapshot,
   type SessionExtensionItem,
   SessionExtensionKind,
@@ -47,7 +51,6 @@ export interface SessionHeaderExtensionLayout {
   overflowViews: SessionHeaderViewOption[];
   allViews: SessionHeaderViewOption[];
   showOverflowTrigger: boolean;
-  canOpenStatsView: boolean;
 }
 
 export function resolveHeaderLayoutMode(headerWidthPx: number | null): SessionExtensionLayoutMode {
@@ -68,7 +71,8 @@ export function togglePinnedSessionView(
   targetId: string,
   maxPinned: number = MAX_PINNED_SESSION_VIEWS,
 ): string[] {
-  if (!isValidSessionExtensionId(targetId) || targetId === BuiltinSessionViewId.Chat || maxPinned <= 0) {
+  if (!isValidSessionExtensionId(targetId) || targetId === BuiltinSessionViewId.Chat
+    || targetId === RETIRED_STATS_VIEW_ID || maxPinned <= 0) {
     return [...currentPinnedIds];
   }
   const existingIndex = currentPinnedIds.indexOf(targetId);
@@ -107,17 +111,15 @@ function resolveViewLabel(
   if (item.builtin && item.id === BuiltinSessionViewId.Trajectory) {
     return t('coworkSessionViewTrajectory');
   }
-  if (item.builtin && item.id === BuiltinSessionViewId.Stats) {
-    return t('coworkSessionViewStats');
-  }
   return pickLocalized(item.localizedLabel, language) || item.label || item.id;
 }
 
-// Home has no mounted transcript yet. Use the DSH sidebar slot catalog,
-// excluding conversation views and unconfirmed plugin manifests.
-export function homeSidebarTabs(
+// Native conversations use the last verified tab catalog until the plugin
+// panel mounts and checks the actual registration for this session.
+export function sessionSidebarTabs(
   catalog: SessionExtensionCatalogSnapshot, language: SessionExtensionLocale, t: (key: string) => string,
 ) {
+  if (catalog.provisional) return [];
   return catalog.items.filter(item => item.kind === SessionExtensionKind.RightSidebarTab
     && item.verifiedAtRuntime && isPreviewSidebarTab(item.id)).map(item => {
     const title = resolveViewLabel(item, language, t);
@@ -132,41 +134,11 @@ function resolvePluginDisplayName(
   return pickLocalized(item.pluginTitle, language) || item.pluginName || undefined;
 }
 
-function ensureBuiltinSeedItems(
-  items: readonly SessionExtensionItem[],
-  settings: DshSessionExtensionSettings,
-): SessionExtensionItem[] {
-  const result = [...items];
-  const hasTrajectory = result.some(
-    (item) => item.kind === SessionExtensionKind.ConversationView && item.id === BuiltinSessionViewId.Trajectory,
-  );
-  const hasStats = result.some(
-    (item) => item.kind === SessionExtensionKind.ConversationView && item.id === BuiltinSessionViewId.Stats,
-  );
-  if (!hasTrajectory && settings.builtinViews.trajectory) {
-    result.push({
-      id: BuiltinSessionViewId.Trajectory,
-      kind: SessionExtensionKind.ConversationView,
-      label: 'Trajectory',
-      builtin: true,
-      order: 20,
-      targetKey: BuiltinSessionViewId.Trajectory,
-      verifiedAtRuntime: true,
-    });
-  }
-  if (!hasStats && settings.builtinViews.stats) {
-    result.push({
-      id: BuiltinSessionViewId.Stats,
-      kind: SessionExtensionKind.ConversationView,
-      label: 'Stats',
-      builtin: true,
-      order: 40,
-      targetKey: BuiltinSessionViewId.Stats,
-      verifiedAtRuntime: true,
-    });
-  }
-  result.sort((a, b) => (a.order - b.order) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
-  return result;
+export function isRegisteredSessionView(item: SessionExtensionItem): boolean {
+  return item.kind === SessionExtensionKind.ConversationView && !item.builtin && item.verifiedAtRuntime
+    && item.id !== BuiltinSessionViewId.Chat && item.id !== BuiltinSessionViewId.Trajectory
+    && item.id !== RETIRED_STATS_VIEW_ID
+    && (!isDshContextView(item.id) || item.pluginName === DSH_CONTEXT_PLUGIN);
 }
 
 export function computeSessionHeaderExtensionLayout(options: {
@@ -191,7 +163,6 @@ export function computeSessionHeaderExtensionLayout(options: {
   } = options;
   const chatLabel = t('coworkSessionViewChat');
   const layoutMode = resolveHeaderLayoutMode(headerWidthPx);
-  const canOpenStatsView = ready && hasDshSession && settings.enabled && settings.builtinViews.stats;
 
   if (!ready || !hasDshSession || !settings.enabled) {
     return {
@@ -204,23 +175,16 @@ export function computeSessionHeaderExtensionLayout(options: {
       overflowViews: [],
       allViews: [],
       showOverflowTrigger: false,
-      canOpenStatsView,
     };
   }
 
-  const seededItems = ensureBuiltinSeedItems(catalog.items, settings);
   const pinnedSet = new Set(settings.pinnedViewIds);
-
-  const rawViews = seededItems.filter((item) => {
-    if (item.kind !== SessionExtensionKind.ConversationView) return false;
-    if (item.builtin && item.id === BuiltinSessionViewId.Trajectory) {
-      return settings.builtinViews.trajectory;
-    }
-    if (item.builtin && item.id === BuiltinSessionViewId.Stats) {
-      return settings.builtinViews.stats;
-    }
-    return true;
-  });
+  // Pins affect order only. Neither a former built-in nor a sidebar tab can
+  // create a conversation view in the absence of a plugin registration.
+  const rawViews = catalog.provisional || !catalog.pluginsFingerprint ? []
+    : catalog.items.filter(isRegisteredSessionView);
+  if (settings.builtinViews.trajectory) rawViews.push(DSH_TRAJECTORY_VIEW);
+  rawViews.sort((a, b) => (a.order - b.order) || a.label.localeCompare(b.label) || a.id.localeCompare(b.id));
 
   const availableViewIds = rawViews.map((item) => item.id);
   const effectiveViewId = resolveEffectiveSessionViewId(requestedViewId, availableViewIds);
@@ -251,7 +215,6 @@ export function computeSessionHeaderExtensionLayout(options: {
       overflowViews: [],
       allViews,
       showOverflowTrigger: false,
-      canOpenStatsView,
     };
   }
 
@@ -307,6 +270,5 @@ export function computeSessionHeaderExtensionLayout(options: {
     overflowViews,
     allViews,
     showOverflowTrigger,
-    canOpenStatsView,
   };
 }

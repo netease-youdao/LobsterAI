@@ -147,6 +147,7 @@ function planGroups({ pluginSource, counter, shard } = {}) {
   const groups = [];
   const run = (suite, plugins = false, name = suite) => groups.push({ suite, plugins, name });
   run(pluginSource ? 'views' : 'plugins', !!pluginSource);
+  run('native-chat', !!pluginSource);
   run('lifecycle');
   run('sessions', !!pluginSource);
   run('conversation-original');
@@ -191,7 +192,7 @@ function planGroups({ pluginSource, counter, shard } = {}) {
   // The sessions VM also runs the foundation E2E, so the other VM has room
   // for three groups. Keep one Electron window active at a time on each VM.
   const smoke = new Map([
-    [WindowsSmoke.Sessions, ['sessions']],
+    [WindowsSmoke.Sessions, ['native-chat', 'sessions']],
     [WindowsSmoke.Recovery, ['recovery', 'boundaries', 'office-recovery']],
   ]);
   if (shard === 'smoke' || smoke.has(shard)) {

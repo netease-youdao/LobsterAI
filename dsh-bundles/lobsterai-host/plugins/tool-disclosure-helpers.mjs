@@ -6,6 +6,7 @@
  * Zero DSH peer imports so Vitest can test them directly.
  */
 
+import { SCHEDULE_TOOL_NAMES } from './host-tools-helpers.mjs';
 import { computeDeniedUserMcpTools } from './mcp-tool-filter-helpers.mjs';
 
 export const GOAL_TOOL_NAMES = Object.freeze([
@@ -272,7 +273,7 @@ export function groupMountedProgressiveTools(restrictableNames) {
 export const SIDE_CHAT_BLOCKED_TOOL_NAMES = Object.freeze(new Set([
   'subagent',
   'delegate_agent',
-  'lobster_schedule',
+  ...Object.values(SCHEDULE_TOOL_NAMES),
   'send_message',
   'interrupt_agent',
   'wait_agent',

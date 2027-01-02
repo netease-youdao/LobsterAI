@@ -1,5 +1,8 @@
+import type { WorkbenchTab } from '@shared/dshEngine/workbench';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSelector } from 'react-redux';
 
+import { dshHostService } from '@/services/dshHost';
 import {
   fetchSessionExtensionCatalog,
   getCachedDshSessionExtensionSettings,
@@ -10,6 +13,7 @@ import {
   subscribeSessionExtensionCatalog,
 } from '@/services/dshSessionExtensions';
 import { i18nService } from '@/services/i18n';
+import type { RootState } from '@/store';
 
 import {
   BuiltinSessionViewId,
@@ -21,8 +25,16 @@ import {
 import {
   computeSessionHeaderExtensionLayout,
   type SessionHeaderExtensionLayout,
+  sessionSidebarTabs,
   togglePinnedSessionView,
 } from './sessionExtensionViewModel';
+import {
+  currentSessionView,
+  isSessionViewBinding,
+  selectSessionView,
+  type SessionGuest,
+  type SessionViewSelection,
+} from './sessionViewRetention';
 
 export interface SessionWorkbenchState {
   open: boolean;
@@ -33,7 +45,7 @@ export interface UseSessionExtensionsOptions {
   sessionId: string | undefined;
   dshSessionId: string | null;
   canOpenWorkbench: boolean;
-  isConversationSearchOpen: boolean;
+  guideOpen: boolean;
   isExportingImage: boolean;
 }
 
@@ -41,13 +53,15 @@ export interface UseSessionExtensionsResult {
   settings: DshSessionExtensionSettings;
   layout: SessionHeaderExtensionLayout;
   effectiveViewId: string;
-  mountedViewId: string | null;
-  hasActivatedView: boolean;
+  guests: SessionGuest[];
   workbenchState: SessionWorkbenchState;
+  sidebarTabs?: WorkbenchTab[];
   setHeaderWidthPx: (width: number | null) => void;
   selectView: (viewId: string) => void;
+  prepareView: (viewId: string) => void;
+  releaseViews: () => void;
   togglePin: (viewId: string) => void;
-  openWorkbench: (tabId?: string) => void;
+  openWorkbench: (tabId?: string) => boolean;
   closeWorkbench: () => void;
 }
 
@@ -55,7 +69,7 @@ export function useSessionExtensions({
   sessionId,
   dshSessionId,
   canOpenWorkbench,
-  isConversationSearchOpen,
+  guideOpen,
   isExportingImage,
 }: UseSessionExtensionsOptions): UseSessionExtensionsResult {
   const [settings, setSettings] = useState<DshSessionExtensionSettings>(
@@ -68,10 +82,40 @@ export function useSessionExtensions({
     () => getCachedDshSessionExtensionSettings() !== null && getCachedSessionExtensionCatalog() !== null,
   );
   const [headerWidthPx, setHeaderWidthPx] = useState<number | null>(null);
-  const [requestedViewId, setRequestedViewId] = useState<string>(BuiltinSessionViewId.Chat);
-  const [lastActiveExtensionViewId, setLastActiveExtensionViewId] = useState<string | null>(null);
-  const [hasActivatedView, setHasActivatedView] = useState(false);
-  const [workbenchState, setWorkbenchState] = useState<SessionWorkbenchState>({ open: false });
+  const nativeChat = dshHostService.nativeChat;
+  const accountGeneration = useSelector((state: RootState) => state.auth.accountGeneration);
+  const permissionPreset = useSelector((state: RootState) => state.cowork.currentSession?.permissionPreset);
+  const owner = useMemo(() => settings.enabled && !isExportingImage && sessionId && dshSessionId
+    ? { sessionId, dshSessionId, accountGeneration, permissionPreset } : undefined,
+  [settings.enabled, isExportingImage, sessionId, dshSessionId, accountGeneration, permissionPreset]);
+  const access = useMemo(() => owner && {
+    owner, nativeChat, canOpenWorkbench, trajectory: settings.builtinViews.trajectory, catalog,
+  }, [owner, nativeChat, canOpenWorkbench, settings.builtinViews.trajectory, catalog]);
+  const [selection, setSelection] = useState<SessionViewSelection>();
+  const selected = currentSessionView(selection, access, Date.now());
+  const requestedViewId = selected?.id ?? BuiltinSessionViewId.Chat;
+  const [workbench, setWorkbenchState] = useState<SessionWorkbenchState & { owner?: string }>({ open: false });
+  const workbenchState = workbench.owner === sessionId ? workbench : { open: false };
+
+  useEffect(() => {
+    // Discard removed plugins even if the inventory later reverts to the same fingerprint.
+    if (selected !== selection) setSelection(previous => previous === selection ? selected : previous);
+  }, [selected, selection]);
+
+  useEffect(() => {
+    if (!selected) return;
+    const expiresAt = Math.min(...selected.guests.map(guest => guest.expiresAt ?? Infinity));
+    if (!Number.isFinite(expiresAt)) return;
+    const release = (now: number) => setSelection(previous => previous === selected
+      ? currentSessionView(previous, access, now) : previous);
+    const timer = setTimeout(() => release(Math.max(expiresAt, Date.now())), Math.max(0, expiresAt - Date.now()));
+    // A live tab has its own reconnect logic. A hidden document must not reconnect.
+    const off = dshHostService.onConnectionChanged(() => release(Infinity));
+    return () => {
+      clearTimeout(timer);
+      off();
+    };
+  }, [access, selected]);
 
   useEffect(() => {
     let active = true;
@@ -139,15 +183,29 @@ export function useSessionExtensions({
   }, []);
 
   const language: 'zh' | 'en' = i18nService.getLanguage() === 'en' ? 'en' : 'zh';
+  const canDiscover = nativeChat && canOpenWorkbench && !!sessionId && !!dshSessionId && isReady;
+  const showSessionTools = canDiscover && guideOpen;
+  const discoverSlots = showSessionTools || (canDiscover && settings.enabled && catalog.needsSessionViewDiscovery);
+  const sidebarTabs = useMemo(() => showSessionTools
+    ? sessionSidebarTabs(catalog, language, key => i18nService.t(key))
+    : undefined, [showSessionTools, catalog, language]);
+
+  // The same client reports conversation views and sidebar tabs. An uncached
+  // plugin can register its views before the user opens the right sidebar.
+  useEffect(() => {
+    if (!discoverSlots || !catalog.pluginsFingerprint || catalog.provisional) return;
+    void window.electron.dshHost.listSessionExtensions({ discoverSidebarTabs: true }).catch(error => {
+      console.warn('[SessionExtensions] Could not discover plugin views', error);
+    });
+  }, [discoverSlots, catalog.pluginsFingerprint, catalog.provisional]);
+
   const layout = useMemo(
     () => computeSessionHeaderExtensionLayout({
       catalog,
       settings,
-      requestedViewId: (isConversationSearchOpen || isExportingImage)
-        ? BuiltinSessionViewId.Chat
-        : requestedViewId,
+      requestedViewId,
       headerWidthPx,
-      hasDshSession: Boolean(dshSessionId),
+      hasDshSession: isSessionViewBinding(dshSessionId),
       ready: isReady,
       language,
       t: (key) => i18nService.t(key),
@@ -156,8 +214,6 @@ export function useSessionExtensions({
       catalog,
       dshSessionId,
       headerWidthPx,
-      isConversationSearchOpen,
-      isExportingImage,
       isReady,
       language,
       requestedViewId,
@@ -168,31 +224,8 @@ export function useSessionExtensions({
   const effectiveViewId = layout.effectiveViewId;
 
   useEffect(() => {
-    if (effectiveViewId !== BuiltinSessionViewId.Chat) {
-      setHasActivatedView(true);
-      setLastActiveExtensionViewId(effectiveViewId);
-    }
-  }, [effectiveViewId]);
-
-  useEffect(() => {
-    if (!isReady) return;
-    if (!settings.enabled || !dshSessionId) {
-      setRequestedViewId(BuiltinSessionViewId.Chat);
-      setHasActivatedView(false);
-      setLastActiveExtensionViewId(null);
-    }
-  }, [dshSessionId, isReady, settings.enabled]);
-
-  useEffect(() => {
-    setRequestedViewId(BuiltinSessionViewId.Chat);
     setWorkbenchState({ open: false });
   }, [sessionId]);
-
-  useEffect(() => {
-    if (isConversationSearchOpen || isExportingImage) {
-      setRequestedViewId(BuiltinSessionViewId.Chat);
-    }
-  }, [isConversationSearchOpen, isExportingImage]);
 
   useEffect(() => {
     if (!canOpenWorkbench && workbenchState.open) {
@@ -206,8 +239,16 @@ export function useSessionExtensions({
   }, []);
 
   const selectView = useCallback((viewId: string) => {
-    setRequestedViewId(viewId || BuiltinSessionViewId.Chat);
-  }, []);
+    const now = Date.now();
+    setSelection(previous => selectSessionView(previous, access, viewId, now));
+  }, [access]);
+
+  const prepareView = useCallback((viewId: string) => {
+    const now = Date.now();
+    setSelection(previous => selectSessionView(previous, access, viewId, now, true));
+  }, [access]);
+
+  const releaseViews = useCallback(() => setSelection(undefined), []);
 
   const togglePin = useCallback((viewId: string) => {
     setSettings((prev) => {
@@ -221,27 +262,26 @@ export function useSessionExtensions({
   }, []);
 
   const openWorkbench = useCallback((tabId?: string) => {
-    if (!canOpenWorkbench) return;
-    setWorkbenchState({ open: true, ...(tabId ? { initialTabId: tabId } : {}) });
-  }, [canOpenWorkbench]);
+    if (!canOpenWorkbench || !sessionId || (tabId && !sidebarTabs?.some(tab => tab.id === tabId))) return false;
+    setWorkbenchState({ open: true, owner: sessionId, ...(tabId ? { initialTabId: tabId } : {}) });
+    return true;
+  }, [canOpenWorkbench, sessionId, sidebarTabs]);
 
   const closeWorkbench = useCallback(() => {
     setWorkbenchState({ open: false });
   }, []);
 
-  const mountedViewId = effectiveViewId !== BuiltinSessionViewId.Chat
-    ? effectiveViewId
-    : lastActiveExtensionViewId;
-
   return {
     settings,
     layout,
     effectiveViewId,
-    mountedViewId,
-    hasActivatedView: hasActivatedView && Boolean(dshSessionId) && settings.enabled && Boolean(mountedViewId),
+    guests: selected?.guests ?? [],
     workbenchState,
+    sidebarTabs,
     setHeaderWidthPx: handleHeaderWidthChange,
     selectView,
+    prepareView,
+    releaseViews,
     togglePin,
     openWorkbench,
     closeWorkbench,

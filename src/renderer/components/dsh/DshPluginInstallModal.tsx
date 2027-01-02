@@ -18,6 +18,7 @@ import {
   DshPluginInstallPhase,
   DshPluginSurface,
 } from '../../../shared/dshEngine/hostConstants';
+import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import {
   dispatchOpenEmbeddedPlugin,
   dshHostService,
@@ -1616,7 +1617,7 @@ export const DshPluginInstallModal: React.FC<DshPluginInstallModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  void dshHostService.openEcosystemView();
+                  void dshHostService.openEcosystemView(WebUiSource.Install);
                   handleCloseButton();
                 }}
                 className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-xl border border-border bg-surface text-sm font-medium text-foreground transition-colors hover:bg-surface-raised"

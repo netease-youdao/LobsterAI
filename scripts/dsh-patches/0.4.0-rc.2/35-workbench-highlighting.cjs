@@ -9,7 +9,7 @@ const path = require('node:path');
 // upstream client loads grammars on demand or warms them outside the UI thread.
 const schedule = 'if(typeof requestIdleCallback===`function`)requestIdleCallback(()=>{highlighter()});else setTimeout(()=>{highlighter()},0).unref?.();';
 const warmups = 'for(const sample of BOOT_GRAMMAR_WARMUPS)instance.codeToTokens(sample.code,';
-const guard = 'const lobsterLazyHighlight=typeof window!=="undefined"&&!!window.lobsterWorkbenchPreview;';
+const guard = 'const lobsterLazyHighlight=typeof window!=="undefined"&&!!(window.lobsterWorkbenchPreview||window.lobsterTrajectorySessionId||window.lobsterContextSessionId);';
 const edits = [
   [schedule, guard + 'if(!lobsterLazyHighlight){' + schedule + '}'],
   [warmups, 'if(!lobsterLazyHighlight)' + warmups],

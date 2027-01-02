@@ -1,3 +1,5 @@
+import { isScheduleTool, SCHEDULE_TOOL_NAMES } from './host-tools-helpers.mjs';
+
 // Session discovery and native subagent controllers remain local-only.
 // Unified `subagent` is permitted in remote sessions ONLY when authorized
 // collaborator agents exist and execution targets an explicit specialist `agent_id`.
@@ -31,8 +33,12 @@ export function computerUseDenied(bound, name) {
 
 export function remoteToolDenied(bound, toolName, args, browserInApp) {
   if (computerUseDenied(bound, toolName)) return true;
-  return Array.isArray(bound?.remoteAllowedAgentIds) && (localOnly.has(toolName)
+  if (!Array.isArray(bound?.remoteAllowedAgentIds)) return false;
+  if (isScheduleTool(toolName)) {
+    // Remote callers can see summaries only via schedule_list.
+    return toolName !== SCHEDULE_TOOL_NAMES.List;
+  }
+  return localOnly.has(toolName)
     || (toolName === 'subagent' && isRemoteSubagentDenied(bound, args))
-    || (toolName?.startsWith('mcp__lobster-browser__') && browserInApp !== true)
-    || (toolName === 'lobster_schedule' && args !== undefined && args?.action !== 'list'));
+    || (toolName?.startsWith('mcp__lobster-browser__') === true && browserInApp !== true);
 }

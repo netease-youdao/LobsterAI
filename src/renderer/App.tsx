@@ -64,7 +64,6 @@ import EngineSoftNoticeBar from './components/dsh/EngineSoftNoticeBar';
 import { getDshPluginPanelKey, pluginOwnsPanel } from './components/dsh/pluginViewModel';
 import { appendPluginDraft } from './components/dsh/workbenchInteractions';
 import { useWorkbenchAccess } from './components/dsh/workbenchPreference';
-import { WorkbenchPreview } from './components/dsh/WorkbenchPreview';
 import ExpertPlazaView from './components/experts/ExpertPlazaView';
 import FeedbackDialog from './components/feedback/FeedbackDialog';
 import LaunchAdModal from './components/LaunchAdModal';
@@ -180,6 +179,10 @@ import { setActiveSkillIds } from './store/slices/skillSlice';
 import type { Agent } from './types/agent';
 import { CoworkCollaborationMode, type CoworkPermissionResult } from './types/cowork';
 import { MainView } from './types/navigation';
+
+// Only the explicit WebUI fallback needs the transcript takeover and dock observers.
+const WorkbenchPreview = React.lazy(() => import('./components/dsh/WorkbenchPreview')
+  .then(module => ({ default: module.WorkbenchPreview })));
 
 const AGENT_TASK_SLOT_SHORTCUT_ACTIONS = [
   ShortcutAction.OpenAgentTask1,
@@ -2528,12 +2531,14 @@ const App: React.FC = () => {
                 updateBadge={collapsedHeaderUpdateBadge}
                 minimizedPermission={isPendingPermissionMinimized ? pendingPermission : null}
                 onRestorePermission={handleRestorePermission}
-                renderWorkbench={workbench.enabled && !isOverlayActive && !isLaunchAdBlocking
+                renderWorkbench={!dshHostService.nativeChat && workbench.enabled && !isOverlayActive && !isLaunchAdBlocking
                   && !sidebarBatchMode && remoteControlGeneration !== accountGeneration
                   ? onCategory => (
-                    <WorkbenchPreview key={accountGeneration} currentSessionId={currentSessionId ?? undefined}
-                      onCategory={onCategory} onSettings={() => handleShowSettings()}
-                      onToggleSidebar={handleToggleSidebar} onNewTask={handleNewChat} onSearch={handleOpenTaskSearch} />
+                    <React.Suspense fallback={null}>
+                      <WorkbenchPreview key={accountGeneration} currentSessionId={currentSessionId ?? undefined}
+                        onCategory={onCategory} onSettings={() => handleShowSettings()}
+                        onToggleSidebar={handleToggleSidebar} onNewTask={handleNewChat} onSearch={handleOpenTaskSearch} />
+                    </React.Suspense>
                   ) : undefined}
                 onRespondToPermission={handlePermissionResponse}
               />

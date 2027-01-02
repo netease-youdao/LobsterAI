@@ -15,9 +15,47 @@ import { PptxPreview } from './slides/PptxPreview';
 import { DocxPreview } from './word/DocxPreview';
 
 const t = (key: string) => i18nService.t(key);
-const WordPanel = lazy(() => import('./word/WordPanel'));
-const SheetFileEditor = lazy(() => import('./sheet/SheetFileEditor'));
-const SlidesFileEditor = lazy(() => import('./slides/SlidesFileEditor'));
+
+function createCachedLazy<Props extends object>(loader: () => Promise<{ default: React.ComponentType<Props> }>) {
+  let resolved: React.ComponentType<Props> | null = null;
+  let pending: Promise<{ default: React.ComponentType<Props> }> | null = null;
+  const load = () => {
+    if (!pending) {
+      pending = loader()
+        .then(module => {
+          resolved = module.default;
+          return module;
+        })
+        .catch(error => {
+          pending = null;
+          throw error;
+        });
+    }
+    return pending;
+  };
+  const LazyComponent = lazy(load);
+  return {
+    getResolved: () => resolved,
+    LazyComponent,
+  };
+}
+
+const wordPanelLoader = createCachedLazy(() => import('./word/WordPanel'));
+const sheetFileEditorLoader = createCachedLazy(() => import('./sheet/SheetFileEditor'));
+const slidesFileEditorLoader = createCachedLazy(() => import('./slides/SlidesFileEditor'));
+
+const WordPanel: React.FC<React.ComponentProps<typeof wordPanelLoader.LazyComponent>> = (props) => {
+  const Resolved = wordPanelLoader.getResolved();
+  return Resolved ? <Resolved {...props} /> : <wordPanelLoader.LazyComponent {...props} />;
+};
+const SheetFileEditor: React.FC<React.ComponentProps<typeof sheetFileEditorLoader.LazyComponent>> = (props) => {
+  const Resolved = sheetFileEditorLoader.getResolved();
+  return Resolved ? <Resolved {...props} /> : <sheetFileEditorLoader.LazyComponent {...props} />;
+};
+const SlidesFileEditor: React.FC<React.ComponentProps<typeof slidesFileEditorLoader.LazyComponent>> = (props) => {
+  const Resolved = slidesFileEditorLoader.getResolved();
+  return Resolved ? <Resolved {...props} /> : <slidesFileEditorLoader.LazyComponent {...props} />;
+};
 
 /** Where an excerpt of a presentation comes from, e.g. "第 2 张幻灯片 · 标题 1 #2". */
 const slidesReferenceTitle = (reference: SlidesChatReference): string => t('slidesChatReference')
@@ -86,7 +124,12 @@ export function officeDocumentView(artifact: Artifact, selectedTextContext?: Art
   if (!artifact.filePath || !officeBridge(editor.id)
     || (editor.id === OfficeEditorId.Word && !window.electron?.artifact?.wordPanel)) return view.preview(artifact);
   return (
-    <Suspense fallback={<div className="p-6 text-sm opacity-60">{t(view.loading)}</div>}>
+    <Suspense fallback={(
+      <div className="flex h-full items-center justify-center gap-2.5 p-6 text-sm text-secondary" role="status">
+        <span className="size-4 animate-spin rounded-full border-2 border-muted border-t-action" aria-hidden="true" />
+        <span>{t(view.loading)}</span>
+      </div>
+    )}>
       {view.editor({
         artifact,
         filePath: normalizeLocalFilePath(artifact.filePath),

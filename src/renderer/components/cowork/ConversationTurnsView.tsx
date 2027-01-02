@@ -2,31 +2,25 @@
  * ConversationTurnsView — reusable conversation rendering component.
  * Used by both CoworkSessionDetail (main session) and SubagentSessionDetail.
  */
+import type { TranscriptView } from '@shared/dshEngine/transcriptView';
 import React, { useMemo } from 'react';
 
 import type { Artifact } from '../../types/artifact';
-import { isConversationPreview } from '../../types/artifact';
-import { type CoworkMessage, CoworkSessionStatusValue } from '../../types/cowork';
+import type { CoworkMessage, CoworkSessionStatus } from '../../types/cowork';
 import type { MarketplaceKit } from '../../types/kit';
 import type { Skill } from '../../types/skill';
-import AssistantTurnBlock from './AssistantTurnBlock';
-import LazyRenderTurn from './LazyRenderTurn';
-import { buildMediaTaskPresentations } from './mediaTaskPresentation';
-import {
-  buildConversationTurns,
-  buildDisplayItems,
-} from './messageDisplayUtils';
-import {
-  getLastMessageSpeechTurnIndex,
-  isMessageSpeechTurnCompleted,
-} from './messageSpeech/eligibility';
-import { getDisplayableConversationTurnUsage } from './turnUsageDisplay';
-import UserMessageItem from './UserMessageItem';
+import ConversationTurnList from './ConversationTurnList';
+import { buildConversationTurns, buildDisplayItems } from './messageDisplayUtils';
+
+const EMPTY_SKILLS: Skill[] = [];
+const EMPTY_KITS: MarketplaceKit[] = [];
+const EMPTY_ARTIFACTS: Artifact[] = [];
 
 export interface ConversationTurnsViewProps {
   messages: CoworkMessage[];
   scrollContainerRef: React.RefObject<HTMLElement | null>;
   isStreaming?: boolean;
+  sessionStatus?: CoworkSessionStatus;
   skills?: Skill[];
   marketplaceKits?: MarketplaceKit[];
   artifacts?: Artifact[];
@@ -42,6 +36,8 @@ export interface ConversationTurnsViewProps {
   compactMeta?: boolean;
   /** When true, hides re-edit buttons and other interactive elements */
   readOnly?: boolean;
+  /** Applies the same process/activity presentation used by the main conversation. */
+  transcriptView?: TranscriptView;
   className?: string;
   /** Optional render props for additional per-turn attributes (e.g., data-rail-index, data-export-role) */
   renderTurnWrapper?: (props: {
@@ -52,14 +48,11 @@ export interface ConversationTurnsViewProps {
   }) => React.ReactNode;
 }
 
-const EMPTY_SKILLS: Skill[] = [];
-const EMPTY_KITS: MarketplaceKit[] = [];
-const EMPTY_ARTIFACTS: Artifact[] = [];
-
 const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
   messages,
   scrollContainerRef,
   isStreaming = false,
+  sessionStatus,
   skills = EMPTY_SKILLS,
   marketplaceKits = EMPTY_KITS,
   artifacts = EMPTY_ARTIFACTS,
@@ -72,109 +65,35 @@ const ConversationTurnsView: React.FC<ConversationTurnsViewProps> = ({
   enableMessageSpeech = false,
   compactMeta = false,
   readOnly = false,
+  transcriptView,
   className,
   renderTurnWrapper,
 }) => {
   const displayItems = useMemo(() => buildDisplayItems(messages), [messages]);
   const turns = useMemo(() => buildConversationTurns(displayItems), [displayItems]);
-  const mediaTaskPresentations = useMemo(() => buildMediaTaskPresentations(turns), [turns]);
-  const lastMessageSpeechTurnIndex = useMemo(() => getLastMessageSpeechTurnIndex(turns), [turns]);
-
-  if (turns.length === 0) {
-    if (!isStreaming) return null;
-    return (
-      <div className={className} data-export-role="assistant-block">
-        <AssistantTurnBlock
-          turn={{
-            id: 'streaming-only',
-            userMessage: null,
-            assistantItems: [],
-          }}
-          resolveLocalFilePath={resolveLocalFilePath}
-          showActivityIndicator
-          showCopyButtons={false}
-          isStreamingTurn
-        />
-      </div>
-    );
-  }
-
-  return (
-    <div className={className}>
-      {turns.map((turn, index) => {
-        const isLastTurn = index === turns.length - 1;
-        const showActivityIndicator = isStreaming && isLastTurn;
-        const showAssistantBlock = turn.assistantItems.length > 0
-          || showActivityIndicator
-          || Boolean(getDisplayableConversationTurnUsage(turn));
-        const alwaysRender = index >= turns.length - 3;
-
-        // Compute per-turn artifacts
-        const turnMessageIds = new Set<string>();
-        for (const item of turn.assistantItems) {
-          if (item.type === 'assistant' || item.type === 'system' || item.type === 'tool_result') {
-            turnMessageIds.add(item.message.id);
-          } else if (item.type === 'tool_group') {
-            turnMessageIds.add(item.group.toolUse.id);
-            if (item.group.toolResult) {
-              turnMessageIds.add(item.group.toolResult.id);
-            }
-          }
-        }
-        const turnArtifacts = artifacts.filter(
-          a => turnMessageIds.has(a.messageId) && isConversationPreview(a)
-        );
-
-        const turnContent = (
-          <LazyRenderTurn key={turn.id} turnId={turn.id} alwaysRender={alwaysRender} data-turn-index={index}
-            scrollContainerRef={scrollContainerRef} lastMessageId={Array.from(turnMessageIds).pop() ?? turn.userMessage?.id}>
-            {turn.userMessage && (
-              <div data-export-role="user-message" className={isLastTurn ? 'animate-message-in' : undefined}>
-                <UserMessageItem
-                  message={turn.userMessage}
-                  skills={skills}
-                  marketplaceKits={marketplaceKits}
-                  onReEdit={readOnly ? undefined : onReEdit}
-                  onLocateSelectedText={onLocateSelectedText}
-                />
-              </div>
-            )}
-            {showAssistantBlock && (
-              <div data-export-role="assistant-block" className={isLastTurn ? 'animate-message-in' : undefined}>
-                <AssistantTurnBlock
-                  turn={turn}
-                  mediaTaskPresentations={mediaTaskPresentations}
-                  artifacts={turnArtifacts}
-                  resolveLocalFilePath={resolveLocalFilePath}
-                  mapDisplayText={mapDisplayText}
-                  localServiceDirectory={localServiceDirectory}
-                  onOpenLocalService={onOpenLocalService}
-                  showActivityIndicator={showActivityIndicator}
-                  showCopyButtons={!isStreaming || !isLastTurn}
-                  isStreamingTurn={isStreaming && isLastTurn}
-                  compactMeta={compactMeta}
-                  enableMessageSpeech={enableMessageSpeech && isMessageSpeechTurnCompleted(turn, {
-                    isLastTurn: index === lastMessageSpeechTurnIndex,
-                    sessionStatus: isStreaming
-                      ? CoworkSessionStatusValue.Running
-                      : CoworkSessionStatusValue.Completed,
-                    isStreaming,
-                    hasRunningSubagents: false,
-                  })}
-                />
-              </div>
-            )}
-          </LazyRenderTurn>
-        );
-
-        if (renderTurnWrapper) {
-          return renderTurnWrapper({ turn, index, isLastTurn, children: turnContent });
-        }
-
-        return turnContent;
-      })}
-    </div>
-  );
+  return <ConversationTurnList
+    turns={turns}
+    scrollContainerRef={scrollContainerRef}
+    isStreaming={isStreaming}
+    sessionStatus={sessionStatus}
+    skills={skills}
+    marketplaceKits={marketplaceKits}
+    artifacts={artifacts}
+    resolveLocalFilePath={resolveLocalFilePath}
+    mapDisplayText={mapDisplayText}
+    localServiceDirectory={localServiceDirectory}
+    onOpenLocalService={onOpenLocalService}
+    onReEdit={onReEdit}
+    onLocateSelectedText={onLocateSelectedText}
+    enableMessageSpeech={enableMessageSpeech}
+    compactMeta={compactMeta}
+    readOnly={readOnly}
+    transcriptView={transcriptView}
+    className={className}
+    renderTurn={renderTurnWrapper ? ({ turn, index, isLastTurn, defaultUserMessage, defaultAssistantBlock }) => (
+      renderTurnWrapper({ turn, index, isLastTurn, children: <>{defaultUserMessage}{defaultAssistantBlock}</> })
+    ) : undefined}
+  />;
 };
 
 export default ConversationTurnsView;

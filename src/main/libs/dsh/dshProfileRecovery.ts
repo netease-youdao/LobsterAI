@@ -256,8 +256,14 @@ export class ExtensionBootDiagnostics {
   private protectedFailure = false;
   socketBufferFailure = false;
   workspaceStorageFailure = false;
+  hostImportFailure?: { dependency: string; plugin: string };
 
   observe(line: string): void {
+    // Keep only the first managed importer and package, never its path or the raw stderr line.
+    if (!this.hostImportFailure && line.includes('ERR_MODULE_NOT_FOUND')) {
+      const missing = /Cannot find package ['"](@deepseek-ai\/[\w-]+)['"] imported from .+?[\\/](?:managed-bundles[\\/]lobsterai-host|@lobsterai[\\/]dsh-bundle)[\\/]plugins[\\/]([\w-]+\.mjs)\b/.exec(line);
+      if (missing) this.hostImportFailure = { dependency: missing[1], plugin: missing[2] };
+    }
     if (isSocketBufferError(line)) this.socketBufferFailure = true;
     if (isWorkspaceRegistryStorageFailure(line)) this.workspaceStorageFailure = true;
     if (/credentials-local:|\.credentials\.yaml|host-authentication-token:|browser-session credential|\b(?:ENOSPC|EADDRINUSE|EACCES|EROFS|EPERM|SQLITE_CORRUPT|SQLITE_IOERR)\b/i.test(line)) {

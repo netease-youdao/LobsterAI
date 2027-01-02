@@ -83,6 +83,10 @@ describe('DSH desktop CI', () => {
     ['src/renderer/components/dsh/Workbench.tsx', Tier.Windows],
     ['src/main/ipcHandlers/dshHost/workbenchHandlers.ts', Tier.Windows],
     ['src/main/libs/dsh/dshDesktopChildRecovery.ts', Tier.Windows],
+    ['src/main/libs/dsh/chatSurface.ts', Tier.Windows],
+    ['src/main/libs/dsh/nativeCastPreload.ts', Tier.Windows],
+    ['src/renderer/services/nativeCast.ts', Tier.Windows],
+    ['src/shared/computerUse/constants.ts', Tier.Windows],
     ['src/renderer/components/cowork/PageFileDrop.tsx', Tier.Windows],
     ['src/main/dshWorkbenchPreload.ts', Tier.Windows],
     ['scripts/dsh-workbench/desktop.cjs', Tier.Windows],
@@ -260,9 +264,9 @@ describe('DSH desktop CI', () => {
     }
   });
 
-  test('splits all four smoke groups exactly once and requires both Windows results', () => {
+  test('splits all smoke groups exactly once and requires both Windows results', () => {
     const names = (shard: string) => planGroups({ shard }).map(({ name }: { name: string }) => name);
-    expect(names(WindowsSmoke.Sessions)).toEqual(['sessions']);
+    expect(names(WindowsSmoke.Sessions)).toEqual(['native-chat', 'sessions']);
     expect(names(WindowsSmoke.Recovery)).toEqual(['recovery', 'boundaries', 'office-recovery']);
     const windows = shards(Tier.Windows).filter((name: string) => name !== Tier.Linux);
     expect(windows.flatMap(names).sort()).toEqual(names('smoke').sort());

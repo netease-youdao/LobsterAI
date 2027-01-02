@@ -4,10 +4,16 @@ import { useSelector } from 'react-redux';
 
 import { i18nService } from '@/services/i18n';
 import type { RootState } from '@/store';
-import { type CoworkMessage, SubagentSessionStatus, type SubagentSessionSummary } from '@/types/cowork';
+import {
+  type CoworkMessage,
+  CoworkSessionStatusValue,
+  SubagentSessionStatus,
+  type SubagentSessionSummary,
+} from '@/types/cowork';
 import { getSubagentDisplayInitial, getSubagentDisplayName, getSubagentTargetAgentName } from '@/utils/subagentDisplay';
 
 import ConversationTurnsView from '../cowork/ConversationTurnsView';
+import { useTranscriptView } from '../dsh/useTranscriptView';
 
 interface SubagentPanelContentProps {
   subagents: SubagentSessionSummary[];
@@ -114,6 +120,7 @@ const SubagentDetailContent: React.FC<{
   const [status, setStatus] = useState<SubagentSessionSummary['status']>(subagent.status);
   const contentRef = useRef<HTMLDivElement>(null);
   const previousMessageCountRef = useRef(0);
+  const transcriptView = useTranscriptView();
 
   const fetchHistory = useCallback(async (showLoading = false) => {
     if (!subagent.parentSessionId) return;
@@ -225,7 +232,13 @@ const SubagentDetailContent: React.FC<{
             scrollContainerRef={contentRef}
             messages={effectiveMessages}
             isStreaming={status === SubagentSessionStatus.Running}
+            sessionStatus={status === SubagentSessionStatus.Running
+              ? CoworkSessionStatusValue.Running
+              : status === SubagentSessionStatus.Error
+                ? CoworkSessionStatusValue.Error
+                : CoworkSessionStatusValue.Completed}
             readOnly
+            transcriptView={transcriptView}
             className="py-2"
           />
         )}

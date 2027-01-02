@@ -22,6 +22,7 @@ import {
   DshPluginUpdateOutcomeKind,
 } from '../../../shared/dshEngine/hostConstants';
 import { DshProfileRecoveryState, RecoveryAction, RecoveryError, RecoveryPhase } from '../../../shared/dshEngine/pluginRecovery';
+import { SessionExtensionIpc } from '../../../shared/dshEngine/sessionExtensions';
 import type { DshHostManager } from '../../libs/dsh/dshHostManager';
 import type {
   DshPluginBundleInfo,
@@ -29,6 +30,7 @@ import type {
   DshPluginUpdateResult,
   DshPluginVersionList,
 } from '../../libs/dsh/dshTypertClient';
+import { SessionExtensionRegistry } from '../../libs/dsh/sessionExtensionRegistry';
 import {
   buildEnrichedPluginEntries,
   classifyBundleSurface,
@@ -345,6 +347,35 @@ describe('setProfilePluginEnabled', () => {
 });
 
 describe('registerDshHostHandlers plugin IPC', () => {
+  test('only the desktop session guide requests missing sidebar registrations from the current inventory', async () => {
+    const registry = new SessionExtensionRegistry();
+    const ensurePluginCatalog = vi.fn(() => true);
+    const win = { isDestroyed: () => false, webContents: { mainFrame: {} } };
+    const event = { sender: win.webContents, senderFrame: win.webContents.mainFrame };
+    const manager = { getStatus: () => ({}), getClient: vi.fn() };
+    registerDshHostHandlers({
+      getMainWindow: () => win as unknown as BrowserWindow,
+      getHostManager: () => manager as unknown as DshHostManager,
+      getSessionExtensionRegistry: () => registry, ensurePluginCatalog,
+      getRuntimeDir: () => '', getExecutablePath: () => process.execPath,
+    });
+    const list = registeredHandlers.get(SessionExtensionIpc.List)!;
+    const guide = { discoverSidebarTabs: true };
+    const inventory = { runtimeVersion: '1', safeMode: false };
+    registry.syncPlugins({ ...inventory, plugins: [] });
+    await list(event, guide);
+    const plugins = [{ name: 'studio', enabled: true, managed: false, modules: ['shelf'] }];
+    registry.syncPlugins({ ...inventory, plugins });
+    await list(event);
+    await list({ ...event, senderFrame: {} }, guide);
+    expect(ensurePluginCatalog).not.toHaveBeenCalled();
+    await list(event, guide);
+    expect(ensurePluginCatalog).toHaveBeenCalledOnce();
+    registry.updateRuntimeCatalog({ views: [], tabs: [], hasTabsInfo: true, pluginSlots: [], headerActionCount: 0 });
+    await list(event, guide);
+    expect(ensurePluginCatalog).toHaveBeenCalledOnce();
+    expect(manager.getClient).not.toHaveBeenCalled();
+  });
 
   test('desktop selection is top-frame only, rechecks source and never uses the CLI or enables a plugin', async () => {
     const home = createTempDir();

@@ -1,10 +1,11 @@
 import { ArrowPathIcon, ArrowTopRightOnSquareIcon, ExclamationTriangleIcon } from '@heroicons/react/24/outline';
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useState } from 'react';
 
 import { i18nService } from '@/services/i18n';
 
 import { DSH_ECOSYSTEM_PARTITION } from '../../../shared/dshEngine/hostConstants';
 import { SessionViewReadyState } from '../../../shared/dshEngine/sessionExtensions';
+import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { useDshEmbedUrl } from '../dsh/useDshEmbedUrl';
 import {
   buildDshSessionViewHash,
@@ -12,9 +13,11 @@ import {
   buildDshSessionViewUrl,
 } from './sessionObservability';
 import { type SessionViewCheck, watchSessionView } from './sessionViewReadiness';
+import { type SessionGuest, SessionGuestKind } from './sessionViewRetention';
 
 interface DshSessionWebviewElement extends HTMLElement {
   executeJavaScript?: (code: string) => Promise<unknown>;
+  getURL?: () => string;
 }
 
 interface DshWebviewFailLoadEvent extends Event {
@@ -25,7 +28,7 @@ interface DshWebviewFailLoadEvent extends Event {
 
 export interface DshSessionViewHostProps {
   dshSessionId: string;
-  view: string;
+  guest: SessionGuest;
   visible: boolean;
   onReturnToChat: () => void;
   onOpenWorkbench?: () => void;
@@ -46,9 +49,15 @@ function logViewLoad(message: string) {
   }
 }
 
-export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
+// Each scoped document has one binding. Context and fleet navigate the same
+// plugin document by hash and can never inherit the trajectory client.
+export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = props => (
+  <SessionViewGuest key={props.dshSessionId} {...props} />
+);
+
+const SessionViewGuest: React.FC<DshSessionViewHostProps> = ({
   dshSessionId,
-  view,
+  guest,
   visible,
   onReturnToChat,
   onOpenWorkbench,
@@ -60,8 +69,10 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
   const [isWebviewReady, setIsWebviewReady] = useState(false);
   const [result, setResult] = useState<SessionViewCheck | null>(null);
   const [webviewNode, setWebviewNode] = useState<DshSessionWebviewElement | null>(null);
+  const { view, prewarm } = guest;
+  const contextPlugin = guest.kind === SessionGuestKind.Context;
   const target = buildDshSessionViewTargetKey(dshSessionId, view);
-  const options = { sessionId: dshSessionId, view, theme: effectiveTheme, language };
+  const options = { sessionId: dshSessionId, view, theme: effectiveTheme, language, contextPlugin, prewarm };
   const hash = buildDshSessionViewHash(options);
 
   // Keep embedded DSH view aligned with LobsterAI's live light/dark theme.
@@ -78,7 +89,7 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
   }, []);
 
   const { initialWebviewUrl, webviewMountKey, isLoadingUrl, loadError, setLoadError, fetchAuthenticatedUrl } =
-    useDshEmbedUrl(base => buildDshSessionViewUrl(base, options));
+    useDshEmbedUrl(base => buildDshSessionViewUrl(base, options), WebUiSource.SessionExtension, view);
 
   const handleWebviewRef = useCallback((node: DshSessionWebviewElement | null) => {
     setIsWebviewReady(false);
@@ -86,7 +97,7 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
     setWebviewNode(node);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!webviewNode) return undefined;
 
     const handleDomReady = () => {
@@ -105,20 +116,38 @@ export const DshSessionViewHost: React.FC<DshSessionViewHostProps> = ({
     };
 
     webviewNode.addEventListener('dom-ready', handleDomReady);
+    webviewNode.addEventListener('did-finish-load', handleDomReady);
     webviewNode.addEventListener('did-fail-load', handleFailLoad);
     return () => {
       webviewNode.removeEventListener('dom-ready', handleDomReady);
+      webviewNode.removeEventListener('did-finish-load', handleDomReady);
       webviewNode.removeEventListener('did-fail-load', handleFailLoad);
     };
   }, [setLoadError, webviewNode]);
 
-  useEffect(() => {
-    if (!visible || !isWebviewReady || !webviewNode?.executeJavaScript || loadError) {
+  // Hiding a webview does not send a visibility change to the guest document.
+  // Pause the Context plugin's React effects without losing its navigation.
+  useLayoutEffect(() => {
+    if (!contextPlugin || prewarm || !isWebviewReady || !webviewNode?.executeJavaScript || loadError) return;
+    void webviewNode.executeJavaScript(
+      `document.documentElement.toggleAttribute('data-lobster-embed-paused', ${!visible})`,
+    ).catch(() => { /* Detached during a Host restart. */ });
+  }, [contextPlugin, prewarm, isWebviewReady, webviewNode, loadError, visible]);
+
+  useLayoutEffect(() => {
+    if (!isWebviewReady || !webviewNode?.executeJavaScript || loadError) {
       setResult(null);
       return undefined;
     }
-    return watchSessionView(target, hash, webviewNode.executeJavaScript.bind(webviewNode), setResult, logViewLoad);
-  }, [visible, isWebviewReady, webviewNode, loadError, target, hash]);
+    if (!visible) {
+      // Keep the last verified ready state for this mounted guest so returning
+      // within retention renders immediately without flashing the loading overlay.
+      return undefined;
+    }
+    const source = guest.kind !== SessionGuestKind.Extension && initialWebviewUrl
+      ? { node: webviewNode, initialUrl: initialWebviewUrl } : undefined;
+    return watchSessionView(target, hash, webviewNode.executeJavaScript.bind(webviewNode), setResult, logViewLoad, source);
+  }, [visible, isWebviewReady, webviewNode, loadError, target, hash, guest.kind, initialWebviewUrl]);
 
   useEffect(() => {
     if (loadError) logViewLoad('status=error');

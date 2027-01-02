@@ -4,23 +4,26 @@ import {
   BETTER_SIDEBAR_PREFIX,
   BuiltinSessionViewId,
   DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
+  DSH_TRAJECTORY_VIEW,
+  DshContextViewId,
   EMPTY_SESSION_EXTENSION_CATALOG,
+  RETIRED_STATS_VIEW_ID,
+  SESSION_CONTEXT_TAB,
   type SessionExtensionCatalogSnapshot,
   SessionExtensionKind,
   UNATTRIBUTED_HEADER_ACTIONS_ID,
 } from '../../../shared/dshEngine/sessionExtensions';
 import {
   computeSessionHeaderExtensionLayout,
-  homeSidebarTabs,
   resolveEffectiveSessionViewId,
   SessionExtensionLayoutMode,
+  sessionSidebarTabs,
   togglePinnedSessionView,
 } from './sessionExtensionViewModel';
 
 const dict: Record<string, string> = {
   coworkSessionViewChat: '对话',
   coworkSessionViewTrajectory: '轨迹',
-  coworkSessionViewStats: '统计',
   coworkSessionExtensionHeaderActionsLabel: '{plugin} · 会话操作',
   coworkSessionExtensionUnattributedHeaderActions: '插件会话操作（在工作台查看）',
 };
@@ -33,40 +36,25 @@ const richCatalog: SessionExtensionCatalogSnapshot = {
   hasWorkbenchFeatures: false,
   runtimeCalibrated: true,
   items: [
+    DSH_TRAJECTORY_VIEW,
     {
-      id: BuiltinSessionViewId.Trajectory,
-      kind: SessionExtensionKind.ConversationView,
-      label: 'Trajectory',
-      builtin: true,
-      order: 20,
-      verifiedAtRuntime: true,
-    },
-    {
-      id: BuiltinSessionViewId.Stats,
-      kind: SessionExtensionKind.ConversationView,
-      label: 'Stats',
-      builtin: true,
-      order: 40,
-      verifiedAtRuntime: true,
-    },
-    {
-      id: 'context',
+      id: DshContextViewId.Context,
       kind: SessionExtensionKind.ConversationView,
       label: 'Context',
       localizedLabel: { zh: '上下文', en: 'Context' },
       pluginName: 'dsh-context',
       pluginTitle: { zh: '上下文工具', en: 'Context Tool' },
       builtin: false,
-      order: 50,
+      order: 20,
       verifiedAtRuntime: true,
     },
     {
-      id: 'fleet',
+      id: DshContextViewId.Fleet,
       kind: SessionExtensionKind.ConversationView,
       label: 'Fleet',
       pluginName: 'dsh-context',
       builtin: false,
-      order: 60,
+      order: 30,
       verifiedAtRuntime: true,
     },
     {
@@ -92,57 +80,68 @@ const richCatalog: SessionExtensionCatalogSnapshot = {
 };
 
 describe('sessionExtensionViewModel', () => {
-  test('Home shows only runtime sidebar slots in the current language and drops removed tabs', () => {
+  test('sidebar registration is independent of the plugin’s conversation view', () => {
     const tab = richCatalog.items.find(item => item.kind === SessionExtensionKind.RightSidebarTab)!;
     const catalog = { ...richCatalog, items: [
       ...richCatalog.items, { ...tab, id: 'unconfirmed', verifiedAtRuntime: false },
       { ...tab, id: BETTER_SIDEBAR_PREFIX + 'git' },
-      { ...tab, id: 'dsh-context', localizedLabel: { zh: '上下文', en: 'Context' } },
+      { ...tab, id: SESSION_CONTEXT_TAB, localizedLabel: { zh: '上下文', en: 'Context' } },
     ] };
-    expect(homeSidebarTabs(catalog, 'zh', t)).toEqual([
-      { id: tab.id, title: tab.label }, { id: 'dsh-context', title: '上下文' },
+    expect(sessionSidebarTabs(catalog, 'zh', t)).toEqual([
+      { id: tab.id, title: tab.label }, { id: SESSION_CONTEXT_TAB, title: '上下文' },
     ]);
-    expect(homeSidebarTabs(catalog, 'en', t)).toContainEqual({ id: 'dsh-context', title: 'Context' });
-    expect(homeSidebarTabs(EMPTY_SESSION_EXTENSION_CATALOG, 'zh', t)).toEqual([]);
+    expect(sessionSidebarTabs(catalog, 'en', t)).toContainEqual({ id: SESSION_CONTEXT_TAB, title: 'Context' });
+    expect(sessionSidebarTabs(EMPTY_SESSION_EXTENSION_CATALOG, 'zh', t)).toEqual([]);
+    expect(sessionSidebarTabs({ ...catalog, provisional: true }, 'zh', t)).toEqual([]);
+    const onlySidebar = { ...catalog, items: catalog.items.filter(item => item.id === SESSION_CONTEXT_TAB) };
+    expect(computeSessionHeaderExtensionLayout({
+      catalog: onlySidebar, settings: DEFAULT_DSH_SESSION_EXTENSION_SETTINGS, hasDshSession: true,
+      requestedViewId: DshContextViewId.Context, headerWidthPx: 960, language: 'zh', t,
+    }).effectiveViewId).toBe(BuiltinSessionViewId.Chat);
   });
 
-  test('renders nothing in default zero-noise state', () => {
-    const layout = computeSessionHeaderExtensionLayout({
-      catalog: EMPTY_SESSION_EXTENSION_CATALOG,
-      settings: DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
-      requestedViewId: BuiltinSessionViewId.Chat,
-      headerWidthPx: 960,
-      hasDshSession: true,
-      language: 'zh',
-      t,
+  test('only DSH trajectory appears by default, even with old pins or unverified and stale entries', () => {
+    const layout = (catalog: SessionExtensionCatalogSnapshot) => computeSessionHeaderExtensionLayout({
+      catalog, hasDshSession: true, requestedViewId: DshContextViewId.Context, headerWidthPx: 900, language: 'zh', t,
+      settings: { ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS, pinnedViewIds: [DshContextViewId.Context, RETIRED_STATS_VIEW_ID] },
     });
-    expect(layout.shouldRender).toBe(false);
-    expect(layout.canOpenStatsView).toBe(false);
+    for (const catalog of [
+      EMPTY_SESSION_EXTENSION_CATALOG,
+      { ...richCatalog, provisional: true },
+      { ...richCatalog, items: [
+        { ...DSH_TRAJECTORY_VIEW, id: RETIRED_STATS_VIEW_ID },
+        { ...DSH_TRAJECTORY_VIEW, id: DshContextViewId.Context },
+        { ...DSH_TRAJECTORY_VIEW, id: DshContextViewId.Fleet, builtin: false, verifiedAtRuntime: false },
+      ] },
+    ]) {
+      expect(layout(catalog)).toMatchObject({
+        shouldRender: true, chatLabel: '对话', effectiveViewId: BuiltinSessionViewId.Chat, showOverflowTrigger: false,
+        visibleViews: [{ id: BuiltinSessionViewId.Trajectory, label: '轨迹', builtin: true }],
+      });
+    }
+    const registered = layout(richCatalog);
+    expect(registered.effectiveViewId).toBe(DshContextViewId.Context);
+    expect(registered.allViews.map(v => [v.id, v.builtin])).toEqual([
+      [BuiltinSessionViewId.Trajectory, true], [DshContextViewId.Context, false], [DshContextViewId.Fleet, false],
+    ]);
+    expect(registered.visibleViews[0]).toMatchObject({ label: '上下文', subtitle: '上下文工具', pinned: true });
   });
 
-  test('hides trailing overflow trigger when only trajectory and stats are enabled in wide mode', () => {
-    const layout = computeSessionHeaderExtensionLayout({
-      catalog: EMPTY_SESSION_EXTENSION_CATALOG,
-      settings: {
-        ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
-        builtinViews: { trajectory: true, stats: true },
-      },
-      requestedViewId: BuiltinSessionViewId.Chat,
-      headerWidthPx: 800,
-      hasDshSession: true,
-      language: 'zh',
-      t,
+  test('respects the master switch, a disabled trajectory and sessions without a DSH binding', () => {
+    const layout = (enabled: boolean, trajectory: boolean, hasDshSession: boolean) => computeSessionHeaderExtensionLayout({
+      catalog: EMPTY_SESSION_EXTENSION_CATALOG, hasDshSession, requestedViewId: BuiltinSessionViewId.Trajectory,
+      headerWidthPx: 900, language: 'zh', t,
+      settings: { ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS, enabled, builtinViews: { trajectory } },
     });
-    expect(layout.shouldRender).toBe(true);
-    expect(layout.visibleViews.map((v) => v.label)).toEqual(['轨迹', '统计']);
-    expect(layout.showOverflowTrigger).toBe(false);
-    expect(layout.canOpenStatsView).toBe(true);
+    expect(layout(false, true, true).shouldRender).toBe(false);
+    expect(layout(true, false, true).shouldRender).toBe(false);
+    expect(layout(true, true, false).shouldRender).toBe(false);
   });
 
   test('adapts across wide, medium, and compact breakpoints and temporarily shows an active overflow view', () => {
     const settings = {
       ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS,
-      builtinViews: { trajectory: true, stats: true },
+      builtinViews: { trajectory: true },
       pinnedViewIds: ['context', BuiltinSessionViewId.Trajectory],
     };
 
@@ -197,7 +196,7 @@ describe('sessionExtensionViewModel', () => {
         hasWorkbenchFeatures: true,
         items: richCatalog.items.filter((item) => item.kind !== SessionExtensionKind.ConversationView),
       },
-      settings: { ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS, alwaysShowWorkbench: true },
+      settings: { ...DEFAULT_DSH_SESSION_EXTENSION_SETTINGS, builtinViews: { trajectory: false }, alwaysShowWorkbench: true },
       requestedViewId: BuiltinSessionViewId.Chat,
       headerWidthPx: 900,
       hasDshSession: true,
@@ -227,7 +226,7 @@ describe('sessionExtensionViewModel', () => {
       catalog: EMPTY_SESSION_EXTENSION_CATALOG,
       settings: {
         enabled: true,
-        builtinViews: { trajectory: true, stats: true },
+        builtinViews: { trajectory: true },
         pinnedViewIds: [BuiltinSessionViewId.Trajectory, 'context'],
         alwaysShowWorkbench: false,
       },
@@ -240,6 +239,5 @@ describe('sessionExtensionViewModel', () => {
     });
     expect(layout.shouldRender).toBe(false);
     expect(layout.visibleViews).toEqual([]);
-    expect(layout.canOpenStatsView).toBe(false);
   });
 });

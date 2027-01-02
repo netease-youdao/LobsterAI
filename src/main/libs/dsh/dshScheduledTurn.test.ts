@@ -251,6 +251,7 @@ describe('executeDshScheduledTask', () => {
           getScheduledRunSummary,
         },
         getDefaultCwd: () => '/tmp/ops',
+        getSystemPrompt: () => 'Keep reports concise.',
       },
       task,
       new AbortController().signal,
@@ -259,10 +260,11 @@ describe('executeDshScheduledTask', () => {
 
     expect(prepareScheduledTaskSession).toHaveBeenCalledWith({
       taskId: task.id, agentId: 'agent-ops', title: '[定时] Nightly Check',
-      cwd: '/tmp/ops', modelOverride: 'openai/gpt-4o-mini',
+      cwd: '/tmp/ops', modelOverride: 'openai/gpt-4o-mini', systemPrompt: 'Keep reports concise.',
     });
     expect(runtime.startSession).toHaveBeenCalledWith('cw-sched-1', 'Check status', {
       agentId: 'agent-ops', autoApprove: true, requestId: 'run-1',
+      systemPrompt: 'Keep reports concise.', workspaceRoot: '/tmp/ops',
     });
     expect(getScheduledRunSummary).toHaveBeenCalledWith('cw-sched-1', 'run-1');
     expect(result).toEqual({
@@ -309,6 +311,45 @@ describe('executeDshScheduledTask', () => {
       cwd: workingDirectory, modelOverride: undefined,
     });
     expect(getDefaultCwd).not.toHaveBeenCalled();
+  });
+
+  test('normalizes the current system prompt before starting the DSH turn', async () => {
+    const runtime = new Runtime();
+    runtime.startSession.mockImplementation(async (sessionId: string) => {
+      queueMicrotask(() => runtime.emit('complete', sessionId));
+    });
+    const task = makeTask();
+
+    const prepareScheduledTaskSession = vi.fn(() => 'cw-prompt');
+    await executeDshScheduledTask(
+      {
+        hostManager: { isReady: () => true, start: vi.fn(async () => undefined) },
+        runtimeAdapter: runtime,
+        coworkStore: {
+          prepareScheduledTaskSession,
+          getScheduledRunSummary: () => '',
+        },
+        getDefaultCwd: () => '/tmp/ops',
+        getSystemPrompt: () => [
+          '## Scheduled Tasks',
+          '- Use the native `automations` tool for any scheduled task creation or management request. The gateway RPC methods are still named `cron.*`.',
+          '- If the prompt asks to "send" or "notify", still output the content in the session and append a note: "（此定时任务未配置 IM 通知通道，结果已保存在执行记录中。如需自动推送，请在定时任务设置中配置通知通道。）"',
+          '',
+          'Keep reports concise.',
+        ].join('\n'),
+      },
+      task,
+      new AbortController().signal,
+      'run-prompt',
+    );
+
+    expect(prepareScheduledTaskSession).toHaveBeenCalledWith(expect.objectContaining({
+      systemPrompt: 'Keep reports concise.',
+    }));
+    expect(runtime.startSession).toHaveBeenCalledWith('cw-prompt', 'Check status', expect.objectContaining({
+      systemPrompt: 'Keep reports concise.',
+      workspaceRoot: '/tmp/ops',
+    }));
   });
 
   test('fails before starting a turn when the bound workspace is missing, relative, or obstructed by a file', async () => {

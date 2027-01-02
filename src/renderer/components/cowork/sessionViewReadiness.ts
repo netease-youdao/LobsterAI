@@ -1,4 +1,5 @@
 import { SessionViewReadyState } from '../../../shared/dshEngine/sessionExtensions';
+import { WorkbenchIpc } from '../../../shared/dshEngine/workbench';
 
 const POLL_INTERVAL_MS = 120;
 const SLOW_AFTER_MS = 4500;
@@ -23,6 +24,11 @@ interface EmbedSnapshot {
   };
 }
 
+interface ReadySource {
+  node: EventTarget & { isConnected: boolean; getURL?: () => string };
+  initialUrl: string;
+}
+
 // A hash assignment completes before the guest's hashchange handler runs.
 // Never consume the previous document state on the write, even on a fast A → B → A switch.
 export function watchSessionView(
@@ -31,6 +37,7 @@ export function watchSessionView(
   execute: (script: string) => Promise<unknown>,
   onChange: (result: SessionViewCheck) => void,
   onDiagnostic?: (message: string) => void,
+  source?: ReadySource,
 ): () => void {
   const script = `(() => {
     const hash = ${JSON.stringify(`#${hash}`)};
@@ -69,6 +76,33 @@ export function watchSessionView(
     if (status !== SessionViewReadyState.Missing) publish(SessionViewReadyState.Slow);
   }, SLOW_AFTER_MS);
 
+  const stop = () => {
+    cancelled = true;
+    clearTimeout(timer);
+    clearTimeout(slowTimer);
+    source?.node.removeEventListener('ipc-message', onReady);
+  };
+  const confirm = () => {
+    stop();
+    publish(SessionViewReadyState.Ready);
+  };
+  // The sandboxed preload can confirm the target while executeJavaScript is
+  // still waiting on subresources. A detached guest or old navigation cannot.
+  const onReady = (event: Event) => {
+    if (cancelled || !source || event.currentTarget !== source.node || !source.node.isConnected) return;
+    const { channel, args } = event as Event & { channel?: string; args?: unknown[] };
+    if (channel !== WorkbenchIpc.EmbeddedReady || args?.[0] !== target) return;
+    try {
+      const url = source.node.getURL?.();
+      if (!url) return;
+      const current = new URL(url);
+      if (current.origin !== 'null' && current.origin === new URL(source.initialUrl).origin
+        && current.hash === `#${hash}`) confirm();
+    } catch {
+      // Navigation or teardown can make getURL unavailable. Keep the poll fallback.
+    }
+  };
+
   const check = async () => {
     let state: EmbedSnapshot | null = {};
     try {
@@ -88,8 +122,7 @@ export function watchSessionView(
       if (Number.isSafeInteger(progress.openAttempts)) opens = Math.max(opens, progress.openAttempts);
     }
     if (state?.ready === EmbedSignal.Ready && state.target === target) {
-      clearTimeout(slowTimer);
-      publish(SessionViewReadyState.Ready);
+      confirm();
       return;
     }
     const missing = state?.ready === EmbedSignal.Missing && state.missingTarget === target;
@@ -97,10 +130,7 @@ export function watchSessionView(
       : slow ? SessionViewReadyState.Slow : SessionViewReadyState.Loading);
     timer = setTimeout(check, slow || missing ? RECOVERY_INTERVAL_MS : POLL_INTERVAL_MS);
   };
+  source?.node.addEventListener('ipc-message', onReady);
   void check();
-  return () => {
-    cancelled = true;
-    clearTimeout(timer);
-    clearTimeout(slowTimer);
-  };
+  return stop;
 }

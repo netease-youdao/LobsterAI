@@ -70,6 +70,7 @@ import {
 } from '../../services/artifactWorkspace';
 import { configService, ConfigServiceEvent } from '../../services/config';
 import { coworkService } from '../../services/cowork';
+import { dshHostService } from '../../services/dshHost';
 import { i18nService } from '../../services/i18n';
 import { getInstalledKitSkillIds } from '../../services/kitCapability';
 import { readLocalServiceProjectDirectoryCandidate } from '../../services/localServiceProjectDirectoryCache';
@@ -191,6 +192,7 @@ import {
 } from '../artifacts/browserPreviewTabs';
 import ImageStudioHost from '../artifacts/imageEditor/ImageStudioHost';
 import { preloadInlineImages } from '../artifacts/imageEditor/InlineImageGallery';
+import { singleImagesForLayout } from '../artifacts/inlineVideoLayout';
 import { ComposerEngineDock } from '../dsh/ComposerEngineDock';
 import { DshWorkbenchHistoryButton } from '../dsh/DshWorkbenchButton';
 import { isEngineBlockingError } from '../dsh/engineRecoveryViewModel';
@@ -204,7 +206,7 @@ import {
 import { useWorkbenchDocument } from '../dsh/useWorkbenchDocument';
 import { useWorkbenchQuestions } from '../dsh/useWorkbenchQuestions';
 import { useMountedWorkbench, useWorkbenchSwitching } from '../dsh/WorkbenchCommandContext';
-import { useWorkbenchOffice } from '../dsh/workbenchPreference';
+import { useWorkbenchOffice, useWorkbenchPreference } from '../dsh/workbenchPreference';
 import ComposeIcon from '../icons/ComposeIcon';
 import FileTypeIcon from '../icons/fileTypes/FileTypeIcon';
 import SidebarToggleIcon from '../icons/SidebarToggleIcon';
@@ -295,6 +297,7 @@ import {
   type SessionViewportSnapshot,
   sessionViewportStore,
 } from './conversationSessionScrollState';
+import ConversationTurnList from './ConversationTurnList';
 import ConversationTurnRail from './ConversationTurnRail';
 import CoworkConversationSearch from './CoworkConversationSearch';
 import CoworkPromptInput, { type CoworkPromptInputRef } from './CoworkPromptInput';
@@ -314,9 +317,7 @@ import {
   isInlineDockedPermission,
 } from './interactions/approvalDockModel';
 import QuestionDock from './interactions/QuestionDock';
-import LazyRenderTurn from './LazyRenderTurn';
 import LowCreditComposerFloat from './LowCreditComposerFloat';
-import { buildMediaTaskPresentations } from './mediaTaskPresentation';
 import {
   buildConversationTurns,
   buildDisplayItems,
@@ -329,7 +330,6 @@ import {
   MEDIA_TOKEN_DISPLAY_RE,
   type ToolGroupItem,
 } from './messageDisplayUtils';
-import { getLastMessageSpeechTurnIndex, isMessageSpeechTurnCompleted } from './messageSpeech/eligibility';
 import MessageSpeechSession from './messageSpeech/MessageSpeechSession';
 import {
   hasPendingConversationSearch,
@@ -2598,16 +2598,19 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     && questions.compatible,
   );
   const transcriptView = useTranscriptView();
+  const conversationTranscriptView = workbenchEligible && !readOnlyHistory ? transcriptView : undefined;
   const desktopView = workbenchEligible && !readOnlyHistory && !currentSession?.imPlatform
     && !currentSession?.scheduledTaskId && (!currentSession?.source || currentSession.source === CoworkSessionSource.Desktop)
     ? transcriptView : undefined;
-  const canOpenWorkbench = workbenchEligible && !pendingPermissions.some(item => item.sessionId === currentSession?.id)
-    && Boolean(extractDshSessionId(currentSession?.claudeSessionId));
+  const { enabled: pluginAccess } = useWorkbenchPreference();
+  const canOpenWorkbench = workbenchEligible && (!dshHostService.nativeChat || (pluginAccess && !!desktopView))
+    && !pendingPermissions.some(item => item.sessionId === currentSession?.id)
+    && Boolean(dshHostService.nativeChat ? dshSessionId : extractDshSessionId(currentSession?.claudeSessionId));
   const sessionExtensions = useSessionExtensions({
     sessionId,
     dshSessionId,
     canOpenWorkbench,
-    isConversationSearchOpen: false,
+    guideOpen: isPanelOpen && !isAwaitingRunStart && !activeArtifactPreviewTab && activeSpecialPreviewTab === ArtifactSpecialTab.NewTab,
     isExportingImage: isExportingImage || Boolean(exportImageProgress),
   });
   const effectiveSessionViewMode = sessionExtensions.effectiveViewId;
@@ -2948,8 +2951,8 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     select: setSessionActiveSpecialPreviewTab,
     showNewTab: setSessionNewTabPreviewTabOpen,
   });
-  usePendingHomeTool(homeTool, sessionId, terminals.launcher, mountedWorkbench,
-    !workbenchPanelAllowed && canOpenWorkbench ? sessionExtensions.openWorkbench : undefined);
+  usePendingHomeTool(homeTool, sessionId, terminals.launcher,
+    !!mountedWorkbench || ((dshHostService.nativeChat || !workbenchPanelAllowed) && canOpenWorkbench));
   const activateTerminal = terminals.activateCurrent;
 
   const handleFallbackAfterSideChatClose = useCallback(() => {
@@ -4832,7 +4835,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
           },
         });
         if (controller.signal.aborted || artifactsToAdd.length === 0) return;
-        await preloadInlineImages(artifactsToAdd);
+        await preloadInlineImages(singleImagesForLayout(turns, artifactsToAdd));
         if (controller.signal.aborted) return;
         for (const artifact of artifactsToAdd) {
           dispatch(addArtifact({ sessionId, artifact }));
@@ -6341,7 +6344,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       || submittingFollowUp && submittingFollowUp.submissionId === lastTurnId),
   );
 
-  const mediaTaskPresentations = useMemo(() => buildMediaTaskPresentations(turns), [turns]);
   const enterpriseQuotaSignal = useMemo(
     () => findCurrentEnterpriseQuotaSignal(currentSession, currentMessagesWithDetachedTail),
     [currentMessagesWithDetachedTail, currentSession],
@@ -6400,11 +6402,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     loadMessagePage: loadConversationSearchMessagePage,
   });
   conversationSearchViewportLockedRef.current = isConversationSearchOpen;
-  useEffect(() => {
-    if (isConversationSearchOpen || exportImageProgress) {
-      selectSessionView(CoworkSessionViewMode.Chat);
-    }
-  }, [exportImageProgress, isConversationSearchOpen, selectSessionView]);
+  useLayoutEffect(() => {
+    if (isConversationSearchOpen) selectSessionView(CoworkSessionViewMode.Chat);
+  }, [isConversationSearchOpen, selectSessionView]);
   const activeConversationSearchMatchKey = activeConversationSearchMatch?.key ?? null;
   const activeConversationSearchMessageId = activeConversationSearchMatch?.messageId ?? null;
   const activeConversationSearchAbsoluteIndex = activeConversationSearchMatch?.absoluteMessageIndex ?? -1;
@@ -7286,112 +7286,83 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
     : null;
 
   const renderConversationTurns = () => {
-    // Guard the no-edit case explicitly: turns without a user message (e.g. the
-    // first turn of a paged history window) would otherwise match `undefined`
-    // and dim everything after them.
     const editingMessageId = messageEdit.editing?.message.id;
     const editingTurnIndex = editingMessageId
       ? turns.findIndex(turn => turn.userMessage?.id === editingMessageId)
       : -1;
-    if (turns.length === 0) {
-      if (!isSessionBusy) return null;
-      return (
-        <div data-export-role="assistant-block">
-          <AssistantTurnBlock
-            turn={{
-              id: 'streaming-only',
-              userMessage: null,
-              assistantItems: [],
-            }}
-            resolveLocalFilePath={resolveLocalFilePath}
-            localServiceDirectory={currentSession?.cwd}
-            transcriptView={desktopView}
-            awaitingRunStart={isAwaitingRunStart}
-            showActivityIndicator={!recovery && !stoppingTurn}
-            activityStatusOverride={activityStatusOverride}
-            activityStartedAt={manualCompactionStartedAt}
-            showCopyButtons={!isStreaming}
-            completedGoal={
-              currentSession.goal?.status === CoworkGoalStatus.Complete
-                ? currentSession.goal
-                : null
-            }
-            planConfirmationMessageId={planConfirmationMessageId}
-            onConfirmPlan={handleConfirmPlan}
-            onAdjustPlan={handleAdjustPlan}
-            searchTargetMessageId={activeConversationSearchMatch?.messageId}
-            forceMarkdownExpanded={isExportingImage}
-            isStreamingTurn
-          />
-        </div>
-      );
-    }
-
-    const lastMessageSpeechTurnIndex = getLastMessageSpeechTurnIndex(turns);
-    return turns.map((turn, index) => {
-      const isLastTurn = index === turns.length - 1;
-      const turnMessageIds = getTurnMessageIds(turn);
-      // Persistent busy-state indicator at the insertion point of the
-      // running turn (Codex/ChatGPT style: visible for the whole run).
-      const phase = !stoppingTurn && recovery && recovery.messageId === turn.userMessage?.id ? recovery.phase : undefined;
-      const outcome = turn.userMessage?.metadata?.dshDelivery;
-      const local = followUps?.find(item => item.submissionId === turn.userMessage?.id);
-      const canAct = isLastTurn && !isSessionBusy && !remoteManaged && !isExportingImage && !messageEdit.editing && !messageEdit.pending;
-      const showActivityIndicator = isSessionBusy && !stoppingTurn && isLastTurn && !phase && !outcome && !local;
-      const showAssistantBlock = turn.assistantItems.length > 0
-        || showActivityIndicator
-        || Boolean(getDisplayableConversationTurnUsage(turn));
-      // Always render last 3 turns (needed for streaming, auto-scroll, and smooth UX).
-      // While exporting the conversation image, force-render every turn:
-      // lazy placeholders have no export anchors and capture as blank blocks.
-      const alwaysRender = index >= turns.length - 3
-        || index === forcedRailTurnIndex
-        || index === editingTurnIndex
-        || index === messageVersionSwitch?.turnIndex
-        || (anchorMessageId !== null && turnMessageIds.has(anchorMessageId))
-        || (pinnedRestoreAnchorMessageIds.length > 0
-          && pinnedRestoreAnchorMessageIds.some(id => turnMessageIds.has(id)))
-        || isExportingImage;
-      const messageVersionClass = messageVersionSwitch
-        ? MESSAGE_VERSION_PHASE_CLASS[messageVersionSwitch.phase]
-        : undefined;
-
-      // Use the global rail index from the full session index (never a local 0-based
-      // window counter) so DOM attributes stay consistent across paginated windows.
-      const turnRailIdx = turnToRailRange[index]?.first ?? -1;
-      const assistantRailMessageId = getAssistantRailMessageId(turn);
-
-      const turnArtifacts = rawSessionArtifacts.filter(
-        a => turnMessageIds.has(a.messageId) && isConversationPreview(a)
-      );
-      // Subagents spawned in this turn that are still working keep the
-      // turn's process unfolded until they finish.
-      const turnHasRunningSubagents = turn.assistantItems.some(
-        item => item.type === 'tool_group'
-          && getToolGroupSubagents(item.group).some(subagent => subagent.status === 'running'),
-      );
-
-      const turnCompleted = isMessageSpeechTurnCompleted(turn, {
-        isLastTurn: index === lastMessageSpeechTurnIndex,
-        sessionStatus: currentSession.status,
-        isStreaming,
-        hasRunningSubagents: turnHasRunningSubagents,
-      });
-      const presentationId = turn.presentationId ?? turn.id;
-      const turnKey = resolveTurnKey(entryAnimation, presentationId);
-      return (
-        <LazyRenderTurn key={turnKey} sessionId={sessionId} turnId={turnKey} alwaysRender={alwaysRender} data-turn-index={index}
-          scrollContainerRef={scrollContainerRef} lastMessageId={Array.from(turnMessageIds).pop()}
-          className={editingTurnIndex >= 0 && index > editingTurnIndex
-            ? 'opacity-40 transition-opacity'
-            : messageVersionSwitch && index > messageVersionSwitch.turnIndex ? messageVersionClass : undefined}>
-          {turn.userMessage && (
-            <div
-              data-export-role="user-message"
-              data-rail-message-id={turn.userMessage.id}
-              className={isLastTurn && presentationId !== entryAnimation.skipTurnId ? 'animate-message-in' : undefined}
-              {...(turnRailIdx >= 0 ? { 'data-rail-index': turnRailIdx } : undefined)}
-            >
+    return (
+      <ConversationTurnList
+        turns={turns}
+        scrollContainerRef={scrollContainerRef}
+        sessionId={sessionId}
+        isStreaming={isStreaming}
+        sessionStatus={currentSession.status}
+        skills={skills}
+        marketplaceKits={marketplaceKits}
+        artifacts={rawSessionArtifacts}
+        resolveLocalFilePath={resolveLocalFilePath}
+        mapDisplayText={mapDisplayText}
+        localServiceDirectory={currentSession?.cwd}
+        transcriptView={conversationTranscriptView}
+        getTurnActivityState={(turn, _index, isLastTurn) => {
+          const phase = !stoppingTurn && recovery && recovery.messageId === turn.userMessage?.id ? recovery.phase : undefined;
+          const outcome = turn.userMessage?.metadata?.dshDelivery;
+          const local = followUps?.find(item => item.submissionId === turn.userMessage?.id);
+          const showActivityIndicator = isSessionBusy && !stoppingTurn && isLastTurn && !phase && !outcome && !local;
+          const turnHasRunningSubagents = turn.assistantItems.some(
+            item => item.type === 'tool_group'
+              && getToolGroupSubagents(item.group).some(subagent => subagent.status === 'running'),
+          );
+          return {
+            showActivityIndicator,
+            activityStartedAt: manualCompactionStartedAt,
+            activityStatusOverride,
+            awaitingRunStart: isAwaitingRunStart,
+            isStoppingTurn: stoppingTurn && isLastTurn,
+            hasRunningSubagents: turnHasRunningSubagents,
+            continuationMessageId: !phase && !outcome && !local ? continuationMessageId : undefined,
+          };
+        }}
+        getTurnPresentation={(turn, _index, isLastTurn) => {
+          const outcome = turn.userMessage?.metadata?.dshDelivery;
+          const phase = !stoppingTurn && recovery && recovery.messageId === turn.userMessage?.id ? recovery.phase : undefined;
+          const local = followUps?.find(item => item.submissionId === turn.userMessage?.id);
+          const showActivityIndicator = isSessionBusy && !stoppingTurn && isLastTurn && !phase && !outcome && !local;
+          return {
+            showActivityIndicator,
+            showAssistantBlock: turn.assistantItems.length > 0
+              || showActivityIndicator
+              || Boolean(getDisplayableConversationTurnUsage(turn)),
+          };
+        }}
+        shouldAlwaysRender={(turn, index) => {
+          const turnMessageIds = getTurnMessageIds(turn);
+          return index >= turns.length - 3
+            || index === forcedRailTurnIndex
+            || index === editingTurnIndex
+            || index === messageVersionSwitch?.turnIndex
+            || (anchorMessageId !== null && turnMessageIds.has(anchorMessageId))
+            || (pinnedRestoreAnchorMessageIds.length > 0
+              && pinnedRestoreAnchorMessageIds.some(id => turnMessageIds.has(id)))
+            || isExportingImage;
+        }}
+        renderTurnKey={turn => resolveTurnKey(entryAnimation, turn.presentationId ?? turn.id)}
+        getTurnClassName={(_turn, index) => editingTurnIndex >= 0 && index > editingTurnIndex
+          ? 'opacity-40 transition-opacity'
+          : messageVersionSwitch && index > messageVersionSwitch.turnIndex
+            ? MESSAGE_VERSION_PHASE_CLASS[messageVersionSwitch.phase]
+            : undefined}
+        renderUserMessage={({ turn, index, isLastTurn }) => {
+          if (!turn.userMessage) return null;
+          const outcome = turn.userMessage.metadata?.dshDelivery;
+          const phase = !stoppingTurn && recovery && recovery.messageId === turn.userMessage.id ? recovery.phase : undefined;
+          const local = followUps?.find(item => item.submissionId === turn.userMessage?.id);
+          const canAct = index === turns.length - 1 && !isSessionBusy && !remoteManaged && !isExportingImage
+            && !messageEdit.editing && !messageEdit.pending;
+          const presentationId = turn.presentationId ?? turn.id;
+          return (
+            <div data-export-role="user-message" data-rail-message-id={turn.userMessage.id}
+              className={isLastTurn && presentationId !== entryAnimation.skipTurnId ? 'animate-message-in' : undefined}>
               {index === editingTurnIndex && messageEdit.editing ? (
                 <UserMessageInlineEditor
                   key={messageEdit.editing.message.id}
@@ -7426,18 +7397,21 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 onOpenAnnotation={handleOpenMessageAnnotation}
               />}
             </div>
-          )}
-          {showAssistantBlock && (
-            <div
-              data-export-role="assistant-block"
+          );
+        }}
+        renderAssistantBlock={({ turn, index, isLastTurn, turnArtifacts, mediaTaskPresentations, turnCompleted, hasRunningSubagents, showActivityIndicator }) => {
+          const presentationId = turn.presentationId ?? turn.id;
+          const assistantRailMessageId = getAssistantRailMessageId(turn);
+          const turnRailIdx = turnToRailRange[index]?.first ?? -1;
+          return (
+            <div data-export-role="assistant-block"
               {...(assistantRailMessageId ? { 'data-rail-message-id': assistantRailMessageId } : undefined)}
               className={index === editingTurnIndex
                 ? 'opacity-40 transition-opacity'
                 : messageVersionSwitch && index === messageVersionSwitch.turnIndex
-                  ? messageVersionClass
+                  ? MESSAGE_VERSION_PHASE_CLASS[messageVersionSwitch.phase]
                   : isLastTurn && presentationId !== entryAnimation.skipTurnId ? 'animate-message-in' : undefined}
-              {...(turnRailIdx >= 0 ? { 'data-rail-index': turnRailIdx } : undefined)}
-            >
+              {...(turnRailIdx >= 0 ? { 'data-rail-index': turnRailIdx } : undefined)}>
               <AssistantTurnBlock
                 turn={turn}
                 mediaTaskPresentations={mediaTaskPresentations}
@@ -7452,14 +7426,9 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 renderToolGroupOverride={(group) => {
                   const groupSubagents = getToolGroupSubagents(group);
                   if (groupSubagents.length === 0) return null;
-                  return (
-                    <SubagentSpawnCard
-                      subagents={groupSubagents}
-                      onSelectSubagent={handleSelectSubagent}
-                    />
-                  );
+                  return <SubagentSpawnCard subagents={groupSubagents} onSelectSubagent={handleSelectSubagent} />;
                 }}
-                transcriptView={desktopView}
+                transcriptView={conversationTranscriptView}
                 showActivityIndicator={showActivityIndicator}
                 activityStatusOverride={activityStatusOverride}
                 activityStartedAt={manualCompactionStartedAt}
@@ -7470,11 +7439,7 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 sessionCreatedAt={index === 0 && !currentSession.parentSessionId ? currentSession.createdAt : undefined}
                 enableMessageSpeech={!remoteManaged && !isExportingImage && turnCompleted}
                 hiddenSystemMessageId={enterpriseQuotaPromptMessageId}
-                completedGoal={
-                  isLastTurn && currentSession.goal?.status === CoworkGoalStatus.Complete
-                    ? currentSession.goal
-                    : null
-                }
+                completedGoal={isLastTurn && currentSession.goal?.status === CoworkGoalStatus.Complete ? currentSession.goal : null}
                 planConfirmationMessageId={planConfirmationMessageId}
                 onConfirmPlan={handleConfirmPlan}
                 onAdjustPlan={handleAdjustPlan}
@@ -7482,22 +7447,37 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 forceMarkdownExpanded={isExportingImage}
                 isStreamingTurn={isStreaming && isLastTurn}
                 isStoppingTurn={stoppingTurn && isLastTurn}
-                hasRunningSubagents={turnHasRunningSubagents}
+                hasRunningSubagents={hasRunningSubagents}
                 continuationMessageId={continuationMessageId}
                 onContinueGeneration={handleContinueGeneration}
                 onSwitchModel={handleSwitchModel}
                 hideRecoveryErrorMessages={recoveryPresentation.hasAnyRecovery}
               />
-              {showWorkbench && (
-                <DshWorkbenchHistoryButton key={currentSession.id} sessionId={currentSession.id} items={turn.assistantItems} />
-              )}
+              {showWorkbench && <DshWorkbenchHistoryButton key={currentSession.id} sessionId={currentSession.id} items={turn.assistantItems} />}
             </div>
-          )}
-          {(outcome || phase) && <DshMessageDelivery reply outcome={outcome} phase={phase}
-            onContinue={canAct ? () => promptInputRef.current?.focus() : undefined} />}
-        </LazyRenderTurn>
-      );
-    });
+          );
+        }}
+        renderAfterTurn={({ turn, index: _index, isLastTurn }) => {
+          const outcome = turn.userMessage?.metadata?.dshDelivery;
+          const phase = !stoppingTurn && recovery && recovery.messageId === turn.userMessage?.id ? recovery.phase : undefined;
+          if (!outcome && !phase) return null;
+          const canAct = isLastTurn && !isSessionBusy && !remoteManaged && !isExportingImage && !messageEdit.editing && !messageEdit.pending;
+          return <DshMessageDelivery reply outcome={outcome} phase={phase}
+            onContinue={canAct ? () => promptInputRef.current?.focus() : undefined} />;
+        }}
+        renderEmpty={isSessionBusy ? (
+          <div data-export-role="assistant-block"><AssistantTurnBlock turn={{ id: 'streaming-only', userMessage: null, assistantItems: [] }}
+            resolveLocalFilePath={resolveLocalFilePath} localServiceDirectory={currentSession?.cwd}
+            transcriptView={conversationTranscriptView} awaitingRunStart={isAwaitingRunStart}
+            showActivityIndicator={!recovery && !stoppingTurn} activityStatusOverride={activityStatusOverride}
+            activityStartedAt={manualCompactionStartedAt} showCopyButtons={!isStreaming}
+            completedGoal={currentSession.goal?.status === CoworkGoalStatus.Complete ? currentSession.goal : null}
+            planConfirmationMessageId={planConfirmationMessageId} onConfirmPlan={handleConfirmPlan} onAdjustPlan={handleAdjustPlan}
+            searchTargetMessageId={activeConversationSearchMatch?.messageId} forceMarkdownExpanded={isExportingImage} isStreamingTurn />
+          </div>
+        ) : null}
+      />
+    );
   };
 
   const expandArtifactPanelLabel = isArtifactPanelExpanded
@@ -7603,7 +7583,11 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                         canOpenWorkbench={showWorkbench}
                         workbenchState={sessionExtensions.workbenchState}
                         onHeaderWidthChange={sessionExtensions.setHeaderWidthPx}
-                        onSelectView={sessionExtensions.selectView}
+                        onSelectView={view => {
+                          if (isConversationSearchOpen) closeConversationSearch();
+                          sessionExtensions.selectView(view);
+                        }}
+                        onPrepareView={isConversationSearchOpen ? undefined : sessionExtensions.prepareView}
                         onTogglePin={sessionExtensions.togglePin}
                         onCloseWorkbench={sessionExtensions.closeWorkbench}
                       />
@@ -7619,9 +7603,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                       usage={contextUsage}
                       isPerformancePinned={isLiveTelemetryVisible}
                       onTogglePerformancePin={handleToggleLiveTelemetryVisible}
-                      onOpenStats={sessionExtensions.layout.canOpenStatsView
-                        ? () => sessionExtensions.selectView(CoworkSessionViewMode.Stats)
-                        : undefined}
                       onOpenWorkingDirectory={sessionWorkingDirectory
                         ? () => { void openWorkspaceDirectoryInSystem(sessionWorkingDirectory); }
                         : undefined}
@@ -8072,15 +8053,16 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
       {!remoteManaged && !currentSession.historyRecoveryToken && !currentSession.legacyContinuationToken && <WecomRecoveryNotice key={currentSession.id}
         sessionId={currentSession.id} taskBusy={isSessionBusy} onContinue={handlePromptSubmit} />}
       <div data-workbench-transcript aria-busy={isWorkbenchSwitching} className="relative z-10 flex-1 min-h-0">
-        {dshSessionId && sessionExtensions.hasActivatedView && sessionExtensions.mountedViewId && (
+        {dshSessionId && sessionExtensions.guests.map(guest => (
           <DshSessionViewHost
+            key={`${guest.kind}:${guest.mountedAt}`}
             dshSessionId={dshSessionId}
-            view={sessionExtensions.mountedViewId}
-            visible={effectiveSessionViewMode !== CoworkSessionViewMode.Chat}
+            guest={guest}
+            visible={!isConversationSearchOpen && effectiveSessionViewMode === guest.view}
             onReturnToChat={() => sessionExtensions.selectView(CoworkSessionViewMode.Chat)}
             onOpenWorkbench={showWorkbench ? () => sessionExtensions.openWorkbench() : undefined}
           />
-        )}
+        ))}
         {isLoadingMoreMessages && effectiveSessionViewMode === CoworkSessionViewMode.Chat && (
           <div className="pointer-events-none absolute inset-x-0 top-0 z-10 py-2 text-center text-xs text-secondary" role="status">
             <span className="rounded-full bg-background px-3 py-1">{i18nService.t('loading')}</span>
@@ -8479,9 +8461,6 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                 isStreaming={isStreaming}
                 showTelemetry={isLiveTelemetryVisible}
                 onToggleTelemetryVisible={handleToggleLiveTelemetryVisible}
-                onOpenStats={sessionExtensions.layout.canOpenStatsView
-                  ? () => sessionExtensions.selectView(CoworkSessionViewMode.Stats)
-                  : undefined}
               />
             )}
             workingDirectory={currentSession?.cwd ?? ''}
@@ -8606,6 +8585,13 @@ const CoworkSessionDetail: React.FC<CoworkSessionDetailProps> = ({
                   onOpenSubagents={handleNewTabOpenSubagents}
                   onOpenWorkspaceChanges={handleNewTabOpenWorkspaceChanges}
                   terminal={terminals.launcher}
+                  plugins={sessionExtensions.sidebarTabs && {
+                    tabs: sessionExtensions.sidebarTabs,
+                    open: async tabId => {
+                      setIsArtifactPanelExpanded(false);
+                      return sessionExtensions.openWorkbench(tabId);
+                    },
+                  }}
                   onCreateSideChat={!remoteManaged ? () => void sideChats.openNewSideChat({ fromNewTab: true }) : undefined}
                   onOpenSideChat={(sideChatId) => sideChats.openExistingSideChat(sideChatId, { fromNewTab: true })}
                   onRenameSideChat={!remoteManaged ? sideChats.renameSideChat : undefined}

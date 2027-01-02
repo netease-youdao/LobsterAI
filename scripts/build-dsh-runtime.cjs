@@ -84,6 +84,12 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
   {
+    patch: '44-trajectory-list.cjs',
+    file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js',
+    expect: '?{lobsterSessionId:window.lobsterContextSessionId,lobsterIncludeSubagents:true}:{}',
+    occurrences: 1,
+  },
+  {
     patch: '43-turn-todos.cjs',
     file: 'node_modules/@deepseek-ai/dsh-tool-todo/lib/index.js',
     expect: 'if (event.type === "turn/end") return settleTurnTodos(state, event.data.reason);',
@@ -182,7 +188,7 @@ const PATCH_SENTINELS = [
   {
     patch: '34-workbench-session-list.cjs',
     file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/index.js',
-    expect: 'await this.listState.list(signal, _request?.lobsterSessionId)).filter',
+    expect: ')(this, signal, _request.lobsterSessionId) : this.listState.list(signal, _request?.lobsterSessionId))).filter',
     occurrences: 1,
   },
   {

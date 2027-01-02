@@ -8,6 +8,18 @@ const active = '[data-sidebar-right-open]:visible';
 const toggle = client => client.locator(active + ' [data-sidebar-right-toggle]').first();
 const title = (client, text) => client.locator(active + ' .lob-rs-title-text').filter({ hasText: text });
 const closeTab = tab => button(tab.locator('xpath=ancestor::*[.//button][1]'), '关闭').first().evaluate(node => node.click());
+
+async function checkHomeTools(page) {
+  const home = page.locator(guideSelector);
+  const plugins = home.getByRole('group', { name: '插件', exact: true });
+  await button(home, '新建终端').waitFor();
+  assert.equal(await plugins.count(), 0, 'Home must not include pinned session plugins');
+  await button(home, '更多工具').click();
+  await button(home, '新建表格').first().waitFor();
+  assert.equal(await plugins.count(), 0, 'More tools must not expose session plugins on Home');
+  await page.keyboard.press('Escape');
+}
+
 async function surface(page, selector = guideSelector) {
   return until(async () => {
     for (const guest of page.context().pages().filter(p => p.url().includes('/artifact-surface.html'))) {
@@ -49,4 +61,4 @@ async function collapse(page, client) {
   await button(client, '打开预览面板').first().waitFor();
 }
 
-module.exports = { closeTab, collapse, guide, showGuide, surface, title, toggle };
+module.exports = { checkHomeTools, closeTab, collapse, guide, showGuide, surface, title, toggle };

@@ -8,7 +8,7 @@ const path = require('node:path');
 // session. That request is deliberately blocked in a read-only warm view.
 // Keep the archive watcher and all explicit navigation, including new tasks.
 const initial = 'watchNavigation(){let initial=`waiting`;const reconcile=()=>{';
-const scoped = 'watchNavigation(){const lobsterOwnsSelection=typeof window!=="undefined"&&!!window.lobsterWorkbenchPreview;'
+const scoped = 'watchNavigation(){const lobsterOwnsSelection=typeof window!=="undefined"&&!!(window.lobsterWorkbenchPreview||window.lobsterTrajectorySessionId||window.lobsterContextSessionId);'
   + 'let initial=lobsterOwnsSelection?`done`:`waiting`;const reconcile=()=>{';
 
 module.exports = {

@@ -1,6 +1,7 @@
 import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import type { CoworkStore } from '../coworkStore';
 import type { CoworkRuntime } from '../libs/agentEngine/types';
+import { canWithdrawReturnedInput } from '../libs/dsh/dshDesktopChildRecovery';
 import { payloadHash, sameOwner } from './canonical';
 import {
   classifyPersistedRunBinding,
@@ -9,6 +10,7 @@ import {
 } from './legacyRunEvidence';
 import type { RemoteRun } from './remoteStore';
 import { remoteLogMessage } from './remoteSyncLog';
+import { assertStopTarget, settleConfirmedStop } from './stopRecovery';
 
 const terminal = new Set<string>([RemoteRunStatus.Succeeded, RemoteRunStatus.Failed, RemoteRunStatus.Cancelled, RemoteRunStatus.Interrupted]);
 const RECONCILE_BACKOFF_MS = [0, 1000, 3000, 10000, 30000, 60000] as const;
@@ -39,8 +41,12 @@ export class RemoteRunRecovery {
 
   rememberStop(id: string): boolean {
     this.store.remote.assertActor(id, this.options.owner());
+    this.store.remote.assertNoDeletionEffect(id);
     const run = this.store.remote.run(id);
     if (!run || terminal.has(run.status)) return false;
+    // A retry or shutdown must not rebind an existing intent to the current
+    // environment. confirmStop validates its original owner and target.
+    if (this.store.remote.get<StopIntent>(stopKey(id))?.runId === run.runId) return true;
     this.store.remote.put(stopKey(id), { runId: run.runId, owner: this.options.owner(), targetId: this.options.targetId() } satisfies StopIntent);
     return true;
   }
@@ -84,23 +90,34 @@ export class RemoteRunRecovery {
         const check = () => {
           if (Date.now() > deadline || !current()) throw new Error('Stop authority changed');
           this.store.remote.assertActor(id, intent.owner);
+          this.store.remote.assertNoDeletionEffect(id);
+        };
+        let withdrawalRequestId: string | undefined;
+        const checkReturnedInput = (requestId: string) => {
+          check();
+          assertStopTarget(this.store, this.runtime, id, intent.runId, requestId);
+          if (!this.intent(id) || this.store.remote.get(`desktopStop:${id}`) !== null
+            || !canWithdrawReturnedInput(this.store.remote, id, intent.runId, requestId, intent.targetId)) {
+            throw new Error('Returned input authority changed');
+          }
+          withdrawalRequestId = requestId;
         };
         check();
-        const confirmed = await this.runtime.cancelSessionConfirmed?.(id, timeoutMs, check);
+        const confirmed = await this.runtime.cancelSessionConfirmed?.(id, timeoutMs, check, checkReturnedInput);
         // A terminal event can win while the RPC is in flight. Never overwrite it.
         const accepted = current();
-        const confirmedInTime = confirmed === true && Date.now() <= deadline;
-        if (accepted) {
-          this.store.remote.updateRun(id, confirmedInTime ? RemoteRunStatus.Cancelled : RemoteRunStatus.Reconciling);
-          if (confirmedInTime) {
-            this.store.remote.remove(stopKey(id));
-            this.options.changed?.(id);
-          }
-        }
+        // An active stream must finish or be released by reconcileTerminalActiveTurn.
+        // Keep its pending intent so a lost stream can still be reconciled.
+        const settled = accepted && confirmed === true && Date.now() <= deadline
+          && settleConfirmedStop(this.store, this.runtime, id, intent.runId,
+            () => withdrawalRequestId ? checkReturnedInput(withdrawalRequestId) : check(),
+            () => this.store.remote.remove(stopKey(id)));
+        if (settled) this.options.changed?.(id);
+        else if (accepted) this.store.remote.updateRun(id, RemoteRunStatus.Reconciling);
         remoteLogMessage('info', '[RemoteRunRecovery] Stop confirmation finished', {
           sessionId: id, runId: intent.runId, confirmed: confirmed === true, accepted,
         });
-        return confirmedInTime && accepted;
+        return settled;
       } catch {
         remoteLogMessage('warn', '[RemoteRunRecovery] Stop confirmation deferred', { sessionId: id, runId: intent.runId });
         try { if (current()) this.store.remote.updateRun(id, RemoteRunStatus.Reconciling); } catch { /* Preserve durable stop intent. */ }
@@ -207,14 +224,18 @@ export class RemoteRunRecovery {
         if (this.stopped || !this.options.canRecover() || generation !== this.options.generation()) return pending;
         const id = key.slice('run:'.length);
         if (!this.canRecoverSession(id)) continue;
-        if (terminal.has(run.status)) {
-          if (this.store.remote.get<StopIntent>(stopKey(id))?.runId === run.runId) this.store.remote.remove(stopKey(id));
-          continue;
-        }
-        const intent = this.intent(id);
-        if (run.status !== RemoteRunStatus.Reconciling && !intent) continue;
-        visited.add(id);
         try {
+          // A page can be older than a run started while another row was being reconciled.
+          const latest = this.store.remote.get<RemoteRun>(key);
+          if (!latest || latest.runId !== run.runId) continue;
+          if (terminal.has(latest.status)) {
+            if (this.store.remote.get<StopIntent>(stopKey(id))?.runId === run.runId) this.store.remote.remove(stopKey(id));
+            continue;
+          }
+          this.store.remote.retirePreviousStops(id, latest.runId);
+          const intent = this.intent(id);
+          if (latest.status !== RemoteRunStatus.Reconciling && !intent) continue;
+          visited.add(id);
           let desktopStopRequested: boolean | null = null;
           try {
             desktopStopRequested = this.store.remote.get<{ runId: string }>(`desktopStop:${id}`)?.runId === run.runId;

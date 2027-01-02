@@ -2,6 +2,7 @@ import { describe, expect, test } from 'vitest';
 
 import { CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
+import { DshContextViewId } from '../../../shared/dshEngine/sessionExtensions';
 import type { CoworkMessage } from '../../types/cowork';
 import {
   buildDshSessionViewHash,
@@ -63,7 +64,7 @@ describe('sessionObservability', () => {
     })).toBe(CoworkSessionViewMode.Chat);
 
     expect(resolveEffectiveSessionViewMode({
-      requestedMode: CoworkSessionViewMode.Stats,
+      requestedMode: CoworkSessionViewMode.Trajectory,
       developerModeEnabled: true,
       dshSessionId: null,
     })).toBe(CoworkSessionViewMode.Chat);
@@ -73,12 +74,6 @@ describe('sessionObservability', () => {
       developerModeEnabled: true,
       dshSessionId: 'sess-1',
     })).toBe(CoworkSessionViewMode.Trajectory);
-
-    expect(resolveEffectiveSessionViewMode({
-      requestedMode: CoworkSessionViewMode.Stats,
-      developerModeEnabled: true,
-      dshSessionId: 'sess-1',
-    })).toBe(CoworkSessionViewMode.Stats);
   });
 
   test('buildDshSessionViewHash and buildDshSessionViewUrl construct session-view embed URLs', () => {
@@ -98,7 +93,7 @@ describe('sessionObservability', () => {
 
     const url = buildDshSessionViewUrl('http://127.0.0.1:4321/?token=secret#old', {
       sessionId: 'sess-42',
-      view: CoworkSessionViewMode.Stats,
+      view: DshContextViewId.Context,
       theme: 'light',
       language: 'en',
     });
@@ -108,7 +103,7 @@ describe('sessionObservability', () => {
     const urlHashParams = new URLSearchParams(parsed.hash.replace(/^#/, ''));
     expect(urlHashParams.get('panelKind')).toBe('session-view');
     expect(urlHashParams.get('sessionId')).toBe('sess-42');
-    expect(urlHashParams.get('view')).toBe('stats');
+    expect(urlHashParams.get('view')).toBe(DshContextViewId.Context);
 
     const customHash = buildDshSessionViewHash({
       sessionId: 'sess-42',

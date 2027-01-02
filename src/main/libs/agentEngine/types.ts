@@ -201,6 +201,7 @@ export type CoworkStartOptions = {
   imSessionTitle?: string;
   imDeliveryInstruction?: string;
   remoteTurn?: CoworkRemoteTurnOptions;
+  beforeImDispatch?: (nativeId: string, requestId: string, userMessageId?: string) => void;
   localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'> & { notDispatched?: () => void };
   submissionOwner?: string;
   requestId?: string;
@@ -240,6 +241,7 @@ export type CoworkContinueOptions = {
   imSessionTitle?: string;
   imDeliveryInstruction?: string;
   remoteTurn?: CoworkRemoteTurnOptions;
+  beforeImDispatch?: (nativeId: string, requestId: string, userMessageId?: string) => void;
   localTurnEvidence?: Pick<CoworkRemoteTurnOptions, 'beforeDispatch' | 'onAccepted'> & { notDispatched?: () => void };
   submissionOwner?: string;
   checkAccount?: () => void;
@@ -353,7 +355,8 @@ export interface CoworkRuntime {
   getForkCompactionSummary?(sessionId: string, beforeCreatedAt?: number): Promise<CoworkForkCompactionSummary | null>;
   stopSession(sessionId: string): void;
   stopDesktopSession?(sessionId: string, checkAccess?: () => void): Promise<boolean>;
-  cancelSessionConfirmed?(sessionId: string, timeoutMs?: number, checkAccess?: () => void): Promise<boolean>;
+  cancelSessionConfirmed?(sessionId: string, timeoutMs?: number, checkAccess?: () => void,
+    checkReturnedInput?: (requestId: string) => void): Promise<boolean>;
   respondToPermissionConfirmed?(requestId: string, result: PermissionResult, options?: ApprovalDecisionOptions): Promise<ApprovalDecisionOutcome>;
   getPermissionState?(requestId: string): ApprovalState | null;
   isLocalOnlyInteraction?(id: string): boolean;

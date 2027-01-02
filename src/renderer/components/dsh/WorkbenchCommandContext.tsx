@@ -11,6 +11,8 @@ export interface CommandAccess {
   question?: PreviewQuestion | null;
   sessionId?: string;
   viewId?: string;
+  /** A plugin dialog can offer a draft without becoming the transcript owner. */
+  draftViewId?: string;
   tabs?: WorkbenchTab[];
   /** The selected history is awaiting its native transcript, including cold starts. */
   switching?: boolean;

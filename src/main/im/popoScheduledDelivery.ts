@@ -1,6 +1,6 @@
 import { DeliveryMode } from '../../scheduledTask/constants';
 import type { ScheduledTaskDelivery } from '../../scheduledTask/types';
-import { RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
+import { DshScheduleTool, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { isPopoMentionUid } from '../../shared/im/popoMentions';
 import { ImPeerKind, PlatformRegistry } from '../../shared/platform';
 import { t } from '../i18n';
@@ -27,7 +27,7 @@ export function popoScheduleInstruction(event: DshImInboundEvent): string {
   const mentions = event.replyContext?.popoMentionUids;
   const ids = Array.isArray(mentions) ? mentions.filter(isPopoMentionUid) : [];
   return [
-    'For a requested scheduled POPO group reminder, call lobster_schedule with popoGroup and the requested popoAtUids. The scheduler sends the result. Keep the task prompt about the reminder content.',
+    `For a requested scheduled POPO group reminder, call ${DshScheduleTool.Create} (or ${DshScheduleTool.Edit} for an existing task) with popoGroup and the requested popoAtUids. The scheduler sends the result. Keep the task prompt about the reminder content.`,
     event.chatType === ImPeerKind.Group ? 'Use popoGroup="current" for this group.' : 'For a group named by ID use that group number.',
     isPopoMentionUid(event.senderId) ? `The sender ("me") has POPO UID ${event.senderId}.` : '',
     ids.length ? `Native mentions in this message (excluding this bot): ${ids.join(', ')}.` : '',
@@ -35,15 +35,23 @@ export function popoScheduleInstruction(event: DshImInboundEvent): string {
   ].filter(Boolean).join(' ');
 }
 
+// Some tool calls populate every optional field. An empty mention list only
+// clears recipients when a group is explicitly selected. Keep malformed values
+// visible to the route and UID validators.
+export function hasPopoScheduleArgs({ popoGroup, popoAtUids }: Record<string, unknown>): boolean {
+  return (popoGroup !== undefined && (typeof popoGroup !== 'string' || popoGroup.trim() !== ''))
+    || (popoAtUids !== undefined && (!Array.isArray(popoAtUids) || popoAtUids.length > 0));
+}
+
 export function readPopoScheduleDelivery(
   args: Record<string, unknown>,
   resolveGroup?: (group: string) => ScheduledTaskDelivery | undefined,
 ): ScheduledTaskDelivery | undefined {
-  if (args.popoGroup === undefined && args.popoAtUids === undefined) return undefined;
-  const group = args.popoGroup ?? CURRENT_GROUP;
-  const route = typeof group === 'string' && resolveGroup?.(group.trim());
+  if (!hasPopoScheduleArgs(args)) return undefined;
+  const group = args.popoGroup === undefined ? CURRENT_GROUP : args.popoGroup;
+  const route = typeof group === 'string' && resolveGroup?.(group.trim() || CURRENT_GROUP);
   if (!route) throw new Error(t('popoScheduleGroupUnavailable'));
-  const uids = args.popoAtUids ?? [];
+  const uids = args.popoAtUids === undefined ? [] : args.popoAtUids;
   if (!Array.isArray(uids) || !uids.every(isPopoMentionUid)) throw new Error(t('popoScheduleInvalidMention'));
   return { ...route, ...(uids.length ? { popoAtUids: [...new Set(uids)] } : {}) };
 }

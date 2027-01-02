@@ -1,6 +1,6 @@
 import { CoworkSystemMessageKind } from '../../../common/coworkSystemMessages';
 import { DSH_SESSION_ID_PREFIX } from '../../../shared/dshEngine/hostConstants';
-import { BuiltinSessionViewId } from '../../../shared/dshEngine/sessionExtensions';
+import { BuiltinSessionViewId, DSH_SESSION_VIEW_PANEL_KIND } from '../../../shared/dshEngine/sessionExtensions';
 import type { CoworkSession } from '../../types/cowork';
 
 export const CoworkSessionViewMode = BuiltinSessionViewId;
@@ -9,7 +9,6 @@ export type CoworkSessionViewMode =
 
 export type DshSessionObservabilityViewId = string;
 
-export const DSH_SESSION_VIEW_PANEL_KIND = 'session-view';
 const SessionMessageType = { Assistant: 'assistant', System: 'system' } as const;
 
 export function buildDshSessionViewTargetKey(sessionId: string, viewId: string): string {
@@ -67,12 +66,16 @@ export function resolveEffectiveSessionViewMode(options: {
   return options.requestedMode;
 }
 
-export function buildDshSessionViewHash(options: {
+interface SessionViewUrlOptions {
   sessionId: string;
   view: DshSessionObservabilityViewId;
   theme: 'light' | 'dark';
   language: 'zh' | 'en';
-}): string {
+  contextPlugin?: boolean;
+  prewarm?: boolean;
+}
+
+export function buildDshSessionViewHash(options: SessionViewUrlOptions): string {
   const params = new URLSearchParams({
     'lobster-embed': '1',
     panelKind: DSH_SESSION_VIEW_PANEL_KIND,
@@ -80,18 +83,15 @@ export function buildDshSessionViewHash(options: {
     view: options.view,
     theme: options.theme,
     lang: options.language,
+    ...(options.contextPlugin ? { contextPlugin: '1' } : {}),
+    ...(options.prewarm ? { prewarm: '1' } : {}),
   });
   return params.toString();
 }
 
 export function buildDshSessionViewUrl(
   baseUrl: string,
-  options: {
-    sessionId: string;
-    view: DshSessionObservabilityViewId;
-    theme: 'light' | 'dark';
-    language: 'zh' | 'en';
-  },
+  options: SessionViewUrlOptions,
 ): string {
   const hash = buildDshSessionViewHash(options);
   try {

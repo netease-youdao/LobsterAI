@@ -1,9 +1,10 @@
-// Matches ui-chat.transcriptView in the bundled DSH client.
+// Keys are the desktop choices. Values are persisted and passed directly to
+// DSH's ui-chat.transcriptView, where detailed folds only after completion
+// and verbose keeps the steps visible.
 export const TranscriptView = {
   Compact: 'compact',
-  Standard: 'standard',
-  Detailed: 'detailed',
-  Verbose: 'verbose',
+  Standard: 'detailed',
+  Detailed: 'verbose',
 } as const;
 export type TranscriptView = typeof TranscriptView[keyof typeof TranscriptView];
 
@@ -12,5 +13,6 @@ export function isTranscriptView(value: unknown): value is TranscriptView {
 }
 
 export function resolveTranscriptView(value: unknown): TranscriptView {
+  // The former 'standard' (grouped with live targets) joins the new default.
   return isTranscriptView(value) ? value : TranscriptView.Standard;
 }

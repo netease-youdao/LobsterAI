@@ -37,6 +37,23 @@ interface GeneralSettingsSectionProps {
 function WorkDetailsSetting() {
   const mode = useTranscriptView();
   const [failed, setFailed] = useState(false);
+  const options = [
+    {
+      value: TranscriptView.Compact,
+      label: i18nService.t('workDetailsCompact'),
+      description: i18nService.t('workDetailsCompactDescription'),
+    },
+    {
+      value: TranscriptView.Standard,
+      label: i18nService.t('workDetailsStandard'),
+      description: i18nService.t('workDetailsStandardDescription'),
+    },
+    {
+      value: TranscriptView.Detailed,
+      label: i18nService.t('workDetailsDetailed'),
+      description: i18nService.t('workDetailsDetailedDescription'),
+    },
+  ];
   const changeMode = async (value: string) => {
     if (!isTranscriptView(value)) return;
     setFailed(false);
@@ -53,7 +70,9 @@ function WorkDetailsSetting() {
           <label htmlFor="work-details" className={`${SETTINGS_ITEM_TITLE_TEXT} font-medium text-foreground`}>
             {i18nService.t('workDetailsTitle')}
           </label>
-          <p className={`mt-1 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>{i18nService.t('workDetailsDescription')}</p>
+          <p className={`mt-1 ${SETTINGS_DESCRIPTION_TEXT} text-secondary`}>
+            {options.find(option => option.value === mode)?.description}
+          </p>
           {failed && <p className="mt-1 text-xs text-red-500" role="alert">{i18nService.t('failedToSaveSettings')}</p>}
         </div>
         <div className="w-[140px] shrink-0">
@@ -61,12 +80,7 @@ function WorkDetailsSetting() {
             id="work-details"
             value={mode}
             onChange={changeMode}
-            options={[
-              { value: TranscriptView.Compact, label: i18nService.t('workDetailsCompact') },
-              { value: TranscriptView.Standard, label: i18nService.t('workDetailsStandard') },
-              { value: TranscriptView.Detailed, label: i18nService.t('workDetailsDetailed') },
-              { value: TranscriptView.Verbose, label: i18nService.t('workDetailsVerbose') },
-            ]}
+            options={options}
           />
         </div>
       </div>

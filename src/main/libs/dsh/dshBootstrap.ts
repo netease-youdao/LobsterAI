@@ -49,6 +49,7 @@ import {
   type SessionExtensionCatalogSnapshot,
   SessionExtensionIpc,
 } from '../../../shared/dshEngine/sessionExtensions';
+import { WebUiSource } from '../../../shared/dshEngine/webUiDiagnostics';
 import { McpIpcChannel, McpToolStatus } from '../../../shared/mcp/constants';
 import {
   OpenClawEngineErrorCode,
@@ -58,7 +59,7 @@ import {
 import { OpenClawRepairStage } from '../../../shared/openclawEngine/repair';
 import { CoworkSideChatStore } from '../../coworkSideChatStore';
 import type { CoworkForkSessionOptions, CoworkSession, CoworkStore } from '../../coworkStore';
-import { t } from '../../i18n';
+import { getLanguage, t } from '../../i18n';
 import {
   type DshChannelInstanceConfig,
   DshChannelsBridge,
@@ -136,6 +137,7 @@ import {
 } from '../loopbackSelfTest';
 import { appendPythonRuntimeToEnv } from '../pythonRuntime';
 import { logSocketPressure } from '../windowsSocketDiagnostics';
+import { isWebuiChatEnabled } from './chatSurface';
 import { officialCuaEnabled, prepareCuaExperiment } from './cuaExperiment';
 import { CuaPresentation } from './cuaPresentation';
 import { CuaSettings } from './cuaSettings';
@@ -270,6 +272,7 @@ export interface DshBootstrapOptions {
   };
   reconcileSession?: (sessionId: string) => Promise<boolean>;
   getDefaultCwd: (agentId?: string) => string;
+  getSystemPrompt?: () => string | undefined;
   getMemoryEnabled?: () => boolean;
   waitForMcpConnections?: (signal: AbortSignal) => Promise<void>;
   resolveModelSelection?: (
@@ -639,8 +642,10 @@ export class DshBootstrap {
   readonly workbench: DshWorkbench;
   // Never replace a detached or embedded plugin window when previewing the shell.
   readonly previewWorkbench: DshWorkbench;
+  readonly nativePresentation?: CuaPresentation;
   private catalogClient?: DshWorkbench;
   private catalogTimeout?: ReturnType<typeof setTimeout>;
+  private catalogSettleTimeout?: ReturnType<typeof setTimeout>;
   readonly sessionExtensionRegistry: SessionExtensionRegistry;
   private lastImInstances: DshChannelInstanceConfig[] | null = null;
   private startPromise: Promise<DshCompatEngineStatus> | null = null;
@@ -671,7 +676,8 @@ export class DshBootstrap {
     });
     const trial = officialCuaEnabled(app.isPackaged, app.getAppPath())
       ? prepareCuaExperiment(app.getAppPath(), bundled.hostBundleDir) : undefined;
-    const presentation = trial?.native ? new CuaPresentation(
+    const castDisabled = process.env.LOBSTERAI_DSH_CAST === '0';
+    const presentation = trial?.native && !castDisabled ? new CuaPresentation(
       trial.native, sharedTexture, () => app.getGPUFeatureStatus().gpu_compositing?.startsWith('enabled') === true,
       undefined, process.platform === 'win32' ? probeWindowsAdapter : undefined,
     ) : undefined;
@@ -684,8 +690,10 @@ export class DshBootstrap {
       undefined,
       editorLinks,
     );
+    this.nativePresentation = isWebuiChatEnabled() ? undefined : presentation;
     this.previewWorkbench = new DshWorkbench('LobsterAI',
-      payload => this.sessionExtensionRegistry.updateRuntimeCatalog(payload), presentation, editorLinks, bundled.runtimeDir);
+      payload => this.sessionExtensionRegistry.updateRuntimeCatalog(payload),
+      this.nativePresentation ? undefined : presentation, editorLinks, bundled.runtimeDir);
     this.runtimeDir = bundled.runtimeDir;
     this.hostBundleDir = bundled.hostBundleDir;
     this.channelsBundleDir = bundled.channelsBundleDir;
@@ -697,6 +705,7 @@ export class DshBootstrap {
 
     this.kvStorage = createSqliteKvStoragePort(options.db);
     this.sessionExtensionRegistry = new SessionExtensionRegistry({
+      sidebarScope: () => ({ account: options.cuaAccount?.() ?? '', locale: getLanguage() }),
       onSlotsChanged: () => this.broadcastScheduledTaskEvent(DshHostIpc.PluginsChanged, {}),
       kvStorage: this.kvStorage,
       onChanged: (snapshot) => {
@@ -764,7 +773,7 @@ export class DshBootstrap {
     });
 
     this.hostManager = new DshHostManager({
-      cuaSettings: trial ? new CuaSettings(this.kvStorage, options.cuaAccount) : undefined,
+      cuaSettings: trial ? new CuaSettings(this.kvStorage, options.cuaAccount, trial, castDisabled) : undefined,
       presentation,
       userDataDir: options.userDataDir,
       runtimeDir: this.runtimeDir,
@@ -941,6 +950,13 @@ export class DshBootstrap {
         }
       },
       attachmentStageService: options.attachmentStageService,
+      hasScheduledTask: (taskId, coworkSessionId) => {
+        try {
+          return this.scheduler.withSessionAccess(coworkSessionId, () => Boolean(this.scheduler.getTask(taskId)));
+        } catch {
+          return false;
+        }
+      },
     });
     if (options.attachmentStageService) {
       const stageService = options.attachmentStageService;
@@ -964,6 +980,7 @@ export class DshBootstrap {
     if (typeof options.coworkStore.createSession === 'function') {
       const createSessionFn = options.coworkStore.createSession;
       const externalStorePort: DshExternalSyncCoworkStorePort = {
+        assertSessionAccess: id => options.coworkStore.remote?.assertActor(id, options.coworkStore.remoteCreationOwner?.() ?? null),
         getSession: (sessionId, messageLimit) => {
           const s = options.coworkStore.getSession(sessionId, messageLimit);
           if (!s) return null;
@@ -1099,6 +1116,7 @@ export class DshBootstrap {
       memoryService: this.memoryService,
       isMemoryEnabled: options.getMemoryEnabled,
       scheduler: this.scheduler,
+      resolveSessionScheduleId: id => options.coworkStore.getSession(id, 0)?.scheduledTaskId,
       onScheduleMutated: () => {
         this.broadcastScheduledTaskEvent(ScheduledTaskIpc.Refresh);
       },
@@ -1345,15 +1363,26 @@ export class DshBootstrap {
     const client = new DshWorkbench('LobsterAI', payload => {
       if (this.catalogClient !== client || !current()) return;
       this.sessionExtensionRegistry.updateRuntimeCatalog(payload);
+      // Release the hidden discovery client shortly after slot registration settles
+      // instead of holding an idle Chromium renderer for the full 20s timeout.
+      if (!this.sessionExtensionRegistry.needsPluginCatalog) {
+        clearTimeout(this.catalogSettleTimeout);
+        this.catalogSettleTimeout = setTimeout(() => {
+          if (this.catalogClient === client) this.closeCatalogClient();
+        }, 800);
+      }
     }, undefined, undefined, this.runtimeDir);
     this.catalogClient = client;
     // Allow asynchronous registrations, but bound lifetime even if loading fails.
     this.catalogTimeout = setTimeout(() => this.closeCatalogClient(), 20_000);
-    return client.warm(owner, url, current);
+    return client.warm(owner, url, current, WebUiSource.Catalog);
   }
 
   private closeCatalogClient(): void {
     clearTimeout(this.catalogTimeout);
+    clearTimeout(this.catalogSettleTimeout);
+    this.catalogTimeout = undefined;
+    this.catalogSettleTimeout = undefined;
     this.catalogClient?.dispose();
     this.catalogClient = undefined;
   }
@@ -2299,6 +2328,7 @@ export class DshBootstrap {
         reconcileSession: this.options.reconcileSession,
         coworkStore: this.options.coworkStore,
         getDefaultCwd: this.options.getDefaultCwd,
+        getSystemPrompt: this.options.getSystemPrompt,
         channelsBridge: this.channelsBridge,
         channelsBundleDir: this.channelsBundleDir,
       },

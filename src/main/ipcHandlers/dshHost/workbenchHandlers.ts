@@ -18,6 +18,7 @@ import { type WorkbenchCommandFiles, WorkbenchCommandScope, type WorkbenchComman
 import type { CoworkStore } from '../../coworkStore';
 import { externalAgentCandidates } from '../../libs/agentEngine/dshExternalEventTranslator';
 import type { CoworkAttachmentStageService } from '../../libs/attachments/coworkAttachmentStageService';
+import { isWebuiChatEnabled } from '../../libs/dsh/chatSurface';
 import type { DshBootstrap } from '../../libs/dsh/dshBootstrap';
 import { editorScope, previewActions } from '../../libs/dsh/previewActions';
 import { buildPreviewCatalog, validPreviewRequest } from '../../libs/dsh/previewCatalog';
@@ -26,8 +27,9 @@ import { WorkbenchOutcome } from '../../libs/dsh/workbenchDiagnostics';
 import { validWorkbenchRequest, workbenchCommands } from '../../libs/dsh/workbenchPolicy';
 import type { WorkbenchRollout } from '../../libs/dsh/workbenchRollout';
 import type { SubmitWorkbenchTurn } from '../../libs/dsh/workbenchSubmission';
+import { registerDesktopSessionHandlers } from './desktopSessionHandlers';
 
-interface WorkbenchDeps {
+export interface WorkbenchDeps {
   rollout: Pick<WorkbenchRollout, 'preferences' | 'capture' | 'canReadPluginCatalog'>;
   submit: SubmitWorkbenchTurn;
   commandStages?: () => CoworkAttachmentStageService;
@@ -46,6 +48,8 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
     return owner && !owner.isDestroyed() && event.sender === owner.webContents
       && event.senderFrame === owner.webContents.mainFrame ? owner : null;
   };
+
+  const captureDesktopSession = registerDesktopSessionHandlers(deps, sender);
 
   const ownership = (event: IpcMainInvokeEvent, sessionId: string) => {
     const owner = sender(event);
@@ -96,6 +100,10 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
   ipcMain.handle(WorkbenchIpc.Preview, async (event, target: unknown): Promise<WorkbenchResult> => {
     const owner = sender(event);
     if (!owner || !validPreviewRequest(target)) return { ok: false };
+    // The desktop mode is fixed for the lifetime of this window. A stale renderer
+    // must never bring back the transcript through a generic preview request.
+    const pluginOnly = !isWebuiChatEnabled();
+    if (pluginOnly !== !!target.panel) return { ok: false };
     const store = deps.previewStore?.();
     const bootstrap = deps.getBootstrap();
     const grant = store && deps.rollout.capture();
@@ -149,7 +157,7 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
       return await previewWorkbench.open(owner, url, { viewId: target.viewId, top: target.top, coworkSessionId: '' },
         index.initialSessionId, current, {
           left: target.left, bottom: target.bottom, right: target.right, preview: index.catalog, canOpen, actions,
-          staged: target.staged === true,
+          staged: target.staged === true, pluginOnly,
         });
     } catch {
       previewWorkbench.diagnostics.record(WorkbenchOutcome.OpenFailed);
@@ -188,9 +196,11 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
     const access = await homeAccess(event);
     return access ? commands.homeShells(target, access) : [];
   });
-  ipcMain.handle(WorkbenchIpc.PrepareHomeTool, async (event, target: HomeToolTarget, tabId?: string) => {
+  ipcMain.handle(WorkbenchIpc.PrepareHomeTool, async (event, target: HomeToolTarget, legacyTabId?: unknown) => {
+    // Never treat a plugin click from an older renderer as a terminal launch.
+    if (legacyTabId !== undefined) return null;
     const access = await homeAccess(event);
-    return access ? commands.prepareHomeTool(target, tabId, access, access.changed) : null;
+    return access ? commands.prepareHomeTool(target, access, access.changed) : null;
   });
 
   const commandAccess = (event: IpcMainInvokeEvent) => {
@@ -205,7 +215,9 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
     const current = () => grant.current() && !!url && !owner.isDestroyed() && owner === deps.getWindow()
       && account() && deps.previewStore?.() === store && deps.getBootstrap() === bootstrap
       && bootstrap.hostManager.isReady() && bootstrap.hostManager.getAuthenticatedWebUrl() === url;
-    return { store, bootstrap, current, commandStages: deps.commandStages };
+    const selected = captureDesktopSession();
+    const desktop = (id: string) => selected(id) && deps.canView(id);
+    return { store, bootstrap, current, commandStages: deps.commandStages, desktop };
   };
   ipcMain.handle(WorkbenchIpc.ListPreviewCommands, (event, target: WorkbenchCommandTarget) => {
     const access = commandAccess(event);
@@ -225,7 +237,7 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
   const warm = (owner: BrowserWindow | null, catalogOnly = false): boolean => {
     const store = deps.previewStore?.();
     const bootstrap = deps.getBootstrap();
-    if (!owner || !store || !bootstrap) return false;
+    if (!owner || !store || !bootstrap || (!catalogOnly && !isWebuiChatEnabled())) return false;
     const grant = catalogOnly ? null : deps.rollout.capture();
     if (!grant && !catalogOnly) return false;
     const { hostManager, previewWorkbench } = bootstrap;
@@ -260,13 +272,18 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
     if (!sender(event) || typeof viewId !== 'string' || !state || typeof state !== 'object') return;
     deps.getBootstrap()?.previewWorkbench?.sendTurnMeta(viewId, state as PreviewTurnFooterState);
   });
+  ipcMain.handle(WorkbenchIpc.ClosePlugin, (event, viewId: string) => {
+    const owner = sender(event);
+    if (!owner || typeof viewId !== 'string') return false;
+    return deps.getBootstrap()?.previewWorkbench.closePlugin(owner, viewId) ?? true;
+  });
   ipcMain.on(WorkbenchIpc.ClosePreview, event => {
     if (sender(event)) deps.getBootstrap()?.previewWorkbench.dispose();
   });
   ipcMain.handle(WorkbenchIpc.Open, async (event, target: unknown): Promise<WorkbenchResult> => {
     const owner = sender(event);
     const bootstrap = deps.getBootstrap();
-    if (!owner || !bootstrap || !validWorkbenchRequest(target)) return { ok: false };
+    if (!owner || !bootstrap || !isWebuiChatEnabled() || !validWorkbenchRequest(target)) return { ok: false };
     const { coworkSessionId: id } = target;
     const { hostManager, localDshBindingStore: bindings, runtimeAdapter, workbench } = bootstrap;
     const accountCurrent = deps.captureAccount();
@@ -313,17 +330,19 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
       return { ok: false };
     }
   });
+  const workspaceSession = (app: DshBootstrap, id: string) =>
+    app.workbench.mountedSession(id) ?? app.previewWorkbench?.commandSession?.(id);
   ipcMain.handle(WorkbenchIpc.ModelSource, async (event, viewId: string): Promise<WorkbenchModelSource> => {
     const app = deps.getBootstrap();
     const unknown = WorkbenchModelSource.Unknown;
     if (!sender(event) || !app || typeof viewId !== 'string') return unknown;
-    const sessionId = app.workbench.mountedSession(viewId);
+    const sessionId = workspaceSession(app, viewId);
     if (!sessionId) return unknown;
     try {
       const source = await app.hostManager.getClient().callOps<WorkbenchModelSource>(
         DshOpsAction.WorkbenchModelSource, { sessionId }, AbortSignal.timeout(3_000),
       );
-      return sender(event) && app === deps.getBootstrap() && app.workbench.mountedSession(viewId) === sessionId
+      return sender(event) && app === deps.getBootstrap() && workspaceSession(app, viewId) === sessionId
         && Object.values(WorkbenchModelSource).includes(source) ? source : unknown;
     } catch {
       return unknown;
@@ -336,13 +355,13 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
     if (!sender(event) || !app || typeof viewId !== 'string') return null;
     if ((id !== undefined || mode !== undefined)
       && (!id || !mode || !Object.values(PluginToolId).includes(id) || !Object.values(PluginToolMode).includes(mode))) return null;
-    const sessionId = app.workbench.mountedSession(viewId);
+    const sessionId = workspaceSession(app, viewId);
     if (!sessionId) return null;
     try {
       const result = await app.hostManager.getClient().callOps<PluginToolChoice[]>(
         DshOpsAction.PluginToolChoices, { sessionId, id, mode }, AbortSignal.timeout(4_000),
       );
-      if (!sender(event) || app !== deps.getBootstrap() || app.workbench.mountedSession(viewId) !== sessionId) return null;
+      if (!sender(event) || app !== deps.getBootstrap() || workspaceSession(app, viewId) !== sessionId) return null;
       if (!Array.isArray(result) || result.length > 2) return null;
       return result.filter(item => item && Object.values(PluginToolId).includes(item.id)
         && Object.values(PluginToolMode).includes(item.mode) && typeof item.open === 'boolean')
@@ -354,11 +373,11 @@ export function registerWorkbenchHandlers(deps: WorkbenchDeps) {
   ipcMain.handle(WorkbenchIpc.Commands, async (event, id: string): Promise<string[] | null> => {
     const app = deps.getBootstrap();
     if (!sender(event) || !app) return null;
-    const sessionId = app.workbench.mountedSession(id);
+    const sessionId = workspaceSession(app, id);
     if (!sessionId) return null;
     try {
       const entries = await app.hostManager.getClient().listCommands(sessionId, AbortSignal.timeout(4_000));
-      if (!sender(event) || deps.getBootstrap() !== app || app.workbench.mountedSession(id) !== sessionId) return null;
+      if (!sender(event) || deps.getBootstrap() !== app || workspaceSession(app, id) !== sessionId) return null;
       return workbenchCommands(entries);
     } catch {
       return null;

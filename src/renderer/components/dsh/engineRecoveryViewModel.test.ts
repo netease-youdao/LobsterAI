@@ -97,6 +97,25 @@ describe('engineRecoveryViewModel', () => {
     }
   });
 
+  test.each([
+    [OpenClawEngineErrorCode.HostBundlePathMismatch, 'dshDockHostPathMismatchHeadline'],
+    [OpenClawEngineErrorCode.HostPluginImportFailed, 'dshDockHostImportFailedHeadline'],
+    [OpenClawEngineErrorCode.HostOpsUnavailable, 'dshDockHostUnavailableHeadline'],
+  ] as const)('offers repair and diagnostics instead of a reinstall for %s', (errorCode, headlineKey) => {
+    const status: OpenClawEngineStatus = { phase: OpenClawEnginePhase.Error, version: '0.4.0', errorCode, canRetry: true };
+    const dock = { status, isRecovering: false, justRecovered: false, hasUnsentMessage: false };
+    expect(resolveBlockingDockModel({ ...dock, recoveryFailedCount: 0 })).toMatchObject({
+      cause: EngineRecoveryCause.HostUnavailable, headlineKey, primaryAction: EngineRecoveryAction.Recover,
+      diagnosticCode: errorCode,
+    });
+    expect(resolveDoctorChecks(status).find(item => item.id === EngineDoctorCheckId.Runtime)).toMatchObject({
+      detailKey: headlineKey, status: EngineDoctorCheckStatus.Error, action: EngineRecoveryAction.Recover,
+    });
+    expect(resolveBlockingDockModel({ ...dock, recoveryFailedCount: 1 })).toMatchObject({
+      primaryAction: EngineRecoveryAction.ExportDiagnostics, secondaryRetryAction: EngineRecoveryAction.Recover,
+    });
+  });
+
   test('escalates SessionServiceUnavailable primary CTA to ExportDiagnostics after a failed recovery', () => {
     const status: OpenClawEngineStatus = {
       phase: OpenClawEnginePhase.Error,

@@ -1,16 +1,29 @@
+import { DshPluginHealth } from '@shared/dshEngine/hostConstants';
 import { workbenchOfficeFormat, type WorkbenchPreferences } from '@shared/dshEngine/workbench';
 import { OpenClawEnginePhase } from '@shared/openclawEngine/constants';
 import { useEffect, useSyncExternalStore } from 'react';
 import { useSelector } from 'react-redux';
 
 import { coworkService } from '@/services/cowork';
-import { dshHostService } from '@/services/dshHost';
+import { dshHostService, type DshPluginEntry } from '@/services/dshHost';
 import type { RootState } from '@/store';
 
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
+}
+
+// Reuse the sidebar's live inventory. Reading the command prefix must never
+// boot the WebUI or retain a previous account's editor preferences.
+let slashGeneration: number | undefined;
+export function setNativeInputPlugins(generation: number, plugins: DshPluginEntry[]) {
+  const enabled = plugins.some(plugin => plugin.name === 'dsh-zh-slash' && plugin.enabled && !plugin.managed
+    && plugin.health === DshPluginHealth.Running && !plugin.errorCode);
+  const next = enabled ? generation : undefined;
+  if (slashGeneration === next) return;
+  slashGeneration = next;
+  listeners.forEach(notify => notify());
 }
 
 let activeGeneration = -1;
@@ -53,7 +66,10 @@ export function useWorkbenchAccess() {
 
 export function useWorkbenchPreference() {
   const generation = useSelector((state: RootState) => state.auth.accountGeneration);
-  const state = useSyncExternalStore(subscribe, () => generation === activeGeneration ? snapshot : null);
+  const readState = () => (generation === activeGeneration ? snapshot : null);
+  const readChineseSlash = () => generation === slashGeneration;
+  const state = useSyncExternalStore(subscribe, readState, readState);
+  const chineseSlash = useSyncExternalStore(subscribe, readChineseSlash, readChineseSlash);
   const changeOffice = async (office: WorkbenchPreferences['office']) => {
     if (!state || generation !== activeGeneration) return;
     const request = ++revision;
@@ -63,7 +79,7 @@ export function useWorkbenchPreference() {
       update(after);
     }
   };
-  return { state, enabled: !!state, key: state?.scope ?? '', changeOffice };
+  return { state, chineseSlash, enabled: !!state, key: state?.scope ?? '', changeOffice };
 }
 
 export function useWorkbenchOffice(file?: string) {

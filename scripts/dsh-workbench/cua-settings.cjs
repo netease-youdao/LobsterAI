@@ -60,6 +60,7 @@ async function verifyToggle({ desktop, relaunch, step, model, capture }) {
   const change = async (d, before) => {
     const { card, toggle } = await openCard(d);
     assert.equal(await toggle.getAttribute('aria-checked'), String(before));
+    assert.equal(await card.locator('[data-cua-preview-issue]').count(), 0);
     await toggle.click();
     await until(async () => await toggle.isEnabled() && (await toggle.getAttribute('aria-checked')) !== String(before),
       'confirmed live toggle');
@@ -94,7 +95,8 @@ async function verifyToggle({ desktop, relaunch, step, model, capture }) {
     await discovery(d, title, true);
   });
   await step('A6 · 按需读取接口说明，保留完整规则，重复请求去重', async () => {
-    const client = await waitMounted(d, title);
+    const nativeChat = await d.page.evaluate(() => window.electron.dshHost.nativeChat);
+    const client = nativeChat ? d.page : await waitMounted(d, title);
     const start = model.calls.length;
     const official = call => call.tools.some(tool => tool.name === 'cua_run_code');
     const guide = { tool: 'skill', args: { name: 'computer-use' } };
@@ -105,7 +107,8 @@ async function verifyToggle({ desktop, relaunch, step, model, capture }) {
     });
     model.reply(official, guide);
     await d.send('WB 读取操作说明');
-    const welcome = client.getByRole('button', { name: /^知道了/ });
+    const welcome = nativeChat ? client.locator('.cowork-question-dock').getByText('知道了', { exact: true })
+      : client.getByRole('button', { name: /^知道了/ });
     await until(async () => {
       if (await welcome.isVisible()) await welcome.click();
       return model.calls.length >= start + 4 && currentTask(d, title)?.status === 'completed';
@@ -118,6 +121,22 @@ async function verifyToggle({ desktop, relaunch, step, model, capture }) {
     assert(keyboard.includes('pressKey('));
     assert(repeated.includes('already present'));
     return { first: first.length, keyboard: keyboard.length, repeated: repeated.length, fullRules: true };
+  });
+  await step('A6 · 单独停用预览仍可管理电脑操作，设置页明确说明原因', async () => {
+    const previous = process.env.LOBSTERAI_DSH_CAST;
+    try {
+      process.env.LOBSTERAI_DSH_CAST = '0';
+      const disabled = await relaunch(null, { cua: true });
+      const { card, toggle } = await openCard(disabled);
+      assert.equal(await toggle.getAttribute('aria-checked'), 'true');
+      assert.match(await card.locator('[data-cua-preview-issue]').innerText(), /关闭实时预览/);
+      assert.equal(await button(card, '管理权限').count(), 1);
+      await capture(disabled.page, 'builtin-preview-disabled');
+      await closeCard(disabled);
+    } finally {
+      if (previous === undefined) delete process.env.LOBSTERAI_DSH_CAST;
+      else process.env.LOBSTERAI_DSH_CAST = previous;
+    }
   });
 }
 

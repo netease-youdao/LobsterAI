@@ -6,16 +6,18 @@ import { describe, expect, test, vi } from 'vitest';
 import { CoworkErrorI18nKey } from '../../common/coworkErrorClassify';
 import { CoworkSystemMessageKind } from '../../common/coworkSystemMessages';
 import { DeliveryMode } from '../../scheduledTask/constants';
+import { DesktopStopTiming } from '../../shared/cowork/desktopStop';
 import { DSH_APPROVAL_REQUEST_ID_PREFIX, DshPermissionPreset, RetainedImPlatform } from '../../shared/dshEngine/hostConstants';
 import { ImReplyFeedbackPhase } from '../../shared/im/replyFeedback';
 import { ImPeerKind, PlatformRegistry } from '../../shared/platform';
 import { ProviderName } from '../../shared/providers/constants';
 import type { CoworkMessage, CoworkSession, CreateCoworkSessionOptions } from '../coworkStore';
 import { getLanguage, setLanguage, t } from '../i18n';
-import type { CoworkLocalMediaAttachment, CoworkRuntime, PermissionResult } from '../libs/agentEngine/types';
+import { type CoworkLocalMediaAttachment, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type PermissionResult } from '../libs/agentEngine/types';
 import { DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import {
   DshImAttachmentKind,
+  type DshImInboundEvent,
   DshImInboundHandler,
   type DshImInboundHandlerDeps,
   formatImTurnErrorReply,
@@ -365,6 +367,105 @@ describe('DshImInboundHandler', () => {
     handler.dispose();
   });
 
+  test('queues a private correction until completion when the previous input has only been accepted', async () => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture();
+    const event = { platform: RetainedImPlatform.Popo, chatId: 'peer', text: 'first' };
+    const first = handler.enqueue(event);
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
+    const [id, , options] = runtime.startSession.mock.calls[0];
+    runtime.emit('message', id, { type: 'user', id: 'input', content: 'first' });
+    runtime.emit('messageUpdate', id, 'input', 'first');
+    runtime.emit(CoworkRuntimeDiagnosticEvent.ExecutionAccepted, id, options?.requestId);
+    runtime.emit('message', id, { type: ImReplyMessageType.Assistant, id: 'placeholder', content: '' });
+    const second = handler.enqueue({ ...event, text: 'follow-up' });
+    expect(runtime.stopSession).not.toHaveBeenCalled();
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    pushMessage(id, { id: 'first', type: ImReplyMessageType.Assistant, content: 'first result' });
+    runtime.continueSession.mockImplementationOnce(async () => {
+      pushMessage(id, { id: 'second', type: ImReplyMessageType.Assistant, content: 'second result' });
+      runtime.emit('complete', id);
+    });
+    runtime.emit('complete', id);
+    await Promise.all([first, second]);
+    expect(runtime.continueSession).toHaveBeenCalledExactlyOnceWith(id, 'follow-up', expect.anything());
+    expect(sendReply).toHaveBeenNthCalledWith(1, expect.objectContaining({ text: 'first result' }));
+    expect(sendReply).toHaveBeenNthCalledWith(2, expect.objectContaining({ text: 'second result' }));
+    handler.dispose();
+  });
+
+  test.each(['receipt', 'termination', 'timeout', 'hung'] as const)(
+    'holds private follow-ups after sessionStopped until a matching stop result (%s)', async result => {
+      vi.useFakeTimers();
+      const { handler, runtime, sendReply } = createFixture();
+      const stop = Promise.withResolvers<boolean>();
+      const stopDesktopSession = vi.fn((id: string) => {
+        if (result !== 'hung') runtime.emit('sessionStopped', id);
+        return stop.promise;
+      });
+      Object.assign(runtime, { stopDesktopSession });
+      const initialListeners = runtime.eventNames();
+      const event = { platform: RetainedImPlatform.Weixin, chatId: 'peer', text: 'first' };
+      try {
+        const first = handler.enqueue(event);
+        await vi.advanceTimersByTimeAsync(0);
+        const [id, , options] = runtime.startSession.mock.calls[0];
+        runtime.emit('message', id, { type: ImReplyMessageType.ToolUse, content: 'working' });
+        const next = { ...event, messageId: 'follow-up', text: 'second', replyContext: { contextToken: 'second' } };
+        const second = handler.enqueue(next);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(stopDesktopSession).toHaveBeenCalledExactlyOnceWith(id);
+        if (result === 'termination' || result === 'timeout') stop.resolve(false);
+        runtime.emit('runTermination', id, 'stale', DshRemoteTurnStatus.Cancelled);
+        await vi.advanceTimersByTimeAsync(DesktopStopTiming.Recovery - 1);
+        expect(runtime.continueSession).not.toHaveBeenCalled();
+        expect(sendReply).not.toHaveBeenCalled();
+        if (result === 'receipt' || result === 'termination') {
+          runtime.continueSession.mockImplementationOnce(async () => { runtime.emit('complete', id); });
+          if (result === 'receipt') stop.resolve(true);
+          else runtime.emit('runTermination', id, options?.requestId, DshRemoteTurnStatus.Cancelled);
+          await Promise.all([first, second]);
+          expect(runtime.continueSession).toHaveBeenCalledExactlyOnceWith(id, 'second', expect.anything());
+        } else {
+          await vi.advanceTimersByTimeAsync(1);
+          await second;
+          expect(sendReply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            text: t('imReplyPreviousRunPending'), replyContext: next.replyContext,
+          }));
+          stop.resolve(true);
+          runtime.emit('runTermination', id, options?.requestId, DshRemoteTurnStatus.Cancelled);
+          await Promise.all([first, handler.enqueue(next)]);
+          expect(runtime.continueSession).not.toHaveBeenCalled();
+        }
+        expect(runtime.eventNames()).toEqual(initialListeners);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        handler.dispose();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test('explicit /new waits for confirmation even when the previous input has not been consumed', async () => {
+    const { handler, runtime } = createFixture();
+    const stop = Promise.withResolvers<boolean>();
+    const resetSessionContext = vi.fn(async () => {});
+    const stopDesktopSession = vi.fn((id: string) => {
+      runtime.emit('sessionStopped', id);
+      return stop.promise;
+    });
+    Object.assign(runtime, { stopDesktopSession, resetSessionContext });
+    const event = { platform: RetainedImPlatform.Popo, chatId: 'room', chatType: ImPeerKind.Group, senderId: 'alice' };
+    const first = handler.enqueue({ ...event, text: 'first' });
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
+    const reset = handler.enqueue({ ...event, text: '/new' });
+    await vi.waitFor(() => expect(stopDesktopSession).toHaveBeenCalledOnce());
+    expect(resetSessionContext).not.toHaveBeenCalled();
+    stop.resolve(true);
+    await Promise.all([first, reset]);
+    expect(resetSessionContext).toHaveBeenCalledExactlyOnceWith('cowork-session-1');
+    handler.dispose();
+  });
+
   test.each(Object.values(RetainedImPlatform))('%s delivers a two-hour silent task exactly once', async platform => {
     vi.useFakeTimers();
     const { handler, runtime, sendReply, pushMessage } = createFixture();
@@ -452,7 +553,7 @@ describe('DshImInboundHandler', () => {
       expect(vi.getTimerCount()).toBe(0);
       expect(querySessionRecovery).toHaveBeenCalledTimes(31);
       expect(sendReply).not.toHaveBeenCalled();
-      await handler.enqueue({ platform, chatId: 'late', text: 'after shutdown' });
+      expect(() => handler.enqueue({ platform, chatId: 'late', text: 'after shutdown' })).toThrow('IM inbound handler is closed');
       expect(runtime.startSession).toHaveBeenCalledTimes(32);
     } finally {
       handler.dispose();
@@ -893,7 +994,7 @@ describe('DshImInboundHandler', () => {
     runtime.continueSession.mockImplementation(async () => { runtime.emit('complete', session.id); });
     runtime.emit('complete', session.id);
     await Promise.all([first, second, third]);
-    const options = { requestId: expect.any(String), imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('lobster_schedule'), imSessionTitle: '[POPO] group:8054099' };
+    const options = { requestId: expect.any(String), imPlatform: RetainedImPlatform.Popo, imDeliveryInstruction: expect.stringContaining('schedule_create'), imSessionTitle: '[POPO] group:8054099' };
     expect(runtime.continueSession.mock.calls).toEqual([[session.id, '[bob] second', options], [session.id, '[carol] third', options]]);
     expect(handler.resolveActiveImScheduleDelivery(session.id)).toBeUndefined();
     expect(handler.resolvePopoScheduleGroup(session.id, 'current')).toBeUndefined();
@@ -905,6 +1006,79 @@ describe('DshImInboundHandler', () => {
     expect([...sessions.values()].map(row => row.title)).toEqual([
       '[POPO] group:8054099', '[POPO] group:8072584', '[POPO] bob',
     ]);
+  });
+
+  test('processes same-sender group alerts independently in order with their original reply contexts', async () => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture();
+    const alert = (text: string) => ({
+      platform: RetainedImPlatform.Popo, chatId: 'room', chatType: ImPeerKind.Group, senderId: 'bot',
+      text, messageId: text, replyContext: { messageId: text },
+    });
+    const first = handler.enqueue(alert('one'));
+    await vi.waitFor(() => expect(runtime.startSession).toHaveBeenCalledOnce());
+    const [id] = runtime.startSession.mock.calls[0];
+    const second = handler.enqueue(alert('two'));
+    runtime.emit('message', id, { type: ImReplyMessageType.Assistant, content: 'working' });
+    const third = handler.enqueue(alert('three'));
+    await handler.enqueue(alert('two'));
+    expect(runtime.stopSession).not.toHaveBeenCalled();
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    const finish = (text: string) => {
+      pushMessage(id, { id: text, type: ImReplyMessageType.Assistant, content: text });
+      runtime.emit('complete', id);
+    };
+    runtime.continueSession.mockImplementationOnce(async () => finish('two')).mockImplementationOnce(async () => finish('three'));
+    finish('one');
+    await Promise.all([first, second, third]);
+    expect(runtime.startSession).toHaveBeenCalledExactlyOnceWith(id, '[bot] one', expect.anything());
+    expect(runtime.continueSession.mock.calls).toEqual([
+      [id, '[bot] two', expect.anything()], [id, '[bot] three', expect.anything()],
+    ]);
+    for (const [i, text] of ['one', 'two', 'three'].entries()) {
+      expect(sendReply).toHaveBeenNthCalledWith(i + 1, expect.objectContaining({ text, replyContext: alert(text).replyContext }));
+    }
+    handler.dispose();
+  });
+
+  test('groups separate image alerts with their own captions and reply targets', async () => {
+    const { handler, runtime, pushMessage, sendReply } = createFixture({ mediaCoalesceMs: 20 });
+    const alert = (id: string) => ({
+      platform: RetainedImPlatform.Popo, chatId: 'room', chatType: ImPeerKind.Group, senderId: 'bot',
+      messageId: id, replyContext: { replyToMessageId: id }, text: id,
+      attachments: [{ kind: DshImAttachmentKind.Image, mimeType: 'image/png', dataBase64: 'YWJj' }],
+    });
+    const complete = (id: string) => {
+      pushMessage('cowork-session-1', { id, type: ImReplyMessageType.Assistant, content: 'done ' + id });
+      runtime.emit('complete', 'cowork-session-1');
+    };
+    runtime.startSession.mockImplementationOnce(async () => complete('one'));
+    runtime.continueSession.mockImplementationOnce(async () => complete('two'));
+    await Promise.all([handler.enqueue(alert('one')), handler.enqueue(alert('two'))]);
+    const images = expect.objectContaining({ imageAttachments: [expect.anything()] });
+    expect(runtime.startSession).toHaveBeenCalledExactlyOnceWith('cowork-session-1', '[bot] one', images);
+    expect(runtime.continueSession).toHaveBeenCalledExactlyOnceWith('cowork-session-1', '[bot] two', images);
+    for (const [i, id] of ['one', 'two'].entries()) {
+      expect(sendReply).toHaveBeenNthCalledWith(i + 1, expect.objectContaining({
+        text: 'done ' + id, replyContext: alert(id).replyContext,
+      }));
+    }
+    handler.dispose();
+  });
+
+  test('a group image burst accepts one caption but keeps later text separate', async () => {
+    const { handler, runtime } = createFixture({ mediaCoalesceMs: 20 });
+    const group = { platform: RetainedImPlatform.Popo, chatId: 'room', chatType: ImPeerKind.Group, senderId: 'alice' };
+    const image = { ...group, text: '', attachments: [{ kind: DshImAttachmentKind.Image, mimeType: 'image/png', dataBase64: 'YWJj' }] };
+    runtime.startSession.mockImplementationOnce(async id => { runtime.emit('complete', id); });
+    runtime.continueSession.mockImplementationOnce(async () => { runtime.emit('complete', 'cowork-session-1'); });
+    await Promise.all([
+      handler.enqueue(image), handler.enqueue(image), handler.enqueue({ ...group, text: 'caption' }),
+      handler.enqueue({ ...group, text: 'unrelated' }),
+    ]);
+    expect(runtime.startSession).toHaveBeenCalledExactlyOnceWith('cowork-session-1', '[alice] caption',
+      expect.objectContaining({ imageAttachments: [expect.anything(), expect.anything()] }));
+    expect(runtime.continueSession).toHaveBeenCalledExactlyOnceWith('cowork-session-1', '[alice] unrelated', expect.anything());
+    handler.dispose();
   });
 
   test.each([
@@ -1675,6 +1849,7 @@ describe('DshImInboundHandler', () => {
     // Turn 1 stays in-flight (never emits complete on its own) until interrupted by stopSession.
     runtime.startSession.mockImplementationOnce(async (sessionId: string) => {
       pushMessage(sessionId, { id: 'a-stale', type: 'assistant', content: '第一张图的未完成回复' });
+      runtime.emit('message', sessionId, { type: ImReplyMessageType.Assistant, content: '第一张图的未完成回复' });
       turn1StartedResolve();
     });
 
@@ -1795,6 +1970,27 @@ describe('DshImInboundHandler', () => {
       'main',
     );
     handler.dispose();
+  });
+
+  test('an omitted attachment cannot approve or interrupt another active turn', async () => {
+    const { handler, runtime, sendReply } = createFixture();
+    const event = { platform: RetainedImPlatform.Weixin, chatId: 'peer', senderId: 'peer' };
+    runtime.startSession.mockImplementationOnce(async id => {
+      runtime.emit('permissionRequest', id, {
+        requestId: DSH_APPROVAL_REQUEST_ID_PREFIX + 'approval', toolName: 'bash', toolInput: { command: 'pwd' },
+      });
+    });
+    const active = handler.enqueue({ ...event, text: 'start' });
+    await vi.waitFor(() => expect(sendReply).toHaveBeenCalledOnce());
+    for (const text of ['1', '/stop', '/new']) {
+      await handler.enqueue({ ...event, text, messageId: text, attachmentLimitExceeded: true });
+      expect(sendReply).toHaveBeenLastCalledWith(expect.objectContaining({ text: t('imAttachmentBatchTooLarge') }));
+    }
+    expect(runtime.respondToPermission).not.toHaveBeenCalled();
+    expect(runtime.stopSession).not.toHaveBeenCalled();
+    expect(runtime.continueSession).not.toHaveBeenCalled();
+    handler.dispose();
+    await active;
   });
 
   test('relays WeChat approval requests without interrupting the turn and refreshes contextToken for the final reply', async () => {
@@ -2042,6 +2238,8 @@ describe('DshImInboundHandler', () => {
 
     const turn2 = handler.enqueue({ ...baseEvent, text: 'task 2', messageId: 'm-2' });
     await turn2Started;
+    runtime.emit('message', 'cowork-session-1', { id: 'partial', type: ImReplyMessageType.Assistant, content: '' });
+    runtime.emit('messageUpdate', 'cowork-session-1', 'partial', 'working');
 
     const turn3 = handler.enqueue({ ...baseEvent, text: 'follow up', messageId: 'm-3' });
     await Promise.all([turn2, turn3]);
@@ -2089,7 +2287,7 @@ describe('DshImInboundHandler', () => {
       expect.any(String),
       expect.objectContaining({
         imPlatform: RetainedImPlatform.Feishu,
-        imDeliveryInstruction: expect.stringContaining('lobster_schedule'),
+        imDeliveryInstruction: expect.stringContaining('schedule_create'),
       }),
     );
     runtime.emit('complete', feishuSession.id);

@@ -19,9 +19,9 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { DELIVER_FILE_TOOL } from './delivery-witness-helpers.mjs';
 import {
   assertScheduleToolAllowedForCaller,
-  SCHEDULE_DELIVERY_TARGET_ENUM,
-  SCHEDULE_TOOL_NAME,
+  isScheduleTool,
 } from './host-tools-helpers.mjs';
+import { desktopScheduleTools } from './schedule-tools.mjs';
 import {
   callLobsterBridge,
   getHostState,
@@ -252,42 +252,6 @@ const BUILTIN_HOST_TOOL_SPECS = [
     },
     isConcurrencySafe: false,
   },
-  {
-    name: 'lobster_schedule',
-    description: '管理 LobsterAI 定时任务（查看/创建/修改/启停/删除），仅在用户要求定时提醒或周期任务时调用。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['list', 'create', 'update', 'toggle', 'delete'],
-          description: '操作类型。',
-        },
-        taskId: { type: 'string', description: '任务 ID（update/toggle/delete 必填）。' },
-        name: { type: 'string', description: '任务名称（create 必填）。' },
-        prompt: { type: 'string', description: '触发时执行的指令（create 必填）。' },
-        deliveryTarget: {
-          type: 'string',
-          enum: [...SCHEDULE_DELIVERY_TARGET_ENUM],
-          description: '结果投递位置（可选）。在 IM 对话中创建任务省略时默认 current_chat（自动推送回当前 IM 对话/群）；若用户要求仅留在客户端不推送 IM，传 desktop。修改任务省略时保留原投递设置。',
-        },
-        popoGroup: { type: 'string', description: '泡泡群定时消息的投递目标（create/update）。在该群中填 current，私聊中填用户指定的该机器人已知群号。' },
-        popoAtUids: { type: 'array', items: { type: 'string' }, description: '定时消息要在泡泡群内真正 @ 的成员账号或数字 AppID。使用用户明确指定的对象，姓名不明确时请用户在群里 @ 对方。' },
-        scheduleKind: {
-          type: 'string',
-          enum: ['cron', 'every', 'at'],
-          description: '调度类型：cron / every / at。',
-        },
-        cronExpr: { type: 'string', description: '5 段 cron 表达式（如 "0 9 * * *"）。' },
-        tz: { type: 'string', description: 'IANA 时区（如 "Asia/Shanghai"）。' },
-        everyMinutes: { type: 'number', description: '间隔分钟数（≥1）。' },
-        at: { type: 'string', description: '带时区未来 ISO 时间。' },
-        enabled: { type: 'boolean', description: '是否启用（默认 true）。' },
-      },
-      required: ['action'],
-    },
-    isConcurrencySafe: false,
-  },
 ];
 
 function createBridgeTool(ctx, state, spec) {
@@ -315,14 +279,15 @@ function createBridgeTool(ctx, state, spec) {
     ...(spec.deferLoading === true ? { deferLoading: true } : {}),
     ...(spec.isConcurrencySafe === true ? { isConcurrencySafe: () => true } : {}),
     async execute(args, exec) {
-      if (toolName === SCHEDULE_TOOL_NAME) {
-        assertScheduleToolAllowedForCaller(exec.agent, delegationDepthOf);
-      }
       if (exec.host !== undefined && toolName === DELIVER_FILE_TOOL) {
         throw new Error('lobster_deliver_file only operates on files on this desktop machine.');
       }
       const sessionId = resolveSessionId(exec);
       const bound = resolveSessionContext(ctx, state, sessionId);
+      if (isScheduleTool(toolName)) {
+        assertScheduleToolAllowedForCaller(exec.agent, delegationDepthOf, toolName,
+          bound?.permissionPreset ?? state.defaultPermissionPreset);
+      }
       const workspaceDir = resolveSessionWorkspaceDir(ctx, state, sessionId, bound, exec.agent);
       if (MEMORY_TOOL_NAMES.has(toolName)) {
         const memoryEnabled = typeof bound?.memoryEnabled === 'boolean'
@@ -409,6 +374,9 @@ export function apply(ctx) {
   for (const spec of BUILTIN_HOST_TOOL_SPECS) {
     const disposer = ctx.tools.register(createBridgeTool(ctx, state, spec));
     builtinDisposers.set(spec.name, disposer);
+  }
+  for (const tool of desktopScheduleTools(spec => createBridgeTool(ctx, state, spec))) {
+    builtinDisposers.set(tool.name, ctx.tools.register(tool));
   }
 
   state.syncHostTools = async (payload) => {

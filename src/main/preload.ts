@@ -299,6 +299,7 @@ import { createMessageSpeechBridge } from './conversation/messageSpeechPreload';
 import { createLanguageToolsBridge } from './desktopCompanion/languageToolsPreload';
 import { createImageEditingBridge } from './imageEditingPreload';
 import { NimQrLoginIpc } from './ipcHandlers/nimQrLogin';
+import { nativeCastApi, nativeChat } from './libs/dsh/nativeCastPreload';
 import { createOfficeBridges } from './office/officePreloadBridges';
 import { createWordPanelBridge } from './office/word/wordPanelPreloadBridge';
 import { OpenClawSessionIpc } from './openclawSession/constants';
@@ -2228,6 +2229,10 @@ const desktopApi = {
     },
   } satisfies TerminalBridge,
   dshHost: {
+    nativeChat,
+    cast: nativeCastApi(),
+    selectDesktopSession: (key: string, localId: string) => ipcRenderer.send(DshHostIpc.SelectDesktopSession, key, localId),
+    leaveDesktopSession: (key: string) => ipcRenderer.send(DshHostIpc.LeaveDesktopSession, key),
     workbench: {
       agentChoices: id => ipcRenderer.invoke(WorkbenchIpc.AgentChoices, id),
       confirmAgent: (id, agentId) => ipcRenderer.invoke(WorkbenchIpc.ConfirmAgent, id, agentId),
@@ -2235,7 +2240,7 @@ const desktopApi = {
       updatePreferences: input => ipcRenderer.invoke(WorkbenchIpc.UpdatePreferences, input),
       preview: request => ipcRenderer.invoke(WorkbenchIpc.Preview, request),
       homeShells: target => ipcRenderer.invoke(WorkbenchIpc.HomeShells, target),
-      prepareHomeTool: (target, tabId) => ipcRenderer.invoke(WorkbenchIpc.PrepareHomeTool, target, tabId),
+      prepareHomeTool: (...args) => ipcRenderer.invoke(WorkbenchIpc.PrepareHomeTool, ...args),
       openPreviewTab: (viewId, tabId, placement) => ipcRenderer.invoke(WorkbenchIpc.OpenPreviewTab, viewId, tabId, placement),
       warmPreview: () => ipcRenderer.invoke(WorkbenchIpc.WarmPreview),
       releaseIdlePreview: () => ipcRenderer.invoke(WorkbenchIpc.ReleaseIdlePreview),
@@ -2246,6 +2251,7 @@ const desktopApi = {
       },
       commitPreview: id => ipcRenderer.send(WorkbenchIpc.CommitPreview, id),
       closePreview: () => ipcRenderer.send(WorkbenchIpc.ClosePreview),
+      closePlugin: viewId => ipcRenderer.invoke(WorkbenchIpc.ClosePlugin, viewId),
       followPreviewSubmission: viewId => ipcRenderer.send(WorkbenchIpc.PreviewSubmitted, viewId),
       syncPreviewTurnMeta: (viewId, state) => ipcRenderer.send(WorkbenchIpc.PreviewTurnMeta, viewId, state),
       listPreviewCommands: target => ipcRenderer.invoke(WorkbenchIpc.ListPreviewCommands, target),
@@ -2425,7 +2431,7 @@ const desktopApi = {
         ipcRenderer.removeListener(DshHostIpc.PluginsChanged, handler);
       };
     },
-    listSessionExtensions: () => ipcRenderer.invoke(SessionExtensionIpc.List),
+    listSessionExtensions: (options?: { discoverSidebarTabs?: boolean }) => ipcRenderer.invoke(SessionExtensionIpc.List, options),
     onSessionExtensionsChanged: (listener: (catalog: SessionExtensionCatalogSnapshot) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, catalog: SessionExtensionCatalogSnapshot) =>
         listener(catalog);

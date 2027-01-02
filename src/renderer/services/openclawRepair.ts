@@ -47,6 +47,9 @@ export function resolveOpenClawRepairError(result: OpenClawGatewayRepairResult, 
   switch (result.status?.errorCode) {
     case OpenClawEngineErrorCode.NetworkResourcesUnavailable: return i18nService.t('dshNetworkRepairFailed');
     case OpenClawEngineErrorCode.RuntimeFilesMissing: return i18nService.t('dshBundleRepairFailed');
+    case OpenClawEngineErrorCode.HostBundlePathMismatch:
+    case OpenClawEngineErrorCode.HostPluginImportFailed:
+    case OpenClawEngineErrorCode.HostOpsUnavailable: return i18nService.t('dshHostRepairFailed');
     case OpenClawEngineErrorCode.SessionServiceUnavailable: return i18nService.t('dshSessionRepairFailed');
   }
   const credentialHint = credentialStartupHintKey(result.error) ?? credentialStartupHintKey(result.status?.message);

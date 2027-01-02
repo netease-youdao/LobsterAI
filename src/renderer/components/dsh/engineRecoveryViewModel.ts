@@ -14,6 +14,7 @@ export const EngineRecoveryCause = {
   LoopbackBlocked: 'loopback_blocked',
   NetworkResources: 'network_resources',
   RuntimeFilesMissing: 'runtime_files_missing',
+  HostUnavailable: 'host_unavailable',
   ProfileBootFailed: 'profile_boot_failed',
   CredentialLock: 'credential_lock',
   CredentialAccess: 'credential_access',
@@ -127,6 +128,10 @@ export function classifyEngineRecoveryCause(status: OpenClawEngineStatus | null)
       return EngineRecoveryCause.LoopbackBlocked;
     case OpenClawEngineErrorCode.NetworkResourcesUnavailable:
       return EngineRecoveryCause.NetworkResources;
+    case OpenClawEngineErrorCode.HostBundlePathMismatch:
+    case OpenClawEngineErrorCode.HostPluginImportFailed:
+    case OpenClawEngineErrorCode.HostOpsUnavailable:
+      return EngineRecoveryCause.HostUnavailable;
     case OpenClawEngineErrorCode.RuntimeFilesMissing:
     case OpenClawEngineErrorCode.RuntimeEntryMissing:
       return EngineRecoveryCause.RuntimeFilesMissing;
@@ -147,6 +152,13 @@ function isSensitiveStartupCause(cause: EngineRecoveryCause): boolean {
     || cause === EngineRecoveryCause.CredentialLock
     || cause === EngineRecoveryCause.CredentialAccess
     || cause === EngineRecoveryCause.CredentialInvalid;
+}
+
+function hostFailureHeadline(code?: OpenClawEngineErrorCode): string {
+  if (code === OpenClawEngineErrorCode.HostBundlePathMismatch) return 'dshDockHostPathMismatchHeadline';
+  return code === OpenClawEngineErrorCode.HostPluginImportFailed
+    ? 'dshDockHostImportFailedHeadline'
+    : 'dshDockHostUnavailableHeadline';
 }
 
 export function isEngineBlockingError(status: OpenClawEngineStatus | null): boolean {
@@ -245,12 +257,14 @@ export function resolveBlockingDockModel(input: {
   }
 
   switch (cause) {
+    case EngineRecoveryCause.HostUnavailable:
     case EngineRecoveryCause.SessionService:
       return {
         phase: EngineDockPhase.Blocked,
         tone: escalated ? EngineDockTone.Red : EngineDockTone.Amber,
         cause,
-        headlineKey: escalated ? 'dshDockStillUnavailableHeadline' : 'dshDockSessionHeadline',
+        headlineKey: escalated ? 'dshDockStillUnavailableHeadline'
+          : cause === EngineRecoveryCause.HostUnavailable ? hostFailureHeadline(status.errorCode) : 'dshDockSessionHeadline',
         progressKey: 'dshDockRecoveringGeneric',
         primaryAction: escalated ? EngineRecoveryAction.ExportDiagnostics : EngineRecoveryAction.Recover,
         primaryLabelKey: escalated ? 'dshDockExportDiagnostics' : 'dshDockRecoverNow',
@@ -464,7 +478,8 @@ export function resolveDoctorChecks(status: OpenClawEngineStatus | null): Engine
             id: EngineDoctorCheckId.Runtime,
             titleKey: 'dshDoctorCheckRuntime',
             status: EngineDoctorCheckStatus.Error,
-            detailKey: 'dshDoctorRuntimeError',
+            detailKey: cause === EngineRecoveryCause.HostUnavailable
+              ? hostFailureHeadline(status.errorCode) : 'dshDoctorRuntimeError',
             action: EngineRecoveryAction.Recover,
             actionLabelKey: 'dshDockRecoverNow',
           }

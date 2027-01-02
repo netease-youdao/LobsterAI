@@ -300,6 +300,8 @@ export interface DshHostSessionContext {
   officeAgentPrompt?: string;
   mediaTurnInstruction?: string;
   imDeliveryInstruction?: string;
+  /** Only a local user continuation in a scheduled task's run conversation. */
+  scheduleFollowUpId?: string | null;
   executionMode?: string;
   memoryEnabled?: boolean;
   permissionPreset?: DshPermissionPreset;
@@ -762,6 +764,7 @@ export class DshHostManager extends EventEmitter {
   private runtimeVersion: string | null = null;
   private lastError: string | null = null;
   private startupErrorCode?: OpenClawEngineErrorCode;
+  private bootDiagnostics?: ExtensionBootDiagnostics;
   private readonly activeHostBundleDir: string;
   private activeChannelsBundleDir: string | null = null;
   private channelsUnavailable = false;
@@ -1577,7 +1580,7 @@ export class DshHostManager extends EventEmitter {
         this.emit('pluginsChanged', change && typeof change === 'object' ? change : {});
       });
       await client.connect(launchUrl);
-      await checkHostHealth(client, this.activeHostBundleDir, profileBundle);
+      await checkHostHealth(client, this.activeHostBundleDir, profileBundle, this.bootDiagnostics);
       if (!this.isBaseProfile()) await this.cuaSettings?.bindAccount(client);
       if (this.activeChannelsBundleDir) this.channelsUnavailable = !await checkChannelsHealth(client);
       await this.pluginRecovery.verify(client);
@@ -1640,7 +1643,8 @@ export class DshHostManager extends EventEmitter {
           console.warn('[DSH Host] Host bundle link disappeared during startup, rebuilding it once');
           return this.doStart({}, undefined, true, retriedWorkspaceIndex);
         }
-        if (preparingProfile) {
+        // A base profile would link to the same managed bundle path.
+        if (preparingProfile && this.startupErrorCode !== OpenClawEngineErrorCode.HostBundlePathMismatch) {
           console.warn('[DSH Host] Could not prepare the normal profile, using built-in bundles');
           return this.doStart({}, DshProfileRecoveryState.BaseBlocked, retriedLink, retriedWorkspaceIndex);
         }
@@ -1909,6 +1913,7 @@ export class DshHostManager extends EventEmitter {
     return new Promise<string>((resolve, reject) => {
       let stderrBuf = '';
       const diagnostics = new ExtensionBootDiagnostics();
+      this.bootDiagnostics = diagnostics;
       let settled = false;
 
       const timeout = (budget: number): void => {
@@ -1965,10 +1970,9 @@ export class DshHostManager extends EventEmitter {
         if (this.child === child && isWorkspaceRegistryStorageFailure(text)) {
           this.workspaceStorageFailureDetected = true;
         }
-        if (!settled) {
-          diagnostics.observe(text);
-          stderrBuf = (stderrBuf + text + '\n').slice(-2000);
-        }
+        // stdout can deliver the launch URL before stderr reports plugin import failures.
+        if (!settled || (this.child === child && this.phase === DshHostPhase.Starting)) diagnostics.observe(text);
+        if (!settled) stderrBuf = (stderrBuf + text + '\n').slice(-2000);
       });
 
       child.once('error', (error: Error) => {

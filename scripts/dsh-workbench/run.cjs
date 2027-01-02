@@ -21,6 +21,12 @@ const { verifyRecovery, verifyHistory } = require('./recovery.cjs');
 const { verifyBoundaries, seedHistory, verifyDisabled, verifyEnabled } = require('./boundaries.cjs');
 
 async function main() {
+  // Most existing suites intentionally exercise the legacy full-page WebUI.
+  // Native chat and Computer Use must exercise the actual product default.
+  const nativeChat = process.argv[2] === 'native-chat';
+  if (!nativeChat && !['cua', 'schedule', 'full', 'ci'].includes(process.argv[2])) {
+    process.env.LOBSTERAI_DSH_CHAT ??= 'webui';
+  }
   if (process.argv[2] === 'home-tools') return require('./home-tools.cjs').run();
   if (process.argv[2] === 'artifact-guide') return require('./artifact-guide.cjs').run();
   if (process.argv[2] === 'artifact-history') return require('./artifact-history.cjs').run();
@@ -97,8 +103,10 @@ async function main() {
     if (catalog) assert(process.env.WORKBENCH_PLUGIN_SOURCE, 'Provide plugin samples in WORKBENCH_PLUGIN_SOURCE');
     if (betterSidebar) assert(process.env.WORKBENCH_PLUGIN_SOURCE, 'Provide Better Sidebar in WORKBENCH_PLUGIN_SOURCE');
     profile = createProfile(model, only === 'lifecycle' ? undefined : process.env.WORKBENCH_PLUGIN_SOURCE,
-      catalog ? ['dsh-grind', 'dsh-context', '@zseven-w/dsh-game-studio', '@zseven-w/dsh-openpencil']
-        : betterSidebar ? ['dsh-better-sidebar'] : undefined);
+      nativeChat ? ['dsh-context', '@zseven-w/dsh-game-studio', '@zseven-w/dsh-openpencil']
+        : catalog ? ['dsh-grind', 'dsh-context', '@zseven-w/dsh-game-studio', '@zseven-w/dsh-openpencil']
+        : betterSidebar ? ['dsh-better-sidebar'] : undefined, nativeChat || (!catalog && !betterSidebar));
+    if (nativeChat && !profile.versions['dsh-context']) require('./native-chat.cjs').seedLegacySessionViews(profile);
     report.plugins = profile.versions;
     report.versionExemptions = profile.versionExemptions;
     const billing = only === 'plan' || only === 'byok';
@@ -124,6 +132,7 @@ async function main() {
       desktop = await launch(profile, model, options);
       return desktop;
     };
+    if (nativeChat) await require('./native-chat.cjs').verifyNativeChat({ ...context(), relaunch });
     if (betterSidebar) await require('./better-sidebar.cjs').verifyBetterSidebar(context());
     if (only === 'appearance') await require('./appearance.cjs').verifyAppearance(context());
     if (only === 'artifact-formats') await require('./artifact-formats.cjs').verifyFormats(context());
@@ -205,6 +214,7 @@ async function main() {
       await require('./conversation.cjs').verifyConversation(context(), !standard);
     }
     if (only === 'work-details') await require('./work-details.cjs').verifyWorkDetails(context(), relaunch);
+    if (only === 'schedule') await require('./schedule.cjs').verifySchedule(context(), relaunch);
     if (only === 'todos') await require('./todos.cjs').verifyTodos(context(), relaunch);
     if (firstSend) await require('./history-pages.cjs').verifyFirstSend(context(), relaunch);
     if (only === 'history-recovery') await require('./history-recovery.cjs').verifyHistoryRecovery(context(), relaunch);

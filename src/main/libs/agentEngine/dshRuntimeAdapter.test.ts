@@ -833,6 +833,7 @@ describe('DshRuntimeAdapter', () => {
       coworkSessionId: 'cw-fresh',
       traceId: llmTrace!.traceId,
       userQuestionsDisabled: true,
+      scheduleFollowUpId: null,
     }));
     if (!scheduled) {
       expect(bindSessionContext).toHaveBeenCalledWith(expect.objectContaining({ sessionTitle: { desktopTitle: 'Fresh chat' } }));
@@ -3780,6 +3781,8 @@ describe('DshRuntimeAdapter', () => {
       id: 'cw-scheduled-auto',
       cwd: '/tmp/work',
       agentId: 'main',
+      scheduledTaskId: 'daily-brief',
+      userQuestionsDisabled: true,
     });
 
     const waterfallMap = new Map<string, (evt: DshWaterfallEvent) => Promise<DshWaterfallOutcome>>();
@@ -3816,6 +3819,7 @@ describe('DshRuntimeAdapter', () => {
 
     const bindSessionContext = vi.fn(async () => ({ ok: true }));
     const consumeApprovalCallContext = vi.fn(() => null);
+    let taskExists = true;
     const adapter = new DshRuntimeAdapter({
       hostManager: {
         start: vi.fn(async () => undefined),
@@ -3827,6 +3831,7 @@ describe('DshRuntimeAdapter', () => {
       },
       store,
       resolveDefaultPermissionPreset: () => DshPermissionPreset.WorkspaceWrite,
+      hasScheduledTask: () => taskExists,
     });
     adapter.on('permissionRequest', (_sid, req) => {
       permissionRequests.push(req);
@@ -3841,6 +3846,7 @@ describe('DshRuntimeAdapter', () => {
       expect.objectContaining({
         sessionId: 'dsh-auto-1',
         permissionPreset: DshPermissionPreset.FullAccess,
+        scheduleFollowUpId: null,
       }),
     );
     expect(approvalOutcome).toEqual({ kind: 'result', value: 'allowed-once' });
@@ -3856,6 +3862,20 @@ describe('DshRuntimeAdapter', () => {
       expect.objectContaining({
         sessionId: 'dsh-auto-1',
         permissionPreset: DshPermissionPreset.WorkspaceWrite,
+        scheduleFollowUpId: 'daily-brief',
+      }),
+    );
+
+    // Once the linked task is deleted, continuations omit scheduleFollowUpId.
+    taskExists = false;
+    (fakeClient.followSession as ReturnType<typeof vi.fn>).mockImplementationOnce(async function* () {
+      yield { type: 'event', event: { type: 'turn/end', seq: 4, data: {} } };
+    });
+    await adapter.continueSession('cw-scheduled-auto', 'Follow up after task deletion');
+    expect(bindSessionContext).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        sessionId: 'dsh-auto-1',
+        scheduleFollowUpId: null,
       }),
     );
   });
@@ -3919,6 +3939,7 @@ describe('DshRuntimeAdapter', () => {
       expect.objectContaining({
         sessionId: 'dsh-media-1',
         mediaTurnInstruction: '',
+        scheduleFollowUpId: null,
       }),
     );
   });
@@ -5192,6 +5213,32 @@ describe('DshRuntimeAdapter', () => {
     expect(forkSession).not.toHaveBeenCalled();
   });
 
+  test.each(['before', 'during'])('blocks a context reset if a run intervenes %s native creation', async when => {
+    const { store, session, messages } = createInMemoryStore({
+      id: 'reset-race', cwd: '/tmp', claudeSessionId: DSH_SESSION_ID_PREFIX + 'original', messages: [],
+    });
+    let active = when === 'before';
+    store.remote = {
+      assertActor: vi.fn(), assertNoDeletionEffect: vi.fn(), get: () => null,
+      activeDecisionRun: () => active ? { runId: 'pending' } : null,
+      run: () => active ? { runId: 'pending' } : null,
+    } as unknown as DshCoworkStorePort['remote'];
+    const createSession = vi.fn(async () => {
+      active = true;
+      return { sessionId: 'replacement' };
+    });
+    const deleteSessionFiles = vi.fn();
+    const adapter = new DshRuntimeAdapter({ store, hostManager: {
+      isReady: () => true, getClient: () => ({ createSession } as unknown as DshTypertClient),
+      start: vi.fn(), deleteSessionFiles, bindSessionContext: vi.fn(),
+    } });
+    await expect(adapter.resetSessionContext(session.id)).rejects.toThrow();
+    expect(createSession).toHaveBeenCalledTimes(when === 'before' ? 0 : 1);
+    expect(session.claudeSessionId).toBe(DSH_SESSION_ID_PREFIX + 'original');
+    expect(messages).toHaveLength(0);
+    expect(deleteSessionFiles).not.toHaveBeenCalled();
+  });
+
   test('resetSessionContext rotates DSH thread in place, removes retired files, inserts divider, and prevents Lazy Context Bridge leak', async () => {
     const messages: CoworkMessage[] = [
       { id: 'u-old', type: 'user', content: 'old secret question', timestamp: 1 },
@@ -6294,7 +6341,10 @@ describe('DshRuntimeAdapter', () => {
         callOps: vi.fn(async (action: string) => {
           if (action === DshOpsAction.CancelDesktopTurn) {
             await releaseCancel.promise;
-            return { status: DshRemoteTurnStatus.Interrupted, hasActiveRun: false };
+            return { status: DshRemoteTurnStatus.Interrupted, hasActiveRun: false, turn: 1 };
+          }
+          if (action === DshOpsAction.InspectDesktopTurn) {
+            return { status: DshRemoteTurnStatus.Interrupted, hasActiveRun: false, turn: 1 };
           }
           if (action === DshOpsAction.InspectRemoteTurn) {
             // Host died before committing any assistant/message to the journal.
@@ -6345,6 +6395,12 @@ describe('DshRuntimeAdapter', () => {
       releaseCancel.resolve();
       await waitPromise;
       expect(waitDone).toBe(true);
+      expect(client.callOps).toHaveBeenCalledWith(
+        DshOpsAction.InspectDesktopTurn,
+        expect.objectContaining({ sessionId: 'native-recover', requestId: 'req-offline' }),
+        expect.any(AbortSignal),
+        expect.any(Function),
+      );
 
       expect(remote.run(session.id)?.status).toBe(DshRemoteTurnStatus.Interrupted);
       expect(remote.get(`desktopStop:${session.id}`)).toBeNull();
@@ -6404,8 +6460,8 @@ describe('DshRuntimeAdapter', () => {
 
       const client = {
         callOps: vi.fn(async (action: string, params?: Record<string, unknown>) => {
-          if (action === DshOpsAction.CancelDesktopTurn) {
-            return { status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false };
+          if (action === DshOpsAction.CancelDesktopTurn || action === DshOpsAction.InspectDesktopTurn) {
+            return { status: DshRemoteTurnStatus.Succeeded, hasActiveRun: false, turn: 1 };
           }
           if (action === DshOpsAction.InspectRemoteTurn) {
             const afterSeq = typeof params?.afterSeq === 'number' ? params.afterSeq : -1;
@@ -6440,6 +6496,12 @@ describe('DshRuntimeAdapter', () => {
 
       adapter.syncHostConnection();
       await vi.waitFor(() => expect(remote.run(session.id)?.status).toBe(DshRemoteTurnStatus.Succeeded));
+      expect(client.callOps).toHaveBeenCalledWith(
+        DshOpsAction.InspectDesktopTurn,
+        expect.objectContaining({ sessionId: 'native-upgrade', requestId: 'req-upgrade' }),
+        expect.any(AbortSignal),
+        expect.any(Function),
+      );
 
       const assistants = messages.filter(m => m.type === 'assistant');
       expect(assistants).toHaveLength(1);

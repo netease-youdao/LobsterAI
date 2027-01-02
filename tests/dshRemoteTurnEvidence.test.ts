@@ -298,39 +298,57 @@ test('local steer evidence never authorizes remote cancellation or approval of a
 
 function stoppedWithLateNotice() {
   const abort = (seq: number, turn: number) => row(seq, 'turn/end', { turn, reason: { kind: 'aborted', reason: { kind: 'user' } } });
-  const events = [...originalTurn, row(4, 'subagent/catalog', { childId: 'A' }), row(5, 'subagent/catalog', { childId: 'B' }),
-    abort(6, 1), inbox(7, [childNotice('A')]), start(8, 2), inbox(9, [], 1), row(10, 'user/message', childNotice('A')),
-    ...stepInput(11, childNotice('B')).slice(0, 1), abort(12, 2)];
+  const root = { ...input('root'), role: 'user', content: [] };
+  const catalog = (seq: number, childId: string) => row(seq, 'subagent/catalog', { childId, mode: 'continuable', childCreatedAt: 1000 });
+  const notice = (id: string) => ({ ...childNotice(id), role: 'user', content: [] });
+  const events: Array<ReturnType<typeof row> & { time?: number }> = [inbox(0, [root]), start(1, 1), inbox(2, [], 1), row(3, 'user/message', root), catalog(4, 'A'), catalog(5, 'B'),
+    abort(6, 1), inbox(7, [notice('A')]), start(8, 2), inbox(9, [], 1), row(10, 'user/message', notice('A')),
+    ...stepInput(11, notice('B')).slice(0, 1), abort(12, 2)].map((event, index) => ({ ...event, time: index + 1000 }));
   const activation = { id: 'task', source: { kind: 'agent-message', form: 'relay', senderSessionId: 'parent' } };
   const childEvents = [row(0, 'subagent/descriptor', { version: 3, provider: 'spawn', mode: 'continuable' }),
     inbox(1, [activation]), start(2, 1), inbox(3, [], 1), row(4, 'user/message', activation), end(5, 1)];
-  const child = { status: 'idle', session: { inheritedEventCount: 0, header: { origin: 'subagent', parentSession: 'parent' },
-    snapshotEvents: () => childEvents } };
-  const nextStep = [childNotice('B')];
+  const childAgent = (id: string) => ({
+    status: 'idle', inbox: { hasPending: false },
+    session: { inheritedEventCount: 0, header: { origin: 'subagent', parentSession: 'parent', id, createdAt: 1000 },
+      get seq() { return childEvents.length; }, snapshotEvents: () => childEvents },
+  });
+  const child = childAgent('B');
+  const nextStep = [notice('B')];
   const splice = vi.fn((target: string, start: number, removedCount: number, inserted: object[]) => {
-    events.push(row(events.length, 'agent/inbox/spliced', { target, start, removedCount, inserted, outcome: 'canceled' }));
+    events.push({ ...row(events.length, 'agent/inbox/spliced', { target, start, removedCount, inserted, outcome: 'canceled' }), time: 1013 });
     nextStep.splice(start, removedCount);
   });
-  const parent = { status: 'idle', session: { inheritedEventCount: 0, get seq() { return events.length; }, snapshotEvents: () => events },
+  const parent = { status: 'idle', runMaintenance: (job: (signal: AbortSignal) => unknown) => job(new AbortController().signal),
+    session: { inheritedEventCount: 0, get seq() { return events.length; }, snapshotEvents: () => events },
     inbox: { nextStep, nextTurn: [], get hasPending() { return nextStep.length > 0; }, splice } };
-  const agents = new Map<string, unknown>([['parent', parent], ['B', child]]);
-  const ctx = { get: (key: string) => key === 'agents' ? agents : undefined };
+  const agents = new Map<string, unknown>([['parent', parent], ['A', childAgent('A')], ['B', child]]);
+  const sessions = { flush: vi.fn(async () => true) };
+  const ctx = { get: (key: string) => key === 'agents' ? agents : key === 'sessions' ? sessions : undefined };
   const params = { sessionId: 'parent', requestId: 'root' };
-  const stop = () => remoteTurnOperation(ctx, params, true, true);
-  return { events, childEvents, agents, child, parent, ctx, params, stop, splice };
+  const stop = () => remoteTurnOperation(ctx, { ...params, confirmChildren: { turn: 2 } }, true, true);
+  return { events, childEvents, agents, child, parent, ctx, params, stop, splice, sessions };
 }
 
 test('only the pending desktop stop can discard a verified child notice left after the second user abort', async () => {
   const { ctx, params, stop, splice, events } = stoppedWithLateNotice();
   expect(await remoteTurnOperation(ctx, params, true)).toMatchObject({ status: 'running', hasActiveRun: true });
-  expect(await remoteTurnOperation(ctx, params, false, true)).toMatchObject({ canFinalizeStop: true });
+  expect(await remoteTurnOperation(ctx, params, false, true)).toMatchObject({ canFinalizeChildren: true });
   expect(splice).not.toHaveBeenCalled();
   expect(await stop()).toMatchObject({ status: 'cancelled', hasActiveRun: false });
-  expect(await stop()).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  expect(await remoteTurnOperation(ctx, params, true, true)).toMatchObject({ status: 'cancelled', hasActiveRun: false });
   expect(splice).toHaveBeenCalledExactlyOnceWith('next-step', 0, 1, []);
   expect(inspectRemoteTurn(events, 0, 'root')).toMatchObject({ status: 'cancelled', hasActiveRun: false });
   events.push(inbox(14, [input('successor')]), start(15, 3), inbox(16, [], 1), end(17, 3));
   expect(inspectRemoteTurn(events, 0, 'root')).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+});
+
+test('a stopped notice cannot release the parent until a retry persists its removal', async () => {
+  const { sessions, stop, splice, ctx, params } = stoppedWithLateNotice();
+  sessions.flush.mockResolvedValueOnce(false);
+  expect(await stop()).toMatchObject({ status: 'unknown' });
+  expect(await remoteTurnOperation(ctx, params, false, true)).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  expect(splice).toHaveBeenCalledOnce();
+  expect(sessions.flush).toHaveBeenCalledTimes(2);
 });
 
 test('a stop preserves foreign, active, reused, mixed or changed queues and unsettled jobs', async () => {
@@ -384,10 +402,11 @@ test('after restart only the exclusive stop writer can persist a discard, withou
   const open = vi.fn(async (id: string, access: string) => ({
     id, access, inheritedEventCount: 0, read: async () => ({ events: rows }), append, flush, close: vi.fn(),
   }));
-  const ctx = { get: (key: string) => key === 'agents' ? agents : { open } };
+  const ctx = { get: (key: string) => key === 'agents' ? agents : { open, get: () => undefined } };
   await remoteTurnOperation(ctx, params, false, true);
   expect(append).not.toHaveBeenCalled();
-  expect(await remoteTurnOperation(ctx, params, true, true)).toMatchObject({ status: 'cancelled', hasActiveRun: false });
+  expect(await remoteTurnOperation(ctx, { ...params, confirmChildren: { turn: 2 } }, true, true))
+    .toMatchObject({ status: 'cancelled', hasActiveRun: false });
   expect(open).toHaveBeenCalledWith('parent', 'write');
   expect(await remoteTurnOperation(ctx, params, false)).toMatchObject({ status: 'cancelled', hasActiveRun: false });
   expect(append).toHaveBeenCalledExactlyOnceWith([expect.objectContaining({ seq: 13, type: 'agent/inbox/spliced',

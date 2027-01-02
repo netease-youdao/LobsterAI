@@ -174,10 +174,11 @@ async function verifyStartupComposition({ desktop, step, model, capture }) {
     await session(page, title).first().click();
     await page.waitForFunction(id =>
       document.querySelector('[data-workbench-composer]')?.dataset.workbenchComposer === id, id);
-    // A cold preview shows local history while the native view starts.
+    // A cold open keeps the local reply visible until DSH takes over. Only
+    // switches between mounted transcripts use the waiting placeholder.
     const local = transcript(page);
-    await local.getByText(second, { exact: true }).first().waitFor();
     assert.equal(await local.getAttribute('aria-busy'), 'false');
+    await local.getByText(second, { exact: true }).first().waitFor();
     const editor = input();
     const prefix = '确认会议日期，';
     await editor.fill(prefix);

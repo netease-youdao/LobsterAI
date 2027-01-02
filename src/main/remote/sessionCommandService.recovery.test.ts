@@ -2,13 +2,16 @@ import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
 import { afterEach, expect, it, vi } from 'vitest';
 
+import { CoworkSessionStatusValue } from '../../shared/cowork/constants';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction, DshRemoteTurnUnknownReason, DshSessionIdleReason } from '../../shared/dshEngine/hostConstants';
-import { type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
+import { RemoteCommandKind, type RemoteOwner, RemoteRunStatus } from '../../shared/remote/constants';
 import { RemoteInputOperationPhase } from '../../shared/remote/input';
 import type { CoworkStore } from '../coworkStore';
 import { type CoworkModelOperationProof, type CoworkRuntime, CoworkRuntimeDiagnosticEvent, type CoworkSessionRecoverySnapshot } from '../libs/agentEngine/types';
 import { DSH_REMOTE_BINDING_VERSION, DshRemoteTurnEvidence, DshRemoteTurnStatus } from '../libs/dsh/dshRemoteTurnEvidence';
 import type { DshTypertClient } from '../libs/dsh/dshTypertClient';
+import { mobileRequestId, payloadHash } from './canonical';
+import { RemoteInboxState } from './legacyRunEvidence';
 import type { RemoteModelCatalog } from './remoteModelCatalog';
 import { RemoteStore } from './remoteStore';
 import { SessionCommandService } from './sessionCommandService';
@@ -269,6 +272,208 @@ it('restarts an unfinished explicit stop automatically and retries a transient c
   expect(f.remote.get('pendingRunStop:task')).toBeNull();
 });
 
+const returned = {
+  status: DshRemoteTurnStatus.Cancelled, turn: 3, hasActiveRun: true, pendingItem: 'claimed',
+  activity: { nextTurn: 1, nextStep: 0, children: 0 },
+};
+const withdrawn = { status: DshRemoteTurnStatus.Cancelled, turn: returned.turn, hasActiveRun: false };
+
+function mobileStop() {
+  const f = fixture();
+  const { remote, store, runtime } = f;
+  const id = 'task', runId = 'run', commandId = 'phone';
+  const requestId = mobileRequestId(runId);
+  const request = { commandId, type: RemoteCommandKind.SendMessage, payload: { text: 'continue' } };
+  const operation = { owner, commandId, sessionId: id, runId, phase: RemoteInboxState.Executing,
+    requestHash: payloadHash(request), inboxKey: 'inbox:phone' };
+  remote.bindRemote(id, 'remote', 'pc');
+  remote.beginRun(id, runId, commandId);
+  remote.put(operation.inboxKey, {
+    owner, localSessionId: id, remoteSessionId: 'remote', runId, state: RemoteInboxState.Executing,
+    command: { commandId, runId, type: request.type, request, requestHash: operation.requestHash,
+      claimId: 'claim', claimToken: 'permit', claimUntil: '2099-01-01T00:00:00Z' },
+  });
+  remote.recordCommittedExecution(commandId, operation, {
+    version: 1, sequence: 1, operationId: commandId, operationDigest: payloadHash(operation),
+    previousDigest: '0'.repeat(64), recordDigest: 'a'.repeat(64), identityDigest: 'b'.repeat(64),
+  });
+  remote.markExecutionDispatch(id, runId);
+  const gateway = { runId: requestId, remoteRunId: runId, sessionKey: 'native', gatewayBootId: DSH_REMOTE_BINDING_VERSION };
+  remote.put('gatewayRun:task', gateway);
+  remote.markRunDispatched(id);
+  remote.updateRun(id, RemoteRunStatus.Cancelling);
+  const read = store.getSession.bind(store);
+  vi.spyOn(store, 'getSession').mockImplementation(sessionId => ({
+    ...read(sessionId)!, claudeSessionId: DSH_SESSION_ID_PREFIX + gateway.sessionKey,
+  }));
+  store.updateSession(id, { status: CoworkSessionStatusValue.Running });
+  const callOps = vi.fn().mockResolvedValue(withdrawn);
+  const client = { callOps } as unknown as DshTypertClient;
+  const evidence = new DshRemoteTurnEvidence(() => store, () => client);
+  runtime.cancelSessionConfirmed.mockImplementation((sessionId, timeout, check, authorize) =>
+    evidence.cancel(sessionId, timeout, undefined, check, authorize).catch(() => false));
+  f.setReady(false);
+  return { ...f, id, requestId, callOps, gateway, stop: () => f.service.recovery.requestStop(id) };
+}
+
+it('targets only the original unopened input after a mobile cancel and rechecks it before settlement', async () => {
+  const f = mobileStop();
+  f.callOps.mockResolvedValueOnce({ status: DshRemoteTurnStatus.Running }).mockResolvedValueOnce(returned);
+  expect(await f.stop()).toBe(true);
+  expect(f.callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.InspectRemoteTurn, DshOpsAction.CancelRemoteTurn, DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectRemoteTurn,
+  ]);
+  expect(f.callOps.mock.calls[2][1]).toEqual({ sessionId: 'native', requestId: f.requestId,
+    confirmReturnedInput: { turn: returned.turn, itemId: returned.pendingItem } });
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Cancelled);
+  expect(f.remote.get('pendingRunStop:task')).toBeNull();
+  expect(f.remote.get('desktopStop:task')).toBeNull();
+  expect(f.store.getSession(f.id)?.status).toBe(CoworkSessionStatusValue.Idle);
+});
+
+it('only an authorized phone stop retries the original failed flush and verifies the receipt', async () => {
+  const f = mobileStop();
+  const target = { turn: returned.turn, itemId: returned.pendingItem };
+  const failed = { status: DshRemoteTurnStatus.Unknown, hasActiveRun: true, pendingReturnedInputFlush: target };
+  f.callOps.mockResolvedValueOnce(failed).mockResolvedValueOnce(failed);
+  expect(await f.runtime.cancelSessionConfirmed(f.id)).toBe(false);
+  expect(await f.stop()).toBe(true);
+  expect(f.callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.InspectRemoteTurn, DshOpsAction.InspectRemoteTurn, DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectRemoteTurn,
+  ]);
+  expect(f.callOps.mock.calls[2][1]).toMatchObject({ requestId: f.requestId, confirmReturnedInput: target });
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Cancelled);
+});
+
+it('recovers an existing phone stop after restart without a second generic cancel or prompt', async () => {
+  vi.useFakeTimers();
+  const f = mobileStop();
+  f.service.recovery.rememberStop(f.id);
+  f.service.recovery.dispose();
+  new RemoteStore(f.db);
+  const restarted = f.createService();
+  f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ ...returned, gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    sessionKey: f.gateway.sessionKey, runId: f.requestId }));
+  f.callOps.mockResolvedValueOnce(returned);
+  f.setReady(true);
+  restarted.recovery.gatewayReady();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.callOps.mock.calls.map(([action]) => action)).toEqual([
+    DshOpsAction.InspectRemoteTurn, DshOpsAction.CancelDesktopTurn, DshOpsAction.InspectRemoteTurn,
+  ]);
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Cancelled);
+  expect(f.remote.get('pendingRunStop:task')).toBeNull();
+  expect(f.remote.get('runCommand:task')).toBe('phone');
+});
+
+it('a generic cancel, another input, or missing mobile authority never grants targeted withdrawal', async () => {
+  const f = mobileStop();
+  f.callOps.mockResolvedValue(returned);
+  expect(await f.runtime.cancelSessionConfirmed(f.id)).toBe(false);
+  f.callOps.mockResolvedValueOnce({ ...returned, activity: { ...returned.activity, nextTurn: 2 } });
+  expect(await f.stop()).toBe(false);
+  f.remote.put('gatewayRun:task', { ...f.gateway, localSteerIds: ['other'] });
+  expect(await f.stop()).toBe(false);
+  f.remote.put('gatewayRun:task', f.gateway);
+  f.remote.put('runCommand:task', 'replacement');
+  expect(await f.stop()).toBe(false);
+  expect(f.callOps.mock.calls.every(([action]) => action === DshOpsAction.InspectRemoteTurn)).toBe(true);
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Reconciling);
+});
+
+it.each([true, false])('a mobile stop requires fresh child discard evidence before settling (confirmed: %s)', async confirmed => {
+  const f = mobileStop();
+  const proof = { status: DshRemoteTurnStatus.Running, turn: 4, canFinalizeChildren: true, hasActiveRun: true };
+  const receipt = { status: DshRemoteTurnStatus.Cancelled, turn: 4, hasActiveRun: false, childDiscardConfirmed: true };
+  f.callOps.mockResolvedValueOnce({ ...proof, status: DshRemoteTurnStatus.Unknown,
+    activity: { nextTurn: 0, nextStep: 1, children: 1, agentRunning: false } })
+    .mockResolvedValueOnce(proof).mockResolvedValueOnce(receipt)
+    .mockResolvedValueOnce({ ...receipt, childDiscardConfirmed: confirmed });
+  expect(await f.stop()).toBe(confirmed);
+  expect(f.callOps.mock.calls[2][1]).toMatchObject({ requestId: f.requestId, confirmChildren: { turn: 4 } });
+  expect(f.remote.run(f.id)?.status).toBe(confirmed ? RemoteRunStatus.Cancelled : RemoteRunStatus.Reconciling);
+  expect(f.store.getSession(f.id)?.status).toBe(confirmed ? CoworkSessionStatusValue.Idle : CoworkSessionStatusValue.Running);
+});
+
+it('keeps the original phone stop pending when a successor appears during withdrawal', async () => {
+  const f = mobileStop();
+  f.callOps.mockResolvedValueOnce(returned).mockResolvedValueOnce(withdrawn)
+    .mockResolvedValueOnce({ ...withdrawn, turn: withdrawn.turn + 1 });
+  expect(await f.stop()).toBe(false);
+  expect(f.callOps).toHaveBeenCalledTimes(3);
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(f.remote.get('pendingRunStop:task')).toMatchObject({ runId: f.gateway.remoteRunId });
+});
+
+it('checks the original phone command again before each targeted POST, including a transport retry', async () => {
+  const f = mobileStop();
+  f.callOps.mockResolvedValueOnce(returned).mockImplementationOnce(async (_action, _params, _signal, check) => {
+    check();
+    f.remote.remove('inbox:phone');
+    check();
+    return withdrawn;
+  });
+  expect(await f.stop()).toBe(false);
+  expect(f.callOps).toHaveBeenCalledTimes(2);
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(f.remote.get('pendingRunStop:task')).not.toBeNull();
+});
+
+it.each([
+  { change: 'account generation', invalidate: (f: ReturnType<typeof mobileStop>) => f.switchAccount(owner) },
+  { change: 'deletion guard', invalidate: (f: ReturnType<typeof mobileStop>) => f.remote.advanceDeletionGuard(f.id) },
+])('rejects a mobile withdrawal if the $change changes during inspection', async ({ invalidate }) => {
+  const f = mobileStop();
+  f.callOps.mockImplementationOnce(async () => {
+    invalidate(f);
+    return returned;
+  });
+  expect(await f.stop()).toBe(false);
+  expect(f.callOps).toHaveBeenCalledOnce();
+  expect(f.remote.get('pendingRunStop:task')).not.toBeNull();
+});
+
+it('leaves settlement to the desktop worker if it takes over during the final remote inspection', async () => {
+  const f = mobileStop();
+  f.callOps.mockResolvedValueOnce(returned).mockResolvedValueOnce(withdrawn).mockImplementationOnce(async () => {
+    f.remote.put('desktopStop:task', { runId: f.gateway.remoteRunId, requestId: f.requestId });
+    return withdrawn;
+  });
+  expect(await f.stop()).toBe(false);
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Cancelling);
+  expect(f.store.getSession(f.id)?.status).toBe(CoworkSessionStatusValue.Running);
+  expect(f.remote.get('pendingRunStop:task')).not.toBeNull();
+});
+
+it.each([true, false])('recovers a live stream after a mobile withdrawal (still active: %s)', async stillActive => {
+  vi.useFakeTimers();
+  const f = mobileStop();
+  f.runtime.isSessionActive.mockReturnValue(true);
+  f.callOps.mockResolvedValueOnce(returned);
+  expect(await f.stop()).toBe(false);
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Reconciling);
+  expect(f.store.getSession(f.id)?.status).toBe(CoworkSessionStatusValue.Running);
+  f.runtime.isSessionActive.mockReturnValue(stillActive);
+  const release = vi.fn(async (id, requestId, status, check) => {
+    check();
+    expect(requestId).toBe(f.requestId);
+    f.remote.updateRun(id, status);
+    f.store.updateSession(id, { status: CoworkSessionStatusValue.Idle });
+    f.runtime.isSessionActive.mockReturnValue(false);
+    return true;
+  });
+  Object.assign(f.runtime, { reconcileTerminalActiveTurn: release });
+  f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ ...withdrawn, gatewayBootId: DSH_REMOTE_BINDING_VERSION,
+    sessionKey: f.gateway.sessionKey, runId: f.requestId }));
+  f.setReady(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Cancelled);
+  expect(f.remote.get('pendingRunStop:task')).toBeNull();
+  expect(f.store.getSession(f.id)?.status).toBe(CoworkSessionStatusValue.Idle);
+  expect(f.runtime.cancelSessionConfirmed).toHaveBeenCalledOnce();
+  expect(release).toHaveBeenCalledTimes(stillActive ? 1 : 0);
+});
+
 it('ordinary reconnection restores a live run without cancelling or replaying it', async () => {
   vi.useFakeTimers(); const f = fixture(); f.pendingRun();
   f.runtime.querySessionRecovery.mockResolvedValue(f.snapshot({ status: 'running', hasActiveRun: true }));
@@ -276,6 +481,66 @@ it('ordinary reconnection restores a live run without cancelling or replaying it
   await vi.advanceTimersByTimeAsync(30000);
   expect(f.remote.run('task')?.status).toBe('running');
   expect(f.runtime.restoreSessionObservation).toHaveBeenCalledTimes(1);
+  expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
+});
+
+it.each([true, false])('a lost withdrawal receipt cannot bypass local stream release (active: %s)', async active => {
+  vi.useFakeTimers();
+  const f = mobileStop();
+  const finalize = vi.fn();
+  Object.assign(f.store, { finalizeStreamingMessages: finalize });
+  f.runtime.isSessionActive.mockReturnValue(active);
+  f.callOps.mockResolvedValueOnce(returned).mockRejectedValueOnce(new Error('Response lost'));
+  expect(await f.stop()).toBe(false);
+  f.runtime.querySessionRecovery.mockRejectedValue(new Error('History replay unavailable'));
+  f.setReady(true);
+  await vi.advanceTimersByTimeAsync(0);
+  if (active) {
+    expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Reconciling);
+    expect(f.remote.get('pendingRunStop:task')).toMatchObject({ runId: f.gateway.remoteRunId });
+    expect(f.store.getSession(f.id)?.status).toBe(CoworkSessionStatusValue.Running);
+    expect(finalize).not.toHaveBeenCalled();
+    f.runtime.isSessionActive.mockReturnValue(false);
+    await vi.advanceTimersByTimeAsync(1000);
+  }
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Cancelled);
+  expect(f.store.getSession(f.id)?.status).toBe(CoworkSessionStatusValue.Idle);
+  expect(f.remote.get('pendingRunStop:task')).toBeNull();
+  expect(finalize).toHaveBeenCalledExactlyOnceWith(f.id);
+  expect(f.callOps.mock.calls.filter(([action]) => action === DshOpsAction.CancelDesktopTurn)).toHaveLength(1);
+});
+
+it('an original completion racing the final withdrawal inspection keeps its result and history', async () => {
+  const f = mobileStop();
+  f.callOps.mockResolvedValueOnce(returned).mockResolvedValueOnce(withdrawn).mockImplementationOnce(async () => {
+    f.remote.updateRun(f.id, RemoteRunStatus.Succeeded);
+    f.store.updateSession(f.id, { status: CoworkSessionStatusValue.Completed });
+    return withdrawn;
+  });
+  expect(await f.stop()).toBe(false);
+  expect(f.remote.run(f.id)?.status).toBe(RemoteRunStatus.Succeeded);
+  expect(f.remote.get(`runHistory:${f.id}:${f.gateway.remoteRunId}`)).toMatchObject({ status: RemoteRunStatus.Succeeded });
+  expect(f.store.getSession(f.id)?.status).toBe(CoworkSessionStatusValue.Completed);
+});
+
+it('a successor retires only the same owner’s terminal predecessor stop markers, including after upgrade', async () => {
+  vi.useFakeTimers();
+  const f = fixture();
+  f.pendingRun();
+  f.service.recovery.rememberStop('task');
+  const prior = f.remote.get('pendingRunStop:task');
+  f.remote.updateRun('task', RemoteRunStatus.Cancelled);
+  f.remote.put('desktopStop:task', { runId: 'original-run', owner: { ...owner, userId: 'other' } });
+  f.remote.beginRun('task', 'new-run');
+  expect(f.remote.get('pendingRunStop:task')).toBeNull();
+  expect(f.remote.get('desktopStop:task')).not.toBeNull();
+  f.remote.put('pendingRunStop:task', prior);
+  f.remote.put('desktopStop:task', { runId: 'unproven', owner });
+  f.service.recovery.gatewayReady();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(f.remote.get('pendingRunStop:task')).toBeNull();
+  expect(f.remote.get('desktopStop:task')).not.toBeNull();
+  expect(f.remote.get('runHistory:task:original-run')).toMatchObject({ status: RemoteRunStatus.Cancelled });
   expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
 });
 
@@ -368,7 +633,10 @@ it.each(['account', 'target', 'deletion'])('never sends a native cancel when %s 
 
 it('does not resume a stop intent from another service environment', async () => {
   vi.useFakeTimers(); const f = fixture(); f.pendingRun(); f.service.recovery.rememberStop('task');
+  const intent = f.remote.get('pendingRunStop:task');
   f.setTarget('other'); f.service.recovery.gatewayReady(); await vi.advanceTimersByTimeAsync(0);
+  expect(await f.service.recovery.requestStop('task')).toBe(false);
+  expect(f.remote.get('pendingRunStop:task')).toEqual(intent);
   expect(f.runtime.cancelSessionConfirmed).not.toHaveBeenCalled();
 });
 

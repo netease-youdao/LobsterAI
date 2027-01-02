@@ -4,7 +4,7 @@ import { DshRemoteTurnStatus as Status } from '../src/main/libs/dsh/dshRemoteTur
 import { DshRemoteTurnUnknownReason } from '../src/shared/dshEngine/hostConstants';
 import {
   abort, catalog, child, delayed, end, fixture, input, notice, params, prefix, queue, relay,
-  remoteTurnOperation, row, sessionId, siblingReplyFixture, stamp, start, stopped, target, task, user,
+  remoteTurnOperation, row, sessionId, siblingReplyFixture, stamp, start, stopped, stoppedWithoutReply, target, task, user,
 } from './fixtures/dshDesktopChildRecovery';
 
 for (const live of [true, false]) {
@@ -62,7 +62,7 @@ test('a sibling reply requires both children to stay idle and grants only a desk
 });
 
 test('both recovery paths fail closed on a busy, unverified or changed child or journal', async () => {
-  for (const rows of [delayed, stopped]) {
+  for (const rows of [delayed, stopped, stoppedWithoutReply]) {
     for (const change of [
       f => { f.header.parentSession = 'other'; },
       f => { f.header.createdAt++; },
@@ -82,7 +82,7 @@ test('both recovery paths fail closed on a busy, unverified or changed child or 
     ] as Array<(f: ReturnType<typeof fixture>) => void>) {
       const f = fixture(rows);
       change(f);
-      expect((await f.confirm(rows === stopped)).status).toBe(Status.Unknown);
+      expect((await f.confirm(rows !== delayed)).status).toBe(Status.Unknown);
       expect(f.append).not.toHaveBeenCalled();
     }
   }
@@ -140,15 +140,16 @@ test('never discard user, unpaired, unrecognized or changing inputs and never un
 
 test('a failed flush cannot release a stopped parent until a durable retry, even when its live inbox is empty', async () => {
   const f = fixture(stopped, true);
-  f.flush.mockResolvedValueOnce(false);
+  f.flush.mockResolvedValueOnce(false).mockResolvedValueOnce(false);
   expect((await f.confirm()).status).toBe(Status.Unknown);
   expect((await f.observe()).hasActiveRun).toBe(true);
-  expect(await remoteTurnOperation(f.ctx, params, true, true)).toMatchObject({ status: Status.Cancelled, hasActiveRun: false });
+  expect(await f.observe()).toMatchObject({ status: Status.Cancelled, hasActiveRun: false, childDiscardConfirmed: true });
+  expect(f.flush).toHaveBeenCalledTimes(3);
   expect(f.splice).toHaveBeenCalledOnce();
 });
 
-test('an inbox discard is not a terminal receipt if the child reactivates during flush', async () => {
-  const f = fixture(stopped, true);
+test.each([true, false])('a child reactivating during flush blocks settlement (reply=%s)', async includeReply => {
+  const f = fixture(includeReply ? stopped : stoppedWithoutReply, true);
   f.flush.mockImplementationOnce(async () => {
     f.agent.status = Status.Running;
     return true;

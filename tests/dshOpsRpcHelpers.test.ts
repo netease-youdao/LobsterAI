@@ -1,6 +1,12 @@
+import { mkdtempSync, realpathSync, rmSync, symlinkSync } from 'fs';
+import { tmpdir } from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
 import { describe, expect, test, vi } from 'vitest';
+
+import { DshSessionOrigin } from '../src/main/libs/agentEngine/dshExternalEventTranslator';
+import { AgentId } from '../src/shared/agent/constants';
+import { DshPermissionPreset, DshScheduleTool } from '../src/shared/dshEngine/hostConstants';
 
 const HELPERS_URL = pathToFileURL(
   path.resolve('dsh-bundles/lobsterai-host/plugins/ops-rpc-helpers.mjs'),
@@ -31,6 +37,7 @@ type OpsRpcHelpers = {
     state: Record<string, unknown>,
     cwd?: string,
     platform?: NodeJS.Platform,
+    header?: { origin: string; parentSession?: string; isSeeded: boolean },
   ) => Record<string, unknown>;
 };
 
@@ -196,6 +203,18 @@ describe('ops-rpc-helpers mergeBoundSessionContext', () => {
     expect(reset.context.permissionPresetExplicit).toBe(false);
   });
 
+  test('only retains the scheduled task binding for the current follow-up and its steer or settings updates', async () => {
+    const { mergeBoundSessionContext } = await loadHelpers();
+    const { context } = mergeBoundSessionContext({}, {
+      coworkSessionId: 'run', traceId: 'follow-up', scheduleFollowUpId: 'daily',
+    });
+    expect(context.scheduleFollowUpId).toBe('daily');
+    const steer = mergeBoundSessionContext(context, { requestId: 'steer' }).context;
+    expect(mergeBoundSessionContext(steer, { workspaceDir: '/tmp/task' }).context.scheduleFollowUpId).toBe('daily');
+    expect(mergeBoundSessionContext(steer, { scheduleFollowUpId: null }).context).not.toHaveProperty('scheduleFollowUpId');
+    expect(mergeBoundSessionContext(steer, { traceId: 'new-turn' }).context).not.toHaveProperty('scheduleFollowUpId');
+  });
+
   test('sets, preserves, and clears mediaTurnInstruction across turns', async () => {
     const { mergeBoundSessionContext } = await loadHelpers();
 
@@ -271,11 +290,64 @@ test('a remote request without a delegation list has no authorized collaborators
   expect(scope.remoteToolDenied(context, browserTool, {}, false)).toBe(true);
   expect(scope.remoteToolDenied(context, browserTool, {}, true)).toBe(false);
   expect(scope.remoteToolDenied({}, browserTool, {}, false)).toBe(false);
-  expect(scope.remoteToolDenied(context, 'lobster_schedule', { action: 'list' })).toBe(false);
-  expect(scope.remoteToolDenied(context, 'lobster_schedule', { action: 'create' })).toBe(true);
+});
+
+test.each([
+  { remoteAllowedAgentIds: undefined },
+  { remoteAllowedAgentIds: ['main', 'dev'] },
+])('remote sessions can only list schedules with collaborator scope $remoteAllowedAgentIds', async (binding) => {
+  const { mergeBoundSessionContext } = await loadHelpers();
+  const { context } = mergeBoundSessionContext({}, { remoteRequestId: 'phone-request', ...binding });
+  const { remoteToolDenied } = await import(
+    pathToFileURL(path.resolve('dsh-bundles/lobsterai-host/plugins/remote-tool-scope.mjs')).href
+  );
+  const { List, View, Create, Edit } = DshScheduleTool;
+  expect(remoteToolDenied(context, List)).toBe(false);
+  expect(remoteToolDenied(context, List, {})).toBe(false);
+  expect(remoteToolDenied({}, List, {})).toBe(false);
+  for (const name of [View, Create, Edit]) {
+    expect(remoteToolDenied(context, name)).toBe(true);
+    expect(remoteToolDenied(context, name, {})).toBe(true);
+    expect(remoteToolDenied({}, name, {})).toBe(false);
+  }
 });
 
 describe('ops-rpc-helpers resolveFallbackAgentContextForExternalSession', () => {
+  test('a plugin room sees shared directory aliases before the first prompt', async () => {
+    const { resolveFallbackAgentContextForExternalSession: resolve } = await loadHelpers();
+    const root = mkdtempSync(path.join(tmpdir(), 'plugin-owner-'));
+    try {
+      const link = path.join(root, 'alias');
+      symlinkSync(root, link, 'junction');
+      const main = { id: AgentId.Main, workingDirectory: realpathSync(root) };
+      const agents = new Map([[main.id, main], ['research', { id: 'research', workingDirectory: link }]]);
+      const state = { agents, defaultPermissionPreset: DshPermissionPreset.WorkspaceWrite };
+      const header = { origin: DshSessionOrigin.Side, isSeeded: false };
+      expect(resolve(state, main.workingDirectory, process.platform, header))
+        .toMatchObject({ agentId: main.id, permissionPreset: DshPermissionPreset.ReadOnly, memoryEnabled: false });
+      agents.delete('research');
+      expect(resolve(state, main.workingDirectory, process.platform, header))
+        .toMatchObject({ agentId: main.id, permissionPreset: state.defaultPermissionPreset });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('standalone plugin rooms never borrow the specialist selected by cwd', async () => {
+    const { resolveFallbackAgentContextForExternalSession: resolve } = await loadHelpers();
+    const specialist = { id: 'research', workingDirectory: '/work', hostCapabilities: ['private'], systemPrompt: 'private' };
+    const state = { agents: new Map([[specialist.id, specialist]]), defaultPermissionPreset: DshPermissionPreset.FullAccess };
+    const room = { origin: DshSessionOrigin.Side, isSeeded: false };
+    const fallback = resolve(state, '/work', process.platform, room);
+    expect(fallback).toMatchObject({ agentId: AgentId.Main, permissionPreset: DshPermissionPreset.ReadOnly,
+      allowedSkillIds: [], memoryEnabled: false });
+    expect(fallback).not.toHaveProperty('customSystemPrompt');
+    expect(fallback).not.toHaveProperty('unlockedCapabilities');
+    for (const header of [undefined, { ...room, parentSession: 'parent' }, { ...room, isSeeded: true }]) {
+      expect(resolve(state, '/work', process.platform, header).agentId).toBe(specialist.id);
+    }
+  });
+
   test('shared folders never select a specialist, unlock capabilities or inherit full access', async () => {
     const { resolveFallbackAgentContextForExternalSession: resolve } = await loadHelpers();
     const specialist = { id: 'research', workingDirectory: '/work', hostCapabilities: ['custom'], systemPrompt: 'private' };

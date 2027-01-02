@@ -1,8 +1,9 @@
 // Only the trusted desktop composer can send command lines. The host resolves
-// the native agent from its current preview or from its own blank home draft.
-export const WorkbenchCommandScope = { Home: 'home', Session: 'session' } as const;
+// the agent from the selected desktop task, a mounted preview or its own home draft.
+export const WorkbenchCommandScope = { Home: 'home', Session: 'session', Desktop: 'desktop' } as const;
 export type WorkbenchCommandTarget =
   | { scope: typeof WorkbenchCommandScope.Home; cwd: string; agentPreset?: string }
+  | { scope: typeof WorkbenchCommandScope.Desktop; sessionId: string }
   | { scope: typeof WorkbenchCommandScope.Session; sessionId: string; viewId: string };
 
 export interface WorkbenchCommand {

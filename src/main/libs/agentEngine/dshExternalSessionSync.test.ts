@@ -8,6 +8,7 @@ import {
   type CoworkSessionStatus,
   CoworkSessionStatusValue,
 } from '../../../shared/cowork/constants';
+import { DshPermissionPreset } from '../../../shared/dshEngine/hostConstants';
 import { RemoteRunStatus } from '../../../shared/remote/constants';
 import type { CoworkMessage } from '../../coworkStore';
 import {
@@ -16,7 +17,7 @@ import {
   LocalDshSessionBindingStore,
 } from '../dsh/localDshSessionBindingStore';
 import { SessionTitleGenerator } from '../sessionTitleGenerator';
-import { deriveExternalTurnTraceId, DshDurableEventType } from './dshExternalEventTranslator';
+import { deriveExternalTurnTraceId, DshDurableEventType, DshSessionOrigin } from './dshExternalEventTranslator';
 import {
   DshExternalSessionSync,
   type DshExternalSyncClient,
@@ -31,6 +32,7 @@ interface InMemorySession {
   status: CoworkSessionStatus;
   cwd: string;
   agentId: string;
+  permissionPreset?: DshPermissionPreset;
   source: CoworkSessionSource | null;
   parentSessionId?: string | null;
   forkedAt?: number | null;
@@ -50,6 +52,10 @@ function createHarness(options: {
     CREATE TABLE cowork_sessions (
       id TEXT PRIMARY KEY,
       claude_session_id TEXT,
+      source TEXT,
+      agent_id TEXT,
+      permission_preset TEXT,
+      status TEXT,
       scheduled_task_id TEXT,
       updated_at INTEGER NOT NULL DEFAULT 0
     );
@@ -87,6 +93,7 @@ function createHarness(options: {
   };
 
   const coworkStore: DshExternalSyncCoworkStorePort = {
+    assertSessionAccess: vi.fn(),
     getLatestUserMessage: id => sessions.get(id)?.messages.findLast(message => message.type === 'user') ?? null,
     getSession: (sessionId) => sessions.get(sessionId) ?? null,
     getSessionIdByClaudeSessionId: (claudeSessionId) => {
@@ -104,6 +111,7 @@ function createHarness(options: {
         agentId: agentId ?? 'main',
         source: opts?.source ?? CoworkSessionSource.Desktop,
       });
+      created.permissionPreset = opts?.permissionPreset;
       return { id: created.id, title: created.title, cwd: created.cwd, agentId: created.agentId };
     },
     addMessage: (sessionId, message, timestamp, opts) => {
@@ -148,7 +156,10 @@ function createHarness(options: {
         s.claudeSessionId = updates.claudeSessionId;
         insertDbSession(sessionId, updates.claudeSessionId);
       }
-      if (updates.status !== undefined) s.status = updates.status;
+      if (updates.status !== undefined) {
+        s.status = updates.status;
+        db.prepare('UPDATE cowork_sessions SET status=? WHERE id=?').run(s.status, sessionId);
+      }
     },
     hasStoredMessage: (messageId) => [...sessions.values()].some(s => s.messages.some(message => message.id === messageId)),
     getMaxMessageTimestamp: (sessionId) => {
@@ -210,7 +221,9 @@ function createHarness(options: {
 class FakeDshClient extends EventEmitter {
   listSessions = vi.fn(async () => ({ items: [] as Array<Record<string, unknown>> }));
   getSessionEvents = vi.fn(async () => ({ records: [] as Array<Record<string, unknown>>, hasMore: false }));
-  followSession = vi.fn(async function* () {
+  followSession = vi.fn(async function* (
+    _params: { address: { sessionId: string } }, _signal?: AbortSignal,
+  ): AsyncGenerator<Record<string, unknown>> {
     // default empty
   });
   readSessionAttachment = vi.fn(async () => ({
@@ -1139,10 +1152,113 @@ describe('DshExternalSessionSync', () => {
     const created = [...h.sessions.values()].find((s) => s.claudeSessionId === 'dsh:dsh-main-tie');
     expect(created).toBeDefined();
     expect(created?.agentId).toBe(AgentId.Main);
+    expect(h.bindingStore.pendingAgentIds(created!.id)).toEqual([AgentId.Main, 'app']);
     expect(h.emitted.externalRunTerminations).toContainEqual({
       sessionId: created!.id,
       status: RemoteRunStatus.Succeeded,
     });
+  });
+
+  test('a live plugin room keeps its identity across a late session/added', async () => {
+    const h = createHarness({ agents: [
+      { id: AgentId.Main, workingDirectory: '/work' }, { id: 'research', workingDirectory: '/work' },
+    ] });
+    const client = new FakeDshClient();
+    client.followSession.mockImplementation(async function* () {
+      yield { type: 'snapshot', header: { id: 'room', cwd: '/work', origin: DshSessionOrigin.Side, isSeeded: false }, records: [] };
+      client.emit('remote:api-session/added', { sessionId: 'room', cwd: '/work', origin: DshSessionOrigin.Side, running: true });
+      yield { type: 'event', event: { seq: 1, type: DshDurableEventType.AssistantMessage, time: 1001,
+        data: { message: { content: [{ type: 'text', text: 'Quiz ready' }] } } } };
+      yield { type: 'event', event: { seq: 2, type: DshDurableEventType.TurnEnd, data: {} } };
+    });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await flushMicrotasks();
+    client.emit('remote:api-session/status', 'room', true);
+    await vi.waitFor(() => expect(h.emitted.completes).toHaveLength(1));
+    const [room] = h.sessions.values();
+    expect(room).toMatchObject({ agentId: AgentId.Main, source: CoworkSessionSource.DshExternal,
+      permissionPreset: DshPermissionPreset.ReadOnly });
+    expect(h.bindingStore.pendingAgentIds(room.id)).toBeNull();
+    h.sync.dispose();
+  });
+
+  test('cold plugin rooms ignore a specialist directory, while side chats and forks stay separate', async () => {
+    const h = createHarness({ agents: [
+      { id: AgentId.Main, workingDirectory: '/work' }, { id: 'research', workingDirectory: '/work/sub' },
+    ] });
+    const client = new FakeDshClient();
+    const room = { sessionId: 'room', cwd: '/work/sub', origin: DshSessionOrigin.Side, running: false };
+    client.listSessions.mockResolvedValue({ items: [
+      room, { ...room, sessionId: 'child', parentSessionId: 'parent' }, { ...room, sessionId: 'fork' },
+    ] });
+    const event = { seq: 0, time: 10, type: DshDurableEventType.UserMessage, data: { content: 'Test', source: { kind: 'user' } } };
+    client.getSessionEvents.mockResolvedValueOnce({ records: [{ event }], hasMore: false })
+      .mockResolvedValueOnce({ records: [{ event }, { event: { seq: 1, type: DshDurableEventType.SessionEndSeed, data: { inherited: true } } }], hasMore: false });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(h.sessions.size).toBe(2));
+    const [created, fork] = h.sessions.values();
+    expect(created).toMatchObject({ agentId: AgentId.Main, permissionPreset: DshPermissionPreset.ReadOnly });
+    expect(fork).toMatchObject({ claudeSessionId: 'dsh:fork', agentId: 'research' });
+    expect(h.bindingStore.getByDshSessionId('child')).toBeNull();
+    h.sync.dispose();
+  });
+
+  test('repairs only an accessible, unconfirmed plugin room even with a current watermark', async () => {
+    const h = createHarness({ agents: [
+      { id: AgentId.Main, workingDirectory: '/work' }, { id: 'research', workingDirectory: '/work' },
+    ] });
+    const client = new FakeDshClient();
+    const origin = CoworkSessionSource.DshExternal;
+    const pending = [AgentId.Main, 'research'];
+    const items = ['room', 'other-account', 'confirmed', 'seeded', 'regular'].map(id => {
+      const agentId = id === 'confirmed' ? 'research' : AgentId.Main;
+      h.seedSession({ id, claudeSessionId: 'dsh:' + id, agentId, source: origin });
+      h.db.prepare('UPDATE cowork_sessions SET agent_id=?, source=?, status=? WHERE id=?')
+        .run(agentId, origin, CoworkSessionStatusValue.Completed, id);
+      h.bindingStore.upsertBinding({ coworkSessionId: id, dshSessionId: id, origin, syncedSeq: 15,
+        pendingAgentIds: id === 'confirmed' ? undefined : pending });
+      return { sessionId: id, origin: id === 'regular' ? undefined : DshSessionOrigin.Side,
+        running: false, cwd: '/work', projections: { asOfSeq: 15 } };
+    });
+    h.coworkStore.assertSessionAccess = id => { if (id === 'other-account') throw new Error('Access denied'); };
+    client.listSessions.mockResolvedValue({ items });
+    client.followSession.mockImplementation(async function* ({ address: { sessionId: id } }) {
+      yield { type: 'snapshot', header: { id, origin: DshSessionOrigin.Side, isSeeded: id === 'seeded' } };
+    });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(client.followSession).toHaveBeenCalledTimes(2));
+    expect(client.followSession.mock.calls.map(([params]) => params.address.sessionId)).toEqual(['room', 'seeded']);
+    expect(h.emitted.sessionsChanged).toEqual([['room']]);
+    expect(h.bindingStore.pendingAgentIds('room')).toBeNull();
+    expect(h.db.prepare("SELECT agent_id, permission_preset FROM cowork_sessions WHERE id='room'").get())
+      .toEqual({ agent_id: AgentId.Main, permission_preset: DshPermissionPreset.ReadOnly });
+    for (const id of ['regular', 'other-account', 'seeded']) expect(h.bindingStore.pendingAgentIds(id)).toEqual(pending);
+    expect(h.db.prepare("SELECT agent_id FROM cowork_sessions WHERE id='confirmed'").get()).toEqual({ agent_id: 'research' });
+    expect(client.getSessionEvents).not.toHaveBeenCalled();
+    h.sync.dispose();
+  });
+
+  test('a pending room running at startup is confirmed after its turn on the same stream', async () => {
+    const h = createHarness({ agents: [
+      { id: AgentId.Main, workingDirectory: '/work' }, { id: 'research', workingDirectory: '/work' },
+    ] });
+    const client = new FakeDshClient();
+    const origin = CoworkSessionSource.DshExternal;
+    const pending = [AgentId.Main, 'research'];
+    h.seedSession({ id: 'room', claudeSessionId: 'dsh:room', agentId: AgentId.Main, source: origin });
+    h.db.prepare('UPDATE cowork_sessions SET agent_id=?, source=? WHERE id=?').run(AgentId.Main, origin, 'room');
+    h.bindingStore.upsertBinding({ coworkSessionId: 'room', dshSessionId: 'room', origin, syncedSeq: 1, pendingAgentIds: pending });
+    client.listSessions.mockResolvedValue({ items: [{ sessionId: 'room', origin: DshSessionOrigin.Side, running: true }] });
+    client.followSession.mockImplementation(async function* () {
+      yield { type: 'snapshot', header: { id: 'room', cwd: '/work', origin: DshSessionOrigin.Side, isSeeded: false }, records: [] };
+      expect(h.bindingStore.pendingAgentIds('room')).toEqual(pending);
+      yield { type: 'event', event: { seq: 2, type: DshDurableEventType.TurnEnd, data: {} } };
+    });
+    h.sync.attachClient(client as unknown as DshExternalSyncClient);
+    await vi.waitFor(() => expect(h.emitted.completes).toHaveLength(1));
+    expect(h.bindingStore.pendingAgentIds('room')).toBeNull();
+    expect(client.followSession).toHaveBeenCalledTimes(1);
+    h.sync.dispose();
   });
 
   test('emits external run termination when passive follow observes an aborted turn', async () => {

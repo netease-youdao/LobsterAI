@@ -1085,7 +1085,7 @@ it.each([RetainedImPlatform.Feishu, RetainedImPlatform.WeCom, RetainedImPlatform
     expect(runtime.continueSession).toHaveBeenCalledTimes(3);
     imStore.createSessionMapping('direct:peer', `${platform}:bot`, sessionId, agentId);
     f.remote.bindSource(sourceId, bobPersonal);
-    await handler.enqueue(event);
+    expect(() => handler.enqueue(event)).toThrow('IM source access denied');
     expect(runtime.continueSession).toHaveBeenCalledTimes(3);
     expect(sendReply).toHaveBeenCalledTimes(2);
     handler.dispose();

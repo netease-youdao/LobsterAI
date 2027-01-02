@@ -73,6 +73,7 @@ const REQUIRED_ECOSYSTEM_PACKAGES = [
   '@deepseek-ai/dsh-experimental-liveshare',
   '@deepseek-ai/dsh-plugin-manager',
   '@deepseek-ai/dsh-mcp-manager',
+  '@deepseek-ai/dsh-tool-schedule',
 ];
 
 const FORBIDDEN_HEAVY_PREFIXES = [
@@ -538,6 +539,13 @@ async function checkLiveBoot(env) {
     });
     if (!toolsRes.result?.dynamicTools?.includes('lobster_smoke_tool')) {
       throw new Error(`syncHostTools failed: ${JSON.stringify(toolsRes)}`);
+    }
+    const { SCHEDULE_TOOL_NAMES } = await import('../dsh-bundles/lobsterai-host/plugins/host-tools-helpers.mjs');
+    for (const tool of Object.values(SCHEDULE_TOOL_NAMES)) {
+      if (!toolsRes.result.builtinTools?.includes(tool)) throw new Error(`Missing scheduled task tool: ${tool}`);
+    }
+    if (toolsRes.result.builtinTools?.includes('lobster_schedule')) {
+      throw new Error('Retired legacy lobster_schedule tool must not be registered');
     }
     const agentsRes = await callOps('syncAgents', {
       agents: [

@@ -99,6 +99,7 @@ import {
 import type { BrowserPasskeyRequest } from '../shared/browserWebAccess/passkeys';
 import { normalizeClientBannerPlacement } from '../shared/clientBanner/constants';
 import { ClipboardIpc } from '../shared/clipboard/constants';
+import { NATIVE_CHAT_ARGUMENT } from '../shared/computerUse/constants';
 import { CleanupCapabilityKind } from '../shared/contextCleanup/constants';
 import type { ApprovalState } from '../shared/cowork/approval';
 import {
@@ -339,6 +340,7 @@ import { DshImInboundHandler, type DshImInboundHandlerDeps, parseDshImInboundEve
 import { createFeishuHistoryToolProvider } from './im/feishuHistoryTool';
 import type { ImCommandExecutionContext } from './im/imCommandRouter';
 import { assertImConnectivityAccess, assertImInstanceAccess, canManageImPlatform, visibleImStatus } from './im/imConfigOwnership';
+import { ImInboundRecovery } from './im/imInboundRecovery';
 import {
   buildImModelCatalogEntries,
   type ImCustomProviderInput,
@@ -555,6 +557,7 @@ import {
   resolveDesktopUserDataDirectory,
   resolveDevelopmentLaunchContext,
 } from './libs/developmentProtocolContext';
+import { isWebuiChatEnabled } from './libs/dsh/chatSurface';
 import { createDshAccountConfigSync } from './libs/dsh/dshAccountConfigSync';
 import { createDshAgentRulesProvider } from './libs/dsh/dshAgentRulesTool';
 import {
@@ -2727,6 +2730,7 @@ const getDshBootstrap = (): DshBootstrap => {
         evictLocalSessions: ids => storeInstance.evictLocalSessions(ids),
       },
       getDefaultCwd: (agentId?: string) => resolveAgentDefaultWorkingDirectory(agentId) || os.homedir(),
+      getSystemPrompt: () => getCoworkStore().getConfig().systemPrompt,
       getMemoryEnabled: () => storeInstance.getConfig().memoryEnabled !== false,
       attachmentStageService: getAttachmentStageService(),
       resolveModelSelection: async (sessionId, override, thinkingLevelOverride, persistPresetBinding, clearStoredModel) => {
@@ -3375,6 +3379,11 @@ function readConfiguredDshImInstances() {
 }
 
 let remoteCredentialsAllowed = true;
+const imInboundRecovery = new ImInboundRecovery(
+  () => remoteCredentialsAllowed && !isQuitting && !isDataMigrationRestoreInProgress && !isAuthGateBlocked()
+    && dshBootstrap?.isReadyForTurns() === true,
+  readConfiguredDshImInstances, () => bindCoworkRuntimeForwarder(), () => imInboundHandler,
+);
 const hasActiveGatewayWorkloads = (): boolean => {
   if (dshBootstrap?.runtimeAdapter.isSessionActive && coworkEngineRouter) {
     if (coworkEngineRouter.getActiveSessionIds().length > 0) return true;
@@ -4301,6 +4310,8 @@ const getIMGatewayManager = () => {
     });
 
     const dshImInboundHandler = new DshImInboundHandler({
+      isInboundConfigured: (platform, instance, agent) => imInboundRecovery.isConfigured(platform, instance, agent),
+      canResumeInbound: (platform, instance, agent) => imInboundRecovery.canResume(platform, instance, agent),
       coworkStore: store,
       imStore: imGatewayManager.getIMStore(),
       runtime,
@@ -4472,6 +4483,7 @@ const getIMGatewayManager = () => {
         return { ok: false, blocked: true };
       }
       if (payload?.type === DSH_CHANNELS_READY_EVENT && remoteCredentialsAllowed) {
+        imInboundRecovery.reset();
         return { instances: readConfiguredDshImInstances() };
       }
       if (payload?.type === DSH_POPO_PAIRING_EVENT) {
@@ -4485,15 +4497,21 @@ const getIMGatewayManager = () => {
       }
       if (payload?.type === 'inbound') {
         const event = parseDshImInboundEvent(payload);
-        if (event) {
-          bindCoworkRuntimeForwarder();
+        if (!event || !remoteCredentialsAllowed || isQuitting || isDataMigrationRestoreInProgress
+          || dshImInboundHandler !== imInboundHandler) return { ok: false, handled: false };
+        bindCoworkRuntimeForwarder();
+        try {
           void dshImInboundHandler.enqueue(event).catch((error) => {
             console.error(`[DshImInbound] Failed to handle inbound event platform=${event.platform}:`, error);
           });
           return { ok: true, handled: true };
+        } catch (error) {
+          console.error('[DshImInbound] Failed to persist inbound event', error);
+          return { ok: false, handled: false };
         }
       }
       if (payload?.type === 'status' && imGatewayManager) {
+        imInboundRecovery.status(payload.platform, payload.instanceId, payload.status);
         if (channelStatusBroadcastTimer) clearTimeout(channelStatusBroadcastTimer);
         channelStatusBroadcastTimer = setTimeout(() => {
           channelStatusBroadcastTimer = null;
@@ -6400,7 +6418,9 @@ if (!gotTheLock) {
         }
       }
       if (cleanupFailed) throw new Error('Session runtime cleanup is pending');
-    }, getCurrentRemoteOwner, () => getRemoteAccountEpoch(), id => remoteSessionCommands?.reconcileSession(id) ?? Promise.resolve(false));
+    }, getCurrentRemoteOwner, () => getRemoteAccountEpoch(),
+      id => remoteSessionCommands?.reconcileSession(id) ?? Promise.resolve(false),
+      id => remoteSessionCommands?.recovery.requestStop(id) ?? Promise.resolve(false));
     return sessionDeletionService;
   };
 
@@ -6672,6 +6692,7 @@ if (!gotTheLock) {
             remoteStartupReady = true;
             startRemoteForCurrentAccount();
             remoteSessionCommands?.recovery.gatewayReady();
+            imInboundRecovery.resume();
           }
         }).catch(error => console.warn('[RemoteControl] Host capability query failed', error));
       }
@@ -6812,6 +6833,7 @@ if (!gotTheLock) {
           if (!window.isDestroyed()) window.webContents.send(BrowserIpc.HostState, { state });
         }
       }
+      imInboundRecovery.reset();
       remoteCredentialsAllowed = false;
       accountRuntimeReady = false;
       dshBootstrap?.closeEcosystemWindow();
@@ -6847,6 +6869,7 @@ if (!gotTheLock) {
           }
           getStore().set(key, { phase: 'ready', identity });
           accountRuntimeReady = true;
+          imInboundRecovery.resume();
           resumeHost = false;
           resumeScheduler = false;
           try {
@@ -16687,6 +16710,7 @@ if (!gotTheLock) {
         sandbox: true,
         webSecurity: true,
         preload: PRELOAD_PATH,
+        additionalArguments: isWebuiChatEnabled() ? [] : [NATIVE_CHAT_ARGUMENT],
         backgroundThrottling: false,
         devTools: isDev,
         spellcheck: false,
@@ -17835,6 +17859,7 @@ if (!gotTheLock) {
       if (isAuthGateBlocked()) return;
       remoteBridge?.runtimeCapabilitiesChanged();
       remoteSessionCommands?.recovery.gatewayReady();
+      imInboundRecovery.resume();
       try {
         getCronJobService().startPolling();
       } catch (err) {
@@ -17898,7 +17923,7 @@ if (!gotTheLock) {
 
     // Boot in parallel with renderer cache maintenance. Neither waits on the other.
     getDshBootstrap().hostManager.on('phaseChange', phase => {
-      if (phase === DshHostPhase.Ready) warmDefaultWorkbench();
+      if (phase === DshHostPhase.Ready && isWebuiChatEnabled()) warmDefaultWorkbench();
     });
     if (isWindows && !isAutoLaunched() && !hasRenderedFirstFrame) deferStartupHistory();
     if (!isAuthGateBlocked()) {
@@ -17921,7 +17946,7 @@ if (!gotTheLock) {
     console.log('[Main] initApp: creating window');
     createWindow();
     profiler.measure('createWindow');
-    if (getDshBootstrap().hostManager.isReady()) warmDefaultWorkbench();
+    if (isWebuiChatEnabled() && getDshBootstrap().hostManager.isReady()) warmDefaultWorkbench();
     desktopCompanionManager = new DesktopCompanionManager({
       enginePhase: getDshBootstrap().getEngineStatus().phase,
       authGateBlocked: isAuthGateBlocked(),

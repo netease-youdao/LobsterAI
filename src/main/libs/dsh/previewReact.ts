@@ -13,6 +13,19 @@ const chunks = new Set([
 // the normal Host path. Browser requests can queue behind startup syncs.
 const webAsset = /^\/assets\/(index-[A-Za-z0-9_-]{8}\.(js|css))$/;
 
+const assetCache = new Map<string, Promise<Buffer>>();
+
+function readBundledAsset(file: string): Promise<Buffer> {
+  const cached = assetCache.get(file);
+  if (cached) return cached;
+  const pending = readFile(file).catch(error => {
+    assetCache.delete(file);
+    throw error;
+  });
+  assetCache.set(file, pending);
+  return pending;
+}
+
 export function bundledPreviewAsset(runtimeDir: string | undefined, url: URL, method: string) {
   if (!runtimeDir || method !== 'GET') return;
   const web = webAsset.exec(url.pathname);
@@ -23,7 +36,7 @@ export function bundledPreviewAsset(runtimeDir: string | undefined, url: URL, me
     ? path.join(root, '@deepseek-ai/dsh-web-frontend/dist/assets', web[1])
     : path.join(root, reactPackage, 'lib', chunk);
   const type = web?.[2] === 'css' ? 'text/css' : 'text/javascript';
-  return readFile(file).then(bytes => new Response(bytes, {
+  return readBundledAsset(file).then(bytes => new Response(new Uint8Array(bytes), {
     headers: { 'Content-Type': type + '; charset=utf-8', 'X-Content-Type-Options': 'nosniff' },
   }));
 }

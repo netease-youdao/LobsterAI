@@ -1167,7 +1167,7 @@ const AssistantTurnBlock: React.FC<{
   const answerStartIndex = getTurnAnswerStartIndex(renderChunks);
   const processChunks = renderChunks.slice(0, answerStartIndex);
   const answerChunks = renderChunks.slice(answerStartIndex);
-  const shouldFoldProcess = transcriptView !== TranscriptView.Verbose
+  const shouldFoldProcess = transcriptView !== TranscriptView.Detailed
     && !isStreamingTurn
     && !hasRunningSubagents
     && canFoldTurnProcess(renderChunks, answerStartIndex);

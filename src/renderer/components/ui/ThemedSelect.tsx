@@ -1,11 +1,11 @@
-import { ChevronDownIcon } from '@heroicons/react/24/outline';
+import { CheckIcon, ChevronDownIcon } from '@heroicons/react/24/outline';
 import React, { useEffect, useRef, useState } from 'react';
 
 interface ThemedSelectProps {
   id: string;
   value: string;
   onChange: (value: string) => void;
-  options: { value: string; label: string }[];
+  options: { value: string; label: string; description?: string }[];
   className?: string;
   label?: string;
   /** 'sm' matches the compact text-xs inputs used in dense forms. */
@@ -32,6 +32,7 @@ const ThemedSelect: React.FC<ThemedSelectProps> = ({
 
   // Find the selected option label
   const selectedOption = options.find(option => option.value === value);
+  const hasDescriptions = options.some(option => option.description);
 
   // Handle click outside to close dropdown
   useEffect(() => {
@@ -75,19 +76,25 @@ const ThemedSelect: React.FC<ThemedSelectProps> = ({
           </button>
 
           {isOpen && (
-            <div className="absolute z-10 w-full mt-1 overflow-auto rounded-md popover-enter shadow-popover max-h-60 focus:outline-none">
+            <div className={`absolute z-10 mt-1 overflow-auto rounded-md popover-enter shadow-popover focus:outline-none ${
+              hasDescriptions ? 'right-0 w-max min-w-full max-w-[min(23rem,calc(100vw-3rem))] max-h-72' : 'w-full max-h-60'
+            }`}>
               <ul
                 className={`py-1 overflow-auto ${sizeClasses.list} bg-surface border border-border rounded-lg`}
                 role="listbox"
                 aria-labelledby={id}
               >
-                {options.map((option) => (
+                {options.map((option, index) => (
                   <li
                     key={option.value}
-                    className={`cursor-pointer select-none relative py-1.5 pl-3 pr-9 hover:bg-surface-raised ${
+                    className={`cursor-pointer select-none relative pl-3 pr-9 hover:bg-surface-raised ${
+                      hasDescriptions ? 'py-2.5' : 'py-1.5'
+                    } ${
                       option.value === value ? 'bg-surface-raised' : ''
                     }`}
                     role="option"
+                    aria-label={option.description ? option.label : undefined}
+                    aria-describedby={option.description ? `${id}-description-${index}` : undefined}
                     aria-selected={option.value === value}
                     onClick={() => handleOptionClick(option.value)}
                   >
@@ -96,6 +103,14 @@ const ThemedSelect: React.FC<ThemedSelectProps> = ({
                     }`}>
                       {option.label}
                     </span>
+                    {option.description && (
+                      <span id={`${id}-description-${index}`} className="mt-0.5 block text-xs leading-normal text-secondary">
+                        {option.description}
+                      </span>
+                    )}
+                    {hasDescriptions && option.value === value && (
+                      <CheckIcon aria-hidden="true" className="absolute right-3 top-3 h-4 w-4 text-primary" />
+                    )}
                   </li>
                 ))}
               </ul>
@@ -107,4 +122,4 @@ const ThemedSelect: React.FC<ThemedSelectProps> = ({
   );
 };
 
-export default ThemedSelect; 
+export default ThemedSelect;

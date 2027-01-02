@@ -141,12 +141,14 @@ export class ChannelManager {
   /**
    * @param {{
    *   ctx: unknown,
+   *   requireBridge?: boolean,
    *   bridgeNotify?: (payload: Record<string, unknown>) => Promise<void>,
    * }} options
    */
   constructor(options) {
     this.ctx = options.ctx;
     this.bridgeNotify = options.bridgeNotify;
+    this.requireBridge = options.requireBridge;
     /** @type {Map<string, { driver: import('./drivers/base-driver.mjs').BaseChannelDriver, configHash: string, agentId: string, cwd?: string, pendingSends?: Set<Promise<unknown>> }>} */
     this.instances = new Map();
     this.stopping = new Set();
@@ -335,15 +337,18 @@ export class ChannelManager {
     // Prefer Electron host's Cowork/DshRuntimeAdapter pipeline when connected so
     // IM conversations get sidebar sessions, virtual model resolution, agent
     // persona/skills binding, and full credit/turn tracking.
-    const bridgeResult = await this.bridgeNotify?.({
-      type: 'inbound',
-      ...msg,
-      agentId,
-      cwd,
-    });
-    if (bridgeResult && bridgeResult.handled === true) {
-      return;
+    const payload = { ...msg, type: 'inbound', agentId, cwd };
+    // Each file can be legal while their base64 payload exceeds the host's
+    // 32 MiB bridge limit. Send an explicit rejection, never a partial prompt.
+    if (this.requireBridge && payload.attachments?.length && Buffer.byteLength(JSON.stringify(payload)) > 32 * 1024 * 1024) {
+      delete payload.attachments;
+      payload.attachmentLimitExceeded = true;
     }
+    const bridgeResult = await this.bridgeNotify?.(payload);
+    if (bridgeResult?.handled === true) return;
+    // An absent receipt can mean Electron committed and the reply was lost.
+    // Running the standalone prompt here would bypass its durable inbox.
+    if (this.requireBridge || bridgeResult?.ok === false) throw new Error('IM receipt unavailable');
 
     const text = typeof msg.text === 'string' ? msg.text.trim() : '';
     if (!text) {

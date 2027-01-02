@@ -75,6 +75,10 @@ describe('Computer Use native presentation', () => {
     f.presentation.control(pid, registration);
     expect(f.presentation.owns(sessionId, rx)).toBe(true);
     expect(f.presentation.owns(sessionId, undefined, stream.id)).toBe(true);
+    expect(f.presentation.owns(sessionId, rx, stream.id)).toBe(true);
+    expect(f.presentation.owns(sessionId, rx, 'different')).toBe(false);
+    expect(f.presentation.owns(sessionId, '', stream.id)).toBe(false);
+    expect(f.presentation.owns(sessionId)).toBe(false);
     expect(f.presentation.owns('session-b', rx)).toBe(false);
     f.emit('bad json');
     f.emit(JSON.stringify({ rx: 'other' }));

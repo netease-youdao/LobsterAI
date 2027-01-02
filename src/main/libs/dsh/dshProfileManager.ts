@@ -477,7 +477,12 @@ export function mergeAppOwnedProfileManifest(
  * DSH treats an absent user patch as an empty list, including on first edit.
  */
 export function ensureAppOwnedProfile(options: EnsureAppOwnedProfileOptions): EnsureAppOwnedProfileResult {
-  const { profileDir, hostBundleDir, channelsBundleDir } = options;
+  const { profileDir } = options;
+  // DSH registers linked roots using native realpath, then matches ESM importers
+  // by exact prefix. Persist that same spelling in both file: specs and links.
+  // Leave missing targets to checkBundle so an unavailable IM copy can still be detached.
+  const hostBundleDir = safeRealpathNative(options.hostBundleDir);
+  const channelsBundleDir = options.channelsBundleDir ? safeRealpathNative(options.channelsBundleDir) : null;
   assertProfileDirectory(path.dirname(profileDir));
   assertProfileDirectory(profileDir);
   assertProfileDirectory(path.join(profileDir, 'node_modules'));
@@ -756,15 +761,15 @@ function ensureScopedBundleLink(profileDir: string, packageName: string, targetD
     removeTreeNoFollowSync(linkPath);
     return;
   }
-  const resolvedTarget = path.resolve(targetDir);
   const existing = fs.lstatSync(linkPath, { throwIfNoEntry: false });
   if (existing?.isSymbolicLink()) {
     const currentTarget = path.resolve(path.dirname(linkPath), fs.readlinkSync(linkPath));
-    if (path.relative(currentTarget, resolvedTarget) === '') return;
+    // path.relative ignores case on Windows and would keep an old mis-cased junction.
+    if (currentTarget === targetDir) return;
   }
   if (existing) removeTreeNoFollowSync(linkPath);
   fs.mkdirSync(path.dirname(linkPath), { recursive: true });
-  fs.symlinkSync(resolvedTarget, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+  fs.symlinkSync(targetDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

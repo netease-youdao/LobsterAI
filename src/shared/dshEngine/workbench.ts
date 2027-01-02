@@ -2,6 +2,7 @@ import { HOME_SHOWCASE_EXPLORE_MORE_ID, HomeShowcaseCategoryId } from '../homeSh
 import type { ModelPresetId } from '../modelPresets/constants';
 import type { TerminalShell } from '../terminal/constants';
 import type { ArtifactSurfaceEvent, ResumeArtifactEditor } from './artifactSurface';
+import type { PluginPanel } from './pluginPanel';
 import type { RightSidebarFallbackActionEvent, RightSidebarLayoutState } from './rightSidebarSlots';
 import type { TranscriptView } from './transcriptView';
 import type { WorkbenchCommand, WorkbenchCommandFiles, WorkbenchCommandResult, WorkbenchCommandTarget } from './workbenchCommands';
@@ -19,6 +20,7 @@ export const WorkbenchIpc = {
   PreviewWarmed: 'dshHost:workbench:previewWarmed',
   CommitPreview: 'dshHost:workbench:commitPreview',
   ClosePreview: 'dshHost:workbench:closePreview',
+  ClosePlugin: 'dshHost:workbench:closePlugin',
   CanOpenPreviewSession: 'dshHost:workbench:canOpenPreviewSession',
   PreviewAction: 'dshHost:workbench:previewAction',
   PreviewInteraction: 'dshHost:workbench:previewInteraction',
@@ -132,10 +134,12 @@ export type PreviewRequest = Pick<WorkbenchRequest, 'viewId' | 'top'> & {
   dark: boolean;
   currentSessionId?: string;
   staged?: boolean;
+  panel?: PluginPanel;
 };
 
 // Display metadata only. No account credentials, local file paths, prompts or model keys.
 export interface PreviewCatalog {
+  panel?: PluginPanel;
   language: string;
   transcriptView?: TranscriptView;
   palette?: WorkbenchPalette;
@@ -301,7 +305,7 @@ export interface WorkbenchApi {
   updatePreferences(input: WorkbenchPreferences): Promise<WorkbenchPreferences | null>;
   preview(request: PreviewRequest): Promise<WorkbenchResult>;
   homeShells(target: HomeToolTarget): Promise<TerminalShell[]>;
-  prepareHomeTool(target: HomeToolTarget, tabId?: string): Promise<string | null>;
+  prepareHomeTool(target: HomeToolTarget): Promise<string | null>;
   openPreviewTab(viewId: string, tabId: string, placement?: WorkbenchPlacement): Promise<boolean>;
   warmPreview(): Promise<boolean>;
   releaseIdlePreview(): Promise<boolean>;
@@ -309,6 +313,7 @@ export interface WorkbenchApi {
   commitPreview(viewId: string): void;
   followPreviewSubmission(viewId: string): void;
   closePreview(): void;
+  closePlugin(viewId: string): Promise<boolean>;
   syncPreviewTurnMeta(viewId: string, state: PreviewTurnFooterState): void;
   listPreviewCommands(target: WorkbenchCommandTarget): Promise<WorkbenchCommand[] | null>;
   runPreviewCommand(target: WorkbenchCommandTarget, line: string, files?: WorkbenchCommandFiles): Promise<WorkbenchCommandResult>;

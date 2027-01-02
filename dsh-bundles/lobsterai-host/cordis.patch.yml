@@ -60,7 +60,7 @@
   disabled: true
 
 # LobsterAI owns scheduled tasks via SQLite `LobsterScheduler` (+ IM delivery &
-# sidebar UI) and exposes them through the compact `lobster_schedule` tool.
+# sidebar UI). The host bundle adapts the DSH schedule tools onto LobsterScheduler.
 - id: schedule
   disabled: true
 
@@ -299,6 +299,3 @@
 
     - id: lobster-right-sidebar
       name: './plugins/right-sidebar/host.mjs'
-
-    - id: client-ui-stats
-      name: '@deepseek-ai/dsh-experimental-client-ui-stats'

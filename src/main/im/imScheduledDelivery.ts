@@ -1,8 +1,11 @@
 import { DeliveryMode } from '../../scheduledTask/constants';
 import type { ScheduledTaskDelivery } from '../../scheduledTask/types';
 import {
+  DshScheduleTool,
+  LobsterScheduleAction,
   RetainedImPlatform,
   type RetainedImPlatform as RetainedImPlatformType,
+  ScheduleEditAction,
 } from '../../shared/dshEngine/hostConstants';
 import {
   type FeishuReplyRoute,
@@ -19,6 +22,7 @@ import type { DshImInboundEvent } from './dshImInboundHandler';
 import { getPlatformTitlePrefix, inboundBot, readFeishuThread } from './imConversationRoute';
 import { canDeliverImFiles } from './outboundFile';
 import {
+  hasPopoScheduleArgs,
   popoScheduleInstruction,
   readPopoScheduleDelivery,
   scheduledPopoInstruction,
@@ -126,23 +130,21 @@ function samePopoTarget(
 }
 
 export function resolveScheduleToolDelivery(params: {
-  action: 'create' | 'update';
+  action: typeof LobsterScheduleAction.Create | typeof LobsterScheduleAction.Update;
   args: Record<string, unknown>;
   existingDelivery?: ScheduledTaskDelivery;
   resolveActiveIm?: () => ActiveImScheduleDelivery | undefined;
   resolvePopoGroup?: (group: string) => ScheduledTaskDelivery | undefined;
 }): { delivery?: ScheduledTaskDelivery; activeIm?: ActiveImScheduleDelivery } {
   const deliveryTarget = parseDeliveryTargetArg(params.args.deliveryTarget);
-  const hasPopoArgs = params.args.popoGroup !== undefined || params.args.popoAtUids !== undefined;
-
-  if (deliveryTarget === LobsterScheduleDeliveryTarget.Desktop && hasPopoArgs) {
+  if (deliveryTarget === LobsterScheduleDeliveryTarget.Desktop && hasPopoScheduleArgs(params.args)) {
     throw new Error(t('imScheduleDeliveryTargetConflict'));
   }
 
-  if (hasPopoArgs) {
-    const popoDelivery = readPopoScheduleDelivery(params.args, params.resolvePopoGroup)!;
+  const popoDelivery = readPopoScheduleDelivery(params.args, params.resolvePopoGroup);
+  if (popoDelivery) {
     if (
-      params.action === 'update'
+      params.action === LobsterScheduleAction.Update
       && params.args.popoAtUids === undefined
       && samePopoTarget(popoDelivery, params.existingDelivery)
       && params.existingDelivery?.popoAtUids?.length
@@ -163,7 +165,7 @@ export function resolveScheduleToolDelivery(params: {
     }
     const delivery: ScheduledTaskDelivery = { ...activeIm.delivery };
     if (
-      params.action === 'update'
+      params.action === LobsterScheduleAction.Update
       && samePopoTarget(delivery, params.existingDelivery)
       && params.existingDelivery?.popoAtUids?.length
     ) {
@@ -172,7 +174,7 @@ export function resolveScheduleToolDelivery(params: {
     return { delivery, activeIm };
   }
 
-  if (params.action === 'update') {
+  if (params.action === LobsterScheduleAction.Update) {
     return {};
   }
 
@@ -185,7 +187,9 @@ export function resolveScheduleToolDelivery(params: {
 
 export function imScheduleInstruction(event: DshImInboundEvent): string {
   const base = [
-    'When the user asks for a scheduled reminder or recurring task in this chat, call lobster_schedule.',
+    `When the user asks to create a scheduled reminder or recurring task in this chat, call ${DshScheduleTool.Create}.`,
+    `Before editing an existing task, call ${DshScheduleTool.View} first.`,
+    `For instruction-only changes, always use ${DshScheduleTool.Edit} with action="${ScheduleEditAction.UpdatePrompt}", id, prompt, and expectedUpdatedAt set to the returned updatedAt. Do not change delivery or recreate the task.`,
     'By default, scheduled results are automatically delivered back to this chat — no webhook, recipient lookup, or send tool is needed.',
     'Keep delivery out of the task prompt. Do not write or run a script to post the result to this chat.',
     'Only pass deliveryTarget="desktop" if the user explicitly asks to keep results on the desktop client without sending them to this chat.',
