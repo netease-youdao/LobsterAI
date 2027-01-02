@@ -71,11 +71,14 @@ beforeAll(() => {
 
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
-function resolveGraph(rootDeps: string[], readFile: (file: string) => Promise<string>, env: NodeJS.ProcessEnv = {}) {
+function resolveGraph(
+  rootDeps: string[], readFile: (file: string) => Promise<string>, env: NodeJS.ProcessEnv = {},
+  loadLayeredEnv?: () => void,
+) {
   const source = fs.readFileSync(boot, 'utf8');
-  return runInNewContext(source.slice(source.indexOf('async function collectInstallationScopePackages')) +
-    '\nresolve("root")', {
-    rootDeps, readFile, process: { platform: 'win32', env },
+  return runInNewContext(source.slice(source.indexOf('let lobsteraiStartupPool')) +
+    '\nloadLayeredEnv?.(); resolve("root")', {
+    rootDeps, readFile, loadLayeredEnv, process: { platform: 'win32', env },
     readProfileManifest() { throw new Error('Skipped bundle'); },
   });
 }
@@ -115,6 +118,15 @@ describe('Windows DSH cold start', () => {
   test('propagates errors from installed manifests', async () => {
     await expect(resolveGraph(['broken'], async () => '{')).rejects.toThrow();
     await expect(resolveGraph(['unreadable'], async () => { throw new Error('denied'); })).rejects.toThrow('denied');
+  });
+
+  test.each(['6', '16'])('does not shadow a tool pool size of %s from the profile .env', async size => {
+    const env: NodeJS.ProcessEnv = { UV_THREADPOOL_SIZE: '16', [DshHostBundleEnvVar.StartupPool]: '16' };
+    await resolveGraph(['one'], async () => '[]', env, () => {
+      expect({ ...env }).toEqual({});
+      env.UV_THREADPOOL_SIZE ??= size;
+    });
+    expect(env).toEqual({ UV_THREADPOOL_SIZE: size });
   });
 
   test('keeps probes independent of the exporter and both factories synchronous', () => {

@@ -312,6 +312,7 @@ const PATCH_SENTINELS = [
     occurrences: 3,
   },
   ...['win32', 'darwin'].flatMap(platform => [
+    ['dsh-app-boot/lib/index.js', 'const wideBatch = lobsteraiStartupPool;', 1],
     ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, wideBatch ? 24 : 8);', 1],
     ['dsh-otel/lib/index.js', 'requireReporter("./lobsterai-reporters.mjs")', 2],
     ['dsh-otel/lib/lobsterai-reporters.mjs', 'export { EventLogReporter, SessionLogReporter };', 1],

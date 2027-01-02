@@ -18,13 +18,21 @@ function patchBoot(source) {
   const start = source.indexOf('function collectInstallationScopePackages(');
   const end = source.indexOf('\treturn {\n\t\tpackageNames: new Set(links.keys()),', start);
   if (start < 0 || end < 0 || !source.includes('readFile, realpath')) throw new Error('Unexpected DSH installation resolver');
+  // libuv has initialized by the time this ESM module runs. Consume both
+  // injected defaults before loadLayeredEnv snapshots inherited variables
+  // or reads .env for tools spawned later in the session.
+  const poolSetup = [
+    'let lobsteraiStartupPool = process.platform === "win32" && process.env.DSH_LOBSTERAI_STARTUP_POOL === "16";',
+    'if (lobsteraiStartupPool) {',
+    '\tif (process.env.UV_THREADPOOL_SIZE === process.env.DSH_LOBSTERAI_STARTUP_POOL) delete process.env.UV_THREADPOOL_SIZE;',
+    '\tdelete process.env.DSH_LOBSTERAI_STARTUP_POOL;',
+    '}',
+    '',
+  ].join('\n');
   let walk = source.slice(start, end);
   walk = replace(walk, 'for (let next = queue.shift(); next !== void 0; next = queue.shift())',
-    'const wideBatch = process.platform === "win32" && process.env.DSH_LOBSTERAI_STARTUP_POOL === "16";\n' +
-    '\tif (wideBatch) {\n' +
-    '\t\tif (process.env.UV_THREADPOOL_SIZE === process.env.DSH_LOBSTERAI_STARTUP_POOL) delete process.env.UV_THREADPOOL_SIZE;\n' +
-    '\t\tdelete process.env.DSH_LOBSTERAI_STARTUP_POOL;\n' +
-    '\t}\n' +
+    'const wideBatch = lobsteraiStartupPool;\n' +
+    '\tlobsteraiStartupPool = false;\n' +
     '\twhile (queue.length) {\n' +
     '\t\tconst batch = queue.splice(0, wideBatch ? 24 : 8);\n' +
     '\t\tawait Promise.all(batch.map(async (item) => {\n' +
@@ -34,7 +42,7 @@ function patchBoot(source) {
     '\t\t\tif (next.name !== void 0) versions.set(next.name, next.manifest.version);');
   walk = replace(walk, ' : readPackageManifest(manifestPath);', ' : void 0;');
   walk = replace(walk, 'versions.set(dep, manifest.version);\n\t\tqueue.push({', 'queue.push({\n\t\t\tname: dep,');
-  const result = source.slice(0, start) + 'async ' + walk + '\t\t}\n\t}\n' + source.slice(end);
+  const result = source.slice(0, start) + poolSetup + 'async ' + walk + '\t\t}\n\t}\n' + source.slice(end);
   return replace(result, '= collectInstallationScopePackages(installAnchor,', '= await collectInstallationScopePackages(installAnchor,');
 }
 
