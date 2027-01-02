@@ -12,12 +12,26 @@ const { zstdCompressSync } = require('node:zlib');
 const startupPatterns = [
   '@deepseek-ai/*/lib/*.{js,mjs}',
   '@deepseek-ai/dsh-{session,llm,plugin-manager,plugin-market,compaction-image-offload}/lib/types/*.js',
+  '@deepseek-ai/dsh-session-format-catalog/lib/types/message-projections.js',
+  '@deepseek-ai/dsh-token-meter/lib/types/estimate.js',
+  '@deepseek-ai/dsh-file-reference/lib/types/grammar.js',
+  '@deepseek-ai/dsh-typert-protocol/lib/types/remote-info.js',
+  '@deepseek-ai/dsh-plugin-market-index/lib/types/source.js',
   '@earendil-works/pi-{ai,telemetry}/dist/**/*.js',
   '@earendil-works/pi-ai/dist/providers/data/*.json',
+  '@earendil-works/pi-ai/dist/providers/data/.manifest.json',
   '@modelcontextprotocol/{client,core}/dist/**/*.mjs',
   '{acorn/dist/acorn.mjs,@js-temporal/polyfill/dist/index.esm.js,jsbi/dist/jsbi-cjs.js,rrule/dist/es5/rrule.js}',
   '{hosted-git-info/lib,chokidar,debug/src,@babel/*/lib,mime-types,which,isexe}/**/*.js',
   '{zod/v4,yaml/dist,undici/lib,semver,ws/lib,@mixmark-io/domino/lib,diff/libesm,commander,picomatch,cross-spawn,negotiator,compression}/**/*.js',
+  // Additional entry points actually opened while resolving and mounting the tree.
+  '{undici,readdirp,zod,p-limit,yocto-queue,yauzl,safe-buffer,bytes,compressible,mime-db,ms}/index.js',
+  '{destroy,on-headers,vary,js-tokens,pend,path-key,shebang-command,shebang-regex}/index.js',
+  '{resolve.exports/dist/index,ws/wrapper,unicode-case-folding/index,birpc/dist/index,fflate/esm/index}.mjs',
+  '{eventsource-parser/dist/{stream,index},eventsource/dist/index,fuzzysort/fuzzysort,ipaddr.js/lib/ipaddr}.js',
+  '{pkce-challenge/dist/index.node,yauzl/fd-slicer,content-type/dist/index,lru-cache/dist/esm/node/index.min,picocolors/picocolors}.js',
+  'turndown/lib/turndown.cjs.js',
+  '@joplin/turndown-plugin-gfm/lib/turndown-plugin-gfm.cjs.js',
 ];
 // The SDK is normally first imported on the first prompt. Keep its bytes out
 // of the boot archive so an idle host pays no SDK loading or retention cost.

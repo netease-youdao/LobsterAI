@@ -88,6 +88,8 @@ const PATCH_SENTINELS = [
     ['lib/bin.js', 'const startup = enableStartupSources("'],
     ['lib/bin.js', 'startup?.deregister();'],
     ['lib/lobsterai-startup.mjs', 'const hooks = registerHooks({'],
+    ['lib/lobsterai-startup.mjs', 'isWebLaunch(process.argv.slice(2))'],
+    ['lib/lobsterai-startup.mjs', 'primeBootstrap();'],
     ['lib/lobsterai-startup.mjs', "installSources('./lobsterai-openai.zst'"],
     ...['openai-completions', 'openai-responses', 'azure-openai-responses'].map(api => [
       `node_modules/@earendil-works/pi-ai/dist/api/${api}.lazy.js`, 'loadOpenAI(() => import(',
@@ -313,7 +315,8 @@ const PATCH_SENTINELS = [
   },
   ...['win32', 'darwin'].flatMap(platform => [
     ['dsh-app-boot/lib/index.js', 'const wideBatch = lobsteraiStartupPool;', 1],
-    ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, wideBatch ? 24 : 8);', 1],
+    ['dsh-app-boot/lib/index.js', 'const readAhead = wideBatch ? 48 : 8;', 1],
+    ['dsh-app-boot/lib/index.js', 'await Promise.all(pending.splice(0, batch.length));', 1],
     ['dsh-otel/lib/index.js', 'requireReporter("./lobsterai-reporters.mjs")', 2],
     ['dsh-otel/lib/lobsterai-reporters.mjs', 'export { EventLogReporter, SessionLogReporter };', 1],
     ['dsh-plugin-manager/lib/index.js', '(await import("execa")).execa(', 7],

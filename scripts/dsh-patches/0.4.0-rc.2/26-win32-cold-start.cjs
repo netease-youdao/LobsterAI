@@ -30,14 +30,25 @@ function patchBoot(source) {
     '',
   ].join('\n');
   let walk = source.slice(start, end);
+  // Refill after each eight ordered entries. A slow read in a later group
+  // need not block the next reads. Observe rejections immediately in case an
+  // earlier group aborts the walk, but await the original promises below.
   walk = replace(walk, 'for (let next = queue.shift(); next !== void 0; next = queue.shift())',
     'const wideBatch = lobsteraiStartupPool;\n' +
     '\tlobsteraiStartupPool = false;\n' +
+    '\tconst readAhead = wideBatch ? 48 : 8;\n' +
+    '\tconst pending = [];\n' +
+    '\tconst readItem = async (item) => {\n' +
+    '\t\tif (item.manifest === void 0) item.manifest = JSON.parse(await readFile(item.anchor, "utf8"));\n' +
+    '\t};\n' +
     '\twhile (queue.length) {\n' +
-    '\t\tconst batch = queue.splice(0, wideBatch ? 24 : 8);\n' +
-    '\t\tawait Promise.all(batch.map(async (item) => {\n' +
-    '\t\t\tif (item.manifest === void 0) item.manifest = JSON.parse(await readFile(item.anchor, "utf8"));\n' +
-    '\t\t}));\n' +
+    '\t\twhile (pending.length < Math.min(queue.length, readAhead)) {\n' +
+    '\t\t\tconst reading = readItem(queue[pending.length]);\n' +
+    '\t\t\tif (wideBatch) void reading.catch(() => {});\n' +
+    '\t\t\tpending.push(reading);\n' +
+    '\t\t}\n' +
+    '\t\tconst batch = queue.splice(0, 8);\n' +
+    '\t\tawait Promise.all(pending.splice(0, batch.length));\n' +
     '\t\tfor (const next of batch) {\n' +
     '\t\t\tif (next.name !== void 0) versions.set(next.name, next.manifest.version);');
   walk = replace(walk, ' : readPackageManifest(manifestPath);', ' : void 0;');

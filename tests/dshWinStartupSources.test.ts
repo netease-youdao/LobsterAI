@@ -25,6 +25,9 @@ const plugin = 'node_modules/@deepseek-ai/dsh-fixture/lib/';
 const client = 'node_modules/@deepseek-ai/dsh-client-modules/lib/index.js';
 const json = 'node_modules/@earendil-works/pi-ai/dist/providers/data/model.json';
 const cjs = 'node_modules/yaml/dist/probe.js';
+const receiver = 'node_modules/ws/lib/receiver.js';
+const unknown = 'node_modules/yaml/dist/fallback.js';
+const queue = 'node_modules/yocto-queue/index.js';
 
 function write(relative: string, text: string) {
   const file = path.join(root, relative);
@@ -52,6 +55,9 @@ beforeAll(() => {
       assert.equal(model.default.name, '模型');
       await assert.rejects(import('../${json}'), { code: 'ERR_IMPORT_ATTRIBUTE_MISSING' });
       assert.equal(createRequire(import.meta.url)('../${cjs}'), 42);
+      assert.equal((await import('../${receiver}')).default, 17);
+      assert.equal((await import('../${unknown}')).default, 19);
+      assert.equal((await import('../${queue}')).source, new URL('../${queue}', import.meta.url).href);
       assert.equal((await import('../profile/plugin.mjs')).value, 'profile');
       const ui = await import('../${client}');
       assert.equal(ui.read().toString(), 'export default 0;');
@@ -77,7 +83,13 @@ beforeAll(() => {
     }
   `);
   write(json, '{"name":"模型"}');
+  write('node_modules/yaml/package.json', '{}');
   write(cjs, 'module.exports = 42;');
+  write(unknown, 'module.exports = 19;');
+  write('node_modules/ws/package.json', '{}');
+  write(receiver, 'module.exports = 17;');
+  write('node_modules/yocto-queue/package.json', '{"type":"module"}');
+  write(queue, 'export const source = import.meta.url;');
   write(api + '../../package.json', '{"type":"module"}');
   write(api + 'lazy.js', 'export const lazyApi = load => load;');
   for (const [name, factory] of providers) {
@@ -87,7 +99,7 @@ export const ${factory} = () => lazyApi(() => import("./${name}.js"));`);
   }
   write('node_modules/openai/package.json', '{"exports":"./index.mjs"}');
   write('node_modules/openai/index.mjs', `
-    if (process.argv[2] === 'sdk-fail') throw new Error('SDK failed');
+    if (process.env.FIXTURE_MODE === 'sdk-fail') throw new Error('SDK failed');
     export { default } from './client.mjs';
   `);
   write('node_modules/openai/client.mjs', "export default 'fixture SDK';");
@@ -98,20 +110,42 @@ export const ${factory} = () => lazyApi(() => import("./${name}.js"));`);
     import fs from 'node:fs';
     import assert from 'node:assert/strict';
     const disk = [];
+    const { open, close } = fs;
+    const active = new Set();
+    let closed = 0;
+    fs.open = function (file, flags, callback) {
+      if (!(file instanceof URL) || !file.pathname.endsWith('/package.json')) return open.apply(this, arguments);
+      assert(file.href.startsWith(new URL('./node_modules/', import.meta.url).href));
+      assert.equal(flags, 'r');
+      if (file.pathname.endsWith('/yaml/package.json')) disk.push('prime manifest');
+      return open(file, flags, (error, fd) => {
+        if (!error) active.add(fd);
+        callback(error, fd);
+      });
+    };
+    fs.close = function (fd, done) {
+      if (active.delete(fd)) closed++;
+      return close(fd, done);
+    };
+    process.once('beforeExit', () => {
+      assert.equal(active.size, 0);
+      assert.equal(closed > 0, disk.includes('prime manifest'));
+    });
     const read = fs.readFileSync;
     fs.readFileSync = function (file, ...args) {
+      if (String(file).endsWith('lobsterai-startup.zst')) disk.push('startup archive');
       if (String(file).endsWith('lobsterai-openai.zst')) disk.push('sdk archive');
       return read.call(this, file, ...args);
     };
     syncBuiltinESMExports();
     const observer = registerHooks({ load(url, context, next) {
       if (url.startsWith('file:') && (!url.endsWith('.json') || context.importAttributes?.type === 'json')) {
-        disk.push(url.slice(url.lastIndexOf('/') + 1));
+        disk.push(url.endsWith('/${queue}') ? '${queue}' : url.slice(url.lastIndexOf('/') + 1));
       }
       return next(url, context);
     } });
     const { runCli } = await import('./lib/bin.js');
-    if (process.argv[2] === 'fail') await assert.rejects(runCli(true), /boot failed/);
+    if (process.env.FIXTURE_MODE === 'fail') await assert.rejects(runCli(true), /boot failed/);
     else await runCli(false);
     await import('./${plugin}late.js');
     const ui = await import('./${client}');
@@ -119,11 +153,11 @@ export const ${factory} = () => lazyApi(() => import("./${name}.js"));`);
     const before = ui.reads;
     ui.read();
     assert.equal(ui.reads, before + 1);
-    if (process.argv[2] !== 'fail') {
-      const provider = await import('./${api}' + process.argv[3] + '.lazy.js');
+    if (process.env.FIXTURE_MODE !== 'fail') {
+      const provider = await import('./${api}' + process.env.FIXTURE_PROVIDER + '.lazy.js');
       const load = Object.values(provider)[0]();
       assert(!disk.includes('sdk archive'));
-      if (process.argv[2] === 'sdk-fail') await assert.rejects(load(), /SDK failed/);
+      if (process.env.FIXTURE_MODE === 'sdk-fail') await assert.rejects(load(), /SDK failed/);
       else {
         const sdk = await load();
         assert.equal(sdk.default, 'fixture SDK');
@@ -140,12 +174,23 @@ export const ${factory} = () => lazyApi(() => import("./${name}.js"));`);
 
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 
-function run(cwd: string, { fail = false, embedded = true, provider = providers[0][0], sdkFails = false } = {}): string[] {
-  const child = spawnSync(process.execPath, ['probe.mjs', fail ? 'fail' : sdkFails ? 'sdk-fail' : 'success', provider], {
-    cwd, encoding: 'utf8', env: { ...process.env, LOBSTERAI_DSH_BRIDGE_URL: embedded ? 'fixture' : '' },
+function run(cwd: string, {
+  fail = false, embedded = true, provider = providers[0][0], sdkFails = false, args = [] as string[],
+} = {}): string[] {
+  const child = spawnSync(process.execPath, ['probe.mjs', ...args], {
+    cwd, encoding: 'utf8', env: {
+      ...process.env, LOBSTERAI_DSH_BRIDGE_URL: embedded ? 'fixture' : '',
+      FIXTURE_PROVIDER: provider, FIXTURE_MODE: fail ? 'fail' : sdkFails ? 'sdk-fail' : 'success',
+    },
   });
   expect(child.status, child.error?.message ?? child.stderr).toBe(0);
-  return JSON.parse(child.stdout);
+  if (!embedded) expect(child.stderr).not.toContain('[DshStartup]');
+  const disk: string[] = JSON.parse(child.stdout);
+  expect(disk.filter(name => name === 'prime manifest')).toHaveLength(disk.includes('startup archive') ? 1 : 0);
+  if (disk.includes('startup archive')) {
+    expect(disk.indexOf('prime manifest')).toBeLessThan(disk.indexOf('startup archive'));
+  }
+  return disk;
 }
 
 describe('Windows loose DSH runtime sources', () => {
@@ -157,7 +202,7 @@ describe('Windows loose DSH runtime sources', () => {
     const files = JSON.parse(data.toString('utf8', 0, data.indexOf(10)));
     const paths: string[] = files.map(([name]: [string]) => 'node_modules/' + name);
     expect(paths.filter(name => !name.startsWith(api))).toEqual([
-      plugin + 'index.js', plugin + 'late.js', plugin + 'client.js', client, json, cjs,
+      plugin + 'index.js', plugin + 'late.js', plugin + 'client.js', client, json, cjs, receiver, unknown, queue,
     ].sort());
   });
 
@@ -181,6 +226,24 @@ describe('Windows loose DSH runtime sources', () => {
     for (const name of ['index.js?reload', 'plugin.mjs', 'late.js']) expect(reads).toContain(name);
   });
 
+  test('only infers CommonJS for known untyped imports and respects explicit ESM', () => {
+    const reads = run(root);
+    expect(reads).not.toContain('receiver.js');
+    expect(reads).toContain('fallback.js');
+    expect(reads).not.toContain(queue);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-source-esm-'));
+    try {
+      fs.cpSync(root, dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'node_modules/ws/package.json'), '{"type":"module"}');
+      fs.writeFileSync(path.join(dir, receiver), 'export default 17;');
+      patch.apply(dir);
+      expect(run(dir)).not.toContain('receiver.js');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test.each(providers)('loads the SDK once on demand for %s and releases the hook', provider => {
     const reads = run(root, { provider });
     expect(reads.filter(name => name === 'sdk archive')).toHaveLength(1);
@@ -196,22 +259,39 @@ describe('Windows loose DSH runtime sources', () => {
     expect(reads).toContain('after.mjs');
   });
 
-  test('uses the normal loader for a standalone CLI, packaged app, changed source or unusable cache', () => {
-    const standalone = run(root, { embedded: false });
-    expect(standalone).toContain('index.js');
-    expect(standalone).toContain('client.js');
-    expect(standalone).not.toContain('sdk archive');
-    expect(standalone).toContain('index.mjs');
+  test.each(['web --port 12345 --no-open', '--profile web', '--profile=web'])(
+    'loads loose web sources and the lazy SDK in separate scopes for %s', command => {
+      const reads = run(root, { embedded: false, args: command.split(' ') });
+      expect(reads.filter(name => name.endsWith(' archive'))).toEqual(['startup archive', 'sdk archive']);
+      for (const name of ['index.js', 'client.js', 'index.mjs', 'receiver.js']) expect(reads).not.toContain(name);
+      for (const name of ['late.js', 'after.mjs']) expect(reads).toContain(name);
+    },
+  );
+
+  test.each([
+    '', '--version', 'web --version', 'plugin --profile web add web', 'headless web', 'tui --patch web',
+    'web --help', 'web --dump-config', '--profile web --dump-default-config', '--profile=web --dump-config-schema',
+  ])('skips both archives for standalone %s', command => {
+    const reads = run(root, { embedded: false, args: command ? command.split(' ') : [] });
+    expect(reads).not.toContain('startup archive');
+    expect(reads).not.toContain('sdk archive');
+    expect(reads).toContain('index.js');
+    expect(reads).toContain('index.mjs');
+  });
+
+  test('uses the normal loader for a packaged app, changed source or unusable cache', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-source-fallback-'));
     try {
       const archived = path.join(dir, 'app.asar', 'dsh-runtime');
       fs.cpSync(root, archived, { recursive: true, preserveTimestamps: true });
       patch.apply(archived);
-      const packaged = run(archived);
-      expect(packaged).toContain('index.js');
-      expect(packaged).toContain('client.js');
-      expect(packaged).not.toContain('sdk archive');
-      expect(packaged).toContain('index.mjs');
+      for (const packaged of [run(archived), run(archived, { embedded: false, args: ['web'] })]) {
+        expect(packaged).toContain('index.js');
+        expect(packaged).toContain('client.js');
+        expect(packaged).not.toContain('startup archive');
+        expect(packaged).not.toContain('sdk archive');
+        expect(packaged).toContain('index.mjs');
+      }
       const moved = path.join(dir, 'moved');
       fs.renameSync(archived, moved);
       const movedReads = run(moved);
@@ -236,6 +316,9 @@ describe('Windows loose DSH runtime sources', () => {
       expect(run(moved)).toContain('probe.js');
       fs.unlinkSync(path.join(moved, payload));
       expect(run(moved)).toContain('probe.js');
+      const web = run(moved, { embedded: false, args: ['web'] });
+      expect(web).toContain('receiver.js');
+      expect(web).not.toContain('client.mjs');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -252,6 +335,9 @@ describe('Windows loose DSH runtime sources', () => {
       expect(run(dir)).toContain('index.mjs');
       fs.unlinkSync(archive);
       expect(run(dir)).toContain('index.mjs');
+      const web = run(dir, { embedded: false, args: ['web'] });
+      expect(web).not.toContain('receiver.js');
+      expect(web).toContain('index.mjs');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
