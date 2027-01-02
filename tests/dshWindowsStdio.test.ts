@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -19,7 +19,55 @@ const runner = path.join(host, acl, 'runner.js');
 const marker = 'TEST-中';
 const workspace = 'workspace-write';
 
+function windowsCommand(command: string) {
+  // Git Bash puts GNU whoami ahead of the Windows command on CI.
+  const root = process.env.SystemRoot ?? process.env.SYSTEMROOT;
+  if (!root) throw new Error('Missing Windows system root');
+  return path.join(root, 'System32', command);
+}
+
+// Recreate the inherited Modify permissions even on machines whose TEMP
+// grants Full Control. Only change directories created by this test.
+function modifyOnlyRoot(directory: string) {
+  const user = execFileSync(windowsCommand('whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { encoding: 'utf8' });
+  const sid = user.match(/S-1-[\d-]+/)?.[0];
+  if (!sid) throw new Error('Could not identify the Windows test user');
+  execFileSync(windowsCommand('icacls.exe'), [directory, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)M`]);
+}
+
 describe('Windows ACL child stdio', () => {
+  test('patches both private temp owners once and rejects unexpected upstream creation sites', () => {
+    const transform = require(path.join(patchDir, '45-win32-private-directory.cjs'));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'win-acl-'));
+    const lib = path.join(root, scope, acl);
+    const local = path.join(root, scope, 'dsh-sandbox-local/lib/index.js');
+    const standalone = path.join(lib, 'runner.js');
+    try {
+      fs.mkdirSync(lib, { recursive: true });
+      fs.mkdirSync(path.dirname(local), { recursive: true });
+      fs.writeFileSync(path.join(lib, 'index.js'), '');
+      fs.writeFileSync(standalone, 'ownedTempDir = mkdtempSync(join(parsed.temp, "dsh-"));');
+      fs.writeFileSync(local, [
+        'import { AclWriteGrant, workspaceWriteSid } from "@deepseek-ai/dsh-sandbox-windows-acl";',
+        'tempDir = mkdtempSync(join(tmpdir(), "dsh-"));',
+        'check that the current user can change permissions on the workspace and temp directories, or run with danger-full-access.',
+      ].join('\n'));
+      transform.apply(root);
+      transform.apply(root);
+      const files = [standalone, local, path.join(lib, 'index.js')].map(file => fs.readFileSync(file, 'utf8'));
+      expect(files[0].match(/import \{ createPrivateTemp \}/g)).toHaveLength(1);
+      expect(files[0]).toContain('ownedTempDir = createPrivateTemp(parsed.temp);');
+      expect(files[1]).toContain('tempDir = createPrivateTemp(tmpdir());');
+      expect(files[1]).toContain('WRITE_DAC and WRITE_OWNER');
+      expect(files[2].match(/export \{ createPrivateTemp \}/g)).toHaveLength(1);
+      expect(typeof require(path.join(lib, 'windows-private-directory.mjs')).createPrivateTemp).toBe('function');
+      fs.writeFileSync(local, 'unrecognised version');
+      expect(() => transform.apply(root)).toThrow(/patch site/);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('keeps existing Node options and quotes the unpacked path once', () => {
     const options = { NODE_OPTIONS: '--trace-warnings' };
     const file = 'C:\\App Files\\app.asar.unpacked\\dsh-runtime\\lib\\lobster-stdio.cjs';
@@ -112,7 +160,12 @@ describe('Windows ACL child stdio', () => {
     const temp = path.join(dir, 'temp');
     const outside = path.join(dir, 'not-granted');
     try {
-      for (const folder of [work, temp, outside]) fs.mkdirSync(folder);
+      modifyOnlyRoot(dir);
+      const { createPrivateDirectory } = require(path.join(host, acl, 'windows-private-directory.mjs'));
+      createPrivateDirectory(work);
+      fs.mkdirSync(temp);
+      fs.mkdirSync(outside);
+      expect(() => createPrivateDirectory(outside)).toThrow(/CreateDirectoryW/);
       for (const mode of [workspace, 'read-only']) {
         const code = [
           "const cp = require('node:child_process'), fs = require('node:fs'), assert = require('node:assert/strict');",
@@ -121,6 +174,7 @@ describe('Windows ACL child stdio', () => {
           "const probe = () => fs.writeFileSync('blocked.txt', msg);",
           'assert.throws(() => fs.writeFileSync(' + JSON.stringify(path.join(outside, 'out.txt')) + ', msg));',
           mode === workspace ? 'probe();' : 'assert.throws(probe);',
+          mode === workspace ? "fs.writeFileSync(require('node:path').join(require('node:os').tmpdir(), 'owned.txt'), msg);" : '',
           'assert.equal(cp.execFileSync(process.execPath,args,{input:msg, encoding:"utf8"}),msg);',
           'const child = cp.execFile(process.execPath,args,(err,out) => {assert.ifError(err); assert.equal(out,msg); console.log(msg);});',
           'child.stdin.end(msg);',
@@ -130,7 +184,75 @@ describe('Windows ACL child stdio', () => {
         expect(result.status, String(result.error ?? result.stderr)).toBe(0);
         expect(result.stdout).toContain(marker);
         expect(fs.readdirSync(outside)).toEqual([]);
+        expect(fs.readdirSync(temp)).toEqual([]);
       }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 100000);
+
+  test.runIf(process.platform === 'win32' && fs.existsSync(runner))('managed grants isolate sessions and cannot expand an existing sandbox', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lobster-acl-'));
+    const temp = path.join(dir, 'temp');
+    const work = path.join(dir, 'work space');
+    const existing = path.join(dir, 'existing');
+    try {
+      modifyOnlyRoot(dir);
+      fs.mkdirSync(temp);
+      fs.mkdirSync(existing);
+      require(path.join(host, acl, 'windows-private-directory.mjs')).createPrivateDirectory(work);
+      // Give the provider a real Modify-only TEMP without changing Vitest's
+      // environment. Exercise the published provider and its actual runner.
+      const setup = `
+        import assert from 'node:assert/strict';
+        import { execFileSync } from 'node:child_process';
+        import { existsSync } from 'node:fs';
+        import { dirname } from 'node:path';
+        import { Context } from '@deepseek-ai/cordis';
+        import { LocalSandboxProvider } from '@deepseek-ai/dsh-sandbox-local';
+        const ctx = new Context();
+        const provider = new LocalSandboxProvider(ctx, {runnerCommand: [], runnerFailureSignatures: [], probeTimeoutMs: 10000});
+        const confine = (workspaceRoot, sessionId) => provider.confine(
+          [process.execPath, '-e', "require('node:fs').writeFileSync(require('node:path').join(process.env.TEMP, 'ok'), '1')"],
+          {workspaceRoot, mode: 'workspace-write', sessionId});
+      `;
+      const options = {
+        cwd: path.resolve('vendor/dsh-runtime/current'),
+        env: { ...process.env, TEMP: temp, TMP: temp },
+        timeout: 30000,
+      };
+      // A hosted administrator can grant access even when Modify is the
+      // only inherited permission. Use the actual confined token and try
+      // to grant a sibling directory outside both writable roots.
+      const denied = setup + `
+        try {
+          await assert.rejects(confine(process.argv[1], 'blocked'), /workspace grant.*Win32.*WRITE_OWNER/);
+        } finally {
+          await ctx.fiber.dispose();
+        }
+      `;
+      execFileSync(process.execPath, [runner, '--mode', workspace, '--workspace', work, '--temp', temp,
+        '--', process.execPath, '--input-type=module', '-e', denied, existing], options);
+      expect(fs.readdirSync(existing)).toEqual([]);
+      const allowed = setup + `
+        const dirs = new Set();
+        try {
+          for (const id of ['first', 'first', 'second']) {
+            const { argv } = await confine(process.argv[1], id);
+            const owned = argv[argv.indexOf('--temp') + 1];
+            assert.equal(dirname(owned), process.env.TEMP);
+            dirs.add(owned);
+            execFileSync(argv[0], argv.slice(1), { cwd: process.argv[1], timeout: 15000 });
+          }
+          assert.equal(dirs.size, 2);
+        } finally {
+          await ctx.fiber.dispose();
+        }
+        for (const owned of dirs) assert.ok(!existsSync(owned));
+      `;
+      execFileSync(process.execPath, ['--input-type=module', '-e', allowed, work], {
+        ...options, timeout: 60000,
+      });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

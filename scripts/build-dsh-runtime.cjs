@@ -249,6 +249,17 @@ const PATCH_SENTINELS = [
     expect,
     occurrences: 1,
   })),
+  ...[
+    ['dsh-sandbox-windows-acl/lib/windows-private-directory.mjs', 'function createPrivateTemp(root)'],
+    ['dsh-sandbox-windows-acl/lib/index.js', 'export { createPrivateTemp }'],
+    ['dsh-sandbox-windows-acl/lib/runner.js', 'ownedTempDir = createPrivateTemp(parsed.temp);'],
+    ['dsh-sandbox-local/lib/index.js', 'tempDir = createPrivateTemp(tmpdir());'],
+  ].map(([target, expect]) => ({
+    patch: '45-win32-private-directory.cjs',
+    file: `node_modules/@deepseek-ai/${target}`,
+    expect,
+    occurrences: 1,
+  })),
   ...['dsh-bash-local', 'dsh-pwsh-local', 'dsh-subprocess-local'].map(pkg => ({
     patch: '26-shell-environment.cjs',
     file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
