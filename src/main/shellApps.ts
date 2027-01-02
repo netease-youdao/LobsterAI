@@ -120,9 +120,10 @@ async function fetchBrowserApps(input: ShellGetBrowserAppsInput, cacheKey: strin
   const fallbackApps = await discoverBrowserApps();
   const byPath = new Map<string, AppInfo>();
   for (const appInfo of [...apps, ...fallbackApps]) {
+    const existing = byPath.get(appInfo.path);
     byPath.set(appInfo.path, {
       ...appInfo,
-      isDefault: appInfo.isDefault || byPath.get(appInfo.path)?.isDefault || false,
+      isDefault: appInfo.isDefault || (existing ? existing.isDefault : false),
     });
   }
   const result = curateBrowserApps(Array.from(byPath.values()));
