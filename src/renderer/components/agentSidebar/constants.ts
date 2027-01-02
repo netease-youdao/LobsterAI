@@ -1,3 +1,5 @@
+import { RendererPreferenceKey } from '../../../shared/store/constants';
+
 export const AgentSidebarIndicator = {
   None: 'none',
   PendingPermission: 'pending_permission',
@@ -34,7 +36,7 @@ export type PinnedTaskSortMode =
   typeof PinnedTaskSortMode[keyof typeof PinnedTaskSortMode];
 
 export const AgentSidebarPreferenceKey = {
-  State: 'myAgentSidebar.state',
+  State: RendererPreferenceKey.AgentSidebar,
 } as const;
 
 export const AgentSidebarPageSize = {

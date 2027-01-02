@@ -31,6 +31,7 @@ export type DshSessionOrigin = typeof DshSessionOrigin[keyof typeof DshSessionOr
 export const DshDurableEventType = {
   UserMessage: 'user/message',
   AssistantMessage: 'assistant/message',
+  AssistantAttempt: 'assistant/attempt',
   ToolCall: 'tool/call',
   ToolResult: 'tool/result',
   SessionTitle: 'session/title',
@@ -69,11 +70,11 @@ export interface TranslatedExternalMessage {
 
 export type TranslatedDshDurableEvent =
   | { kind: typeof DshExternalRetry; seq: number; timestamp: number; rpcId: string; traceId: string }
-  | { kind: 'messages'; seq: number; messages: TranslatedExternalMessage[] }
+  | { kind: 'messages'; seq: number; messages: TranslatedExternalMessage[]; turnStep?: string }
   | { kind: 'title'; seq: number; title: string }
   | { kind: 'turnStart'; seq: number }
   | { kind: 'turnEnd'; seq: number; error: string | null; aborted: boolean; timestamp?: number }
-  | { kind: 'ignore'; seq: number };
+  | { kind: 'ignore'; seq: number; discardStream?: boolean };
 
 export interface DshExternalSessionSummaryLike {
   sessionId: string;
@@ -248,11 +249,15 @@ export function extractExternalStreamChunkDelta(chunk: Record<string, unknown> |
   return '';
 }
 
+export function externalTurnStepKey(data: Record<string, unknown>): string | undefined {
+  return typeof data.turn === 'number' && typeof data.step === 'number' ? `${data.turn}:${data.step}` : undefined;
+}
+
 export function isExternalFailedAssistantOutcome(outcome: unknown): boolean {
   if (!outcome || typeof outcome !== 'object') return false;
   const rec = outcome as { kind?: unknown; eventType?: unknown };
   if (rec.kind === 'abandoned') return true;
-  return rec.kind === 'committed' && rec.eventType === 'assistant/attempt';
+  return rec.kind === 'committed' && rec.eventType === DshDurableEventType.AssistantAttempt;
 }
 
 export function extractExternalTurnEndError(reason: unknown): string | null {
@@ -412,6 +417,8 @@ export function translateDshDurableEvent(
       };
     }
 
+    case DshDurableEventType.AssistantAttempt:
+      return { kind: 'ignore', seq, discardStream: true };
     case DshDurableEventType.AssistantMessage: {
       const messageObj = record(data.message);
       const rawContent = messageObj.content ?? data.content;
@@ -449,8 +456,8 @@ export function translateDshDurableEvent(
           },
         });
       }
-      if (messages.length === 0) return { kind: 'ignore', seq };
-      return { kind: 'messages', seq, messages };
+      if (messages.length === 0) return { kind: 'ignore', seq, discardStream: true };
+      return { kind: 'messages', seq, messages, turnStep: externalTurnStepKey(data) };
     }
 
     case DshDurableEventType.SessionTitle: {

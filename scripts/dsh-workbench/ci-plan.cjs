@@ -54,6 +54,7 @@ const desktop = [
 const core = [
   '.github/workflows/dsh-workbench.yml', 'scripts/dsh-workbench/ci-plan.cjs',
   'scripts/dsh-patches/**', 'scripts/{build,pack,sync}-dsh-runtime*.cjs', 'scripts/dsh-runtime-host.cjs',
+  'scripts/dsh-dev-bundles.cjs',
   'src/main/libs/agentEngine/dshRuntimeAdapter.ts', 'src/main/libs/dsh/{dshBootstrap,dshHostManager}.ts',
   'electron-builder.json', 'scripts/electron-builder-*.cjs', 'patches/*electron*',
 ];

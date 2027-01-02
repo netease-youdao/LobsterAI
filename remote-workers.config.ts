@@ -13,7 +13,8 @@ export function remoteWorkerBuilds(outDir = path.resolve(__dirname, 'dist-electr
     const source = filename.endsWith('.cjs') ? filename : filename.replace(/\.js$/u, '.ts');
     const entry = path.resolve(__dirname, 'src/main/remote', source);
     return {
-      entry,
+      // The entry shortcut adds a second CJS format to build.lib, racing
+      // two writes to the same worker and source map on Windows.
       vite: {
         configFile: false,
         publicDir: false,

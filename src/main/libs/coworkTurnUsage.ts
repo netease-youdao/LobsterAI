@@ -12,6 +12,7 @@ import {
 import type { CoworkMessage, CoworkMessageMetadata } from '../coworkStore';
 import type { CoworkSessionStats, CoworkStoppedTurn } from './agentEngine/types';
 import { completeTraceSummary } from './completeTraceSummary';
+import { type ExternalUsageTicket, matchesExternalUsage } from './dsh/externalTurnUsage';
 import type { NativeRunTurnUsage } from './nativeRunTurnUsage';
 
 type TurnUsageStore = {
@@ -88,6 +89,7 @@ type SettleMode = {
   /** A newly finished request invalidates even an already running summary fetch. */
   afterRequest?: boolean;
   afterStop?: boolean;
+  external?: ExternalUsageTicket;
   sessionTpsTenths?: number;
 };
 
@@ -236,6 +238,18 @@ export class CoworkTurnUsageService {
     return this.settle(sessionId, messageId, { afterTurn: false });
   }
 
+  /** A recovered terminal may have no in-memory proxy stats. Never infer its owner from the current login. */
+  async settleExternalTurn(ticket: ExternalUsageTicket): Promise<void> {
+    const owner = this.deps.getSessionKey?.();
+    if (!owner || !this.deps.hasAuthTokens() || this.deps.captureSessionAccess?.(ticket.sessionId)() === false) return;
+    const target = this.deps.getStore().findUserMessageByTrace(ticket.traceId, ticket.sessionId);
+    if (!target || target.sessionId !== ticket.sessionId || !matchesExternalUsage(target.message, ticket)
+      || !this.deps.isTraceOwnedByCurrentAccount?.(target.message)) return;
+    await this.settle(ticket.sessionId, ticket.userMessageId, {
+      afterTurn: true, afterStop: ticket.stopped, external: ticket,
+    }, owner);
+  }
+
   /** A background request can finish after a different user turn has started. */
   refreshExactTrace(origin: { traceId: string; sessionId: string; owner: string }): Promise<CoworkTurnUsage | null> {
     const hasAccess = this.deps.captureSessionAccess?.(origin.sessionId) ?? (() => true);
@@ -268,7 +282,9 @@ export class CoworkTurnUsageService {
       // The completion event can join an outstanding ledger read. Share the
       // rate with that read without scheduling another network request.
       if (mode.sessionTpsTenths) existing.mode.sessionTpsTenths = mode.sessionTpsTenths;
-      if (mode.afterRequest || mode.afterStop) {
+      if (mode.external && existing.mode.external?.endSeq === mode.external.endSeq
+          && existing.mode.external.attemptId === mode.external.attemptId) return existing.promise;
+      if (mode.afterRequest || mode.afterStop || mode.external) {
         existing.rerun = true;
         existing.mode = { ...existing.mode, ...mode };
       }
@@ -300,13 +316,24 @@ export class CoworkTurnUsageService {
   }
 
   private async runSettle(
-    sessionId: string, message: CoworkMessage, mode: SettleMode, isCurrent: () => boolean,
+    sessionId: string, message: CoworkMessage, mode: SettleMode, hasSessionAccess: () => boolean,
   ): Promise<CoworkTurnUsage | null> {
+    let isCurrent = hasSessionAccess;
     if (!isCurrent()) return null;
     const messageId = message.id;
     const trace = getCoworkLlmTrace(message.metadata);
     if (message.type !== 'user' || !trace) return null;
 
+    const ticket = mode.external;
+    if (ticket) {
+      // A retry may extend the trace while the ledger request is in flight.
+      isCurrent = () => {
+        if (!hasSessionAccess()) return false;
+        const latest = this.deps.getStore().getMessage(sessionId, messageId);
+        return !!latest && matchesExternalUsage(latest, ticket) && !!this.deps.isTraceOwnedByCurrentAccount?.(latest);
+      };
+      if (!isCurrent()) return null;
+    }
     let previous = getCoworkTurnUsage(message.metadata);
     const stats = this.getTurnTraceStats(trace);
     const observedCompletedRequests = stats === null ? previous?.observedCompletedRequests
@@ -324,6 +351,7 @@ export class CoworkTurnUsageService {
     const mediaTaskIds = message.metadata?.turnMediaTaskIds ?? [];
     const isZeroCompletionNonStop =
       !mode.afterStop
+      && !ticket
       && !previous
       && stats !== null
       && stats.completedBilled === 0
@@ -403,8 +431,8 @@ export class CoworkTurnUsageService {
     if (!usage && !hasPreviousSummary && latestFetch.kind === UsageFetchOutcome.Empty
       && (observedCompletedRequests ?? 0) === 0 && mediaTaskIds.length === 0
       && (mode.afterTurn || this.deps.isTraceOwnedByCurrentAccount?.(message) === true)) {
-      const clearedMessageId = this.clearPersisted(sessionId, messageId, trace.traceId);
-      if (!clearedMessageId || !isCurrent()) return null;
+      const clearedMessageId = this.clearPersisted(sessionId, messageId, trace.traceId, ticket);
+      if (!clearedMessageId || !hasSessionAccess()) return null;
       this.deps.emitTurnUsage({ sessionId, messageId: clearedMessageId, turnUsage: null });
       console.log(
         `[TurnUsage] session ${sessionId} message ${clearedMessageId} trace ${trace.traceId}:`
@@ -417,8 +445,9 @@ export class CoworkTurnUsageService {
     if (!isCurrent()) return null;
     const sessionTpsTenths = previous?.sessionTpsTenths ?? mode.sessionTpsTenths;
     const result = sessionTpsTenths ? { ...summary, sessionTpsTenths } : summary;
-    const resultMessageId = this.persist(sessionId, messageId, result);
-    if (!resultMessageId || !isCurrent()) return null;
+    const confirmed = usage?.status === CoworkTurnUsageStatus.Settled && latestFetch.kind === UsageFetchOutcome.Ready;
+    const resultMessageId = this.persist(sessionId, messageId, result, confirmed ? ticket : undefined);
+    if (!resultMessageId || !hasSessionAccess()) return null;
     this.deps.emitTurnUsage({ sessionId, messageId: resultMessageId, turnUsage: result });
     const logLine = `[TurnUsage] session ${sessionId} message ${resultMessageId} trace ${trace.traceId}:`
       + ` status=${result.status} requests=${result.requestCount}`
@@ -533,7 +562,7 @@ export class CoworkTurnUsageService {
   }
 
   /** Returns the id of the message that now holds the usage. */
-  private persist(sessionId: string, messageId: string, turnUsage: CoworkTurnUsage): string | null {
+  private persist(sessionId: string, messageId: string, turnUsage: CoworkTurnUsage, completed?: ExternalUsageTicket): string | null {
     const store = this.deps.getStore();
     // Re-read so a metadata write made while the request was in flight is kept.
     // IM history sync can replace the message meanwhile; its copy keeps the trace.
@@ -543,22 +572,28 @@ export class CoworkTurnUsageService {
     if (!latest) return null;
     if (getCoworkTurnUsage(latest.metadata) !== turnUsage) {
       store.updateMessage(sessionId, latest.id, {
-        metadata: { ...(latest.metadata ?? {}), turnUsage } as CoworkMessageMetadata,
+        metadata: {
+          ...latest.metadata, turnUsage,
+          ...(completed && matchesExternalUsage(latest, completed) ? { externalUsagePending: undefined } : {}),
+        } as CoworkMessageMetadata,
       });
     }
     return latest.id;
   }
 
   /** Removes a temporary Pending or unbilled Failed usage record while keeping llmTrace. */
-  private clearPersisted(sessionId: string, messageId: string, traceId: string): string | null {
+  private clearPersisted(sessionId: string, messageId: string, traceId: string, completed?: ExternalUsageTicket): string | null {
     const store = this.deps.getStore();
     const original = store.getMessage(sessionId, messageId);
     const latest = getCoworkLlmTrace(original?.metadata)?.traceId === traceId ? original
       : store.findUserMessageByTrace(traceId, sessionId)?.message;
     if (!latest) return null;
-    if (latest.metadata && 'turnUsage' in latest.metadata) {
+    if (completed && !matchesExternalUsage(latest, completed)) return null;
+    if (latest.metadata && ('turnUsage' in latest.metadata || completed)) {
       store.updateMessage(sessionId, latest.id, {
-        metadata: { ...latest.metadata, turnUsage: undefined } as CoworkMessageMetadata,
+        metadata: {
+          ...latest.metadata, turnUsage: undefined, ...(completed ? { externalUsagePending: undefined } : {}),
+        } as CoworkMessageMetadata,
       });
     }
     return latest.id;

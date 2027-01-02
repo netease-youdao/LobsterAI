@@ -44,6 +44,7 @@ import {
 } from '../libs/cloudSyncDefaultPolicy';
 import { withAutomationLocalEviction } from '../remote/automationHistoryLedger';
 import { type AutomationOwnershipPort, scheduledAutomationSourceId } from '../remote/automationOwnership';
+import { prepareCached } from '../remote/sqliteStmtCache';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const AUTO_VACUUM_INCREMENTAL_MODE = 2;
@@ -381,6 +382,11 @@ function findDuplicateArchiveSessions(
   cutoffMs?: number,
 ): SessionByteRow[] {
   if (!hasTable(db, 'cowork_sessions') || !hasTable(db, 'cowork_scheduled_session_archives')) {
+    return [];
+  }
+  // Short-circuit when no archived scheduled sessions exist so automatic retention
+  // sweeps never scan cowork_messages across large databases on the main thread.
+  if (!prepareCached(db, 'SELECT 1 FROM cowork_scheduled_session_archives LIMIT 1').get()) {
     return [];
   }
   const actor = options.actor !== undefined ? options.actor : (options.ownership?.remoteCreationOwner?.() ?? null);

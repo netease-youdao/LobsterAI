@@ -25,7 +25,9 @@ import { initializeLibraryTables } from './library/libraryMigrations';
 import { repairForkedSessionToolUseIds } from './libs/coworkForkToolUseIds';
 import { ensureRecoveredSteersTable } from './libs/dsh/dshRecoveredSteers';
 import { ensureTranscriptPageIndexes } from './libs/dsh/dshTranscriptPageRows';
+import { ensureExternalUsageIndex } from './libs/dsh/externalTurnUsage';
 import { ensureLocalDshSessionBindingsTable } from './libs/dsh/localDshSessionBindingStore';
+import { perfBaseline, PerfSqliteOp } from './libs/perfBaseline';
 import { migrateAgentCollaboration } from './migration/agentCollaborationMigration';
 import { TrustedWriteContext, withTrustedMigrationWrite } from './migration/remoteWriteContext';
 import { removeOrphanedDshRuns } from './subagentHistoryCleanup';
@@ -72,8 +74,9 @@ const applyRecommendedPragmas = (db: Database.Database): void => {
   // A server receipt can acknowledge an operation as soon as the local commit returns.
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = FULL');
-  db.pragma('cache_size = -8000'); // 8 MB; negative value = kibibytes
+  db.pragma('cache_size = -32000'); // 32 MB; negative value = kibibytes
   db.pragma('wal_autocheckpoint = 1000'); // checkpoint every ~4 MB of WAL writes
+  db.pragma('journal_size_limit = 8388608'); // 8 MiB soft WAL cap after checkpoint/close
 };
 
 const isSqliteCorruptionError = (error: unknown): boolean => {
@@ -618,6 +621,7 @@ export class SqliteStore {
         ON cowork_messages(session_id, sequence DESC);
       `);
       ensureTranscriptPageIndexes(this.db);
+      ensureExternalUsageIndex(this.db);
       if (!existingIndex) {
         this.didRunMigration = true;
         console.log('[SqliteStore] created cowork message pagination index');
@@ -1020,9 +1024,11 @@ export class SqliteStore {
     const parent = this.pendingKvChanges;
     const changes: ChangePayload[] = [];
     this.pendingKvChanges = changes;
+    const startedAt = performance.now();
     try {
       this.db.transaction(write)();
     } finally {
+      perfBaseline.recordSqliteOp(PerfSqliteOp.Transaction, performance.now() - startedAt);
       this.pendingKvChanges = parent;
     }
     for (const change of changes) this.publishChange(change);
@@ -1041,10 +1047,12 @@ export class SqliteStore {
   }
 
   get<T = unknown>(key: string): T | undefined {
+    const startedAt = performance.now();
     this.readValue ??= this.db.prepare('SELECT value FROM kv WHERE key = ?');
     const row = this.readValue.get(key) as
       | { value: string }
       | undefined;
+    perfBaseline.recordSqliteOp(PerfSqliteOp.KvGet, performance.now() - startedAt);
     if (!row) return undefined;
     try {
       return JSON.parse(row.value) as T;
@@ -1059,6 +1067,7 @@ export class SqliteStore {
     const watched = this.watchedKeys.has(key);
     const oldValue = watched ? this.get<T>(key) : undefined;
     const now = Date.now();
+    const startedAt = performance.now();
     this.db
       .prepare(
         `
@@ -1070,13 +1079,16 @@ export class SqliteStore {
     `,
       )
       .run(key, JSON.stringify(value), now);
+    perfBaseline.recordSqliteOp(PerfSqliteOp.KvSet, performance.now() - startedAt);
     this.publishChange({ key, newValue: value, oldValue } as ChangePayload<T>);
   }
 
   delete(key: string): void {
     const watched = this.watchedKeys.has(key);
     const oldValue = watched ? this.get(key) : undefined;
+    const startedAt = performance.now();
     this.db.prepare('DELETE FROM kv WHERE key = ?').run(key);
+    perfBaseline.recordSqliteOp(PerfSqliteOp.KvDelete, performance.now() - startedAt);
     this.publishChange({ key, newValue: undefined, oldValue } as ChangePayload);
   }
 

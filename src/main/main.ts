@@ -70,7 +70,6 @@ import {
   AuthLifecycleEventType,
   AuthLoginFailureReason,
   AuthRefreshFailureKind,
-  AuthRefreshOutcome,
   AuthRefreshReason,
   type AuthSessionChangedEvent,
   AuthSessionChangeReason,
@@ -431,6 +430,7 @@ import {
 import { registerSessionDiagnosticsHandlers } from './ipcHandlers/sessionDiagnostics';
 import { registerSiteIpcHandlers } from './ipcHandlers/site';
 import { registerSkillHandlers } from './ipcHandlers/skills';
+import { registerStoreHandlers } from './ipcHandlers/store/handlers';
 import { registerSubscriptionTrialIpcHandlers } from './ipcHandlers/subscriptionTrial';
 import { registerTerminalHandlers } from './ipcHandlers/terminal/handlers';
 import { registerWordPanelHandlers } from './ipcHandlers/wordPanel';
@@ -734,6 +734,8 @@ import {
   writeBootstrapFile,
 } from './libs/openclawMemoryFile';
 import { collectOpenWithArgv, findBundledPathArg, OpenWithPathQueue } from './libs/openWithPathQueue';
+import { perfBaseline, PerfProcessRole } from './libs/perfBaseline';
+import { readAuxiliaryProcessRss } from './libs/perfBaseline/auxiliaryProcessRss';
 import { applyCoverMediaPolicy } from './libs/pptCoverPolicy';
 import { PptCreationStore } from './libs/pptCreationStore';
 import {
@@ -744,6 +746,7 @@ import {
 import { readProcessTreeMemory } from './libs/processTreeMemory';
 import { buildProviderSelection } from './libs/providerSelection';
 import { ensurePythonRuntimeReady } from './libs/pythonRuntime';
+import { disposeRustFileSnapshotBridge, rustCompanionBridge } from './libs/rustBridge';
 import { isAnalyticsEndpointUrl, sanitizeUrlForLog, serializeForLog } from './libs/sanitizeForLog';
 import { ServerRouteContextTracker } from './libs/serverRouteContext';
 import { recordSessionModelChange } from './libs/sessionModelChange';
@@ -831,6 +834,7 @@ import {
   summarizeMediaGenerationParamsForLog,
 } from './mediaGenerationReferences';
 import { MediaRunAccountScopes, MediaRunLifecycle } from './mediaRunAccountScopes';
+import { canStartAfterMigration } from './migration/legacyMigrationSafety';
 import { MAIN_OFFICE_FORMATS } from './office/formats';
 import { OfficeEditing } from './office/officeEditing';
 import { OpenClawSessionIpc } from './openclawSession/constants';
@@ -2342,12 +2346,6 @@ const normalizeWindowsShellPath = (inputPath: string): string => {
   return normalized;
 };
 
-// 配置应用
-// Linux/Windows 禁用 Chromium 沙箱：桌面应用渲染自有代码，风险可控；
-// Windows 下以管理员运行时沙箱无法降权会导致 GPU 进程启动失败 (error_code=18)
-if (isLinux || isWindows) {
-  app.commandLine.appendSwitch('no-sandbox');
-}
 if (isLinux) {
   app.commandLine.appendSwitch('disable-dev-shm-usage');
 }
@@ -2677,6 +2675,7 @@ const getDshBootstrap = (): DshBootstrap => {
         agentOwnership: storeInstance.agentOwnership,
         messageEdits: storeInstance.messageEdits,
         messageVersions: storeInstance.messageVersions,
+        sessionExists: sessionId => storeInstance.sessionExists(sessionId),
         getSession: (sessionId, messageLimit) => storeInstance.getSession(sessionId, messageLimit),
         getClaudeSessionId: sessionId => storeInstance.getClaudeSessionId(sessionId),
         getSessionIdByClaudeSessionId: claudeSessionId => storeInstance.getSessionIdByClaudeSessionId(claudeSessionId),
@@ -2955,9 +2954,7 @@ const getDshBootstrap = (): DshBootstrap => {
           ...(title ? { title } : {}),
         });
       },
-      onSettleExternalTurnUsage: (coworkSessionId) => {
-        settleCoworkTurnUsage(coworkSessionId);
-      },
+      onSettleExternalTurnUsage: ticket => coworkTurnUsageService?.settleExternalTurn(ticket),
     });
     syncPkulawEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
     syncTdxEnvironment(getMcpRuntime(), dshBootstrap.mcpOAuthManager);
@@ -3982,14 +3979,14 @@ const bindCoworkRuntimeForwarder = (): void => {
     }
   });
 
-  runtime.on('complete', (sessionId: string, claudeSessionId: string | null) => {
+  runtime.on('complete', (sessionId: string, claudeSessionId: string | null, options) => {
     mediaSelectionBySession.delete(sessionId);
     mediaTurnAccountScopeBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeComplete(sessionId);
     clearSessionMediaReferences(sessionId);
     if (!canViewCoworkSession(sessionId)) return;
     getDesktopNotificationManager().handleComplete(sessionId);
-    settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
+    if (!options?.externalUsage) settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
     const remoteRunId = remoteBridge?.sessionReads.completionRun(sessionId);
     const windows = BrowserWindow.getAllWindows();
     windows.forEach(win => {
@@ -4010,14 +4007,14 @@ const bindCoworkRuntimeForwarder = (): void => {
     }
   });
 
-  runtime.on('error', (sessionId: string, error: string) => {
+  runtime.on('error', (sessionId: string, error: string, options) => {
     coworkTurnErrorFallback.recordRuntimeError(sessionId);
     mediaSelectionBySession.delete(sessionId);
     mediaTurnAccountScopeBySession.delete(sessionId);
     skinRuntimeController?.handleRuntimeError(sessionId);
     clearSessionMediaReferences(sessionId);
     // A failed turn may still have consumed credits before it stopped.
-    settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
+    if (!options?.externalUsage) settleCoworkTurnUsage(sessionId, { runIds: runtime.getTurnRunIds(sessionId) });
     // Persist the error status so reloads and recovery reflect the failed turn.
     try {
       getCoworkStore().updateSession(sessionId, { status: 'error' });
@@ -5647,18 +5644,7 @@ if (!gotTheLock) {
   });
 
   // IPC 处理程序
-  // One-shot arrival log: renderer startup has stalled on this invoke in the
-  // field, and this line tells whether the request reached the main process.
-  let firstStoreGetLogged = false;
-  ipcMain.handle('store:get', (_event, key) => {
-    if (!firstStoreGetLogged) {
-      firstStoreGetLogged = true;
-      console.log(`[Main] first store:get IPC received from renderer, key=${String(key)}`);
-    }
-    return getStore().get(key);
-  });
-
-  ipcMain.handle('store:set', async (_event, key, value) => {
+  const setRendererStoreValue = async (key: string, value: unknown) => {
     const previousAppConfig = key === 'app_config'
       ? getStore().get<AppConfigSettings>('app_config')
       : undefined;
@@ -5724,10 +5710,17 @@ if (!gotTheLock) {
         console.error('[DSH] Failed to sync config after app_config update:', error);
       });
     }
-  });
+  };
 
-  ipcMain.handle('store:remove', (_event, key) => {
-    getStore().delete(key);
+  registerStoreHandlers({
+    ipcMain,
+    mainPageUrl: isDev ? DEV_SERVER_URL : pathToFileURL(path.join(__dirname, '../dist/index.html')).href,
+    getMainContents: () => mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined,
+    getCompanionSurface: sender => desktopCompanionManager?.getStoreSurface(sender),
+    getOwnerAccountKey: () => resolveCurrentMediaAccountScope()?.ownerAccountKey ?? null,
+    get: key => getStore().get(key),
+    set: setRendererStoreValue,
+    remove: key => getStore().delete(key),
   });
 
   ipcMain.handle('enterprise:getConfig', () => {
@@ -6927,6 +6920,24 @@ if (!gotTheLock) {
 
   const initializeRemoteBackgroundServices = (): void => {
     remotePerformance.start();
+    try {
+      perfBaseline.start({
+        logDir: path.dirname(getLogFilePath()),
+        dbPath: () => store?.getDbPath(),
+        readProcessRss: readAuxiliaryProcessRss,
+        getAuxiliaryPids: () => {
+          const pid = dshBootstrap?.hostManager.getStatus().pid;
+          return pid ? [{ pid, role: PerfProcessRole.Dsh }] : [];
+        },
+        sampleAppMetrics: () => app.getAppMetrics().map(metric => ({
+          pid: metric.pid,
+          type: metric.type,
+          name: metric.name,
+          rssBytes: (metric.memory?.workingSetSize ?? 0) * 1024,
+          cpuPercent: metric.cpu?.percentCPUUsage ?? 0,
+        })),
+      });
+    } catch { /* Optional baseline telemetry must never block startup. */ }
     try {
       remoteTelemetryRuntime = initializeRemoteTelemetry({
         store: getStore(), reporter: getMainLogReporter(), appVersion: app.getVersion(),
@@ -9310,6 +9321,8 @@ if (!gotTheLock) {
   registerAuthGateHandlers({
     ipcMain,
     getAuthAccessState,
+    getAuthTokens,
+    refreshToken: () => authSessionManager.refresh(AuthRefreshReason.Manual),
   });
 
   registerSubscriptionTrialIpcHandlers({
@@ -9922,22 +9935,6 @@ if (!gotTheLock) {
       }
     }
     return { success: true };
-  });
-
-  ipcMain.handle(AuthIpcChannel.RefreshToken, async () => {
-    try {
-      const result = await authSessionManager.refresh(AuthRefreshReason.Manual);
-      return result.outcome === AuthRefreshOutcome.Success
-        ? { success: true, accessToken: result.accessToken, outcome: result.outcome }
-        : { success: false, outcome: result.outcome };
-    } catch {
-      return { success: false };
-    }
-  });
-
-  ipcMain.handle(AuthIpcChannel.GetAccessToken, async () => {
-    const tokens = getAuthTokens();
-    return tokens?.accessToken || null;
   });
 
   ipcMain.handle(AuthIpcChannel.GetPricingCatalog, async () => {
@@ -17119,8 +17116,11 @@ if (!gotTheLock) {
         const stopped = remoteBridge?.dispose();
         disposeRemoteSecurity?.();
         remoteNetworkTransport.dispose();
+        await disposeRustFileSnapshotBridge().catch((): void => undefined);
+        await rustCompanionBridge.dispose().catch((): void => undefined);
         await stopped;
         remotePerformance.stop();
+        perfBaseline.stop();
       }
     };
     void remoteTelemetryRuntime?.dispose();
@@ -17417,11 +17417,26 @@ if (!gotTheLock) {
     registerSkinElectronIntegration(getSkinRuntimeController().store);
 
     profiler.mark('legacyOpenClawMigrationV2');
-    runPreBootLegacyOpenClawMigration({
+    const migration = await runPreBootLegacyOpenClawMigration({
       userDataDir: app.getPath('userData'),
       sqlitePath: path.join(app.getPath('userData'), DB_FILENAME),
     });
     profiler.measure('legacyOpenClawMigrationV2');
+    if (!canStartAfterMigration(migration.status)) {
+      setLanguage(app.getLocale().startsWith('zh') ? 'zh' : 'en');
+      const { response } = await dialog.showMessageBox({
+        type: 'error',
+        title: t('startupRecoveryTitle'),
+        message: t('startupRecoveryDescription'),
+        detail: t('startupRecoverySafety'),
+        buttons: [t('startupRecoveryQuit'), t('startupRecoveryLogs'), t('startupRecoveryRestart')],
+        cancelId: 0,
+      });
+      if (response === 1) shell.showItemInFolder(getLogFilePath());
+      if (response === 2) app.relaunch();
+      app.exit(1);
+      return;
+    }
 
     profiler.mark('initStore');
     console.log('[Main] initApp: starting initStore()');

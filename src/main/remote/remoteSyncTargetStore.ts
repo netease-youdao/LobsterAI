@@ -16,6 +16,7 @@ import { remotePublicationAllowed,RemotePublicationKind, RemotePublicationOrigin
 import { isRemoteSyncArchiveDamagedError, RemoteSyncStateError, retentionSequence } from './remoteRetention';
 import type { RemoteStore, SyncRow } from './remoteStore';
 import { AdmissionJobPhase, RemoteSessionAdmission, RemoteSyncAdmissionBudgetError, RemoteSyncAdmissionStore } from './remoteSyncAdmission';
+import { prepareCached } from './sqliteStmtCache';
 
 type Store = Pick<RemoteStore, 'db'> & Partial<Pick<RemoteStore, 'reconcileDeletionSync'>>;
 type Row = Record<string, string | number | null>;
@@ -120,19 +121,19 @@ export class RemoteSyncTargetStore {
     this.admissions = new RemoteSyncAdmissionStore(store);
   }
   active(owner: RemoteOwner): StoredRemoteSyncTarget | null {
-    const row = this.store.db.prepare(`SELECT t.*,a.epoch FROM remote_sync_target_active a JOIN remote_sync_targets t ON t.target_id=a.target_id
+    const row = prepareCached(this.store.db, `SELECT t.*,a.epoch FROM remote_sync_target_active a JOIN remote_sync_targets t ON t.target_id=a.target_id
       WHERE a.owner_user_id=? AND a.owner_scope_key=?`).get(owner.userId, owner.scopeKey) as Row | undefined;
     return row ? { targetId: String(row.target_id), owner: { ...owner }, deviceId: String(row.device_id),
       syncTarget: row.sync_target_json ? JSON.parse(String(row.sync_target_json)) : null, epoch: Number(row.epoch) } : null;
   }
   revocationTarget(owner: RemoteOwner, targetId: string): Pick<StoredRemoteSyncTarget, 'deviceId' | 'syncTarget'> | null {
-    const row = this.store.db.prepare('SELECT device_id,sync_target_json FROM remote_sync_targets WHERE owner_user_id=? AND owner_scope_key=? AND target_id=?')
+    const row = prepareCached(this.store.db, 'SELECT device_id,sync_target_json FROM remote_sync_targets WHERE owner_user_id=? AND owner_scope_key=? AND target_id=?')
       .get(owner.userId, owner.scopeKey, targetId) as { device_id: string; sync_target_json: string | null } | undefined;
     return row ? { deviceId: row.device_id, syncTarget: row.sync_target_json ? JSON.parse(row.sync_target_json) : null } : null;
   }
   matchesEnvironment(targetId: string, environment: string | null | undefined): boolean {
     return environment === targetId || typeof environment === 'string'
-      && !!this.store.db.prepare('SELECT 1 FROM remote_sync_target_aliases WHERE target_id=? AND environment=?').get(targetId, environment);
+      && !!prepareCached(this.store.db, 'SELECT 1 FROM remote_sync_target_aliases WHERE target_id=? AND environment=?').get(targetId, environment);
   }
   activateLegacy(input: { owner: RemoteOwner; deviceId: string; registrationScope?: string; legacyStates?: RetentionState[]; allowPartialLegacy?: boolean }): RemoteSyncTargetActivationResult {
     const active = this.active(input.owner);

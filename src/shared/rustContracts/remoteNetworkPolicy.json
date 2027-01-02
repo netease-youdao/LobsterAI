@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "limits": {
+    "requests": 6,
+    "bodyBytes": 2097152,
+    "headerBytes": 16384,
+    "artifactPartBytes": 4194304,
+    "inputPartBytes": 8388608,
+    "binaryBytes": 104857600,
+    "binaryChunkBytes": 65536,
+    "jsonDepth": 32,
+    "jsonNodes": 20000,
+    "wsFrameBytes": 65536,
+    "wsFramesPending": 16,
+    "wsFramesPerSecond": 60
+  },
+  "laneCapacities": {
+    "control": 3,
+    "live": 2,
+    "background": 1
+  },
+  "routeAllowlist": [
+    { "url": "https://example.invalid/api/remote/v1/devices/desktop/commands?state=unresolved", "method": "GET", "allowed": true },
+    { "url": "https://example.invalid/api/remote/v2/device-connections", "method": "GET", "allowed": true },
+    { "url": "https://example.invalid/api/remote/v3/sync/recoveries/r1", "method": "GET", "allowed": true },
+    { "url": "https://example.invalid/api/remote/v4/devices/desktop-1/commands/unresolved", "method": "GET", "allowed": true },
+    { "url": "https://example.invalid/api/remote/v4/devices/desktop_1/commands/unresolved", "method": "GET", "allowed": true },
+    { "url": "https://example.invalid/api/remote/v4/capabilities", "method": "GET", "allowed": false },
+    { "url": "https://example.invalid/api/remote/v4/devices/desktop-1/commands/unresolved", "method": "POST", "allowed": false },
+    { "url": "https://example.invalid/api/remote/v4/devices/bad.id/commands/unresolved", "method": "GET", "allowed": false },
+    { "url": "http://example.invalid/api/remote/v1/devices/register", "method": "POST", "allowed": false },
+    { "url": "https://example.invalid/api/other/v1/status", "method": "GET", "allowed": false },
+    { "url": "https://example.invalid/api/remote/v1/capabilities", "method": "HEAD", "allowed": false }
+  ],
+  "uploadLimits": [
+    { "url": "https://example.invalid/api/remote/v1/artifact-uploads/up-1/parts/1", "method": "PUT", "expectedBytes": 4194304 },
+    { "url": "https://example.invalid/api/remote/v1/artifact-uploads/up-1/preview-bundle/parts/2", "method": "PUT", "expectedBytes": 4194304 },
+    { "url": "https://example.invalid/api/remote/v1/artifact-uploads/up-1/compatible-preview/parts/10", "method": "PUT", "expectedBytes": 4194304 },
+    { "url": "https://example.invalid/api/remote/v1/input-assets/a1/parts/1", "method": "PUT", "expectedBytes": 8388608 },
+    { "url": "https://example.invalid/api/remote/v1/input-assets/a1/preview-bundle/parts/1", "method": "PUT", "expectedBytes": 0 },
+    { "url": "https://example.invalid/api/remote/v1/input-assets/a1/parts/0", "method": "PUT", "expectedBytes": 0 },
+    { "url": "https://example.invalid/api/remote/v2/input-assets/a1/parts/1", "method": "PUT", "expectedBytes": 0 },
+    { "url": "https://example.invalid/api/remote/v1/artifact-uploads/up-1/parts/1", "method": "POST", "expectedBytes": 0 }
+  ],
+  "binaryDownloads": [
+    { "url": "https://example.invalid/api/remote/v1/input-assets/asset-1/content", "method": "GET", "expected": true },
+    { "url": "https://example.invalid/api/remote/v1/input-assets/asset-1/content", "method": "PUT", "expected": false },
+    { "url": "https://example.invalid/api/remote/v2/input-assets/asset-1/content", "method": "GET", "expected": false },
+    { "url": "https://example.invalid/api/remote/v1/input-assets/a/b/content", "method": "GET", "expected": false }
+  ],
+  "requestLanes": [
+    { "url": "https://example.invalid/api/remote/v1/automation-history/follow-up", "method": "POST", "expectedLane": "control" },
+    { "url": "https://example.invalid/api/remote/v1/automation-history", "method": "POST", "expectedLane": "background" },
+    { "url": "https://example.invalid/api/remote/v1/input-preparations/prep-1/renew", "method": "POST", "expectedLane": "control" },
+    { "url": "https://example.invalid/api/remote/v1/input-preparations/prep-1/result", "method": "POST", "expectedLane": "control" },
+    { "url": "https://example.invalid/api/remote/v1/devices/desktop/input-preparations", "method": "GET", "expectedLane": "background" },
+    { "url": "https://example.invalid/api/remote/v3/sync/state", "method": "GET", "expectedLane": "control" },
+    { "url": "https://example.invalid/api/remote/v3/sync/recoveries/orig/abort", "method": "POST", "expectedLane": "control" },
+    { "url": "https://example.invalid/api/remote/v2/device-connections", "method": "GET", "expectedLane": "control" },
+    { "url": "https://example.invalid/api/remote/v2/devices/current/connection/remove", "method": "POST", "expectedLane": "control" },
+    { "url": "https://example.invalid/api/remote/v3/sync/live-projections", "method": "POST", "expectedLane": "live" },
+    { "url": "https://example.invalid/api/remote/v1/sessions/sess-1", "method": "GET", "expectedLane": "live" },
+    { "url": "https://example.invalid/api/remote/v1/sessions/sess-1/files/f1", "method": "GET", "expectedLane": "background" },
+    { "url": "https://example.invalid/api/remote/v1/artifact-uploads/up-1/parts/1", "method": "PUT", "expectedLane": "background" },
+    { "url": "https://example.invalid/api/remote/v1/input-assets/a1/content", "method": "GET", "expectedLane": "background" }
+  ],
+  "peerCloseReasons": [
+    { "code": 4403, "reason": "Device revoked", "expected": "SOCKET_AUTHORIZATION_DENIED" },
+    { "code": 4403, "reason": "Authorization denied", "expected": "SOCKET_AUTHORIZATION_DENIED" },
+    { "code": 4403, "reason": "Other text", "expected": "SOCKET_CLOSED" },
+    { "code": 1000, "reason": "Device revoked", "expected": "SOCKET_CLOSED" }
+  ]
+}

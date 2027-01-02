@@ -70,7 +70,9 @@ import { cuaTrialPatch } from './cuaExperiment';
 import type { CuaPresentation } from './cuaPresentation';
 import type { CuaSettings } from './cuaSettings';
 import { createConfigRetry, isConfigConnectionReset } from './dshConfigRetry';
-import { BundleDirectory, managedBundlePaths, prepareManagedBundles } from './dshManagedBundles';
+import {
+  BundleDirectory, managedBundlePaths, type ManagedBundleSources, prefetchManagedBundles, prepareManagedBundles,
+} from './dshManagedBundles';
 import {
   type DshPluginModelCatalogSnapshot,
   extractDshPluginModels,
@@ -647,7 +649,7 @@ export function buildIsolatedDshChildEnv(params: {
   extraEnv?: Record<string, string | undefined>;
   instanceId?: string;
   skipElectronRunAsNode?: boolean;
-}): NodeJS.ProcessEnv {
+}, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   const env = buildIsolatedDshBaseEnv({
     baseEnv: params.baseEnv,
     dshHomeDir: params.dshHomeDir,
@@ -709,6 +711,14 @@ export function buildIsolatedDshChildEnv(params: {
       'node-compile-cache',
       sanitizeCompileCacheSegment(params.runtimeVersion),
     );
+  }
+
+  // libuv initializes the pool before the ESM entrypoint. Only enlarge the
+  // development host's default, and let the loader remove it before spawning tools.
+  if (platform === 'win32' && params.runtimeDir && !/(?:^|[\\/])app\.asar(?:\.unpacked)?[\\/]/i.test(params.runtimeDir)
+    && !Object.keys(env).some(key => key.toUpperCase() === 'UV_THREADPOOL_SIZE')) {
+    env.UV_THREADPOOL_SIZE = '32';
+    env[DshHostBundleEnvVar.StartupPool] = env.UV_THREADPOOL_SIZE;
   }
 
   const prependPathDirs: string[] = [];
@@ -1272,6 +1282,7 @@ export class DshHostManager extends EventEmitter {
     agents: DshHostAgentSpec[],
     workspaceDirectories?: string[],
     knownSessions?: DshWorkspaceSessionRef[],
+    options?: { deferWorkspaceWarmup?: boolean },
   ): Promise<Record<string, unknown>> {
     const payload = {
       agents,
@@ -1280,7 +1291,10 @@ export class DshHostManager extends EventEmitter {
     };
     this.lastAgentSync = payload;
     if (!this.isReady()) return { deferred: true };
-    return this.getClient().callOps(DshOpsAction.SyncAgents, payload);
+    return this.getClient().callOps(DshOpsAction.SyncAgents, {
+      ...payload,
+      ...(options?.deferWorkspaceWarmup ? { deferWorkspaceWarmup: true } : {}),
+    });
   }
 
   async refreshAgentWorkspaces(
@@ -1425,13 +1439,14 @@ export class DshHostManager extends EventEmitter {
 
   // ── Internal Boot & Supervision ────────────────────────────────────────────
 
-  private prepareBundleCopies(refresh: boolean): void {
+  private prepareBundleCopies(refresh: boolean, sources?: ManagedBundleSources): void {
     const settings = this.cuaSettings;
     this.activeChannelsBundleDir = prepareManagedBundles(
       this.dshHomeDir, this.options.hostBundleDir, this.options.channelsBundleDir, refresh,
       settings ? original => cuaTrialPatch(
         original, settings.initialEnabled(), !!this.options.presentation,
       ) : undefined,
+      sources,
     );
     this.channelsUnavailable = !!this.options.channelsBundleDir && !this.activeChannelsBundleDir;
   }
@@ -1459,7 +1474,12 @@ export class DshHostManager extends EventEmitter {
         throw new Error(`DSH runtime binary not found at ${runtimeBinPath}`);
       }
       this.runtimeVersion = this.readRuntimeVersion();
-      this.prepareBundleCopies(!!options.repairProfile);
+      const pending = prefetchManagedBundles(
+        this.options.hostBundleDir, this.options.channelsBundleDir, process.platform, this.options.runtimeDir,
+      );
+      const sources = pending && await pending;
+      if (this.stopping) throw new DshHostStoppingError();
+      this.prepareBundleCopies(!!options.repairProfile, sources);
 
       assertProfileDirectory(this.dshHomeDir);
       assertProfileDirectory(path.dirname(this.profileDir));
@@ -1734,7 +1754,10 @@ export class DshHostManager extends EventEmitter {
       }
     }
     if (this.lastAgentSync) {
-      await replay(DshOpsAction.SyncAgents, this.lastAgentSync);
+      await replay(DshOpsAction.SyncAgents, {
+        ...this.lastAgentSync,
+        deferWorkspaceWarmup: true,
+      });
     }
     if (this.lastSubagentBindings.size > 0) {
       await replay(DshOpsAction.SyncSubagentBindings, {

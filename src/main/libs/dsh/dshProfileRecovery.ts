@@ -9,7 +9,7 @@ import { parseDocument } from 'yaml';
 import { DshProfileRecoveryState as State } from '../../../shared/dshEngine/pluginRecovery';
 import { isSocketBufferError } from '../loopbackSelfTest';
 import {
-  assertProfileDirectory, type FileImage, ProfileFile, profileFileStat, readProfileFile, sameProfileImage,
+  assertProfileDirectory, type FileImage, ProfileFile, profileFileStat, profileRecoveryDirectory, readProfileFile, sameProfileImage,
   withProfileWriterLocks, writeProfileFile,
 } from './dshProfileFiles';
 import { isWorkspaceRegistryStorageFailure } from './dshWorkspaceIndexRecovery';
@@ -20,12 +20,9 @@ const Slot = { Manifest: 'manifest', Profile: 'profile', Home: 'home' } as const
 type Slot = typeof Slot[keyof typeof Slot];
 const slots = Object.values(Slot);
 const MAX_BYTES = 128 * 1024;
-const RECOVERY_DIR = '.lobsterai-recovery';
 const SNAPSHOT = 'last-good.json';
 
-export function profileRecoveryDirectory(profile: string): string {
-  return path.join(profile, RECOVERY_DIR);
-}
+export { profileRecoveryDirectory };
 
 /** Only requested by the local plugin settings view. A healthy snapshot
  * alone isn't an original file that the user needs to recover. */

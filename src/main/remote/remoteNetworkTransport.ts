@@ -2,6 +2,18 @@ import type { ChildProcess, fork, ForkOptions } from 'child_process';
 import { randomUUID } from 'crypto';
 
 import { RemoteTelemetryEvent as TelemetryEvent } from '../../shared/remote/telemetry';
+import { perfBaseline, PerfProcessRole, PerfTransferDirection } from '../libs/perfBaseline';
+import {
+  isRustRemoteNetBinaryAvailable,
+  isRustRemoteNetCircuitOpen,
+  notifyRustRemoteNetFallback,
+  recordRustRemoteNetFailure,
+  resolveRustRemoteNetMode,
+  RustBridgeFallbackReason,
+  RustRemoteBodyKind,
+  RustRemoteNetProcess,
+  RustRolloutMode,
+} from '../libs/rustBridge';
 import { PROCESS_START_TIMEOUT_MS, SupervisedProcess } from '../libs/supervisedProcess';
 import { RemoteNetworkError } from './remoteNetworkError';
 import {
@@ -27,14 +39,30 @@ import { captureRemoteTelemetry, type RemoteTelemetryRequestTracker } from './re
 import { currentRemoteTelemetryRequest, withRemoteTelemetryRequest } from './remoteTelemetryTransport';
 import { RemoteWorkerFile, remoteWorkerPath } from './remoteWorkerPath';
 
-type NetworkChild = ChildProcess | SupervisedProcess;
-interface BodyAdmission { bytes: number; snapshot(): RemoteNetworkRequestBody }
-function admitBody(url: string, options: RequestInit): BodyAdmission {
+type NetworkChild = ChildProcess | SupervisedProcess | RustRemoteNetProcess;
+type PreparedRequestBody = RemoteNetworkRequestBody & {
+  binaryPayload?: Buffer;
+  bodyKind?: RustRemoteBodyKind;
+};
+interface BodyAdmission { bytes: number; fallbackWireBytes: number; snapshot(): PreparedRequestBody }
+function admitBody(url: string, options: RequestInit, preferBinaryFrame = false): BodyAdmission {
   const body = options.body;
-  if (body === undefined || body === null) return { bytes: 0, snapshot: () => ({}) };
+  if (body === undefined || body === null) return { bytes: 0, fallbackWireBytes: 0, snapshot: () => ({}) };
   if (typeof body === 'string') {
-    if (Buffer.byteLength(body) > Limit.BodyBytes) throw new RemoteNetworkError(Failure.RequestBudget);
-    return { bytes: Buffer.byteLength(JSON.stringify(body)), snapshot: () => ({ body }) };
+    const rawBytes = Buffer.byteLength(body);
+    if (rawBytes > Limit.BodyBytes) throw new RemoteNetworkError(Failure.RequestBudget);
+    const jsonBytes = Buffer.byteLength(JSON.stringify(body));
+    if (preferBinaryFrame) {
+      return {
+        bytes: rawBytes,
+        fallbackWireBytes: jsonBytes,
+        snapshot: () => ({
+          bodyKind: RustRemoteBodyKind.Utf8,
+          binaryPayload: Buffer.from(body, 'utf8'),
+        }),
+      };
+    }
+    return { bytes: jsonBytes, fallbackWireBytes: jsonBytes, snapshot: () => ({ body }) };
   }
   const limit = remoteNetworkUploadBytes(url, options.method);
   if (!limit || !(body instanceof ArrayBuffer || ArrayBuffer.isView(body))) throw new RemoteNetworkError(Failure.RequestInvalid);
@@ -43,13 +71,39 @@ function admitBody(url: string, options: RequestInit): BodyAdmission {
   if (!(buffer instanceof ArrayBuffer)) throw new RemoteNetworkError(Failure.RequestInvalid);
   const offset = body instanceof ArrayBuffer ? 0 : body.byteOffset, length = body.byteLength;
   if (length > limit) throw new RemoteNetworkError(Failure.RequestBudget);
-  return { bytes: 4 * Math.ceil(length / 3), snapshot: () => ({ bodyEncoding: RemoteNetworkBodyEncoding.Base64,
-    body: Buffer.from(buffer, offset, length).toString('base64') }) };
+  const encodedBytes = 4 * Math.ceil(length / 3);
+  if (preferBinaryFrame) {
+    return {
+      bytes: length,
+      fallbackWireBytes: encodedBytes,
+      snapshot: () => {
+        const copy = Buffer.from(new Uint8Array(buffer, offset, length));
+        perfBaseline.recordRemoteTransfer(PerfTransferDirection.Upload, length, length, 0);
+        return { bodyKind: RustRemoteBodyKind.Binary, binaryPayload: copy };
+      },
+    };
+  }
+  return {
+    bytes: encodedBytes,
+    fallbackWireBytes: encodedBytes,
+    snapshot: () => {
+      const startedAt = performance.now();
+      const encoded = Buffer.from(buffer, offset, length).toString('base64');
+      perfBaseline.recordRemoteTransfer(
+        PerfTransferDirection.Upload,
+        length,
+        Buffer.byteLength(encoded, 'utf8'),
+        performance.now() - startedAt,
+      );
+      return { bodyEncoding: RemoteNetworkBodyEncoding.Base64, body: encoded };
+    },
+  };
 }
 const MAX_QUEUE = 64;
 const RESERVED_REQUESTS = capacities[Lane.Control];
 const RESERVED_BYTES = 128 * 1024;
-interface QueuedRequest { lane: Lane; bytes: number; urgent: boolean; start(): void; cancel(): void }
+const MAX_FALLBACK_BACKGROUND_WIRE_BYTES = 24 * 1024 * 1024;
+interface QueuedRequest { lane: Lane; bytes: number; fallbackWireBytes: number; urgent: boolean; start(): void; cancel(): void }
 
 /** Use the existing control permits. A backlog of sync receipts must not block ticket renewal or command polling. */
 function isConnectionControl(url: string): boolean {
@@ -66,18 +120,29 @@ interface Pending {
   stream?: { controller: ReadableStreamDefaultController<Uint8Array>; seq: number; bytes: number; waiting: boolean; consumed?: () => void };
   removeAbort(): void; cancelled: boolean; dispatched: boolean; transportStarted: boolean; telemetry?: RemoteTelemetryRequestTracker;
 }
-const parsedResponses = new WeakMap<Response, { valid: boolean; value: unknown }>();
+const parsedResponses = new WeakMap<Response, { valid: boolean; value?: unknown; lazyText?: string }>();
 export function remoteResponseJson(response: Response, text: string): any {
   const parsed = parsedResponses.get(response);
-  if (parsed) { if (!parsed.valid) throw new RemoteNetworkError(Failure.ResponseInvalid); return parsed.value; }
+  if (parsed) {
+    if (!parsed.valid) throw new RemoteNetworkError(Failure.ResponseInvalid);
+    if (parsed.lazyText !== undefined) {
+      parsed.value = JSON.parse(parsed.lazyText);
+      parsed.lazyText = undefined;
+    }
+    return parsed.value;
+  }
   return JSON.parse(text);
 }
-function responseFromWorker(message: any): Response {
+function responseFromWorker(message: any, bodyText: string): Response {
+  const hasPreparsed = 'json' in message && message.json !== undefined;
+  const sharedEntry = hasPreparsed
+    ? { valid: message.jsonValid, value: message.json }
+    : { valid: message.jsonValid, lazyText: bodyText };
   const build = (): Response => {
-    const response = new Response([204,205,304].includes(message.status) ? null : message.body,
+    const response = new Response([204, 205, 304].includes(message.status) ? null : bodyText,
       { status: message.status, headers: message.headers });
-    parsedResponses.set(response, { valid: message.jsonValid, value: message.json });
-    response.json = async () => remoteResponseJson(response, message.body);
+    parsedResponses.set(response, sharedEntry);
+    response.json = async () => remoteResponseJson(response, bodyText);
     response.clone = build;
     return response;
   };
@@ -129,6 +194,14 @@ export class RemoteNetworkTransport {
   private readonly killTimes = new WeakMap<NetworkChild, number>();
   private draining = false;
   constructor(private readonly spawn?: typeof fork, private readonly filename = remoteWorkerPath(RemoteWorkerFile.Network)) {}
+  private shouldPreferRustBinary(): boolean {
+    if (this.spawn) return false;
+    const mode = resolveRustRemoteNetMode();
+    if (mode === RustRolloutMode.Disabled) return false;
+    if (this.child instanceof RustRemoteNetProcess) return true;
+    if (mode !== RustRolloutMode.Forced && isRustRemoteNetCircuitOpen()) return false;
+    return isRustRemoteNetBinaryAvailable();
+  }
   private async ensure(): Promise<NetworkChild> {
     if (this.starting && this.startingEpoch === this.epoch) return this.starting;
     if (this.child?.connected) return this.child;
@@ -145,34 +218,88 @@ export class RemoteNetworkTransport {
       }
       this.starts.push(now);
       const telemetry = captureRemoteTelemetry({ role: 'network', worker_instance_id: randomUUID() });
-      let child: NetworkChild;
+      let child: NetworkChild | null = null;
       const finishDiagnostic = remotePerformance.begin(PerformanceStage.NetworkWorker);
-      const options: ForkOptions = { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
-        execArgv: [`--max-old-space-size=${Limit.WorkerMemoryMb}`], stdio: ['ignore','ignore','ignore','ipc'], serialization: 'json',
-        windowsHide: true };
-      try {
-        child = this.spawn ? this.spawn(this.filename, [], options) : new SupervisedProcess({ fork: this.filename, options });
-      } catch (error) { finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn }); telemetry.emit(TelemetryEvent.WorkerExit, { phase: 'starting', reason: 'WORKER_SPAWN_ERROR' }); throw error; }
-      this.child = child; this.lastAlive = this.lastWatchdogCheck = performance.now(); this.recoveryDeadline = null;
-      this.workerReady = false; this.workerTelemetry = telemetry; this.workerDiagnostic = finishDiagnostic;
+      const rustMode = this.spawn ? RustRolloutMode.Disabled : resolveRustRemoteNetMode();
+      if (rustMode !== RustRolloutMode.Disabled) {
+        if (isRustRemoteNetCircuitOpen()) {
+          if (rustMode === RustRolloutMode.Forced) {
+            finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn });
+            telemetry.emit(TelemetryEvent.WorkerExit, { phase: 'starting', reason: 'WORKER_SPAWN_ERROR' });
+            throw new RemoteNetworkError(Failure.WorkerUnavailable);
+          }
+          notifyRustRemoteNetFallback(RustBridgeFallbackReason.CircuitOpen, 'CIRCUIT_OPEN');
+        } else {
+          const rustChild = new RustRemoteNetProcess();
+          try {
+            await rustChild.start();
+            // Re-check epoch/retirement after async handshake so dispose() during
+            // startup can never resurrect a stale sidecar or restart the watchdog.
+            if (epoch !== this.epoch || this.retiring) {
+              rustChild.kill('SIGKILL');
+              finishDiagnostic(PerformanceOutcome.Cancelled, { reason: PerformanceReason.Dispose });
+              throw new RemoteNetworkError(Failure.Cancelled);
+            }
+            child = rustChild;
+          } catch (error) {
+            rustChild.kill('SIGKILL');
+            if (epoch !== this.epoch) {
+              throw error instanceof RemoteNetworkError ? error : new RemoteNetworkError(Failure.Cancelled);
+            }
+            if (rustMode === RustRolloutMode.Forced) {
+              finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn });
+              telemetry.emit(TelemetryEvent.WorkerExit, { phase: 'starting', reason: 'WORKER_SPAWN_ERROR' });
+              throw error;
+            }
+            const detail = error instanceof Error ? error.message : String(error);
+            notifyRustRemoteNetFallback(
+              detail.includes('not found')
+                ? RustBridgeFallbackReason.BinaryMissing
+                : detail.includes('circuit')
+                  ? RustBridgeFallbackReason.CircuitOpen
+                  : RustBridgeFallbackReason.TransportFailure,
+              detail,
+            );
+          }
+        }
+      }
+      if (!child) {
+        const options: ForkOptions = { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+          execArgv: [`--max-old-space-size=${Limit.WorkerMemoryMb}`], stdio: ['ignore','ignore','ignore','ipc'], serialization: 'json',
+          windowsHide: true };
+        try {
+          child = this.spawn ? this.spawn(this.filename, [], options) : new SupervisedProcess({ fork: this.filename, options });
+        } catch (error) { finishDiagnostic(PerformanceOutcome.Failed, { reason: PerformanceReason.Spawn }); telemetry.emit(TelemetryEvent.WorkerExit, { phase: 'starting', reason: 'WORKER_SPAWN_ERROR' }); throw error; }
+      }
+      const activeChild = child;
+      this.child = activeChild; this.lastAlive = this.lastWatchdogCheck = performance.now(); this.recoveryDeadline = null;
+      this.workerReady = activeChild instanceof RustRemoteNetProcess; this.workerTelemetry = telemetry; this.workerDiagnostic = finishDiagnostic;
       const spawned = (syncMs?: number): void => {
-        remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Spawn, { workerPid: child.pid, activeCount: this.pending.size,
+        perfBaseline.recordRemoteWorkerSpawn(activeChild instanceof RustRemoteNetProcess ? 'rust-network' : 'network');
+        if (activeChild.pid) {
+          perfBaseline.registerProcess(
+            activeChild.pid,
+            activeChild instanceof RustRemoteNetProcess ? PerfProcessRole.RustSidecar : PerfProcessRole.RemoteWorker,
+          );
+        }
+        remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Spawn, { workerPid: activeChild.pid, activeCount: this.pending.size,
           queuedCount: this.queue.length, reason: PerformanceReason.Spawn, syncMs, elapsedMs: performance.now() - now });
         telemetry.emit(TelemetryEvent.WorkerRestart, { phase: 'starting', outcome: 'started', reason: 'STATE_CHANGED' });
       };
-      child.on('message', (message: unknown) => { if (this.child === child) this.receive(message); });
-      child.once('error', () => {
-        remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Instant, { workerPid: child.pid, reason: PerformanceReason.ChildError, outcome: PerformanceOutcome.Failed });
-        this.failed(child, 'WORKER_SPAWN_ERROR');
+      activeChild.on('message', (message: unknown) => { if (this.child === activeChild) this.receive(message); });
+      activeChild.once('error', () => {
+        remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Instant, { workerPid: activeChild.pid, reason: PerformanceReason.ChildError, outcome: PerformanceOutcome.Failed });
+        this.failed(activeChild, 'WORKER_SPAWN_ERROR');
       });
-      child.once('exit', (code: number | null) => {
-        const killedAt = this.killTimes.get(child);
-        remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Exit, { workerPid: child.pid, exitCode: code ?? undefined,
+      activeChild.once('exit', (code: number | null) => {
+        if (activeChild.pid) perfBaseline.unregisterProcess(activeChild.pid);
+        const killedAt = this.killTimes.get(activeChild);
+        remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Exit, { workerPid: activeChild.pid, exitCode: code ?? undefined,
           ...(killedAt !== undefined ? { killToExitMs: performance.now() - killedAt } : {}), reason: PerformanceReason.WorkerExit });
-        this.failed(child, 'WORKER_EXIT');
+        this.failed(activeChild, 'WORKER_EXIT');
       });
-      if (child instanceof SupervisedProcess) {
-        child.once('spawn', spawned);
+      if (activeChild instanceof SupervisedProcess) {
+        activeChild.once('spawn', spawned);
         // The request stays cancellable in pending until the worker has actually
         // installed its listener. Never queue a stale request behind CreateProcess.
         await new Promise<void>((resolve, reject) => {
@@ -181,28 +308,28 @@ export class RemoteNetworkTransport {
             reject(new RemoteNetworkError(Failure.WorkerUnavailable));
           };
           const ready = (): void => {
-            if (!this.workerReady || this.child !== child) return;
+            if (!this.workerReady || this.child !== activeChild) return;
             cleanup();
             resolve();
           };
-          const timer = setTimeout(() => this.failed(child, 'WORKER_WATCHDOG'), PROCESS_START_TIMEOUT_MS);
+          const timer = setTimeout(() => this.failed(activeChild, 'WORKER_WATCHDOG'), PROCESS_START_TIMEOUT_MS);
           const cleanup = (): void => {
             clearTimeout(timer);
-            child.off('message', ready);
+            activeChild.off('message', ready);
             this.abortStartup = null;
           };
           this.abortStartup = abort;
-          child.on('message', ready);
+          activeChild.on('message', ready);
         });
-        if (this.child !== child || this.epoch !== epoch) throw new RemoteNetworkError(Failure.Cancelled);
+        if (this.child !== activeChild || this.epoch !== epoch) throw new RemoteNetworkError(Failure.Cancelled);
         this.lastWatchdogCheck = performance.now();
       } else spawned();
       this.watchdog = setInterval(() => {
-        if (this.child !== child) return;
+        if (this.child !== activeChild) return;
         const checkedAt = performance.now(), checkIntervalMs = checkedAt - this.lastWatchdogCheck;
         const delayed = checkIntervalMs > 2 * Limit.WatchdogIntervalMs;
         this.lastWatchdogCheck = checkedAt;
-        if (delayed && checkedAt - this.lastAlive <= Limit.WatchdogTimeoutMs) remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Instant, { workerPid: child.pid,
+        if (delayed && checkedAt - this.lastAlive <= Limit.WatchdogTimeoutMs) remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Instant, { workerPid: activeChild.pid,
           reason: PerformanceReason.ParentDelay, checkIntervalMs, lastAliveAgeMs: checkedAt - this.lastAlive,
           watchdogDelayMs: Math.max(0, checkIntervalMs - Limit.WatchdogIntervalMs), activeCount: this.pending.size, queuedCount: this.queue.length });
         if (checkedAt - this.lastAlive <= Limit.WatchdogTimeoutMs) return;
@@ -210,19 +337,19 @@ export class RemoteNetworkTransport {
         // only a heartbeat from this child may reset it, never another delayed watchdog tick.
         if (delayed && this.recoveryDeadline === null) {
           this.recoveryDeadline = checkedAt + Limit.WatchdogRecoveryMs;
-          remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.RecoveryStarted, { workerPid: child.pid, reason: PerformanceReason.ParentDelay,
+          remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.RecoveryStarted, { workerPid: activeChild.pid, reason: PerformanceReason.ParentDelay,
             recoveryRemainingMs: Limit.WatchdogRecoveryMs, lastAliveAgeMs: checkedAt - this.lastAlive, checkIntervalMs,
             watchdogDelayMs: Math.max(0, checkIntervalMs - Limit.WatchdogIntervalMs), activeCount: this.pending.size, queuedCount: this.queue.length });
         }
         if (this.recoveryDeadline !== null && checkedAt < this.recoveryDeadline) return;
-        remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Watchdog, { workerPid: child.pid, reason: PerformanceReason.Watchdog,
+        remotePerformance.event(PerformanceStage.NetworkWorker, PerformanceEvent.Watchdog, { workerPid: activeChild.pid, reason: PerformanceReason.Watchdog,
           lastAliveAgeMs: checkedAt - this.lastAlive, checkIntervalMs, recoveryRemainingMs: Math.max(0, (this.recoveryDeadline ?? checkedAt) - checkedAt),
           activeCount: this.pending.size, queuedCount: this.queue.length });
-        this.failed(child, 'WORKER_WATCHDOG');
+        this.failed(activeChild, 'WORKER_WATCHDOG');
       }, Limit.WatchdogIntervalMs);
       this.watchdog.unref?.();
       remoteDiagnosticLog(TelemetryEvent.WorkerRestart, { lane: 'transport', result: 'success' }, 'info');
-      return child;
+      return activeChild;
     })();
     this.starting = starting;
     try { return await starting; } finally { if (this.starting === starting) this.starting = null; }
@@ -230,6 +357,12 @@ export class RemoteNetworkTransport {
   private failed(child: NetworkChild, reason: string): void {
     if (this.child !== child) return;
     this.abortStartup?.();
+    if (
+      child instanceof RustRemoteNetProcess
+      && (reason === 'WORKER_WATCHDOG' || reason === 'WORKER_MEMORY_LIMIT' || reason === 'WORKER_IPC_FAILURE')
+    ) {
+      recordRustRemoteNetFailure(reason);
+    }
     this.workerTelemetry?.emit(TelemetryEvent.WorkerExit, { phase: 'exit', reason, outcome: reason === 'WORKER_DISPOSE' ? 'cancelled' : 'failed' });
     this.workerTelemetry = null;
     const diagnosticReason = reason === 'WORKER_DISPOSE' ? PerformanceReason.Dispose : reason === 'WORKER_WATCHDOG' ? PerformanceReason.Watchdog
@@ -241,10 +374,10 @@ export class RemoteNetworkTransport {
       { reason: diagnosticReason, workerPid: child.pid, lastAliveAgeMs: performance.now() - this.lastAlive, activeCount: this.pending.size, queuedCount: this.queue.length });
     this.workerDiagnostic = null;
     this.child = null; if (this.watchdog) clearInterval(this.watchdog); this.watchdog = null;
-    if (child instanceof SupervisedProcess ? !child.closed : child.pid && child.exitCode === null && child.signalCode === null) {
+    if ((child instanceof SupervisedProcess || child instanceof RustRemoteNetProcess) ? !child.closed : child.pid && child.exitCode === null && child.signalCode === null) {
       this.retiring = child;
       child.once('exit', () => this.finishRetirement(child));
-      if (!(child instanceof SupervisedProcess)) {
+      if (!(child instanceof SupervisedProcess) && !(child instanceof RustRemoteNetProcess)) {
         this.retirementObserver = setInterval(() => this.observeRetirement(), 1000);
         this.retirementObserver.unref?.();
       }
@@ -253,7 +386,13 @@ export class RemoteNetworkTransport {
     }
     for (const request of this.pending.values()) { request.removeAbort(); this.reject(request, new RemoteNetworkError(Failure.WorkerExit)); }
     this.pending.clear();
-    for (const request of [...this.queue]) request.cancel();
+    if (reason === 'WORKER_DISPOSE') {
+      for (const request of [...this.queue]) request.cancel();
+    } else if (!this.retiring && this.queue.length > 0) {
+      // Preserve undispatched queued requests across worker crashes/circuit-open fallback
+      // so the replacement worker (or fallback Node worker) drains them cleanly.
+      queueMicrotask(() => this.drain());
+    }
     const socket = this.currentSocket; this.currentSocket = null;
     if (socket && socket.readyState !== 3) {
       socket.closeDiagnostic = { opened: socket.readyState === 1, wasClean: false, reason: RemoteSocketCloseReason.WorkerExit };
@@ -270,10 +409,13 @@ export class RemoteNetworkTransport {
     this.retiring = null;
     if (this.retirementObserver) clearInterval(this.retirementObserver);
     this.retirementObserver = null;
+    if (this.queue.length > 0) {
+      queueMicrotask(() => this.drain());
+    }
   }
   private observeRetirement(): void {
     const child = this.retiring;
-    if (!child || child instanceof SupervisedProcess) return;
+    if (!child || child instanceof SupervisedProcess || child instanceof RustRemoteNetProcess) return;
     if (child.exitCode !== null || child.signalCode !== null) { this.finishRetirement(child); return; }
     if (!child.pid) return;
     try { process.kill(child.pid, 0); }
@@ -286,9 +428,25 @@ export class RemoteNetworkTransport {
     const child = this.child;
     if (!child?.connected) throw new RemoteNetworkError(Failure.WorkerUnavailable);
     try {
+      if (child instanceof RustRemoteNetProcess) {
+        child.send(message);
+        return;
+      }
+      let wire = message;
+      if (Buffer.isBuffer(message.binaryPayload)) {
+        const { binaryPayload, bodyKind, ...rest } = message;
+        if (bodyKind === RustRemoteBodyKind.Utf8) {
+          wire = { ...rest, body: binaryPayload.toString('utf8') };
+        } else {
+          wire = { ...rest, bodyEncoding: RemoteNetworkBodyEncoding.Base64, body: binaryPayload.toString('base64') };
+        }
+      } else if ('bodyKind' in message) {
+        const { bodyKind: _drop, ...rest } = message;
+        wire = rest;
+      }
       // false is Node's queued-write backpressure, not a failed send. Request/frame counts bound retained bytes.
-      if (child instanceof SupervisedProcess) child.send(message);
-      else child.send(message, error => { if (error) this.failed(child, 'WORKER_IPC_FAILURE'); });
+      if (child instanceof SupervisedProcess) child.send(wire);
+      else child.send(wire, error => { if (error) this.failed(child, 'WORKER_IPC_FAILURE'); });
     } catch { this.failed(child, 'WORKER_IPC_FAILURE'); throw new RemoteNetworkError(Failure.IpcFailed); }
   }
   private readWorkerTiming(request: Pending, message: any): void {
@@ -354,10 +512,17 @@ export class RemoteNetworkTransport {
         this.pending.delete(message.id); request.removeAbort(); stream.controller.close();
         stream.consumed?.(); stream.consumed = undefined; queueMicrotask(() => this.drain()); return;
       }
-      if (message.seq !== stream.seq || typeof message.body !== 'string' || message.body.length > 4 * Math.ceil(Limit.BinaryChunkBytes / 3)
-        || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(message.body)) throw new RemoteNetworkError(Failure.ResponseInvalid);
-      const chunk = Buffer.from(message.body, 'base64');
-      if (!chunk.length || chunk.length > Limit.BinaryChunkBytes || chunk.toString('base64') !== message.body) throw new RemoteNetworkError(Failure.ResponseInvalid);
+      if (message.seq !== stream.seq) throw new RemoteNetworkError(Failure.ResponseInvalid);
+      let chunk: Buffer;
+      if (message.binaryFrame === true && Buffer.isBuffer(message.binaryPayload)) {
+        chunk = message.binaryPayload;
+        if (!chunk.length || chunk.length > Limit.BinaryChunkBytes) throw new RemoteNetworkError(Failure.ResponseInvalid);
+      } else {
+        if (typeof message.body !== 'string' || message.body.length > 4 * Math.ceil(Limit.BinaryChunkBytes / 3)
+          || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(message.body)) throw new RemoteNetworkError(Failure.ResponseInvalid);
+        chunk = Buffer.from(message.body, 'base64');
+        if (!chunk.length || chunk.length > Limit.BinaryChunkBytes || chunk.toString('base64') !== message.body) throw new RemoteNetworkError(Failure.ResponseInvalid);
+      }
       stream.bytes += chunk.length;
       if (stream.bytes > Limit.BinaryBytes) throw new RemoteNetworkError(Failure.ResponseBudget);
       stream.waiting = false; stream.seq++; stream.controller.enqueue(chunk);
@@ -394,9 +559,19 @@ export class RemoteNetworkTransport {
       if (request.cancelled) return;
       if (message.error || request.stream) { this.reject(request, new RemoteNetworkError(message.error ? remoteNetworkFailureValue(message.error) ?? Failure.RequestFailed : Failure.ResponseInvalid)); return; }
       try {
-        if (request.binary && message.status === 200 || typeof message.body !== 'string' || Buffer.byteLength(message.body) > Limit.BodyBytes || !Number.isInteger(message.status)
+        let bodyText: string;
+        if (message.bodyFrame === true && Buffer.isBuffer(message.binaryPayload)) {
+          if (message.binaryPayload.length > Limit.BodyBytes) throw new RemoteNetworkError(Failure.ResponseInvalid);
+          bodyText = message.binaryPayload.toString('utf8');
+        } else {
+          if (typeof message.body !== 'string' || Buffer.byteLength(message.body) > Limit.BodyBytes) {
+            throw new RemoteNetworkError(Failure.ResponseInvalid);
+          }
+          bodyText = message.body;
+        }
+        if (request.binary && message.status === 200 || !Number.isInteger(message.status)
           || message.status < 200 || message.status > 599 || Buffer.byteLength(JSON.stringify(message.headers || {})) > Limit.HeaderBytes) throw new RemoteNetworkError(Failure.ResponseInvalid);
-        const response = responseFromWorker(message);
+        const response = responseFromWorker(message, bodyText);
         this.finishRequestDiagnostic(request); request.resolve(response);
       } catch { this.reject(request, new RemoteNetworkError(Failure.ResponseInvalid)); }
       return;
@@ -420,11 +595,11 @@ export class RemoteNetworkTransport {
     const lane = requestLane(url, options.method);
     if (this.pending.size >= Limit.Requests || [...this.pending.values()].filter(value => value.lane === lane).length >= capacities[lane])
       throw new RemoteNetworkError(Failure.AdmissionBusy);
-    const body = admitBody(url, options), headers = Object.fromEntries(new Headers(options.headers));
+    const body = admitBody(url, options, this.shouldPreferRustBinary()), headers = Object.fromEntries(new Headers(options.headers));
     if (Buffer.byteLength(JSON.stringify(headers)) > Limit.HeaderBytes) throw new RemoteNetworkError(Failure.RequestBudget);
     return this.fetchPrepared(url, { ...options, body: undefined, headers }, body.snapshot());
   };
-  private readonly fetchPrepared = async (url: string, options: RequestInit, body: RemoteNetworkRequestBody, queueWaitMs = 0): Promise<Response> => {
+  private readonly fetchPrepared = async (url: string, options: RequestInit, body: PreparedRequestBody, queueWaitMs = 0): Promise<Response> => {
     const telemetry = currentRemoteTelemetryRequest();
     const lane = requestLane(url, options.method), binary = remoteNetworkBinaryDownload(url, options.method);
     if (this.pending.size >= Limit.Requests || [...this.pending.values()].filter(value => value.lane === lane).length >= capacities[lane])
@@ -479,19 +654,22 @@ export class RemoteNetworkTransport {
   readonly queuedFetch = (url: string, options: RequestInit = {}): Promise<Response> => {
     if (options.signal?.aborted) return Promise.reject(new RemoteNetworkError(Failure.Cancelled));
     let headers: Record<string, string>, body: BodyAdmission, lane: Lane;
-    try { headers = Object.fromEntries(new Headers(options.headers)); body = admitBody(url, options); lane = requestLane(url, options.method); }
+    try { headers = Object.fromEntries(new Headers(options.headers)); body = admitBody(url, options, this.shouldPreferRustBinary()); lane = requestLane(url, options.method); }
     catch (error) { return Promise.reject(error instanceof RemoteNetworkError ? error : new RemoteNetworkError(Failure.RequestInvalid)); }
     const headerBytes = Buffer.byteLength(JSON.stringify(headers)), urlBytes = Buffer.byteLength(JSON.stringify(url));
     if (headerBytes > Limit.HeaderBytes || urlBytes > Limit.HeaderBytes) return Promise.reject(new RemoteNetworkError(Failure.RequestBudget));
-    // Include JSON/base64 IPC expansion before allocating the immutable body snapshot.
+    // Enforce both logical payload budget and worst-case fallback wire memory budget.
     const bytes = body.bytes + headerBytes + urlBytes + 256, background = lane === Lane.Background;
+    const fallbackWireBytes = body.fallbackWireBytes + headerBytes + urlBytes + 256;
     const urgent = lane === Lane.Control && isConnectionControl(url);
     const capacity = background ? Limit.BackgroundQueueBytes : Limit.QueueBytes - (urgent ? 0 : RESERVED_BYTES);
+    const fallbackWireCap = background ? MAX_FALLBACK_BACKGROUND_WIRE_BYTES : capacity * 2;
     const queued = this.queue.filter(item => (item.lane === Lane.Background) === background);
     if (this.queue.length >= MAX_QUEUE - (urgent ? 0 : RESERVED_REQUESTS) || background && queued.length >= Limit.BackgroundQueueRequests
-      || queued.reduce((sum, item) => sum + item.bytes, bytes) > capacity)
+      || queued.reduce((sum, item) => sum + item.bytes, bytes) > capacity
+      || queued.reduce((sum, item) => sum + item.fallbackWireBytes, fallbackWireBytes) > fallbackWireCap)
       return Promise.reject(new RemoteNetworkError(Failure.AdmissionBusy));
-    let snapshot: RemoteNetworkRequestBody;
+    let snapshot: PreparedRequestBody;
     try { snapshot = body.snapshot(); } catch { return Promise.reject(new RemoteNetworkError(Failure.RequestInvalid)); }
     // Drop caller-owned views after snapshotting, including when waiting behind another part.
     options = { ...options, body: undefined, headers };
@@ -499,7 +677,7 @@ export class RemoteNetworkTransport {
     const queuedAt = performance.now(), finishQueue = remotePerformance.begin(PerformanceStage.NetworkQueue);
     return new Promise((resolve, reject) => {
       const remove = (): void => { const index = this.queue.indexOf(item); if (index >= 0) this.queue.splice(index, 1); options.signal?.removeEventListener('abort', item.cancel); };
-      const item: QueuedRequest = { lane, bytes, urgent,
+      const item: QueuedRequest = { lane, bytes, fallbackWireBytes, urgent,
         cancel: () => { remove(); finishQueue(PerformanceOutcome.Cancelled, { reason: PerformanceReason.Aborted, queueWaitMs: performance.now() - queuedAt, activeCount: this.pending.size, queuedCount: this.queue.length }); reject(new RemoteNetworkError(Failure.Cancelled)); },
         start: () => {
           remove();

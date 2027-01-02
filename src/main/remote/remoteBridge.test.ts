@@ -1,7 +1,8 @@
 import Database from 'better-sqlite3';
 import { EventEmitter } from 'events';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { freezeAdmissionClock } from '../../../tests/helpers/remoteLegacyRegistration';
 import { DshPermissionPreset } from '../../shared/dshEngine/hostConstants';
 import { OwnershipSyncState, OwnershipTargetKind } from '../../shared/ownership/constants';
 import {
@@ -100,6 +101,7 @@ function fixture() {
   return { store, bridge, envelope, calls, execute, requestApi, display, setDisplay,
     disconnect: () => { disconnectOnReceipt = true; }, terminalReceipt: () => { receiptStatus = 'applied'; } };
 }
+beforeEach(freezeAdmissionClock);
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 
 it('discards a delayed filesystem verification if the account epoch changed before the preparation transaction', async () => {

@@ -6,7 +6,16 @@ import { Worker } from 'node:worker_threads';
 import { RemoteWorkerFile, remoteWorkerPath } from '../remote/remoteWorkerPath';
 
 type Launch = { fork: string; options: ForkOptions }
-  | { executable: string; args: string[]; options: { cwd: string; env: NodeJS.ProcessEnv; windowsHide: boolean } };
+  | {
+    executable: string;
+    args: string[];
+    options: {
+      cwd?: string;
+      env: NodeJS.ProcessEnv;
+      windowsHide: boolean;
+      stdio?: Array<'ignore' | 'pipe'>;
+    };
+  };
 type Notice = { spawned: { pid: number; createMs: number } }
   | { closed: { code: number | null; signal: NodeJS.Signals | null; pipeTimeout?: boolean } }
   | { failure: { message: string; code?: string } }

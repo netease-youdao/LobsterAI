@@ -2,6 +2,13 @@ import { type ChildProcess, spawn } from 'child_process';
 import { EventEmitter } from 'events';
 
 import { CompanionCapability } from '../../shared/desktopCompanion/constants';
+import { perfBaseline, PerfCompanionSource } from '../libs/perfBaseline';
+import {
+  isRustCompanionBinaryAvailable,
+  resolveRustCompanionMode,
+  rustCompanionBridge,
+  RustRolloutMode,
+} from '../libs/rustBridge';
 import { loadWindowsNative } from './windowsNative';
 
 const MARKER = '@@LOBSTER_DRAG ';
@@ -98,23 +105,76 @@ export class CompanionFileDragMonitor extends EventEmitter implements FileDragMo
   private restarts: number[] = [];
   private pollTimer: ReturnType<typeof setTimeout> | undefined;
   private dragging = false;
+  private usingRust = false;
+  private readonly onRustDragStart = (payload: FileDragStart): void => {
+    if (!this.wanted || !this.usingRust) return;
+    this.dragging = true;
+    this.emit(FileDragEvent.Start, { paths: payload.paths ?? [] } satisfies FileDragStart);
+  };
+  private readonly onRustDragEnd = (): void => {
+    if (!this.wanted || !this.usingRust) return;
+    if (this.dragging) {
+      this.dragging = false;
+      this.emit(FileDragEvent.End);
+    }
+  };
+  private readonly onRustFallback = (): void => {
+    if (!this.wanted || !this.usingRust) return;
+    this.detachRust();
+    this.startLegacyMonitor();
+  };
 
   constructor() {
     super();
     if (process.platform === 'darwin') this.capability = CompanionCapability.Ready;
-    else if (process.platform === 'win32') this.capability = loadWindowsNative() ? CompanionCapability.Ready : CompanionCapability.Unsupported;
-    else this.capability = CompanionCapability.Unsupported;
+    else if (process.platform === 'win32') {
+      const rustAvailable = resolveRustCompanionMode() !== RustRolloutMode.Disabled && isRustCompanionBinaryAvailable();
+      this.capability = (rustAvailable || loadWindowsNative()) ? CompanionCapability.Ready : CompanionCapability.Unsupported;
+    } else this.capability = CompanionCapability.Unsupported;
   }
 
   start(): void {
     if (this.capability !== CompanionCapability.Ready || this.wanted) return;
     this.wanted = true;
+    if (resolveRustCompanionMode() !== RustRolloutMode.Disabled) {
+      this.usingRust = true;
+      rustCompanionBridge.on('drag-start', this.onRustDragStart);
+      rustCompanionBridge.on('drag-end', this.onRustDragEnd);
+      rustCompanionBridge.on('fallback', this.onRustFallback);
+      void rustCompanionBridge.subscribe('drag').then(ok => {
+        if (!this.wanted || !this.usingRust) return;
+        if (!ok) {
+          this.detachRust();
+          this.startLegacyMonitor();
+        }
+      }).catch(() => {
+        if (!this.wanted || !this.usingRust) return;
+        this.detachRust();
+        this.startLegacyMonitor();
+      });
+      return;
+    }
+    this.startLegacyMonitor();
+  }
+
+  private startLegacyMonitor(): void {
+    if (!this.wanted || this.child || this.pollTimer) return;
     if (process.platform === 'darwin') this.spawnSidecar();
     else this.pollWindows();
   }
 
+  private detachRust(): void {
+    if (!this.usingRust) return;
+    this.usingRust = false;
+    rustCompanionBridge.off('drag-start', this.onRustDragStart);
+    rustCompanionBridge.off('drag-end', this.onRustDragEnd);
+    rustCompanionBridge.off('fallback', this.onRustFallback);
+    void rustCompanionBridge.unsubscribe('drag');
+  }
+
   stop(): void {
     this.wanted = false;
+    this.detachRust();
     clearTimeout(this.pollTimer);
     this.pollTimer = undefined;
     if (this.child) {
@@ -152,6 +212,7 @@ export class CompanionFileDragMonitor extends EventEmitter implements FileDragMo
         return;
       }
       this.restarts.push(now);
+      perfBaseline.recordCompanionSubprocessRestart(PerfCompanionSource.DragJxaSidecar);
       setTimeout(() => { if (this.wanted && !this.child) this.spawnSidecar(); }, 1_000);
     });
   }
@@ -159,6 +220,7 @@ export class CompanionFileDragMonitor extends EventEmitter implements FileDragMo
   private handleLine(line: string): void {
     const event = parseFileDragLine(line);
     if (!event) return;
+    perfBaseline.recordCompanionWakeup(PerfCompanionSource.DragJxaSidecar);
     if (event.type === FileDragEvent.Start) {
       this.dragging = true;
       this.emit(FileDragEvent.Start, { paths: event.paths ?? [] } satisfies FileDragStart);
@@ -171,6 +233,7 @@ export class CompanionFileDragMonitor extends EventEmitter implements FileDragMo
   private pollWindows(): void {
     const native = loadWindowsNative();
     if (!native || !this.wanted) return;
+    perfBaseline.recordCompanionWakeup(PerfCompanionSource.DragPoll);
     try {
       const down = native.isLeftButtonDown();
       if (down && !this.dragging && native.isShellDragVisible()) {

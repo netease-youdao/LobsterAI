@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { AuthSessionStatus } from '../../../shared/auth/constants';
+import { hasAccessToken } from '../../services/authGate';
 
-/** Read credentials without registering a second OAuth callback consumer. */
+/** Check sign-in status without registering a second OAuth callback consumer. */
 export function useCompanionAuth(selectionId?: string) {
   const [isLoggedIn, setIsLoggedIn] = useState<boolean | null>(null);
   const revision = useRef(0);
@@ -16,8 +17,8 @@ export function useCompanionAuth(selectionId?: string) {
     const auth = window.electron.auth;
     const refresh = () => {
       const current = ++revision.current;
-      void auth.getAccessToken().then(token => {
-        if (!disposed && current === revision.current) setIsLoggedIn(!!token);
+      void hasAccessToken().then(present => {
+        if (!disposed && current === revision.current) setIsLoggedIn(present);
       }).catch(() => {
         if (!disposed && current === revision.current) setIsLoggedIn(false);
       });

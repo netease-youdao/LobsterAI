@@ -550,18 +550,18 @@ export class CoworkEngineRouter extends EventEmitter implements CoworkRuntime {
       this.emit('permissionResolved', sessionId, requestId);
     });
 
-    runtime.on('complete', (sessionId, claudeSessionId) => {
+    runtime.on('complete', (sessionId, claudeSessionId, ...options) => {
       this.analytics?.end(sessionId, UsageOutcome.Completed);
       this.sessionEngine.delete(sessionId);
       this.clearRequestEngineBySession(sessionId);
-      this.emit('complete', sessionId, claudeSessionId);
+      this.emit('complete', sessionId, claudeSessionId, ...options);
     });
 
-    runtime.on('error', (sessionId, error) => {
+    runtime.on('error', (sessionId, error, ...options) => {
       this.analytics?.end(sessionId, UsageOutcome.Failed, error);
       this.sessionEngine.delete(sessionId);
       this.clearRequestEngineBySession(sessionId);
-      this.emit('error', sessionId, error);
+      this.emit('error', sessionId, error, ...options);
     });
 
     runtime.on('sessionStopped', (sessionId, turn) => {

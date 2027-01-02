@@ -355,6 +355,29 @@ describe('rewriteRestoredUserDataPathsInSqliteSync', () => {
     }
   });
 
+  test('restores Windows library keys in index format while retaining native file paths', () => {
+    const dbPath = path.join(makeTempDir(), 'lobsterai.sqlite');
+    const db = new Database(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE library_local_artifacts (id TEXT PRIMARY KEY, path_key TEXT NOT NULL UNIQUE, file_path TEXT NOT NULL);
+        CREATE TABLE library_manual_sources (path_key TEXT PRIMARY KEY, file_path TEXT NOT NULL);
+        INSERT INTO library_local_artifacts VALUES ('a', '/old/slides-drafts/Deck.pptx', '/old/slides-drafts/Deck.pptx');
+        INSERT INTO library_manual_sources SELECT path_key, file_path FROM library_local_artifacts;
+      `);
+      rewriteRestoredUserDataPathsInSqliteSync(dbPath, {
+        sourceUserDataPath: '/old',
+        targetUserDataPath: 'D:\\New Data',
+        targetPathStyle: 'win32',
+      });
+      const expected = { path_key: 'd:/new data/slides-drafts/deck.pptx', file_path: 'D:\\New Data\\slides-drafts\\Deck.pptx' };
+      expect(db.prepare('SELECT path_key, file_path FROM library_local_artifacts').get()).toEqual(expected);
+      expect(db.prepare('SELECT path_key, file_path FROM library_manual_sources').get()).toEqual(expected);
+    } finally {
+      db.close();
+    }
+  });
+
   test('rewrites message versions, edits, library artifacts/manual sources, and new managed subdirs safely', () => {
     const dir = makeTempDir();
     const dbPath = path.join(dir, 'lobsterai.sqlite');

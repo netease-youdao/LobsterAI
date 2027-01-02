@@ -83,6 +83,25 @@ const PRUNE_HEAVY_UNSCOPED_PREFIXES = [
 // declares a string that must exist afterwards, so a silent no-op fails the
 // build instead of shipping a runtime that quietly lost the fix.
 const PATCH_SENTINELS = [
+  ...[
+    ['lib/bin.js', 'import { enableStartupSources } from "./lobsterai-startup.mjs"'],
+    ['lib/bin.js', 'const startup = enableStartupSources("'],
+    ['lib/bin.js', 'startup?.deregister();'],
+    ['lib/lobsterai-startup.mjs', 'const hooks = registerHooks({'],
+    ['lib/lobsterai-startup.mjs', 'isWebLaunch(process.argv.slice(2))'],
+    ['lib/lobsterai-startup.mjs', 'primeBootstrap();'],
+    ['lib/lobsterai-startup.mjs', 'export function readStartupManifest(anchor)'],
+    ['node_modules/@deepseek-ai/dsh-app-boot/lib/index.js', 'readStartupManifest(item.anchor) ?? await readFile(item.anchor, "utf8")'],
+    ['lib/lobsterai-startup.mjs', "installSources('./lobsterai-openai.zst'"],
+    ...['openai-completions', 'openai-responses', 'azure-openai-responses'].map(api => [
+      `node_modules/@earendil-works/pi-ai/dist/api/${api}.lazy.js`, 'loadOpenAI(() => import(',
+    ]),
+    ['node_modules/@deepseek-ai/dsh-client-modules/lib/index.js', 'readStartupClient(baseline) ?? readFileSync(clientPath)'],
+  ].map(([file, expect]) => ({
+    patch: '46-win32-startup-sources.cjs',
+    platform: 'win32',
+    file, expect, occurrences: 1,
+  })),
   {
     patch: '44-trajectory-list.cjs',
     file: 'node_modules/@deepseek-ai/dsh-api-session-controller/lib/client.js',
@@ -249,6 +268,17 @@ const PATCH_SENTINELS = [
     expect,
     occurrences: 1,
   })),
+  ...[
+    ['dsh-sandbox-windows-acl/lib/windows-private-directory.mjs', 'function createPrivateTemp(root)'],
+    ['dsh-sandbox-windows-acl/lib/index.js', 'export { createPrivateTemp }'],
+    ['dsh-sandbox-windows-acl/lib/runner.js', 'ownedTempDir = createPrivateTemp(parsed.temp);'],
+    ['dsh-sandbox-local/lib/index.js', 'tempDir = createPrivateTemp(tmpdir());'],
+  ].map(([target, expect]) => ({
+    patch: '45-win32-private-directory.cjs',
+    file: `node_modules/@deepseek-ai/${target}`,
+    expect,
+    occurrences: 1,
+  })),
   ...['dsh-bash-local', 'dsh-pwsh-local', 'dsh-subprocess-local'].map(pkg => ({
     patch: '26-shell-environment.cjs',
     file: `node_modules/@deepseek-ai/${pkg}/lib/index.js`,
@@ -286,7 +316,9 @@ const PATCH_SENTINELS = [
     occurrences: 3,
   },
   ...['win32', 'darwin'].flatMap(platform => [
-    ['dsh-app-boot/lib/index.js', 'const batch = queue.splice(0, 8);', 1],
+    ['dsh-app-boot/lib/index.js', 'const wideBatch = lobsteraiStartupPool;', 1],
+    ['dsh-app-boot/lib/index.js', 'const readAhead = wideBatch ? 48 : 8;', 1],
+    ['dsh-app-boot/lib/index.js', 'await Promise.all(pending.splice(0, batch.length));', 1],
     ['dsh-otel/lib/index.js', 'requireReporter("./lobsterai-reporters.mjs")', 2],
     ['dsh-otel/lib/lobsterai-reporters.mjs', 'export { EventLogReporter, SessionLogReporter };', 1],
     ['dsh-plugin-manager/lib/index.js', '(await import("execa")).execa(', 7],
@@ -696,6 +728,8 @@ function isRuntimeComplete() {
   return (
     isPinnedDshPackage(JSON.parse(fs.readFileSync(path.join(outDir, 'package.json'), 'utf8'))) &&
     fs.existsSync(path.join(outDir, 'lib', 'bin.js')) &&
+    (target.platform !== 'win32' || ['lobsterai-startup.zst', 'lobsterai-openai.zst']
+      .every(file => fs.existsSync(path.join(outDir, 'lib', file)))) &&
     fs.existsSync(path.join(outDir, 'node_modules')) &&
     fs.existsSync(path.join(outDir, 'node_modules', 'zod', 'package.json')) &&
     fs.existsSync(path.join(outDir, 'node_modules', '@deepseek-ai', 'dsh-web-frontend', 'dist', 'index.html')) &&

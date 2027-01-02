@@ -101,6 +101,7 @@ import { RemoteTaskDataError, RemoteTaskSyncState, TaskRepairReason, type TaskSy
 import { captureRemoteTelemetry } from './remoteTelemetry';
 import { RemoteBridgeTelemetry, remoteRequestTelemetryFailureStage, remoteRequestTelemetryFields, remoteRequestTelemetryOutcome } from './remoteTelemetryBridge';
 import { withRemoteTelemetryRequest } from './remoteTelemetryTransport';
+import { prepareCached } from './sqliteStmtCache';
 
 export interface RemoteCommand {
   commandId: string; type: string; sessionId?: string; runId?: string; status: string; statusVersion: string;
@@ -2831,7 +2832,16 @@ export class RemoteBridge {
         : this.deps.store.sessions(context.owner));
     let cursor = 0, sharedFailure = false;
     const worker = async (): Promise<void> => {
+      let sliceStartedAt = performance.now();
+      let syncStepsInSlice = 0;
       while (cursor < rows.length && current() && !sharedFailure && (!stepwise || Date.now() >= this.historyRetryAt)) {
+        if (stepwise && syncStepsInSlice > 0 && performance.now() - sliceStartedAt >= 8) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          if (cursor >= rows.length || !current() || sharedFailure || Date.now() < this.historyRetryAt) return;
+          sliceStartedAt = performance.now();
+          syncStepsInSlice = 0;
+        }
+        syncStepsInSlice += 1;
         const row = rows[cursor++];
         if (this.shuttingDown && !this.quittingSessionIds.has(row.local_id)) continue;
         try {
@@ -2883,8 +2893,8 @@ export class RemoteBridge {
     const automaticResuming = recoveryDisplay(oldState?.auto_probe_json ?? '{}', Date.now())?.state === RemoteSyncRecoveryState.Recovering;
     if (previous && !oldState?.failure_count && oldState?.phase !== 'reconciling' && !automaticResuming) {
       const complete = this.sessionAdmitted(id) && row.device_id === context.deviceId && !row.needs_snapshot && row.source_seq === row.ack_seq
-        && !this.deps.store.db.prepare('SELECT 1 FROM remote_dirty WHERE session_id=?').get(id)
-        && !this.deps.store.db.prepare('SELECT 1 FROM remote_outbox WHERE session_id=? LIMIT 1').get(id)
+        && !prepareCached(this.deps.store.db, 'SELECT 1 FROM remote_dirty WHERE session_id=?').get(id)
+        && !prepareCached(this.deps.store.db, 'SELECT 1 FROM remote_outbox WHERE session_id=? LIMIT 1').get(id)
         && !this.deps.store.get(`import:${id}`);
       if (complete && !previous.blocked) { this.deps.store.remove(`syncFailure:${id}`); this.taskSync.progress(context, id, true); return; }
       if (previous.blocked || previous.retryAt > Date.now()) {
@@ -2923,7 +2933,7 @@ export class RemoteBridge {
       }
       return;
     }
-    const projectionFailure = this.deps.store.db.prepare('SELECT reason,retry_at FROM remote_projection_failures WHERE session_id=?').get(id) as { reason: string; retry_at: number } | undefined;
+    const projectionFailure = prepareCached(this.deps.store.db, 'SELECT reason,retry_at FROM remote_projection_failures WHERE session_id=?').get(id) as { reason: string; retry_at: number } | undefined;
     if (projectionFailure) {
       // The projection worker owns its retry deadline and clears this row after publication.
       if (isTransientProjectionFailure(projectionFailure.reason) || ['REMOTE_PROJECTION_BUDGET','REMOTE_PROJECTION_PUBLICATION_INVALID'].includes(projectionFailure.reason)
@@ -3042,7 +3052,7 @@ export class RemoteBridge {
   private reconcileTakenOverImports(context: TaskSyncContext, current: () => boolean): Promise<void> | undefined {
     // Isolated legacy tasks are absent from the normal candidates. Probe a bounded page
     // independently, keeping unknown freezes out of every availability publication lane.
-    const rows = this.deps.store.db.prepare(`SELECT s.* FROM remote_sync s JOIN cowork_session_ownership o ON o.session_id=s.local_id
+    const rows = prepareCached(this.deps.store.db, `SELECT s.* FROM remote_sync s JOIN cowork_session_ownership o ON o.session_id=s.local_id
       WHERE s.migration_frozen=1 AND o.ownership_status='confirmed' AND o.owner_user_id=? AND o.owner_scope_key=?
       AND s.local_id>? ORDER BY s.local_id LIMIT 2`).all(context.owner.userId, context.owner.scopeKey, this.legacyImportRecoveryCursor) as SyncRow[];
     this.legacyImportRecoveryCursor = rows.length === 2 ? rows[rows.length - 1].local_id : '';

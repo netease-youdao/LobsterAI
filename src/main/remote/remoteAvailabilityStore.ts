@@ -10,6 +10,7 @@ import { receivedRepresentation } from './remoteLiveReceipt';
 import { assertRemoteSidecarHeadroom } from './remoteSidecarHeadroom';
 import { emitCommittedTelemetry, observeSyncCommit, SyncTelemetry } from './remoteSyncTelemetry';
 import { captureRemoteTelemetry, remoteTelemetryEvent } from './remoteTelemetry';
+import { prepareCached } from './sqliteStmtCache';
 
 export interface AvailabilitySession {
   scope: string; localId: string; sessionId: string; writerGeneration: string; controlEpoch: string;
@@ -130,7 +131,11 @@ export class RemoteAvailabilityStore {
       }
       const filename = coreFilename === ':memory:' ? ':memory:' : path.join(path.dirname(coreFilename), 'remote-control.sqlite');
       database = new Database(filename, { fileMustExist: locator?.phase === 'ready', timeout: 100 });
-      database.pragma('journal_mode = WAL'); database.pragma('synchronous = FULL'); database.pragma('busy_timeout = 100');
+      database.pragma('journal_mode = WAL');
+      database.pragma('synchronous = FULL');
+      database.pragma('busy_timeout = 100');
+      database.pragma('cache_size = -16000'); // 16 MB page cache for 60MB+ control ledgers
+      database.pragma('journal_size_limit = 8388608'); // 8 MiB soft WAL cap after checkpoint
       const identityTable = database.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='availability_identity'").get();
       if (locator?.phase === 'ready' && !identityTable) throw new Error('REMOTE_CONTROL_LEDGER_MISSING');
       if (locator?.phase === 'ready' && (database.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name IN ('availability_identity','availability_sessions','availability_requests','availability_objects','availability_receipts','availability_faults')").get() as { count: number }).count !== 6) throw new Error('REMOTE_CONTROL_LEDGER_SCHEMA_MISSING');
@@ -225,11 +230,11 @@ export class RemoteAvailabilityStore {
     const body = stableJson({ ...value, records: boundedRecordHashes(value.records) });
     const bytes = Buffer.byteLength(body);
     if (bytes > RECORD_BYTES) throw new Error('REMOTE_AVAILABILITY_SESSION_BUDGET');
-    const previous = this.db.prepare('SELECT octet_length(body) AS bytes FROM availability_sessions WHERE scope=? AND local_id=?')
+    const previous = prepareCached(this.db, 'SELECT octet_length(body) AS bytes FROM availability_sessions WHERE scope=? AND local_id=?')
       .get(value.scope, value.localId) as { bytes: number } | undefined;
     const growth = bytes - (previous?.bytes || 0);
     if (growth > 0) assertRemoteSidecarHeadroom(this.db.name, growth, RECEIPT_RESERVE_BYTES);
-    this.db.prepare('INSERT INTO availability_sessions VALUES(?,?,?) ON CONFLICT(scope,local_id) DO UPDATE SET body=excluded.body').run(value.scope, value.localId, body);
+    prepareCached(this.db, 'INSERT INTO availability_sessions VALUES(?,?,?) ON CONFLICT(scope,local_id) DO UPDATE SET body=excluded.body').run(value.scope, value.localId, body);
   }
   private decodeRequest(row: { key: string; lane: string; scope: string; local_id: string; body: string; request_hash: string | null }): AvailabilityRequest {
     if (typeof row.body !== 'string') throw new AvailabilityRecordError();

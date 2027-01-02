@@ -24,8 +24,9 @@ vi.mock('electron', () => ({
 }));
 
 import { DshBootstrap } from '../src/main/libs/dsh/dshBootstrap';
-import { DshHostManager, resolveBundledDshPaths } from '../src/main/libs/dsh/dshHostManager';
+import { DshHostManager, resolveBundledDshPaths, resolveDefaultDshBootTimeoutMs } from '../src/main/libs/dsh/dshHostManager';
 import { DshSocketErrorCode } from '../src/main/libs/dsh/dshTypertClient';
+import { PROCESS_START_TIMEOUT_MS } from '../src/main/libs/supervisedProcess';
 import { runLegacyOpenClawMigration } from '../src/main/migration/legacyOpenClawMigrator';
 import { DSH_SESSION_ID_PREFIX, DshOpsAction } from '../src/shared/dshEngine/hostConstants';
 import { MigrationV2Status } from '../src/shared/migration/constants';
@@ -38,6 +39,14 @@ const bundledPaths = resolveBundledDshPaths({
 const hasBundledDshRuntime =
   fs.existsSync(path.join(bundledPaths.runtimeDir, 'lib', 'bin.js'))
   && fs.existsSync(path.join(bundledPaths.hostBundleDir, 'package.json'));
+
+const TURN_TIMEOUT_MS = 20_000;
+// The host starts its platform-specific boot timer only after process creation.
+// Keep one cold launch, fixture/config work and the bounded turns independent.
+function startupTestTimeoutMs(turns: number): number {
+  const setupAndSyncMs = 15_000;
+  return setupAndSyncMs + PROCESS_START_TIMEOUT_MS + resolveDefaultDshBootTimeoutMs() + turns * TURN_TIMEOUT_MS;
+}
 
 const tempDirs: string[] = [];
 const cleanups: Array<() => Promise<void>> = [];
@@ -146,7 +155,7 @@ async function sendPromptAndCollectReply(params: {
   prompt: string;
   timeoutMs?: number;
 }) {
-  const { client, sessionId, prompt, timeoutMs = 20_000 } = params;
+  const { client, sessionId, prompt, timeoutMs = TURN_TIMEOUT_MS } = params;
   const abortController = new AbortController();
   const timer = setTimeout(() => abortController.abort(new Error('Timed out waiting for DSH turn/end')), timeoutMs);
 
@@ -256,7 +265,6 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
         runtimePaths: bundledPaths,
         executablePath: process.execPath,
         skipElectronRunAsNode: true,
-        bootTimeoutMs: 30_000,
       });
       cleanups.push(() => bootstrap.stop());
 
@@ -288,11 +296,13 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
       };
 
       // Concurrent startup + early message caller share one boot & one config sync.
+      const startHost = vi.spyOn(bootstrap.hostManager, 'start');
       const [status1, status2] = await Promise.all([
         bootstrap.start({ syncInitialConfig }),
         bootstrap.start({ syncInitialConfig }),
       ]);
 
+      expect(startHost).toHaveBeenCalledOnce();
       expect(syncCallCount).toBe(1);
       expect(sawHostReadyWhileSyncPending).toBe(true);
       expect(readyForTurnsDuringSync).toBe(false);
@@ -363,7 +373,7 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
       expect(unauthorized.retries).toHaveLength(0);
       expect(unauthorized.assistantText).toBe('');
     },
-    45_000,
+    startupTestTimeoutMs(5),
   );
 
   test(
@@ -470,7 +480,7 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
       db.close();
 
       // Run offline migration BEFORE booting DSH!
-      const migResult = runLegacyOpenClawMigration({
+      const migResult = await runLegacyOpenClawMigration({
         userDataDir,
         sqlitePath,
         now: () => new Date('2026-11-21T01:00:00.000Z'),
@@ -499,7 +509,6 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
         skillsDir,
         executablePath: process.execPath,
         skipElectronRunAsNode: true,
-        bootTimeoutMs: 30_000,
       });
       cleanups.push(() => hostManager.stop());
 
@@ -562,6 +571,6 @@ describe.skipIf(!hasBundledDshRuntime)('Real DSH Runtime E2E: Fresh Startup & Up
       // Latest follow-up user turn MUST also be present!
       expect(serializedRequest).toContain('What codename and port did we discover in turn 1?');
     },
-    45_000,
+    startupTestTimeoutMs(1),
   );
 });

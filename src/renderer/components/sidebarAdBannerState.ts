@@ -1,3 +1,5 @@
+import { ClientBannerPlacement } from '../../shared/clientBanner/constants';
+import { bannerDismissKey, bannerPreferencePrefix } from '../../shared/store/constants';
 import { localStore } from '../services/store';
 
 export interface ClientBanner {
@@ -29,7 +31,7 @@ export interface SidebarBannerDismissState {
   dismissedBannerVersions: string[];
 }
 
-export const SIDEBAR_BANNER_PLACEMENT = 'desktop_sidebar';
+export const SIDEBAR_BANNER_PLACEMENT: string = ClientBannerPlacement.DesktopSidebar;
 
 export const isHtmlSidebarBanner = (banner: ClientBanner): boolean => (
   banner.contentType === 'html'
@@ -40,7 +42,6 @@ export const isHtmlSidebarBanner = (banner: ClientBanner): boolean => (
 export const hasClientBannerLink = (banner: Pick<ClientBanner, 'linkUrl'>): boolean => (
   typeof banner.linkUrl === 'string' && banner.linkUrl.trim().length > 0
 );
-const SIDEBAR_BANNER_DISMISS_STATE_VERSION = 'dismissed_versions_v2';
 
 export const getSidebarBannerVersion = (banner: ClientBanner): string => (
   `${banner.id}:${banner.updatedAt ?? 'v1'}`
@@ -55,14 +56,14 @@ export const getSidebarBannerVersions = (
 export const getSidebarBannerDismissStateKey = (
   placement = SIDEBAR_BANNER_PLACEMENT,
 ): string => (
-  `client_sidebar_banner.${placement}.${SIDEBAR_BANNER_DISMISS_STATE_VERSION}`
+  bannerDismissKey(placement)
 );
 
 export const getLegacySidebarBannerStorageKey = (
   banners: ClientBanner[],
   placement = SIDEBAR_BANNER_PLACEMENT,
 ): string => (
-  `client_sidebar_banner.${placement}.${
+  `${bannerPreferencePrefix(placement)}${
     [...getSidebarBannerVersions(banners)].sort().join('.') || 'empty'
   }`
 );

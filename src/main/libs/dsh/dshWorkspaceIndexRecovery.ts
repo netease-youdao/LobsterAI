@@ -2,8 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { assertProfileDirectory, profileFileStat, readProfileFile, writeProfileFile } from './dshProfileFiles';
-import { profileRecoveryDirectory } from './dshProfileRecovery';
+import { assertProfileDirectory, profileFileStat, profileRecoveryDirectory, readProfileFile, writeProfileFile } from './dshProfileFiles';
 
 export const DSH_STORAGES_DIR_NAME = 'storages';
 export const DSH_WORKSPACE_STORAGE_FILENAME = 'workspace.json';

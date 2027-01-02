@@ -4,6 +4,7 @@ import { agentService } from '../../services/agent';
 import { applyAppConfigToStore } from '../../services/appConfigModels';
 import { authService } from '../../services/auth';
 import { configService } from '../../services/config';
+import { i18nService } from '../../services/i18n';
 import { THEME_APPEARANCE_STORAGE_KEY, THEME_ID_STORAGE_KEY } from '../../theme/engine/theme-manager';
 import { bootstrapCompanionComposer, refreshCompanionComposer } from './companionComposerBootstrap';
 import { observeCompanionTheme, synchronizeCompanionTheme } from './companionTheme';
@@ -61,6 +62,9 @@ describe('companion composer auth synchronization', () => {
     await refreshCompanionComposer();
     await refreshCompanionComposer();
 
+    expect(configService.init).toHaveBeenCalledTimes(3);
+    expect(vi.mocked(configService.init).mock.calls.every(([options]) => options?.persist === false)).toBe(true);
+    expect(i18nService.initialize).toHaveBeenCalledWith({ persist: false });
     expect(authService.hydrateCachedSnapshot).toHaveBeenCalledTimes(3);
     expect(authService.refreshAuthState).toHaveBeenCalledTimes(3);
     expect(authService.refreshAuthState).toHaveBeenNthCalledWith(1, { clearOnFailure: true });

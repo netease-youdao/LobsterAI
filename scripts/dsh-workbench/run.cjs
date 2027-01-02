@@ -181,7 +181,7 @@ async function main() {
     if (only === 'accounts') await require('./accounts.cjs').verifyAccounts(context(), relaunch);
     if (!only || only === 'recovery') {
       if (!only) await relaunch();
-      await verifyRecovery(context());
+      await verifyRecovery(context(), relaunch);
       await relaunch();
       await verifyHistory(context());
     }

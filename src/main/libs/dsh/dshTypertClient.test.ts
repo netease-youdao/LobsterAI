@@ -397,6 +397,46 @@ describe('DshTypertClient', () => {
     await client.close();
   });
 
+  test('late cleanup of a cancelled approval preserves cancellation of the replacement', async () => {
+    const socket = new FakeWebSocket();
+    const webSocketFactory = vi.fn(() => socket);
+    const client = new DshTypertClient({
+      requester: async () => ({ status: 200, headers: { 'set-cookie': 'peer=test' }, body: '' }),
+      webSocketFactory,
+    });
+    const signals: AbortSignal[] = [];
+    const first = Promise.withResolvers<void>();
+    client.onWaterfall('approval/request', async ({ signal }) => {
+      signals.push(signal);
+      if (signals.length === 1) await first.promise;
+      else await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      return { kind: 'next' };
+    });
+    try {
+      const connected = client.connect('http://127.0.0.1:41234/?token=test');
+      await vi.waitFor(() => expect(webSocketFactory).toHaveBeenCalledOnce());
+      socket.triggerOpen();
+      await vi.waitFor(() => expect(socket.sent.some(frame => frame.endpoint === '$events')).toBe(true));
+      const streamId = socket.sent.find(frame => frame.endpoint === '$events')!.streamId;
+      const send = (value: Record<string, unknown>) => socket.triggerMessage({ type: 'item', streamId, value });
+      send({ type: 'ready', clientId: 'test' });
+      await connected;
+      const event = { type: 'waterfall', event: 'approval/request', eventId: 'same', agentId: 'native', request: {} };
+      send(event);
+      send({ type: 'cancel', eventId: event.eventId });
+      send(event);
+      await vi.waitFor(() => expect(signals).toHaveLength(2));
+      expect(signals.map(signal => signal.aborted)).toEqual([true, false]);
+      first.resolve();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      send({ type: 'cancel', eventId: event.eventId });
+      await vi.waitFor(() => expect(signals[1].aborted).toBe(true));
+    } finally {
+      first.resolve();
+      await client.close();
+    }
+  });
+
   test('streams multiplexed frames and propagates RemoteError', async () => {
     const fakeWs = new FakeWebSocket();
     const requester: DshHttpRequester = async (url) => {

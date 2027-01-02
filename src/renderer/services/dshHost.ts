@@ -29,6 +29,7 @@ import { RECOVERABLE_PLUGINS, RecoveryAction } from '../../shared/dshEngine/plug
 import type { DshPluginPanel } from '../../shared/dshEngine/pluginSlots';
 import type { DshPluginSessionCapabilities } from '../../shared/dshEngine/sessionExtensions';
 import { WEB_UI_LOG_TAG, webUiDiagnostic, WebUiPhase, type WebUiSource, WebUiSurface } from '../../shared/dshEngine/webUiDiagnostics';
+import { RendererPreferenceKey } from '../../shared/store/constants';
 import type { Model } from '../store/slices/modelSlice';
 
 export const DSH_PERMISSION_PRESET_CHANGED_EVENT = 'dsh:permissionPresetChanged';
@@ -37,10 +38,10 @@ export const DSH_PLUGIN_ORDER_CHANGED_EVENT = 'dsh:pluginOrderChanged';
 export const DSH_OPEN_EMBEDDED_PLUGIN_EVENT = 'dsh:openEmbeddedPlugin';
 export const DSH_AGENT_PRESET_SETTINGS_CHANGED_EVENT = 'dsh:agentPresetSettingsChanged';
 export const DSH_PLUGIN_RESTART_REQUIRED_CHANGED_EVENT = 'dsh:pluginRestartRequiredChanged';
-export const DSH_PLUGIN_ORDER_STORAGE_KEY = 'dsh.plugins.displayOrder';
-export const DSH_PLUGIN_INSTALL_REGISTRY_STORAGE_KEY = 'dsh.plugins.installRegistry';
-export const DSH_AGENT_PRESET_SETTINGS_STORAGE_KEY = 'dsh.plugins.agentPresetSettings';
-export const DSH_PLUGIN_DISMISSED_RECOVERY_ID_STORAGE_KEY = 'dsh.plugins.dismissedRecoveryId';
+export const DSH_PLUGIN_ORDER_STORAGE_KEY = RendererPreferenceKey.PluginOrder;
+export const DSH_PLUGIN_INSTALL_REGISTRY_STORAGE_KEY = RendererPreferenceKey.PluginInstallRegistry;
+export const DSH_AGENT_PRESET_SETTINGS_STORAGE_KEY = RendererPreferenceKey.AgentPresetSettings;
+export const DSH_PLUGIN_DISMISSED_RECOVERY_ID_STORAGE_KEY = RendererPreferenceKey.PluginDismissedRecoveryId;
 
 export interface DshAgentPresetSettings {
   enabled: boolean;

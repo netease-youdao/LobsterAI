@@ -1,5 +1,6 @@
 import { type ProviderConfig, ProviderRegistry } from '@shared/providers';
 
+import { LogReporterStoreKey } from '../shared/analytics/constants';
 import {
   BROWSER_DISPLAY_MODE_MIGRATION_VERSION,
   type BrowserWebAccessConfig,
@@ -10,6 +11,7 @@ import {
   defaultNotificationSettings,
   type NotificationSettings,
 } from '../shared/notifications/constants';
+import { RendererPreferenceKey } from '../shared/store/constants';
 
 export const ShortcutAction = {
   NewChat: 'newChat',
@@ -289,10 +291,10 @@ export const defaultConfig: AppConfig = {
 
 // 配置存储键
 export const CONFIG_KEYS = {
-  APP_CONFIG: 'app_config',
+  APP_CONFIG: LogReporterStoreKey.AppConfig,
   AUTH: 'auth_state',
   CONVERSATIONS: 'conversations',
-  PROVIDERS_EXPORT_KEY: 'providers_export_key',
+  PROVIDERS_EXPORT_KEY: RendererPreferenceKey.ProvidersExportKey,
   SKILLS: 'skills',
 };
 

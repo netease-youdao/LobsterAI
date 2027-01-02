@@ -144,7 +144,7 @@ const joinTargetPath = (
 const computeLibraryPathKey = (filePath: string, targetPathStyle?: 'posix' | 'win32'): string => {
   const style = resolvePathStyle(filePath, targetPathStyle);
   if (style === 'win32') {
-    return path.win32.normalize(filePath).toLowerCase();
+    return path.win32.normalize(filePath).replace(/\\/g, '/').toLowerCase();
   }
   return path.posix.normalize(filePath.replace(/\\/g, '/'));
 };

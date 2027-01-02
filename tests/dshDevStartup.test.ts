@@ -10,6 +10,7 @@ import { describe, expect, test } from 'vitest';
 import { dsh, scripts } from '../package.json';
 
 const require = createRequire(import.meta.url);
+const { resolveTarCommand } = require('../scripts/dsh-tar.cjs');
 const { BUILDER_VERSION, PATCH_SENTINELS } = require('../scripts/build-dsh-runtime.cjs') as {
   BUILDER_VERSION: number;
   PATCH_SENTINELS: Array<{
@@ -39,6 +40,33 @@ function hashPatchDir(dir: string): string {
 }
 
 describe('DSH development startup', () => {
+  test('keeps checkout snapshots and interrupted writes out of standalone runtime archives', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh dev pack '));
+    const target = 'win-x64';
+    const runtime = path.join(root, 'vendor', 'dsh-runtime', target);
+    try {
+      fs.mkdirSync(path.join(root, 'scripts'));
+      for (const file of ['pack-dsh-runtime.cjs', 'dsh-tar.cjs']) {
+        fs.copyFileSync(path.resolve('scripts', file), path.join(root, 'scripts', file));
+      }
+      fs.mkdirSync(path.join(runtime, 'lib'), { recursive: true });
+      fs.writeFileSync(path.join(runtime, 'runtime-build-info.json'), JSON.stringify({ target, dshVersion: dsh.version }));
+      for (const file of ['bin.js', 'lobsterai-startup.zst', 'lobsterai-bundles.zst', 'lobsterai-bundles.zst.partial']) {
+        fs.writeFileSync(path.join(runtime, 'lib', file), file);
+      }
+      const pack = spawnSync(process.execPath, ['scripts/pack-dsh-runtime.cjs', target, 'packed'], { cwd: root, encoding: 'utf8' });
+      expect(pack.status, pack.stderr).toBe(0);
+      const archive = path.join(root, 'packed', `dsh-runtime-${dsh.version}-${target}.tar.gz`);
+      const list = spawnSync(resolveTarCommand(), ['-tzf', archive], { encoding: 'utf8' });
+      expect(list.status, list.stderr).toBe(0);
+      expect(list.stdout).toContain('lib/bin.js');
+      expect(list.stdout).toContain('lib/lobsterai-startup.zst');
+      expect(list.stdout).not.toContain('lobsterai-bundles.zst');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('checks the host runtime before cleaning or compiling and keeps one check across aliases', () => {
     const steps = scripts['electron:dev'].split(' && ');
     expect(steps[0]).toBe('npm run dsh:runtime:host');
@@ -67,7 +95,8 @@ describe('DSH development startup', () => {
       fs.cpSync(sourcePatches, copiedPatches, { recursive: true });
       fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ dsh }));
       for (const file of [
-        'lib/bin.js', 'node_modules/zod/package.json', 'package-manager/pnpm/package.json',
+        'lib/bin.js', 'lib/lobsterai-startup.zst', 'lib/lobsterai-openai.zst',
+        'node_modules/zod/package.json', 'package-manager/pnpm/package.json',
         'node_modules/@deepseek-ai/dsh-web-frontend/dist/index.html',
       ]) {
         fs.mkdirSync(path.dirname(path.join(runtime, file)), { recursive: true });
@@ -98,6 +127,15 @@ describe('DSH development startup', () => {
       fs.writeFileSync(manifest, JSON.stringify({ name: dsh.npm, version: dsh.version }));
       const valid = run();
       expect(valid.status, valid.stderr || valid.stdout).toBe(0);
+
+      if (process.platform === 'win32') {
+        for (const name of ['lobsterai-startup.zst', 'lobsterai-openai.zst']) {
+          const archive = path.join(runtime, 'lib', name);
+          fs.unlinkSync(archive);
+          expect(run().stdout).toContain('Building dsh runtime');
+          fs.writeFileSync(archive, '{}');
+        }
+      }
 
       fs.writeFileSync(manifest, JSON.stringify({ name: dsh.npm, version: '0.0.0-stale' }));
       const stale = run();

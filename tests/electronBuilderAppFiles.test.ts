@@ -114,6 +114,7 @@ test('dsh-runtime maps into app.asar/dsh-runtime without .bin symlinks, maps, or
   const kept = [
     'vendor/dsh-runtime/current/package.json',
     'vendor/dsh-runtime/current/lib/bin.js',
+    'vendor/dsh-runtime/current/lib/lobsterai-startup.mjs',
     'vendor/dsh-runtime/current/package-manager/pnpm/package.json',
     'vendor/dsh-runtime/current/package-manager/pnpm/bin/pnpm.cjs',
     'vendor/dsh-runtime/current/node_modules/koffi/build/koffi/win32_x64/koffi.node',
@@ -123,6 +124,10 @@ test('dsh-runtime maps into app.asar/dsh-runtime without .bin symlinks, maps, or
   const dropped = [
     'vendor/dsh-runtime/current/node_modules/.bin/tsc',
     'vendor/dsh-runtime/current/lib/bin.js.map',
+    'vendor/dsh-runtime/current/lib/lobsterai-startup.zst',
+    'vendor/dsh-runtime/current/lib/lobsterai-openai.zst',
+    'vendor/dsh-runtime/current/lib/lobsterai-bundles.zst',
+    'vendor/dsh-runtime/current/lib/lobsterai-bundles.zst.pending',
     'vendor/dsh-runtime/current/node_modules/pkg/index.d.ts',
     'vendor/dsh-runtime/current/node_modules/pkg/test/spec.js',
   ];

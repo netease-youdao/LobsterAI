@@ -2,6 +2,13 @@ import { systemPreferences } from 'electron';
 import { EventEmitter } from 'events';
 
 import { CompanionCapability } from '../../shared/desktopCompanion/constants';
+import { perfBaseline, PerfCompanionSource } from '../libs/perfBaseline';
+import {
+  isRustCompanionBinaryAvailable,
+  resolveRustCompanionMode,
+  rustCompanionBridge,
+  RustRolloutMode,
+} from '../libs/rustBridge';
 import { loadWindowsNative } from './windowsNative';
 
 const MAC_ACTIVATE_NOTIFICATION = 'NSWorkspaceDidActivateApplicationNotification';
@@ -44,12 +51,25 @@ export class CompanionForegroundMonitor extends EventEmitter implements Foregrou
   private pollTimer: ReturnType<typeof setInterval> | undefined;
   private current: string | null = null;
   private pid: number | null = null;
+  private usingRust = false;
+  private wanted = false;
+  private readonly onRustForeground = (event: { appId: string; pid: number | null }): void => {
+    if (!this.wanted || !this.usingRust) return;
+    this.update(event.appId, event.pid);
+  };
+  private readonly onRustFallback = (): void => {
+    if (!this.wanted || !this.usingRust) return;
+    this.detachRust();
+    this.startWindowsPoll();
+  };
 
   constructor() {
     super();
     if (process.platform === 'darwin') this.capability = CompanionCapability.Ready;
-    else if (process.platform === 'win32') this.capability = loadWindowsNative() ? CompanionCapability.Ready : CompanionCapability.Unsupported;
-    else this.capability = CompanionCapability.Unsupported;
+    else if (process.platform === 'win32') {
+      const rustAvailable = resolveRustCompanionMode() !== RustRolloutMode.Disabled && isRustCompanionBinaryAvailable();
+      this.capability = (rustAvailable || loadWindowsNative()) ? CompanionCapability.Ready : CompanionCapability.Unsupported;
+    } else this.capability = CompanionCapability.Unsupported;
   }
 
   get currentAppId(): string | null {
@@ -61,16 +81,41 @@ export class CompanionForegroundMonitor extends EventEmitter implements Foregrou
   }
 
   start(): void {
-    if (this.capability !== CompanionCapability.Ready || this.subscription !== null || this.pollTimer) return;
+    if (this.capability !== CompanionCapability.Ready || this.wanted || this.subscription !== null || this.pollTimer) return;
+    this.wanted = true;
     if (process.platform === 'darwin') {
       this.subscription = systemPreferences.subscribeWorkspaceNotification(MAC_ACTIVATE_NOTIFICATION, (_event, userInfo) => {
+        perfBaseline.recordCompanionWakeup(PerfCompanionSource.WorkspaceEvent);
         this.update(parseRunningApplication(userInfo), parseRunningApplicationPid(userInfo));
       });
       return;
     }
+    if (process.platform === 'win32' && resolveRustCompanionMode() !== RustRolloutMode.Disabled) {
+      this.usingRust = true;
+      rustCompanionBridge.on('foreground-change', this.onRustForeground);
+      rustCompanionBridge.on('fallback', this.onRustFallback);
+      void rustCompanionBridge.subscribe('foreground').then(ok => {
+        if (!this.wanted || !this.usingRust) return;
+        if (!ok) {
+          this.detachRust();
+          this.startWindowsPoll();
+        }
+      }).catch(() => {
+        if (!this.wanted || !this.usingRust) return;
+        this.detachRust();
+        this.startWindowsPoll();
+      });
+      return;
+    }
+    this.startWindowsPoll();
+  }
+
+  private startWindowsPoll(): void {
+    if (!this.wanted || this.pollTimer) return;
     const native = loadWindowsNative();
     if (!native) return;
     const poll = () => {
+      perfBaseline.recordCompanionWakeup(PerfCompanionSource.ForegroundPoll);
       try {
         this.update(native.foregroundProcessName(), null);
       } catch (error) {
@@ -81,7 +126,17 @@ export class CompanionForegroundMonitor extends EventEmitter implements Foregrou
     this.pollTimer = setInterval(poll, WINDOWS_POLL_MS);
   }
 
+  private detachRust(): void {
+    if (!this.usingRust) return;
+    this.usingRust = false;
+    rustCompanionBridge.off('foreground-change', this.onRustForeground);
+    rustCompanionBridge.off('fallback', this.onRustFallback);
+    void rustCompanionBridge.unsubscribe('foreground');
+  }
+
   stop(): void {
+    this.wanted = false;
+    this.detachRust();
     if (this.subscription !== null) {
       systemPreferences.unsubscribeWorkspaceNotification(this.subscription);
       this.subscription = null;

@@ -12,6 +12,7 @@ import {
   DeliveryReceiptSource,
   DeliverySyncEligibility,
   initializeDeliveryReceipts,
+  isClaimedByAnotherTask,
   MAX_RECEIPTS_PER_RUN,
   RemoteDeliveryLedger,
   resolveRunArtifactsDir,
@@ -39,6 +40,25 @@ describe('RemoteDeliveryLedger', () => {
     disposers.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     return dir;
   }
+
+  it('checks indexed and restored file keys against other sessions only', () => {
+    const { db } = createLedger();
+    const file = path.resolve('Work', 'Report.pptx');
+    const key = process.platform === 'win32' ? file.replace(/\\/g, '/').toLowerCase() : file;
+    expect(isClaimedByAnotherTask(db, 'current', file)).toBe(false);
+    db.exec(`
+      CREATE TABLE library_local_artifacts (id TEXT PRIMARY KEY, path_key TEXT NOT NULL UNIQUE);
+      CREATE TABLE library_artifact_sessions (artifact_id TEXT, session_id TEXT);
+      INSERT INTO library_artifact_sessions VALUES ('a', 'current');
+    `);
+    db.prepare("INSERT INTO library_local_artifacts VALUES ('a', ?)").run(key);
+    expect(isClaimedByAnotherTask(db, 'current', file)).toBe(false);
+    db.exec("INSERT INTO library_artifact_sessions VALUES ('a', 'other')");
+    expect(isClaimedByAnotherTask(db, 'current', file)).toBe(true);
+    expect(isClaimedByAnotherTask(db, 'current', path.resolve('Elsewhere', 'Report.pptx'))).toBe(false);
+    db.prepare('UPDATE library_local_artifacts SET path_key=?').run(file.toLowerCase());
+    expect(isClaimedByAnotherTask(db, 'current', file)).toBe(process.platform === 'win32');
+  });
 
   it('upserts on (sessionId, runId, pathHash) and isolates owners', () => {
     const { ledger } = createLedger();

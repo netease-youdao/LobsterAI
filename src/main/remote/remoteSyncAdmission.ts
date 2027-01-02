@@ -4,6 +4,7 @@ import { admissionBudget, type AdmissionJob, type AdmissionStateRow, controlPref
 import { remotePublicationPendingSql } from './remotePublicationOrigins';
 import { RemoteSyncStateError } from './remoteRetention';
 import type { RemoteStore, SyncRow } from './remoteStore';
+import { prepareCached } from './sqliteStmtCache';
 
 export { type AdmissionJob, AdmissionJobPhase, RemoteSessionAdmission, RemoteSyncAdmissionBudgetError } from './remoteDisplayHealthAdmission';
 type Store = Pick<RemoteStore, 'db'>;
@@ -83,10 +84,10 @@ export class RemoteSyncAdmissionStore {
       WHERE key>='inbox:' AND key<'inbox;' AND ${invalidInboxSql}=1`);
   }
   job(targetId: string): AdmissionJob | null {
-    return (this.store.db.prepare('SELECT * FROM remote_sync_admission_jobs WHERE target_id=?').get(targetId) as AdmissionJob | undefined) || null;
+    return (prepareCached(this.store.db, 'SELECT * FROM remote_sync_admission_jobs WHERE target_id=?').get(targetId) as AdmissionJob | undefined) || null;
   }
   ownerBlocked(owner: RemoteOwner): boolean {
-    return !!this.store.db.prepare("SELECT 1 FROM remote_sync_admission_jobs WHERE owner_user_id=? AND owner_scope_key=? AND phase<>'complete' LIMIT 1")
+    return !!prepareCached(this.store.db, "SELECT 1 FROM remote_sync_admission_jobs WHERE owner_user_id=? AND owner_scope_key=? AND phase<>'complete' LIMIT 1")
       .get(owner.userId, owner.scopeKey);
   }
   startJob(owner: RemoteOwner, targetId: string, deviceId: string, previousTarget: string | null, epoch: number): AdmissionJob {
@@ -192,8 +193,8 @@ export class RemoteSyncAdmissionStore {
   }
   /** Check lengths in SQLite before transferring archived payloads into the main process. */
   budget(owner: RemoteOwner, targetId: string, tables: Readonly<Record<string, string>>): () => void {
-    const started = performance.now();
-    const check = (): void => { if (performance.now() - started > admissionBudget.durationMs) throw new RemoteSyncAdmissionBudgetError(targetId); };
+    const started = admissionBudget.now();
+    const check = (): void => { if (admissionBudget.now() - started > admissionBudget.durationMs) throw new RemoteSyncAdmissionBudgetError(targetId); };
     let rows = 0, bytes = 0;
     for (const [table, column] of [...Object.entries(tables), ['remote_state', '']]) {
       check();
@@ -269,7 +270,7 @@ export class RemoteSyncAdmissionStore {
     return readRemoteSessionPristine(this.store.db, row, targetId, associated);
   }
   controlBlocked(targetId: string): boolean {
-    return !!this.store.db.prepare('SELECT 1 FROM remote_sync_admission_control_barriers WHERE target_id=? LIMIT 1').get(targetId);
+    return !!prepareCached(this.store.db, 'SELECT 1 FROM remote_sync_admission_control_barriers WHERE target_id=? LIMIT 1').get(targetId);
   }
   archive(owner: RemoteOwner, targetId: string, deviceId: string, rows: SyncRow[], tables: Readonly<Record<string, string>>): void {
     const archiveId = `admission:${targetId}`;

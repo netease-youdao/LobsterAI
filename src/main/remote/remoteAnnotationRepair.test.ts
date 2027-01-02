@@ -81,3 +81,24 @@ it('advances past verified pages without writing and still catches a revised use
   expect(f.scan()).toEqual([]);
   expect(f.scan()).toMatchObject([{ object_id: '068', revision: 8, annotationCheck: true }]);
 });
+
+it('rotates mixed verified user and non-user pages in memory without sidecar writes', () => {
+  const f = fixture();
+  for (let n = 0; n < 70; n++) {
+    const id = String(n).padStart(3, '0');
+    const isUser = n % 6 === 0;
+    f.add(id, isUser ? 'user' : 'assistant');
+    if (isUser) {
+      f.ledger.db.prepare('UPDATE availability_objects SET result=? WHERE object_id=?')
+        .run(JSON.stringify({ annotationDisplayVersion: RemoteAnnotationDisplayVersion }), `message:${id}`);
+    }
+  }
+  const changes = f.ledger.db.prepare('SELECT total_changes()').pluck();
+  const start = changes.get();
+  for (let n = 0; n < 6; n++) expect(f.scan()).toEqual([]);
+  expect(changes.get()).toBe(start);
+  f.core.exec("UPDATE remote_live_revisions SET revision=9 WHERE object_id='066'");
+  expect(f.scan()).toEqual([]);
+  expect(f.scan()).toEqual([]);
+  expect(f.scan()).toMatchObject([{ object_id: '066', revision: 9, annotationCheck: true }]);
+});

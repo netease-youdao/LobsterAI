@@ -16,14 +16,14 @@ import { synchronizeCompanionTheme } from './companionTheme';
  * the caller can reload if the account context advances mid-load or afterward.
  */
 export async function bootstrapCompanionComposer(): Promise<number> {
-  await configService.init();
+  await configService.init({ persist: false });
   // Hydrate cached auth and server models before applying config and loading
   // agents, matching the main window so `applyAppConfigToStore` sees plan
   // models and `accountSessionBoundary` does not wipe freshly loaded agents.
   await authService.hydrateCachedSnapshot();
   applyAppConfigToStore();
   synchronizeCompanionTheme();
-  await i18nService.initialize();
+  await i18nService.initialize({ persist: false });
   const accountGeneration = store.getState().auth.accountGeneration;
   await Promise.all([coworkService.loadConfig(), agentService.loadAgents()]);
   // Signed-in users also get the server's models and quota.
@@ -33,7 +33,7 @@ export async function bootstrapCompanionComposer(): Promise<number> {
 
 /** Picks up settings changed in the main window since the composer was last open. */
 export async function refreshCompanionComposer(): Promise<number> {
-  await configService.init();
+  await configService.init({ persist: false });
   await authService.hydrateCachedSnapshot();
   applyAppConfigToStore();
   const config = configService.getConfig();

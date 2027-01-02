@@ -13,7 +13,7 @@ import { payloadHash, sameOwner } from './canonical';
 import { bindDesktopToolObserver, DesktopDeliveryEvidence, DesktopDeliveryRollout, type DesktopReceipt, desktopRunOrigin, isExplicitDeliveryEnabled, type LiveDeliveryOrigin, MOBILE_DELIVERY_EVIDENCE_ENV, receiptCurrent } from './desktopDeliveryEvidence';
 import { captureDeliveryBaseline, changedDeliveredFile, deliveredFileDeclarations, type DeliveryBaseline, FILE_DELIVERY_PREFIX, localDeliveryPath, newWebsiteDirectory, PartialDeliveryProof, RemoteFileDeliveryKind } from './remoteDeliveredFiles';
 import { deliveredToolOutputs, type DeliveryMessage } from './remoteDeliveredToolOutputs';
-import { cleanupEmptyRunArtifactsDir, DeliveryReceiptSource, DeliverySyncEligibility, normalizeDeliveryPathKey, RemoteDeliveryLedger } from './remoteDeliveryLedger';
+import { cleanupEmptyRunArtifactsDir, DeliveryReceiptSource, DeliverySyncEligibility, isClaimedByAnotherTask, normalizeDeliveryPathKey, RemoteDeliveryLedger } from './remoteDeliveryLedger';
 import { DeliveryOutcomeState } from './remoteDeliveryOutcome';
 import { remoteFileDiagnostic, remoteFileDiagnosticKey } from './remoteFileDiagnostics';
 import { captureRemoteFileSnapshot, type RemoteFileSnapshot } from './remoteFileSnapshots';
@@ -456,11 +456,7 @@ export class RemoteDeliveredFileSync {
   }
 
   private claimedByAnotherTask(sessionId: string, filePath: string): boolean {
-    const db = this.deps.store.db;
-    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='library_local_artifacts'").get()) return false;
-    const key = process.platform === 'win32' ? filePath.replace(/\\/g, '/').toLowerCase() : filePath;
-    return !!db.prepare(`SELECT 1 FROM library_local_artifacts a JOIN library_artifact_sessions r ON r.artifact_id=a.id
-      WHERE r.session_id<>? AND a.path_key=? LIMIT 1`).get(sessionId, key);
+    return isClaimedByAnotherTask(this.deps.store.db, sessionId, filePath);
   }
 
   async collect(owner: RemoteOwner, policy: RemoteFilePolicy, current: (sessionId: string) => boolean,

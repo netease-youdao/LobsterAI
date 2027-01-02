@@ -1,4 +1,5 @@
 import { isClientVersionAtLeast } from '../../shared/clientVersion';
+import { bannerScheduleKey } from '../../shared/store/constants';
 import { isDisabledRemoteLink } from '../services/appDeepLink';
 import { localStore } from '../services/store';
 import {
@@ -11,7 +12,6 @@ export const SIDEBAR_BANNER_BOUNDARY_BUFFER_MS = 1000;
 export const SIDEBAR_BANNER_BOUNDARY_JITTER_MS = 2000;
 
 const MAX_TIMER_DELAY_MS = 2_147_000_000;
-const SCHEDULE_CACHE_VERSION = 'v2';
 
 export interface ClientBannerSnapshot {
   serverTime: string;
@@ -86,7 +86,7 @@ const isBannerCompatible = (
 
 export const getSidebarBannerScheduleCacheKey = (
   placement = SIDEBAR_BANNER_PLACEMENT,
-): string => `client_sidebar_banner.schedule.${placement}.${SCHEDULE_CACHE_VERSION}`;
+): string => bannerScheduleKey(placement);
 
 export const createCachedBannerSchedule = (
   snapshot: ClientBannerSnapshot,

@@ -59,7 +59,7 @@ export default function SelectionLoginRequired({ source, tool, feature, contextI
         tool, journeyId: journey.current?.id, ...(resume ? { resume } : {}),
         ...(reason ? { reason } : {}),
       }).catch(() => undefined);
-      await configService.init();
+      await configService.init({ persist: false });
       const result = await authService.login();
       setFailed(!result.success);
       setWaiting(result.success);

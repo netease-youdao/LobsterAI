@@ -387,7 +387,8 @@ export function createAgentWorkspaceSync(ctx, statePath) {
     return { attachedCount, skippedCount };
   }
 
-  async function reconcile(paths, knownSessions) {
+  async function reconcile(paths, knownSessions, options = {}) {
+    const deferWarmup = options?.deferWarmup === true;
     const registry = ctx.get('workspaceRegistry');
     if (!registry) {
       ctx.logger?.info?.(
@@ -440,6 +441,31 @@ export function createAgentWorkspaceSync(ctx, statePath) {
         createdCount,
       );
     }
+    if (deferWarmup) {
+      if (Array.isArray(knownSessions) && knownSessions.length > 0 && !disposed) {
+        const snapshot = [...knownSessions];
+        void Promise.resolve().then(async () => {
+          if (disposed) return;
+          const liveRegistry = ctx.get('workspaceRegistry');
+          if (!liveRegistry) return;
+          await reconcileKnownSessions(liveRegistry, snapshot).catch((error) => {
+            ctx.logger?.warn?.('[LobsterAgentWorkspaces] Deferred historical session attach failed:', error);
+          });
+          if (disposed) return;
+          await warmColdSessionProjections(liveRegistry, snapshot).catch((error) => {
+            ctx.logger?.warn?.('[LobsterAgentWorkspaces] Deferred cold session projection warm-up failed:', error);
+          });
+        });
+      }
+      return {
+        deferred: false,
+        registeredCount: registered.size,
+        createdCount,
+        attachedSessionsCount: 0,
+        warmedProjectionsCount: 0,
+        warmupDeferred: true,
+      };
+    }
     const sessionAttach = await reconcileKnownSessions(registry, knownSessions);
     const warmup = await warmColdSessionProjections(registry, knownSessions).catch(error => {
       ctx.logger?.warn?.('[LobsterAgentWorkspaces] Cold session projection warm-up failed:', error);
@@ -454,10 +480,10 @@ export function createAgentWorkspaceSync(ctx, statePath) {
     };
   }
 
-  function enqueue(paths, knownSessions) {
+  function enqueue(paths, knownSessions, options = {}) {
     const snapshot = Array.isArray(paths) ? [...paths] : [];
     const sessionSnapshot = Array.isArray(knownSessions) ? [...knownSessions] : null;
-    const task = tail.then(() => reconcile(snapshot, sessionSnapshot));
+    const task = tail.then(() => reconcile(snapshot, sessionSnapshot, options));
     tail = task.catch(() => {});
     return task;
   }
@@ -484,12 +510,12 @@ export function createAgentWorkspaceSync(ctx, statePath) {
     });
   }
 
-  return (directories, knownSessions) => {
+  return (directories, knownSessions, options = {}) => {
     latestPaths = Array.isArray(directories) ? [...directories] : [];
     if (Array.isArray(knownSessions)) {
       latestKnownSessions = [...knownSessions];
     }
-    return enqueue(latestPaths, latestKnownSessions);
+    return enqueue(latestPaths, latestKnownSessions, options);
   };
 }
 

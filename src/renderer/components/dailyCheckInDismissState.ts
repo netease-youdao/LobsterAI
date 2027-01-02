@@ -1,3 +1,4 @@
+import { RendererPreferencePrefix } from '../../shared/store/constants';
 import { localStore } from '../services/store';
 
 export interface DailyCheckInDismissState {
@@ -5,13 +6,11 @@ export interface DailyCheckInDismissState {
   dismissedAt: number;
 }
 
-const DAILY_CHECK_IN_DISMISS_KEY_PREFIX = 'daily_check_in_sidebar_dismissed';
-
 export const getDailyCheckInDismissKey = (
   activityCode: string,
   configRevision: number,
 ): string => (
-  `${DAILY_CHECK_IN_DISMISS_KEY_PREFIX}.${activityCode}.${configRevision}`
+  `${RendererPreferencePrefix.DailyCheckIn}${activityCode}.${configRevision}`
 );
 
 export const getActivityBusinessDate = (

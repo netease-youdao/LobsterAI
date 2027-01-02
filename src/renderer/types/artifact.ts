@@ -1,3 +1,4 @@
+import { type ArtifactType, ArtifactTypeValue } from '../../shared/artifactPreview/constants';
 import type { WorkspaceChangesSummary } from '../../shared/artifactPreview/workspace';
 import type { ShareDeploymentProjectCandidate } from '../../shared/shareDeployment/constants';
 
@@ -7,21 +8,9 @@ export const CoworkArtifactScope = {
 } as const;
 export type CoworkArtifactScope = typeof CoworkArtifactScope[keyof typeof CoworkArtifactScope];
 
-export const ArtifactTypeValue = {
-  Html: 'html',
-  Svg: 'svg',
-  Image: 'image',
-  Video: 'video',
-  Mermaid: 'mermaid',
-  Code: 'code',
-  Markdown: 'markdown',
-  Text: 'text',
-  Document: 'document',
-  LocalService: 'local-service',
-} as const;
+export { type ArtifactType, ArtifactTypeValue };
 
 export type ArtifactSource = 'inline' | 'tool' | 'file';
-export type ArtifactType = typeof ArtifactTypeValue[keyof typeof ArtifactTypeValue];
 
 export const ArtifactMediaOriginType = {
   GeneratedVideo: 'generated_video',

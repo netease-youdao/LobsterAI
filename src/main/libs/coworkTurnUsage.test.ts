@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 
+import { CoworkSessionSource } from '../../shared/cowork/constants';
 import { CoworkTurnUsageBillingScope, CoworkTurnUsageStatus, getCoworkLlmTrace } from '../../shared/cowork/llmTurnUsage';
 import type { CoworkMessage } from '../coworkStore';
 import { type CoworkTurnUsageEvent, CoworkTurnUsageService, type CoworkTurnUsageServiceDeps } from './coworkTurnUsage';
@@ -129,6 +130,94 @@ describe('CoworkTurnUsageService', () => {
       vi.spyOn(console, 'debug').mockImplementation(() => {}),
     ];
     return () => consoleSpies.forEach(spy => spy.mockRestore());
+  });
+
+  const pendingExternalTurn = (harness: Harness) => {
+    const ticket = {
+      sessionId: SESSION_ID, userMessageId: MESSAGE_ID, dshSessionId: 'external',
+      traceId: TRACE_ID, attemptId: TRACE_ID, endSeq: 12, stopped: false,
+    };
+    harness.traceOwnedByCurrentAccount = true;
+    harness.message.metadata = {
+      ...harness.message.metadata, seq: 10, dshSessionId: 'external', externalSource: CoworkSessionSource.DshExternal,
+      externalUsagePending: ticket,
+    };
+    return ticket;
+  };
+
+  test('recovers marked external usage without proxy stats and leaves a later prompt alone', async () => {
+    const h = createHarness();
+    const ticket = pendingExternalTurn(h);
+    h.stats = null;
+    h.latestMessage = { ...h.message, id: 'new', metadata: { llmTrace: { traceId: RELATED_TRACE_ID, startedAt: 2 } } };
+    h.fetchWithAuth.mockImplementation(async () => jsonResponse({ code: 0, data: summary(1) }));
+    await Promise.all([h.service.settleExternalTurn(ticket), h.service.settleExternalTurn(ticket)]);
+    await h.service.settleExternalTurn(ticket);
+    expect(h.fetchWithAuth).toHaveBeenCalledTimes(1);
+    expect(h.latestMessage.metadata?.turnUsage).toBeUndefined();
+    expect(h.message.metadata?.turnUsage?.status).toBe(CoworkTurnUsageStatus.Settled);
+    expect(h.message.metadata?.externalUsagePending).toBeUndefined();
+  });
+
+  test('only clears a trusted empty external ledger after checking account, environment and message identity', async () => {
+    const h = createHarness();
+    const ticket = pendingExternalTurn(h);
+    h.stats = null;
+    h.traceOwnedByCurrentAccount = false;
+    await h.service.settleExternalTurn(ticket);
+    h.traceOwnedByCurrentAccount = true;
+    await h.service.settleExternalTurn({ ...ticket, userMessageId: 'not-original' });
+    await h.service.settleExternalTurn({ ...ticket, sessionId: 'not-original' });
+    expect(h.fetchWithAuth).not.toHaveBeenCalled();
+    h.fetchWithAuth.mockImplementation(async () => jsonResponse({ code: 0, data: {
+      traceId: TRACE_ID, requestCount: 0, creditsUsed: 0,
+    } }));
+    await h.service.settleExternalTurn(ticket);
+    const requests = h.fetchWithAuth.mock.calls.length;
+    expect(requests).toBeGreaterThan(0);
+    expect(h.message.metadata?.externalUsagePending).toBeUndefined();
+    expect(h.message.metadata?.turnUsage).toBeUndefined();
+    await h.service.settleExternalTurn(ticket);
+    expect(h.fetchWithAuth).toHaveBeenCalledTimes(requests);
+  });
+
+  test.each(['network', 'lagging', 'media'])('keeps external work pending after %s and recovers on retry', async failure => {
+    const h = createHarness();
+    const ticket = pendingExternalTurn(h);
+    h.fetchWithAuth.mockImplementation(async () => {
+      if (failure === 'network') throw new Error('offline');
+      return jsonResponse({ code: 0, data: { ...summary(failure === 'lagging' ? 2 : 3), mediaPending: failure === 'media' } });
+    });
+    await h.service.settleExternalTurn(ticket);
+    expect(h.message.metadata?.externalUsagePending).toEqual(ticket);
+    expect(h.message.metadata?.turnUsage?.status).toBe(failure === 'network' ? CoworkTurnUsageStatus.Failed : CoworkTurnUsageStatus.Partial);
+    h.fetchWithAuth.mockImplementation(async () => jsonResponse({ code: 0, data: summary(3) }));
+    await h.service.settleExternalTurn(ticket);
+    expect(h.message.metadata?.externalUsagePending).toBeUndefined();
+    expect(h.message.metadata?.turnUsage?.status).toBe(CoworkTurnUsageStatus.Settled);
+  });
+
+  test('an old response cannot discharge the pending work of a manual retry', async () => {
+    const h = createHarness();
+    const first = pendingExternalTurn(h);
+    const response = deferred<Response>();
+    h.fetchWithAuth.mockReturnValueOnce(response.promise);
+    const settling = h.service.settleExternalTurn(first);
+    const retry = { ...first, attemptId: RELATED_TRACE_ID, endSeq: 18 };
+    h.message.metadata = {
+      ...h.message.metadata, externalUsagePending: retry,
+      llmTrace: { traceId: TRACE_ID, startedAt: 1, relatedTraceIds: [RELATED_TRACE_ID] },
+    };
+    response.resolve(jsonResponse({ code: 0, data: summary(3) }));
+    await settling;
+    expect(h.message.metadata?.externalUsagePending).toEqual(retry);
+    expect(h.message.metadata?.turnUsage?.status).toBe(CoworkTurnUsageStatus.Pending);
+    h.stats = null;
+    h.fetchWithAuth.mockResolvedValueOnce(jsonResponse({ code: 0, data: summary(3) }))
+      .mockResolvedValueOnce(jsonResponse({ code: 0, data: { ...summary(1), traceId: RELATED_TRACE_ID } }));
+    await h.service.settleExternalTurn(retry);
+    expect(h.message.metadata?.externalUsagePending).toBeUndefined();
+    expect(h.message.metadata?.turnUsage?.requestCount).toBe(4);
   });
 
   const ledgerLocation = {

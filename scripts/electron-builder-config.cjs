@@ -105,6 +105,7 @@ const isChannelBuild = isTruthyBuildEnv(BuildEnv.ChannelBuild);
 const silentOnDoubleClick = isChannelBuild && isTruthyBuildEnv(BuildEnv.SilentOnDoubleClick);
 
 require('./dsh-workbench/cua-package.cjs').configureCuaPackage(config);
+require('./rust-sidecar-package.cjs').configureRustSidecarsPackage(config);
 for (const platformName of ['mac', 'win']) {
   mergeExtraResources(platformName);
 }

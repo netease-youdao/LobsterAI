@@ -826,7 +826,7 @@ class ConfigService {
   private initGeneration = 0;
   private updateQueue: Promise<void> = Promise.resolve();
 
-  async init() {
+  async init({ persist = true }: { persist?: boolean } = {}) {
     const initGeneration = ++this.initGeneration;
     try {
       const storedConfig = await localStore.getItemStrict<AppConfig>(CONFIG_KEYS.APP_CONFIG);
@@ -839,7 +839,8 @@ class ConfigService {
         const hydratedConfig = hydrateStoredConfig(storedConfig);
         if (initGeneration !== this.initGeneration) return;
         this.config = hydratedConfig;
-        if (JSON.stringify(hydratedConfig) !== JSON.stringify(storedConfig)) {
+        // Companion windows hydrate the same preferences, but only the desktop persists migrations.
+        if (persist && JSON.stringify(hydratedConfig) !== JSON.stringify(storedConfig)) {
           try {
             await localStore.setItem(CONFIG_KEYS.APP_CONFIG, hydratedConfig);
             if (initGeneration !== this.initGeneration) return;

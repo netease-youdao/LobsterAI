@@ -1,7 +1,6 @@
 import { type BrowserWindow, MessageChannelMain, type WebContents, WebContentsView } from 'electron';
 
-import { ArtifactTypeValue } from '../../../renderer/types/artifact';
-import { ArtifactBrowserPartition } from '../../../shared/artifactPreview/constants';
+import { ArtifactBrowserPartition, ArtifactTypeValue } from '../../../shared/artifactPreview/constants';
 import {
   ARTIFACT_SURFACE_ARGUMENT,
   ArtifactSurfaceAction,

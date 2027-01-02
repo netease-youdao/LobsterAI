@@ -57,7 +57,7 @@ import type {
   DshHostManager,
   DshHostToolDescriptor,
 } from './dshHostManager';
-import { executeDshScheduleTool, isRemoteScheduleDenied, isScheduleWrite } from './dshScheduleTools';
+import { executeDshScheduleTool, hasScheduleTimingArgs, isRemoteScheduleDenied, isScheduleWrite } from './dshScheduleTools';
 
 export const BUILTIN_MEMORY_TOOL_NAMES = {
   Search: 'lobster_memory_search',
@@ -436,16 +436,7 @@ function parseScheduleFromArgs(
   throw new Error('scheduleKind 必须是 "cron"、"every" 或 "at"');
 }
 
-// Ignore blank placeholder strings populated by providers for unused timing fields.
-export function hasScheduleTimingArgs(args: Record<string, unknown>): boolean {
-  return (
-    (typeof args.scheduleKind === 'string' && args.scheduleKind.trim().length > 0)
-    || (typeof args.cronExpr === 'string' && args.cronExpr.trim().length > 0)
-    || (typeof args.tz === 'string' && args.tz.trim().length > 0)
-    || args.everyMinutes !== undefined
-    || (typeof args.at === 'string' && args.at.trim().length > 0)
-  );
-}
+export { hasScheduleTimingArgs };
 
 /**
  * Execute scheduled task operations against LobsterAI's SQLite-backed `LobsterScheduler`.

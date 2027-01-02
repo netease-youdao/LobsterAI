@@ -18,18 +18,50 @@ function patchBoot(source) {
   const start = source.indexOf('function collectInstallationScopePackages(');
   const end = source.indexOf('\treturn {\n\t\tpackageNames: new Set(links.keys()),', start);
   if (start < 0 || end < 0 || !source.includes('readFile, realpath')) throw new Error('Unexpected DSH installation resolver');
+  // libuv has initialized by the time this ESM module runs. Consume both
+  // injected defaults before loadLayeredEnv snapshots inherited variables
+  // or reads .env for tools spawned later in the session.
+  const poolSetup = [
+    'let lobsteraiStartupPool = process.platform === "win32" && ["16", "32"].includes(process.env.DSH_LOBSTERAI_STARTUP_POOL);',
+    'if (lobsteraiStartupPool) {',
+    '\tif (process.env.UV_THREADPOOL_SIZE === process.env.DSH_LOBSTERAI_STARTUP_POOL) delete process.env.UV_THREADPOOL_SIZE;',
+    '\tdelete process.env.DSH_LOBSTERAI_STARTUP_POOL;',
+    '}',
+    '',
+  ].join('\n');
   let walk = source.slice(start, end);
+  // Refill after each eight ordered entries. A slow read in a later group
+  // need not block the next reads. A synchronous archive hit (patch 46)
+  // consumes no I/O slot. Bound the total lookahead even for a fully cached
+  // queue, releasing slots in order rather than on out-of-order completion.
+  // Observe rejections immediately in case an earlier group aborts the
+  // walk, but await the original promises below.
   walk = replace(walk, 'for (let next = queue.shift(); next !== void 0; next = queue.shift())',
-    'while (queue.length) {\n' +
+    'const wideBatch = lobsteraiStartupPool;\n' +
+    '\tlobsteraiStartupPool = false;\n' +
+    '\tconst readAhead = wideBatch ? 48 : 8;\n' +
+    '\tlet reserved = 0;\n' +
+    '\tconst pending = [];\n' +
+    '\tconst readItem = async (item) => {\n' +
+    '\t\tif (item.manifest === void 0) item.manifest = JSON.parse(await readFile(item.anchor, "utf8"));\n' +
+    '\t};\n' +
+    '\twhile (queue.length) {\n' +
+    '\t\twhile (reserved < readAhead && pending.length < Math.min(queue.length, wideBatch ? 96 : 8)) {\n' +
+    '\t\t\tconst item = queue[pending.length];\n' +
+    '\t\t\tconst reading = readItem(item);\n' +
+    '\t\t\titem.reserved = item.manifest === void 0;\n' +
+    '\t\t\tif (item.reserved) reserved++;\n' +
+    '\t\t\tif (wideBatch) void reading.catch(() => {});\n' +
+    '\t\t\tpending.push(reading);\n' +
+    '\t\t}\n' +
     '\t\tconst batch = queue.splice(0, 8);\n' +
-    '\t\tawait Promise.all(batch.map(async (item) => {\n' +
-    '\t\t\tif (item.manifest === void 0) item.manifest = JSON.parse(await readFile(item.anchor, "utf8"));\n' +
-    '\t\t}));\n' +
+    '\t\tawait Promise.all(pending.splice(0, batch.length));\n' +
     '\t\tfor (const next of batch) {\n' +
+    '\t\t\tif (next.reserved) reserved--;\n' +
     '\t\t\tif (next.name !== void 0) versions.set(next.name, next.manifest.version);');
   walk = replace(walk, ' : readPackageManifest(manifestPath);', ' : void 0;');
   walk = replace(walk, 'versions.set(dep, manifest.version);\n\t\tqueue.push({', 'queue.push({\n\t\t\tname: dep,');
-  const result = source.slice(0, start) + 'async ' + walk + '\t\t}\n\t}\n' + source.slice(end);
+  const result = source.slice(0, start) + poolSetup + 'async ' + walk + '\t\t}\n\t}\n' + source.slice(end);
   return replace(result, '= collectInstallationScopePackages(installAnchor,', '= await collectInstallationScopePackages(installAnchor,');
 }
 

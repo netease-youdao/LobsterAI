@@ -103,14 +103,19 @@ export function setAutoLaunchEnabled(enabled: boolean): void {
   }
 }
 
+let cachedAutoLaunched: boolean | null = null;
+
 export function isAutoLaunched(): boolean {
+  if (cachedAutoLaunched !== null) return cachedAutoLaunched;
   try {
     if (process.platform === 'darwin') {
       const settings = app.getLoginItemSettings();
-      return settings.wasOpenedAtLogin || false;
+      cachedAutoLaunched = settings.wasOpenedAtLogin || false;
+      return cachedAutoLaunched;
     }
     // Windows: 检查命令行参数
-    return process.argv.includes('--auto-launched');
+    cachedAutoLaunched = process.argv.includes('--auto-launched');
+    return cachedAutoLaunched;
   } catch (error) {
     console.error('Failed to check auto-launch status:', error);
     return false;

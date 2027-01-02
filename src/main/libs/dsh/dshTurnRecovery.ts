@@ -111,7 +111,7 @@ async function readGap(
 }
 
 /** Expand only unseen presentation chunks. Tool operations come exclusively from durable events. */
-function* missingChunks(attempt: Frame, seen: number): Generator<Frame> {
+export function* missingChunks(attempt: Frame, seen: number): Generator<Frame> {
   if (!Array.isArray(attempt.stream)) return;
   let index = 0;
   for (const item of attempt.stream.map(record)) {

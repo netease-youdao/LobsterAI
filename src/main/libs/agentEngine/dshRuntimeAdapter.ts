@@ -3801,6 +3801,7 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
     kind: 'approval' | 'user-questions',
     evt: DshWaterfallEvent,
   ): Promise<DshWaterfallOutcome> {
+    if (evt.signal.aborted) return Promise.resolve(cancelledInteraction(kind));
     const sideChatOwner = this.sideChatManager?.resolveSideChatOwner(evt.agentId);
     if (sideChatOwner && this.sideChatManager) {
       return this.sideChatManager.handleWaterfall(
@@ -3876,7 +3877,8 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       const register = (): boolean => this.remoteDecisions()?.register({
         request: permissionRequest, event: evt, sessionId: coworkSessionId, nativeApproval,
         resolve: outcome => {
-          if (!this.pendingInteractions.delete(requestId)) return;
+          if (this.pendingInteractions.get(requestId) !== pending) return;
+          this.pendingInteractions.delete(requestId);
           pending.resolve(outcome);
           this.emit('permissionResolved', coworkSessionId, requestId);
         },
@@ -3897,11 +3899,12 @@ export class DshRuntimeAdapter extends EventEmitter implements CoworkRuntime {
       };
 
       const onAbort = () => {
+        // A previous Host connection can still abort after this ID has been reused.
+        if (this.pendingInteractions.get(requestId) !== pending) return;
         this.decisions?.cancel(requestId);
-        if (this.pendingInteractions.delete(requestId)) {
-          resolve(cancelledInteraction(kind));
-          this.emit('permissionResolved', coworkSessionId, requestId);
-        }
+        this.pendingInteractions.delete(requestId);
+        resolve(cancelledInteraction(kind));
+        this.emit('permissionResolved', coworkSessionId, requestId);
       };
       evt.signal.addEventListener('abort', onAbort, { once: true });
 

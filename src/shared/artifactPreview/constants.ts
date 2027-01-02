@@ -1,3 +1,18 @@
+export const ArtifactTypeValue = {
+  Html: 'html',
+  Svg: 'svg',
+  Image: 'image',
+  Video: 'video',
+  Mermaid: 'mermaid',
+  Code: 'code',
+  Markdown: 'markdown',
+  Text: 'text',
+  Document: 'document',
+  LocalService: 'local-service',
+} as const;
+
+export type ArtifactType = typeof ArtifactTypeValue[keyof typeof ArtifactTypeValue];
+
 export const ArtifactPreviewIpc = {
   CreateSession: 'artifact:createPreviewSession',
   CreateOfficeSession: 'artifact:createOfficePreviewSession',

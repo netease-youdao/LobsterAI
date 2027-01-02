@@ -57,7 +57,11 @@ log(`Archiving ${path.relative(rootDir, runtimeDir)} ...`);
 fs.rmSync(archivePath, { force: true });
 // No shell: these paths are absolute and may contain spaces.
 const tarCommand = resolveTarCommand();
-const result = spawnSync(tarCommand, ['-czf', archivePath, '-C', runtimeDir, '.'], { stdio: 'inherit' });
+// A previous dev launch can leave a checkout snapshot or a partial write.
+// The standalone runtime must never redistribute the developer's bundles.
+const result = spawnSync(tarCommand, [
+  '-czf', archivePath, '--exclude=lobsterai-bundles.zst*', '-C', runtimeDir, '.',
+], { stdio: 'inherit' });
 if (result.error) {
   fail(`tar could not start (${tarCommand}): ${result.error.message}`);
 }

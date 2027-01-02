@@ -1,11 +1,15 @@
 import type Database from 'better-sqlite3';
 
+import { CoworkSessionSource } from '../../../shared/cowork/constants';
 import type { CoworkMessage } from '../../coworkStore';
+import { prepareCached } from '../../remote/sqliteStmtCache';
 
 const jsonField = (name: string): string => `CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.${name}') END`;
 const request = jsonField('requestId');
 const seq = jsonField('seq');
 const streaming = jsonField('isStreaming');
+const streamAfterSeq = jsonField('dshStreamAfterSeq');
+const unconfirmed = `type='assistant' AND ${streamAfterSeq} IS NOT NULL AND ${seq} IS NULL`;
 const callId = jsonField('toolUseId');
 const order = 'COALESCE(sequence, created_at), created_at, rowid';
 const afterAnchor = `(${order}) > (?, ?, ?)`;
@@ -20,9 +24,42 @@ export function ensureTranscriptPageIndexes(db: Database.Database): void {
       WHERE ${seq} IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_cowork_replay_stream ON cowork_messages(session_id)
       WHERE type='assistant' AND ${streaming}=1;
+    CREATE INDEX IF NOT EXISTS idx_cowork_external_stream ON cowork_messages(session_id)
+      WHERE ${unconfirmed};
     CREATE INDEX IF NOT EXISTS idx_cowork_replay_call ON cowork_messages(session_id, ${callId})
       WHERE ${callId} IS NOT NULL;
   `);
+}
+
+export interface ExternalStreamRow {
+  id: string;
+  afterSeq: number;
+  thinking: boolean;
+  turnStep: string | null;
+}
+
+/** A dropped transport stops the animation, but the Host may still commit either part. */
+export function readExternalStreamRows(
+  db: Database.Database, sessionId: string, dshSessionId: string,
+): ExternalStreamRow[] {
+  const rows = prepareCached(db, `SELECT id, ${streamAfterSeq} AS afterSeq, ${jsonField('isThinking')} AS thinking,
+      ${jsonField('dshStreamTurnStep')} AS turnStep
+    FROM cowork_messages WHERE session_id=? AND ${unconfirmed}
+      AND ${jsonField('externalSource')}=? AND ${jsonField('dshSessionId')}=?`)
+    .all(sessionId, CoworkSessionSource.DshExternal, dshSessionId) as Array<Omit<ExternalStreamRow, 'thinking'> & { thinking: number | null }>;
+  return rows.map(row => ({ ...row, thinking: row.thinking === 1 }));
+}
+
+/** A streamed row keeps its original Cowork ID even after DSH commits its log sequence. */
+export function findExternalAssistant(
+  db: Database.Database, sessionId: string, dshSessionId: string, sequence: number, thinking: boolean,
+): Pick<CoworkMessage, 'id' | 'content'> | undefined {
+  return prepareCached(db, `SELECT id, content FROM cowork_messages
+    WHERE session_id=? AND ${seq} IS NOT NULL AND ${seq}=? AND type='assistant'
+      AND ${jsonField('externalSource')}=? AND ${jsonField('dshSessionId')}=?
+      AND COALESCE(${jsonField('isThinking')},0)=? LIMIT 1`)
+    .get(sessionId, sequence, CoworkSessionSource.DshExternal, dshSessionId, Number(thinking)) as
+      Pick<CoworkMessage, 'id' | 'content'> | undefined;
 }
 
 type Row = { id: string; type: CoworkMessage['type']; metadata: string | null; created_at: number };

@@ -1,6 +1,7 @@
+import { RendererPreferenceKey } from '../../../shared/store/constants';
 import { localStore } from '../../services/store';
 
-export const APP_UPDATE_CARD_COLLAPSE_KEY = 'app_update_card.collapsed_version';
+export const APP_UPDATE_CARD_COLLAPSE_KEY = RendererPreferenceKey.UpdateCardCollapsedVersion;
 
 /**
  * The card starts expanded for every newly discovered version. Collapsing is

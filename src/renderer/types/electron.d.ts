@@ -58,7 +58,7 @@ import type {
 import type {
   AuthLifecycleEvent,
   AuthLoginResult,
-  AuthRefreshOutcome,
+  AuthRefreshResponse,
   AuthSessionChangedEvent,
   AuthSessionStatus,
 } from '../../shared/auth/constants';
@@ -2487,12 +2487,8 @@ interface IElectronAPI {
       enterpriseContext?: EnterpriseAccountContext | null;
     }>;
     logout: () => Promise<{ success: boolean }>;
-    refreshToken: () => Promise<{
-      success: boolean;
-      accessToken?: string;
-      outcome?: AuthRefreshOutcome;
-    }>;
-    getAccessToken: () => Promise<string | null>;
+    refreshToken: () => Promise<AuthRefreshResponse>;
+    hasAccessToken: () => Promise<boolean>;
     getModels: () => Promise<{
       success: boolean;
       models?: Array<{

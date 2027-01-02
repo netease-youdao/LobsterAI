@@ -14,6 +14,7 @@ import {
 } from '../../shared/cowork/imageAttachments';
 import { CoworkImageOriginalStore } from '../libs/coworkImageOriginalStore';
 import { inferImageExtensionFromBytes } from '../libs/mediaAssetPersistence';
+import type { LegacyMigrationFiles } from './legacyMigrationFiles';
 import { TrustedWriteContext, withTrustedMigrationWrite } from './remoteWriteContext';
 
 const HISTORY_IMAGES_KEY = 'migration.dsh.conversationImages.v1';
@@ -32,7 +33,7 @@ function readPickedImage(filePath: string | undefined): Buffer | undefined {
   }
 }
 
-function prepareImage(store: CoworkImageOriginalStore, sessionId: string, image: StoredImage) {
+function prepareImage(store: CoworkImageOriginalStore, sessionId: string, image: StoredImage, files?: LegacyMigrationFiles) {
   if (!image || typeof image.name !== 'string' || isBrowserAnnotationTransportImage(image)) return;
   const inline = typeof image.base64Data === 'string'
     && estimateBase64DecodedBytes(image.base64Data) <= COWORK_IMAGE_ATTACHMENT_MAX_BYTES
@@ -46,19 +47,20 @@ function prepareImage(store: CoworkImageOriginalStore, sessionId: string, image:
   const ext = bytes && inferImageExtensionFromBytes(bytes);
   if (!bytes || !ext) return;
   const mimeType = ext === '.jpg' ? 'image/jpeg' : 'image/' + ext.slice(1);
-  const retained = store.persistInboundImage(sessionId, { mimeType, base64Data: bytes.toString('base64') });
-  if (!retained) throw new Error('Could not prepare a historical image attachment');
+  const file = store.persistInboundImage(sessionId, { mimeType, base64Data: bytes.toString('base64') });
+  if (!file) throw new Error('Could not prepare a historical image attachment');
+  const retained = files ? files.publishImage(file) : file;
   if (original) image.retainedOriginalPath = retained;
   return { name: image.name, path: retained, previewOnly: !original };
 }
 
 /** Materialize picked, pasted, or inline release images before the upgraded window opens. */
-export function migrateLegacyConversationImages(db: Database.Database, userDataDir: string): void {
+export function migrateLegacyConversationImages(db: Database.Database, userDataDir: string, files?: LegacyMigrationFiles): void {
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv'").get()) return;
   if (db.prepare('SELECT 1 FROM kv WHERE key = ?').get(HISTORY_IMAGES_KEY)) return;
   const columns = (db.pragma('table_info(cowork_messages)') as { name: string }[]).map(c => c.name);
   if (!['id', 'session_id', 'type', 'metadata'].every(c => columns.includes(c))) return;
-  const store = new CoworkImageOriginalStore(path.join(userDataDir, 'cowork-image-originals'));
+  const store = new CoworkImageOriginalStore(path.join(files?.staging ?? userDataDir, 'cowork-image-originals'));
   withTrustedMigrationWrite(db, TrustedWriteContext.Session, db.transaction(() => {
     // Keep only IDs in memory, decoding one message's image payload at a time.
     const ids = db.prepare(
@@ -72,7 +74,7 @@ export function migrateLegacyConversationImages(db: Database.Database, userDataD
       try { metadata = JSON.parse(row.metadata); } catch { continue; }
       const images = metadata?.imageAttachmentPreviews?.length ? metadata.imageAttachmentPreviews : metadata?.imageAttachments;
       if (!Array.isArray(images)) continue;
-      const references = images.map(image => prepareImage(store, row.session_id, image)).filter(Boolean);
+      const references = images.map(image => prepareImage(store, row.session_id, image, files)).filter(Boolean);
       if (references.length) {
         metadata.historyImageReferences = references;
         update.run(JSON.stringify(metadata), id);
