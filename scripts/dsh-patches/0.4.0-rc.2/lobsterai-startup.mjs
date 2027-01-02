@@ -59,11 +59,13 @@ function primeBootstrap() {
   }
 }
 
-// Recognize the web profile before importing the CLI graph. A plugin name,
-// patch path or option value of "web" does not select that profile.
+// The standalone web command and the upgrade gate's app-owned profile both
+// launch a web server without a desktop bridge. Only match the leading profile,
+// so plugin arguments and option values cannot trigger startup work.
 function isWebLaunch(args) {
   const [first, second] = args;
-  if (first !== 'web' && first !== '--profile=web' && !(first === '--profile' && second === 'web')) return false;
+  const profile = first === '--profile' ? second : first?.replace(/^--profile=/, '');
+  if (profile !== 'web' && profile !== 'lobsterai') return false;
   const skip = ['--dump-config', '--dump-config-schema', '--dump-default-config', '--version', '-V', '--help', '-h'];
   return !args.some(arg => skip.includes(arg));
 }

@@ -259,7 +259,10 @@ describe('Windows loose DSH runtime sources', () => {
     expect(reads).toContain('after.mjs');
   });
 
-  test.each(['web --port 12345 --no-open', '--profile web', '--profile=web'])(
+  test.each([
+    'web --port 12345 --no-open', '--profile web', '--profile=web',
+    '--profile lobsterai --no-open --host 127.0.0.1 --port 0', 'lobsterai', '--profile=lobsterai',
+  ])(
     'loads loose web sources and the lazy SDK in separate scopes for %s', command => {
       const reads = run(root, { embedded: false, args: command.split(' ') });
       expect(reads.filter(name => name.endsWith(' archive'))).toEqual(['startup archive', 'sdk archive']);
@@ -270,6 +273,7 @@ describe('Windows loose DSH runtime sources', () => {
 
   test.each([
     '', '--version', 'web --version', 'plugin --profile web add web', 'headless web', 'tui --patch web',
+    '--profile lobsterai --dump-config', 'plugin --profile lobsterai list', '--patch lobsterai',
     'web --help', 'web --dump-config', '--profile web --dump-default-config', '--profile=web --dump-config-schema',
   ])('skips both archives for standalone %s', command => {
     const reads = run(root, { embedded: false, args: command ? command.split(' ') : [] });
